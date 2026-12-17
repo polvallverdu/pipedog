@@ -6,26 +6,28 @@
 
 import { describe, expect, test } from "bun:test";
 
-import {
-  type _Hop,
-  _HopKind,
-  type TextSegment,
-  TextSegmentMap,
-} from "../src/utils/context/text_segment_map.ts";
+import { type TextSegment, TextSegmentMap } from "../src/utils/context/text_segment_map.ts";
+import { WordCompletionTracker } from "../src/utils/context/word_completion_tracker.ts";
 import { foldForMatching } from "../src/utils/text/alnum_utils.ts";
 
-// Python reaches into `_segments` and `_classify_hop` directly; in TS they are
-// protected, so the tests access them through these typed shims.
-function segmentsOf(smap: TextSegmentMap): TextSegment[] {
-  return (smap as unknown as { _segments: TextSegment[] })._segments;
+/** Speak `words` and return the segments they finish, in order. */
+function completedSegments(smap: TextSegmentMap, words: string[]): TextSegment[] {
+  const segments: TextSegment[] = [];
+  for (const word of words) {
+    smap.advanceWord(word);
+    if (smap.lastCompletedSegment !== null) {
+      segments.push(smap.lastCompletedSegment);
+    }
+  }
+  return segments;
 }
 
-function classifyHop(segmentRemaining: string, remainingWord: string): _Hop {
-  return (
-    TextSegmentMap as unknown as {
-      _classifyHop(segmentRemaining: string, remainingWord: string): _Hop;
-    }
-  )._classifyHop(segmentRemaining, remainingWord);
+/** Speak every word of `ttsText` and return the segments that finish. */
+function spokenSegments(ttsText: string, originalText: string): TextSegment[] {
+  return completedSegments(
+    new TextSegmentMap(ttsText, originalText),
+    ttsText.split(/\s+/).filter((w) => w.length > 0),
+  );
 }
 
 function codePointLength(text: string): number {
@@ -34,42 +36,39 @@ function codePointLength(text: string): number {
 
 describe("TestTextSegmentMapBuild", () => {
   test("test_equal_texts_produce_unchanged_segments", () => {
-    const smap = new TextSegmentMap("hello world", "hello world");
-    for (const seg of segmentsOf(smap)) {
+    const segments = spokenSegments("hello world", "hello world");
+    expect(segments.map((s) => s.original)).toEqual(["hello world"]);
+    for (const seg of segments) {
       expect(seg.isTransformed).toBe(false);
     }
   });
 
   test("test_currency_produces_transformed_segment", () => {
-    const smap = new TextSegmentMap("forty two dollars and fifty cents", "$42.50");
-    const transformed = segmentsOf(smap).filter((s) => s.isTransformed);
-    expect(transformed.length > 0).toBe(true);
+    const segments = spokenSegments("forty two dollars and fifty cents", "$42.50");
+    const transformed = segments.filter((s) => s.isTransformed);
+    expect(transformed.map((s) => s.original)).toEqual(["$42.50"]);
   });
 
   test("test_segment_original_end_covers_full_text", () => {
     const original = "Your balance is $42.50";
-    const smap = new TextSegmentMap("Your balance is forty two dollars and fifty cents", original);
-    const segments = segmentsOf(smap);
-    const last = segments[segments.length - 1] as TextSegment;
-    expect(last.originalEnd).toEqual(original.length);
+    const segments = spokenSegments("Your balance is forty two dollars and fifty cents", original);
+    expect((segments[segments.length - 1] as TextSegment).originalEnd).toEqual(original.length);
   });
 
   test("test_unchanged_prefix_segment", () => {
-    const smap = new TextSegmentMap("Your balance is forty two dollars", "Your balance is $42");
-    const first = segmentsOf(smap)[0] as TextSegment;
+    const segments = spokenSegments("Your balance is forty two dollars", "Your balance is $42");
+    const first = segments[0] as TextSegment;
     expect(first.isTransformed).toBe(false);
     expect(first.original).toEqual("Your balance is ");
   });
 
   test("test_tts_alnum_count_correct", () => {
-    const smap = new TextSegmentMap("forty two", "$42");
-    const seg = segmentsOf(smap).find((s) => s.isTransformed) as TextSegment;
+    const seg = spokenSegments("forty two", "$42").find((s) => s.isTransformed) as TextSegment;
     expect(seg.ttsAlnumCount).toEqual("fortytwo".length);
   });
 
   test("test_original_alnum_count_correct", () => {
-    const smap = new TextSegmentMap("fifty percent", "50%");
-    const seg = segmentsOf(smap).find((s) => s.isTransformed) as TextSegment;
+    const seg = spokenSegments("fifty percent", "50%").find((s) => s.isTransformed) as TextSegment;
     expect(seg.originalAlnumCount).toEqual(2); // "50"
   });
 });
@@ -225,8 +224,7 @@ describe("TestTextSegmentMapReset", () => {
 
 describe("TestTextSegmentMapEqualTexts", () => {
   test("test_all_segments_unchanged", () => {
-    const smap = new TextSegmentMap("hello world", "hello world");
-    for (const seg of segmentsOf(smap)) {
+    for (const seg of spokenSegments("hello world", "hello world")) {
       expect(seg.isTransformed).toBe(false);
     }
   });
@@ -257,49 +255,63 @@ describe("TestTextSegmentMapTokenChangingReplacements", () => {
 
   test("test_word_splitting_replacement_is_flagged_transformed", () => {
     // "BODYPUMP" -> "body pump": same alnum content, different tokenization.
-    const smap = new TextSegmentMap(
+    const segments = spokenSegments(
       "Try body pump on Monday morning.",
       "Try BODYPUMP on Monday morning.",
     );
-    const seg = segmentsOf(smap).find((s) => s.original === "BODYPUMP") as TextSegment;
+    const seg = segments.find((s) => s.original === "BODYPUMP") as TextSegment;
     // a replacement that splits one word into several must be treated as transformed
     expect(seg.isTransformed).toBe(true);
   });
 
   test("test_case_only_replacement_is_not_flagged_transformed", () => {
-    // "SQL" -> "sql": same alnum content, same single-token structure, only
-    // case differs. Proportional advancement already lands correctly here.
-    const smap = new TextSegmentMap("Contact sql support today.", "Contact SQL support today.");
-    const seg = segmentsOf(smap).find((s) => s.original === "SQL") as TextSegment;
+    // "SQL" -> "sql": only case differs, so the word lines up with the
+    // original and stays in an equal segment with the words around it.
+    const segments = spokenSegments("Contact sql support today.", "Contact SQL support today.");
+    const seg = segments.find((s) => s.original.includes("SQL")) as TextSegment;
+    expect(seg.tts).toEqual("Contact sql support today.");
     expect(seg.isTransformed).toBe(false);
+  });
+
+  test("test_case_only_word_after_a_tag_lines_up_with_the_original", () => {
+    // A stressed word in capitals right after a tag is matched on its own,
+    // not folded into one all-or-nothing segment with the tag.
+    const tracker = new WordCompletionTracker('<break time="600ms"/> REALLY good.', {
+      llmText: "[[pause 600]] ^^Really^^ good.",
+      userFacingText: "Really good.",
+    });
+
+    expect(tracker.wordBelongsHere("REALLY")).toBe(true);
+    expect(tracker.addWordAndCheckComplete("REALLY")).toBe(false);
+    expect(tracker.addWordAndCheckComplete("good.")).toBe(true);
   });
 
   test("test_hyphenated_single_token_replacement_is_not_flagged_transformed", () => {
     // "BODYPUMP" -> "body-pump": still a single token on both sides.
-    const smap = new TextSegmentMap(
+    const segments = spokenSegments(
       "Try body-pump on Monday morning.",
       "Try BODYPUMP on Monday morning.",
     );
-    const seg = segmentsOf(smap).find((s) => s.original === "BODYPUMP") as TextSegment;
+    const seg = segments.find((s) => s.original === "BODYPUMP") as TextSegment;
     expect(seg.isTransformed).toBe(false);
   });
 
   test("test_different_length_replacement_is_already_flagged_transformed", () => {
     // Control case: "HIIT" -> "hit" differs in alnum length, so it takes
     // the transformed/atomic path via the existing alnum-content check.
-    const smap = new TextSegmentMap(
+    const segments = spokenSegments(
       "We run hit classes on Tuesday.",
       "We run HIIT classes on Tuesday.",
     );
-    const seg = segmentsOf(smap).find((s) => s.original === "HIIT") as TextSegment;
+    const seg = segments.find((s) => s.original === "HIIT") as TextSegment;
     expect(seg.isTransformed).toBe(true);
   });
 
   test("test_acronym_letter_spacing_is_flagged_transformed", () => {
     // "API" -> "A P I": same alnum content, but letter-spacing splits one
     // word into three -- the same word-count change as splitting replacements.
-    const smap = new TextSegmentMap("A P I launched", "API launched");
-    const seg = segmentsOf(smap).find((s) => s.original === "API") as TextSegment;
+    const segments = spokenSegments("A P I launched", "API launched");
+    const seg = segments.find((s) => s.original === "API") as TextSegment;
     expect(seg.isTransformed).toBe(true);
   });
 });
@@ -314,7 +326,8 @@ describe("TestTextSegmentMapSsmlPhonemeTag", () => {
     const llmText = "My name is Siobhan.";
     const ttsText = 'My name is <phoneme alphabet="ipa" ph="ʃəˈvɔːn">Siobhan</phoneme>.';
     const smap = new TextSegmentMap(ttsText, llmText, llmText);
-    const seg = segmentsOf(smap).find((s) => s.original.includes("Siobhan")) as TextSegment;
+    const segments = completedSegments(smap, ["My", "name", "is", "Siobhan."]);
+    const seg = segments.find((s) => s.original.includes("Siobhan")) as TextSegment;
     expect(seg.isTransformed).toBe(true);
   });
 
@@ -343,39 +356,43 @@ describe("TestTextSegmentMapStrayAngleBracket", () => {
 
   test("test_unchanged_segment_with_stray_angle_bracket_not_flagged_transformed", () => {
     const text = "I love you <3 always";
-    const smap = new TextSegmentMap(text, text);
-    const seg = segmentsOf(smap)[0] as TextSegment;
-    expect(seg.tts).toEqual(text);
-    expect(seg.isTransformed).toBe(false);
+    const segments = spokenSegments(text, text);
+    expect(segments.length).toEqual(1);
+    expect((segments[0] as TextSegment).tts).toEqual(text);
+    expect((segments[0] as TextSegment).isTransformed).toBe(false);
   });
 });
 
-describe("TestClassifyHopLiteralMatchHandlesStrayAngleBracket", () => {
+describe("TestLiteralAngleBracketWord", () => {
   // A literal '<3' arriving as its own word-timestamp token (e.g. an emoticon
-  // in ordinary text) is placed by _classifyHop's literal-matching strategies
-  // (1/2) directly, character for character against the segment's raw
-  // remaining text.
+  // in ordinary text) is matched character for character against the text, so
+  // the cursor lands right after it.
 
-  test("test_literal_angle_bracket_word_placed_via_literal_strategy", () => {
-    const hop = classifyHop("<3 always", "<3");
-    expect(hop.kind).toEqual(_HopKind.PLACED);
-    // segmentAdvance == word.length (offset 0 + "<3".length) is literal strategy's
-    // formula; the markup-stripped strategy would compute this differently
-    // (via rawOffsetAfterCleanChars), so this pins down *which* strategy matched.
-    expect(hop.segmentAdvance).toEqual("<3".length);
+  test("test_literal_angle_bracket_word_is_placed_right_after_itself", () => {
+    const text = "I love you <3 always";
+    const smap = new TextSegmentMap(text, text);
+    for (const word of ["I", "love", "you"]) {
+      smap.advanceWord(word);
+    }
+    expect(smap.wordBelongsCurrentSegment("<3")).toBe(true);
+    smap.advanceWord("<3");
+    expect(text.slice(0, smap.rawPos)).toEqual("I love you <3");
   });
 });
 
-describe("TestClassifyHopSkipsLeadingPunctuation", () => {
+describe("TestSkipsLeadingPunctuation", () => {
   // A word arriving right after punctuation the provider didn't repeat as its
   // own token (e.g. the comma in "Yeah, I can") must still be placed -- the
   // segment's leading punctuation run has to be skipped, not just its leading
   // whitespace.
 
   test("test_word_after_comma_and_space_is_placed", () => {
-    const hop = classifyHop(", I can do that. ", "I");
-    expect(hop.kind).toEqual(_HopKind.PLACED);
-    expect(hop.segmentAdvance).toEqual(", I".length);
+    const text = "Yeah, I can do that.";
+    const smap = new TextSegmentMap(text, text);
+    smap.advanceWord("Yeah");
+    expect(smap.wordBelongsCurrentSegment("I")).toBe(true);
+    smap.advanceWord("I");
+    expect(text.slice(0, smap.rawPos)).toEqual("Yeah, I");
   });
 
   test("test_full_sentence_advances_word_by_word", () => {
@@ -392,24 +409,30 @@ describe("TestClassifyHopSkipsLeadingPunctuation", () => {
   test("test_tag_name_is_not_matched_as_a_spoken_word", () => {
     // The punctuation skip must stop at '<' rather than scanning into a
     // tag's name, or a tag name arriving as its own word-timestamp token would
-    // be PLACED as if it were spoken content and consume the tag.
-    const hop = classifyHop("<break/>hello", "break");
+    // be placed as if it were spoken content and consume the tag.
+    const text = "Wait <break/>hello";
+    const smap = new TextSegmentMap(text, text);
+    smap.advanceWord("Wait");
     // 'break' is the tag's name, not spoken content
-    expect(hop.kind).not.toEqual(_HopKind.PLACED);
+    expect(smap.wordBelongsCurrentSegment("break")).toBe(false);
+    expect(smap.wordBelongsCurrentSegment("hello")).toBe(true);
   });
 
-  test("test_word_after_leading_tag_still_placed_via_markup_strategy", () => {
-    // Stopping the punctuation skip at '<' must not cost the markup-stripped
-    // strategy (3) its match on a segment that opens with a tag.
-    const hop = classifyHop("<spell>4111 1111 1111 1111</spell>", "4111");
-    expect(hop.kind).toEqual(_HopKind.PLACED);
+  test("test_word_after_leading_tag_is_still_placed", () => {
+    // Stopping the punctuation skip at '<' must not stop a word from
+    // matching in a segment that opens with a tag.
+    const text = "<spell>4111 1111 1111 1111</spell>";
+    const smap = new TextSegmentMap(text, text);
+    expect(smap.wordBelongsCurrentSegment("4111")).toBe(true);
+    smap.advanceWord("4111");
+    expect(text.slice(0, smap.rawPos)).toEqual("<spell>4111");
   });
 });
 
 describe("TestProviderTokenShapes", () => {
   // Word-timestamp tokens arrive in provider-specific shapes. Each shape below
-  // is handled by a different part of _classifyHop's matching, so each needs its
-  // own scenario.
+  // is handled by a different part of the word matching, so each needs its own
+  // scenario.
 
   test("test_tokens_carrying_their_own_leading_whitespace", () => {
     // Some providers include the separating space in the token (Inworld's
@@ -446,8 +469,8 @@ describe("TestProviderTokenShapes", () => {
   });
 });
 
-describe("TestClassifyHopCaseFoldRequiresWordBoundary", () => {
-  // The case/accent-folded fallback strategy must not PLACE a word mid-word.
+describe("TestCaseFoldRequiresWordBoundary", () => {
+  // The case/accent-folded fallback strategy must not place a word mid-word.
   //
   // Folding erases case before the prefix (startsWith) match, so a short word
   // that is only a case-insensitive prefix of a longer word (e.g. "account" vs
@@ -455,10 +478,6 @@ describe("TestClassifyHopCaseFoldRequiresWordBoundary", () => {
   // cursor by landing inside the longer word instead of at a real boundary.
 
   test("test_short_word_not_placed_inside_longer_word_via_case_fold", () => {
-    const hop = classifyHop(" Accountant", "account");
-    // must not match 'account' mid-word inside 'Accountant'
-    expect(hop.kind).not.toEqual(_HopKind.PLACED);
-
     const smap = new TextSegmentMap(
       "Please talk to the Accountant",
       "Please talk to the Accountant",
@@ -466,6 +485,7 @@ describe("TestClassifyHopCaseFoldRequiresWordBoundary", () => {
     for (const word of ["Please", "talk", "to", "the"]) {
       smap.advanceWord(word);
     }
+    // must not match 'account' mid-word inside 'Accountant'
     expect(smap.wordBelongsCurrentSegment("account")).toBe(false);
   });
 
@@ -543,15 +563,18 @@ describe("TestLeadingDuplicatePunctuation", () => {
 describe("TestWordCarriesItsOwnPunctuation", () => {
   // A provider may punctuate a tagged span more than the source text does.
 
-  test("test_hop_matches_a_word_whose_punctuation_the_span_lacks", () => {
+  test("test_word_whose_punctuation_the_span_lacks_is_placed", () => {
     // Cartesia reports "1234." for "<spell>1234</spell>\n\nHow ...", turning the
-    // line break into a sentence ending. The literal and folded strategies already
-    // retry with the word's trailing punctuation removed; the markup-stripped one
-    // has to as well, or the word matches nothing.
-    const remaining = "<spell>1234</spell>\n\nHow can I help you today?";
-    const hop = classifyHop(remaining, "1234.");
-    expect(hop.kind).toEqual(_HopKind.PLACED);
-    expect(remaining.slice(0, hop.segmentAdvance)).toEqual("<spell>1234");
+    // line break into a sentence ending. Matching through the tags drops the
+    // word's trailing punctuation and tries again, as plain matching does.
+    const text = "I love to count <spell>1234</spell>\n\nHow can I help you today?";
+    const smap = new TextSegmentMap(text, text);
+    for (const word of ["I", "love", "to", "count"]) {
+      smap.advanceWord(word);
+    }
+    expect(smap.wordBelongsCurrentSegment("1234.")).toBe(true);
+    smap.advanceWord("1234.");
+    expect(text.slice(0, smap.rawPos)).toEqual("I love to count <spell>1234</spell>");
   });
 
   test("test_sentence_tracks_through_the_extra_punctuation", () => {
@@ -568,44 +591,47 @@ describe("TestWordCarriesItsOwnPunctuation", () => {
   });
 });
 
-describe("TestClassifyHopFoldsTypographicVariants", () => {
-  // Strategy 2 folds typographic variants, not just case and accents.
+describe("TestFoldsTypographicVariants", () => {
+  // Word matching folds typographic variants, not just case and accents.
   //
   // LLMs emit the typographic forms; a TTS service may report the ASCII form in its
-  // word-timestamp events (or the reverse). Without folding, the hop is NO_MATCH and the
-  // slot force-completes, collapsing the rest of the sentence into one frame.
+  // word-timestamp events (or the reverse). Without folding, the word matches nothing and
+  // the slot force-completes, collapsing the rest of the sentence into one frame.
+
+  function assertWordPlaced(text: string, word: string, spoken: string): void {
+    const smap = new TextSegmentMap(text, text);
+    expect(smap.wordBelongsCurrentSegment(word)).toBe(true);
+    smap.advanceWord(word);
+    expect(text.slice(0, smap.rawPos)).toEqual(spoken);
+  }
 
   test("test_curly_apostrophe_matches_ascii_token", () => {
-    const hop = classifyHop("don’t worry", "don't");
-    expect(hop.kind).toEqual(_HopKind.PLACED);
+    assertWordPlaced("don’t worry", "don't", "don’t");
   });
 
   test("test_ascii_apostrophe_matches_curly_token", () => {
-    const hop = classifyHop("don't worry", "don’t");
-    expect(hop.kind).toEqual(_HopKind.PLACED);
+    assertWordPlaced("don't worry", "don’t", "don't");
   });
 
   test("test_en_dash_matches_hyphen_token", () => {
-    const hop = classifyHop("2020–2021 report", "2020-2021");
-    expect(hop.kind).toEqual(_HopKind.PLACED);
+    assertWordPlaced("2020–2021 report", "2020-2021", "2020–2021");
   });
 
   test("test_curly_quotes_match_straight_quotes", () => {
-    const hop = classifyHop("“hello” there", '"hello"');
-    expect(hop.kind).toEqual(_HopKind.PLACED);
+    assertWordPlaced("“hello” there", '"hello"', "“hello”");
   });
 
   test("test_unrelated_token_still_does_not_match", () => {
     // Folding must not turn a genuine mismatch into a match.
-    const hop = classifyHop("hello world", "goodbye");
-    expect(hop.kind).toEqual(_HopKind.NO_MATCH);
+    const smap = new TextSegmentMap("hello world", "hello world");
+    expect(smap.wordBelongsCurrentSegment("goodbye")).toBe(false);
   });
 });
 
 describe("TestFoldPreservesLength", () => {
   // The fold must map each character to exactly one character.
   //
-  // Strategy 2 finds a match offset in folded space and applies it to the raw text, so a
+  // Folded matching finds a match offset in folded space and applies it to the raw text, so a
   // fold that changed length would silently mis-place the cursor rather than fail loudly.
   // The property is not self-evident: lower-casing is not length-preserving in Unicode
   // ("İ".toLowerCase() is two characters), and the fold survives that only because

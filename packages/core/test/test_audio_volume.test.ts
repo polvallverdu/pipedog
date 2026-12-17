@@ -57,9 +57,36 @@ function feed(
   return volumes;
 }
 
-/** Access to the protected rolling window, like Python's `tracker._buffer`. */
-function bufferOf(tracker: AudioVolumeTracker): Uint8Array {
-  return (tracker as unknown as { _buffer: Uint8Array })._buffer;
+/** Feed audio in 20ms chunks without reading the volume. */
+function fill(
+  tracker: AudioVolumeTracker,
+  data: Uint8Array,
+  sampleRate: number = SAMPLE_RATE,
+): void {
+  for (let i = 0; i < data.length; i += CHUNK_NUM_BYTES) {
+    tracker.update(data.subarray(i, i + CHUNK_NUM_BYTES), sampleRate);
+  }
+}
+
+/** Read the volume and return how many bytes of audio it measured. */
+function measuredNumBytes(tracker: AudioVolumeTracker): number {
+  const sizes: number[] = [];
+  const { calculateAudioVolume } = audioUtils;
+
+  const measure = (data: Uint8Array, sampleRate: number): number => {
+    sizes.push(data.length);
+    return calculateAudioVolume(data, sampleRate);
+  };
+
+  // Equivalent of patch("pipecat.audio.volume.calculate_audio_volume", measure).
+  const original = { ...audioUtils };
+  mock.module("../src/audio/utils.ts", () => ({ ...original, calculateAudioVolume: measure }));
+  try {
+    void tracker.volume;
+  } finally {
+    mock.module("../src/audio/utils.ts", () => original);
+  }
+  return sizes.at(-1) as number;
 }
 
 describe("TestAudioVolumeTracker", () => {
@@ -98,15 +125,15 @@ describe("TestAudioVolumeTracker", () => {
 
   test("test_window_is_bounded", () => {
     const tracker = new AudioVolumeTracker();
-    feed(tracker, audio(SAMPLE_RATE * 5, 8000));
-    expect(bufferOf(tracker).length).toEqual(windowNumBytes());
+    fill(tracker, audio(SAMPLE_RATE * 5, 8000));
+    expect(measuredNumBytes(tracker)).toEqual(windowNumBytes());
   });
 
   test("test_chunk_larger_than_window", () => {
     const tracker = new AudioVolumeTracker();
     tracker.update(audio(SAMPLE_RATE * 3, 8000), SAMPLE_RATE);
+    expect(measuredNumBytes(tracker)).toEqual(windowNumBytes());
     expect(tracker.volume).toBeGreaterThan(0.0);
-    expect(bufferOf(tracker).length).toEqual(windowNumBytes());
   });
 
   test("test_volume_is_measured_once_per_update", () => {
@@ -149,7 +176,13 @@ describe("TestAudioVolumeTracker", () => {
 
     tracker.update(audio(320, 8000), 8000);
     expect(tracker.volume).toEqual(0.0);
-    expect(bufferOf(tracker).length).toEqual(320 * 2);
+
+    // The window holds only the new chunk, so the rest of an 8 kHz window
+    // completes it on its last chunk.
+    const rest = Math.floor(windowNumBytes(8000) / 2) - 320;
+    const volumes = feed(tracker, audio(rest, 8000), 8000);
+    expect(volumes.slice(0, -1).every((v) => v === 0.0)).toBe(true);
+    expect(volumes.at(-1) as number).toBeGreaterThan(0.0);
   });
 
   test("test_reset", () => {
@@ -175,11 +208,11 @@ describe("TestAudioVolumeTracker", () => {
     // down would leave it just short of a gating block, which is rejected.
     for (const sampleRate of [7999, 11999, 16001, 44101]) {
       const tracker = new AudioVolumeTracker();
-      feed(tracker, audio(sampleRate, 8000), sampleRate);
-      expect(
-        bufferOf(tracker).length / 2 / sampleRate,
-        `sample_rate=${sampleRate}`,
-      ).toBeGreaterThanOrEqual(VOLUME_WINDOW_SECS);
+      fill(tracker, audio(sampleRate, 8000), sampleRate);
+      const numBytes = measuredNumBytes(tracker);
+      expect(numBytes / 2 / sampleRate, `sample_rate=${sampleRate}`).toBeGreaterThanOrEqual(
+        VOLUME_WINDOW_SECS,
+      );
       expect(tracker.volume, `sample_rate=${sampleRate}`).toBeGreaterThan(0.0);
     }
   });

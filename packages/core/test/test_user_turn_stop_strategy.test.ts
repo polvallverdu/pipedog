@@ -15,6 +15,7 @@ import {
   ProposedUserStartedSpeakingFrame,
   ProposedUserStoppedSpeakingFrame,
   STTMetadataFrame,
+  TranscriptionFinalizedFrame,
   TranscriptionFrame,
   UserStartedSpeakingFrame,
   UserStoppedSpeakingFrame,
@@ -567,6 +568,40 @@ describe("TestSpeechTimeoutUserTurnStopStrategy", () => {
   });
 
   /**
+   * A finalization confirmed after its text cancels the stt_timeout too.
+   *
+   * An STT's own endpointing can deliver the transcript before the VAD
+   * stop asks it to finalize; the confirmation then arrives without text,
+   * as a TranscriptionFinalizedFrame.
+   */
+  test("test_finalized_frame_short_circuits_stt_wait", async () => {
+    const sttTimeout = AGGREGATION_TIMEOUT * 4;
+    const strategy = new SpeechTimeoutUserTurnStopStrategy({
+      userSpeechTimeout: AGGREGATION_TIMEOUT,
+    });
+    await strategy.setup(frameProcessorSetup(taskManager));
+    await strategy.processFrame(
+      new STTMetadataFrame({ serviceName: "test", ttfsP99Latency: sttTimeout }),
+    );
+
+    const shouldStart = captureShouldStart(strategy);
+
+    // S → T → E: the transcript is not finalized, so stt_timeout is armed.
+    await strategy.processFrame(new VADUserStartedSpeakingFrame());
+    await strategy.processFrame(
+      new TranscriptionFrame({ text: "Hello!", userId: "cat", timestamp: "" }),
+    );
+    await strategy.processFrame(new VADUserStoppedSpeakingFrame());
+
+    await strategy.processFrame(new TranscriptionFinalizedFrame());
+    expect(shouldStart.value).toBeNull();
+
+    // The turn stops at user_speech_timeout rather than at stt_timeout.
+    await sleep(AGGREGATION_TIMEOUT + 0.1);
+    expect(shouldStart.value).toBe(true);
+  });
+
+  /**
    * Non-finalized transcript does not short-circuit stt_timeout.
    *
    * When STT never signals finalization, the stt_timeout safety net
@@ -970,6 +1005,58 @@ describe("TestExternalUserTurnStopStrategy", () => {
     await sleep(0.15);
     expect(params).not.toBeNull();
     expect(params!.enableUserSpeakingFrames).toBe(false);
+    await strategy.cleanup();
+  });
+
+  /** A finalized transcript is the last of the turn's text, so nothing is left to wait for. */
+  test("test_a_finalized_transcript_after_the_stop_signal_ends_the_turn_at_once", async () => {
+    const strategy = new ExternalUserTurnStopStrategy({ timeout: 10.0 });
+    const decisions = await openTurn(strategy);
+
+    await strategy.processFrame(new ProposedUserStartedSpeakingFrame());
+    await strategy.processFrame(new ProposedUserStoppedSpeakingFrame());
+    expect(decisions).toEqual([]);
+
+    await strategy.processFrame(
+      new TranscriptionFrame({ text: "Hello!", userId: "", timestamp: "now", finalized: true }),
+    );
+    expect(decisions.length).toBe(1);
+    await strategy.cleanup();
+  });
+
+  /** The text came first and its finalization after, with no text of its own. */
+  test("test_a_finalized_frame_after_the_text_ends_the_turn_at_once", async () => {
+    const strategy = new ExternalUserTurnStopStrategy({ timeout: 10.0 });
+    const decisions = await openTurn(strategy);
+
+    await strategy.processFrame(new ProposedUserStartedSpeakingFrame());
+    await strategy.processFrame(new ProposedUserStoppedSpeakingFrame());
+    await strategy.processFrame(
+      new TranscriptionFrame({ text: "Hello!", userId: "", timestamp: "now" }),
+    );
+    expect(decisions).toEqual([]);
+
+    await strategy.processFrame(new TranscriptionFinalizedFrame());
+    expect(decisions.length).toBe(1);
+
+    // It brings no new text, so it is not worth a second decision.
+    await strategy.processFrame(new TranscriptionFinalizedFrame());
+    expect(decisions.length).toBe(1);
+    await strategy.cleanup();
+  });
+
+  test("test_a_finalized_transcript_while_the_user_speaks_waits_for_the_stop_signal", async () => {
+    const strategy = new ExternalUserTurnStopStrategy({ timeout: 10.0 });
+    const decisions = await openTurn(strategy);
+
+    await strategy.processFrame(new ProposedUserStartedSpeakingFrame());
+    await strategy.processFrame(
+      new TranscriptionFrame({ text: "Hello!", userId: "", timestamp: "now", finalized: true }),
+    );
+    expect(decisions).toEqual([]);
+
+    await strategy.processFrame(new ProposedUserStoppedSpeakingFrame());
+    expect(decisions.length).toBe(1);
     await strategy.cleanup();
   });
 

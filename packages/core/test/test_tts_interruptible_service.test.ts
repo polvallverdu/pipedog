@@ -27,7 +27,7 @@
  * "confirmed".
  */
 
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 
 import { Queue, sleep, type Task, waitFor } from "@pipedog/asyncio";
 
@@ -43,14 +43,11 @@ import {
   TextFrame,
   TTSAudioRawFrame,
   TTSSpeakFrame,
-  TTSStartedFrame,
   TTSStoppedFrame,
 } from "../src/frames/frames.ts";
-import { FrameDirection } from "../src/processors/frame_processor.ts";
 import {
   InterruptibleTTSService,
   type InterruptibleTTSServiceOptions,
-  TTSService,
 } from "../src/services/tts_service.ts";
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
 
@@ -73,10 +70,12 @@ class MarkerFrame extends DataFrame {
 /**
  * Minimal concrete InterruptibleTTSService for testing reconnect tracking.
  *
- * Never actually opens a websocket; _connect/_disconnect are patched or
- * spied on in individual tests instead.
+ * Never actually opens a websocket, and counts the times it connects: it
+ * only connects to reconnect.
  */
 class FakeInterruptibleTTSService extends InterruptibleTTSService {
+  connects = 0;
+
   constructor(options: InterruptibleTTSServiceOptions = {}) {
     super({
       pushStartFrame: true,
@@ -84,6 +83,11 @@ class FakeInterruptibleTTSService extends InterruptibleTTSService {
       sampleRate: _SAMPLE_RATE,
       ...options,
     });
+  }
+
+  override async _connect(): Promise<void> {
+    await super._connect();
+    this.connects += 1;
   }
 
   override canGenerateMetrics(): boolean {
@@ -99,104 +103,39 @@ class FakeInterruptibleTTSService extends InterruptibleTTSService {
   override async *runTts(_text: string, _contextId: string): AsyncGenerator<Frame | null, void> {}
 }
 
-/** Access to the service's protected state, as the Python tests do. */
-interface Internals {
-  _botSpeaking: boolean;
-  _ttsStarted: boolean;
-  _connect: () => Promise<void>;
-  _disconnect: () => Promise<void>;
-  _handleInterruption: (frame: InterruptionFrame, direction: FrameDirection) => Promise<void>;
-}
-
-function internals(tts: InterruptibleTTSService): Internals {
-  return tts as unknown as Internals;
-}
-
-/** `patch.object(TTSService, "_handle_interruption", new=AsyncMock())`. */
-async function withPatchedBaseInterruption(fn: () => Promise<void>): Promise<void> {
-  const proto = TTSService.prototype as unknown as Internals;
-  const spy = spyOn(proto, "_handleInterruption").mockImplementation(async () => {});
-  try {
-    await fn();
-  } finally {
-    spy.mockRestore();
-  }
+/** Run the frames through the service and return how many times it reconnected. */
+async function _reconnects(frames: Frame[]): Promise<number> {
+  const tts = new FakeInterruptibleTTSService();
+  await runTest(tts, { framesToSend: frames });
+  return tts.connects;
 }
 
 test("test_reconnects_when_bot_confirmed_speaking", async () => {
   // BotStartedSpeakingFrame confirms speech; interrupting must reconnect.
-  const tts = new FakeInterruptibleTTSService();
-  const t = internals(tts);
+  const reconnects = await _reconnects([new BotStartedSpeakingFrame(), new InterruptionFrame()]);
 
-  const reconnected = { disconnect: false, connect: false };
-
-  t._disconnect = async () => {
-    reconnected.disconnect = true;
-  };
-  t._connect = async () => {
-    reconnected.connect = true;
-  };
-
-  await tts.processFrame(new BotStartedSpeakingFrame(), FrameDirection.DOWNSTREAM);
-  expect(t._botSpeaking).toBe(true);
-  expect(t._ttsStarted).toBe(false);
-
-  await withPatchedBaseInterruption(async () => {
-    await t._handleInterruption(new InterruptionFrame(), FrameDirection.DOWNSTREAM);
-  });
-
-  expect(reconnected).toEqual({ disconnect: true, connect: true });
+  expect(reconnects).toBe(1);
 });
 
 test("test_reconnects_when_started_but_not_yet_confirmed", async () => {
   // runTts invoked (TTSStartedFrame) but BotStartedSpeakingFrame hasn't
   // arrived yet — the narrow race window _ttsStarted exists for. Interrupting
-  // here must still reconnect, even though _botSpeaking is still false.
-  const tts = new FakeInterruptibleTTSService();
-  const t = internals(tts);
+  // here must still reconnect.
+  const reconnects = await _reconnects([
+    new TTSSpeakFrame({ text: "Hello." }),
+    new SleepFrame({ sleep: 0.1 }),
+    new InterruptionFrame(),
+    // Consumed by the interruption it was needed for.
+    new InterruptionFrame(),
+  ]);
 
-  const reconnected = { disconnect: false, connect: false };
-
-  t._disconnect = async () => {
-    reconnected.disconnect = true;
-  };
-  t._connect = async () => {
-    reconnected.connect = true;
-  };
-
-  await tts.pushFrame(new TTSStartedFrame());
-  expect(t._ttsStarted).toBe(true);
-  expect(t._botSpeaking).toBe(false);
-
-  await withPatchedBaseInterruption(async () => {
-    await t._handleInterruption(new InterruptionFrame(), FrameDirection.DOWNSTREAM);
-  });
-
-  expect(reconnected).toEqual({ disconnect: true, connect: true });
-  // Consumed by the interruption it was needed for.
-  expect(t._ttsStarted).toBe(false);
+  expect(reconnects).toBe(1);
 });
 
 test("test_no_reconnect_when_bot_never_spoke", async () => {
   // No TTSStartedFrame or BotStartedSpeakingFrame this turn — interrupting
   // (e.g. the user talking over silence) must not reconnect.
-  const tts = new FakeInterruptibleTTSService();
-  const t = internals(tts);
-
-  const reconnected = { disconnect: false, connect: false };
-
-  t._disconnect = async () => {
-    reconnected.disconnect = true;
-  };
-  t._connect = async () => {
-    reconnected.connect = true;
-  };
-
-  await withPatchedBaseInterruption(async () => {
-    await t._handleInterruption(new InterruptionFrame(), FrameDirection.DOWNSTREAM);
-  });
-
-  expect(reconnected).toEqual({ disconnect: false, connect: false });
+  expect(await _reconnects([new InterruptionFrame()])).toBe(0);
 });
 
 test("test_tts_started_cleared_on_new_turn", async () => {
@@ -208,30 +147,16 @@ test("test_tts_started_cleared_on_new_turn", async () => {
   // normal BotStoppedSpeakingFrame path. Without the LLMFullResponseStartFrame
   // reset, an interruption during the *next* turn (before it has invoked
   // runTts itself) would incorrectly reconnect because of the stale flag.
-  const tts = new FakeInterruptibleTTSService();
-  const t = internals(tts);
+  const reconnects = await _reconnects([
+    new TTSSpeakFrame({ text: "Hello." }),
+    new SleepFrame({ sleep: 0.1 }),
+    // New turn begins without the previous one ever resolving _ttsStarted.
+    new LLMFullResponseStartFrame(),
+    new SleepFrame({ sleep: 0.1 }),
+    new InterruptionFrame(),
+  ]);
 
-  await tts.pushFrame(new TTSStartedFrame());
-  expect(t._ttsStarted).toBe(true);
-
-  // New turn begins without the previous one ever resolving _ttsStarted.
-  await tts.processFrame(new LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM);
-  expect(t._ttsStarted).toBe(false);
-
-  const reconnected = { disconnect: false, connect: false };
-
-  t._disconnect = async () => {
-    reconnected.disconnect = true;
-  };
-  t._connect = async () => {
-    reconnected.connect = true;
-  };
-
-  await withPatchedBaseInterruption(async () => {
-    await t._handleInterruption(new InterruptionFrame(), FrameDirection.DOWNSTREAM);
-  });
-
-  expect(reconnected).toEqual({ disconnect: false, connect: false });
+  expect(reconnects).toBe(0);
 });
 
 test("test_silent_turn_resumes_frame_processing", async () => {
@@ -278,37 +203,21 @@ test("test_silent_turn_resumes_frame_processing", async () => {
   expect(markers.some((f) => f.label === "after_silence")).toBe(true);
 });
 
-test("test_reconnect_flags_track_full_turn_via_process_frame_and_push_frame", async () => {
-  // End-to-end sanity check through the public frame-processing API (not
-  // direct attribute pokes): a normal turn with confirmed playback reconnects
-  // on interruption, and after BotStoppedSpeakingFrame ends the turn cleanly,
-  // a later interruption with no new speech does not reconnect.
-  const tts = new FakeInterruptibleTTSService();
-  const t = internals(tts);
-
-  const calls: string[] = [];
-
-  t._disconnect = async () => {
-    calls.push("disconnect");
-  };
-  t._connect = async () => {
-    calls.push("connect");
-  };
-
-  await tts.processFrame(new LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM);
-  await tts.pushFrame(new TTSStartedFrame());
-  await tts.processFrame(new BotStartedSpeakingFrame(), FrameDirection.DOWNSTREAM);
-  await tts.processFrame(new BotStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM);
-
-  expect(t._botSpeaking).toBe(false);
-  expect(t._ttsStarted).toBe(false);
-
-  await withPatchedBaseInterruption(async () => {
-    await t._handleInterruption(new InterruptionFrame(), FrameDirection.DOWNSTREAM);
-  });
+test("test_reconnect_flags_track_full_turn", async () => {
+  // A normal turn with confirmed playback, ended cleanly by
+  // BotStoppedSpeakingFrame, leaves nothing for a later interruption with no
+  // new speech to reconnect for.
+  const reconnects = await _reconnects([
+    new LLMFullResponseStartFrame(),
+    new TTSSpeakFrame({ text: "Hello." }),
+    new SleepFrame({ sleep: 0.1 }),
+    new BotStartedSpeakingFrame(),
+    new BotStoppedSpeakingFrame(),
+    new InterruptionFrame(),
+  ]);
 
   // Should not reconnect after a clean, already-finished turn.
-  expect(calls).toEqual([]);
+  expect(reconnects).toBe(0);
 });
 
 /**

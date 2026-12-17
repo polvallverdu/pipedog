@@ -9,6 +9,7 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 import {
   AggregatedTextFrame,
+  BotStartedSpeakingFrame,
   type Frame,
   InterimTranscriptionFrame,
   LLMTextFrame,
@@ -18,36 +19,45 @@ import {
 import { FramePushed } from "../src/observers/base_observer.ts";
 import { FrameDirection } from "../src/processors/frame_processor.ts";
 import * as RTVI from "../src/processors/frameworks/rtvi/models.ts";
-import { RTVIObserver, RTVIObserverParams } from "../src/processors/frameworks/rtvi/observer.ts";
+import {
+  RTVIObserver,
+  RTVIObserverParams,
+  type RTVIObserverParamsOptions,
+} from "../src/processors/frameworks/rtvi/observer.ts";
 import { BaseOutputTransport } from "../src/transports/base_output.ts";
 import { TransportParams } from "../src/transports/base_transport.ts";
 import { TextType } from "../src/utils/text/base_text_aggregator.ts";
 
 const RAW_TEXT_MESSAGES = [RTVI.STTRawTextMessage, RTVI.LLMRawTextMessage, RTVI.TTSRawTextMessage];
 
+const _RAW_TEXT_PARAMS: RTVIObserverParamsOptions = {
+  sttRawTextEnabled: true,
+  llmRawTextEnabled: true,
+  ttsRawTextEnabled: true,
+};
+
 // Messages are inspected loosely, as upstream does.
 type SentMessage = any;
 
 describe("TestRTVIObserverRawText", () => {
-  // The observer's protected state is set directly, as upstream does.
+  // The observer's methods are mocked directly, as upstream does.
   let observer: any;
   let sendRtviMessage: ReturnType<typeof mock>;
   let transport: BaseOutputTransport;
 
-  beforeEach(() => {
-    observer = new RTVIObserver(null, {
-      params: new RTVIObserverParams({
-        sttRawTextEnabled: true,
-        llmRawTextEnabled: true,
-        ttsRawTextEnabled: true,
-      }),
-    });
+  beforeEach(async () => {
+    transport = new BaseOutputTransport(new TransportParams());
+    await _useObserver(new RTVIObserverParams(_RAW_TEXT_PARAMS));
+  });
+
+  /** Observe with a new observer, the bot speaking so text is sent right away. */
+  async function _useObserver(params: RTVIObserverParams, rtvi: any = null): Promise<void> {
+    observer = new RTVIObserver(rtvi, { params });
     sendRtviMessage = mock(async (_m: SentMessage) => {});
     observer.sendRtviMessage = sendRtviMessage;
-    // The bot is speaking, so text is sent right away instead of queued.
-    observer._botIsSpeaking = true;
-    transport = new BaseOutputTransport(new TransportParams());
-  });
+    await _push(new BotStartedSpeakingFrame());
+    sendRtviMessage.mockClear();
+  }
 
   async function _push(frame: Frame): Promise<void> {
     await observer.onPushFrame(
@@ -93,7 +103,7 @@ describe("TestRTVIObserverRawText", () => {
   const typeOf = (m: SentMessage) => m.constructor;
 
   test("test_raw_text_is_kept_from_the_client_by_default", async () => {
-    observer._params = new RTVIObserverParams();
+    await _useObserver(new RTVIObserverParams());
     await _pushOneOfEach();
 
     expect(_sentRawText()).toEqual([]);
@@ -137,7 +147,7 @@ describe("TestRTVIObserverRawText", () => {
   });
 
   test("test_llm_text_is_only_sent_as_llm_raw_text_without_bot_llm_messages", async () => {
-    observer._params.botLlmEnabled = false;
+    await _useObserver(new RTVIObserverParams({ ..._RAW_TEXT_PARAMS, botLlmEnabled: false }));
     await _push(new LLMTextFrame({ text: "Hi there." }));
 
     expect(_sentMessages().map(typeOf)).toEqual([RTVI.LLMRawTextMessage]);
@@ -154,8 +164,13 @@ describe("TestRTVIObserverRawText", () => {
   });
 
   test("test_spoken_text_is_only_sent_as_tts_raw_text_without_bot_output_or_tts", async () => {
-    observer._params.botOutputEnabled = false;
-    observer._params.botTtsEnabled = false;
+    await _useObserver(
+      new RTVIObserverParams({
+        ..._RAW_TEXT_PARAMS,
+        botOutputEnabled: false,
+        botTtsEnabled: false,
+      }),
+    );
     const segment = new AggregatedTextFrame({
       text: "Hi there.",
       textType: TextType.SENTENCE,
@@ -176,7 +191,7 @@ describe("TestRTVIObserverRawText", () => {
   });
 
   test("test_tts_raw_text_leaves_out_skipped_text_types", async () => {
-    observer._params.skipTextTypes = ["status"];
+    await _useObserver(new RTVIObserverParams({ ..._RAW_TEXT_PARAMS, skipTextTypes: ["status"] }));
     const segment = new AggregatedTextFrame({
       text: "Looking that up.",
       textType: "status",
@@ -202,7 +217,8 @@ describe("TestRTVIObserverRawText", () => {
       [1, 4, 0],
     ]) {
       // subTest(version=version)
-      observer._rtvi = { clientVersion: version };
+      const client = { clientVersion: version, clientReady: true };
+      await _useObserver(new RTVIObserverParams(_RAW_TEXT_PARAMS), client);
       await _pushOneOfEach();
 
       expect(_sentRawText()).toEqual([]);

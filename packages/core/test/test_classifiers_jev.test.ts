@@ -609,7 +609,7 @@ describe("TestJevClassifier", () => {
     const question = { answer: new YesNoQuestion({ instructions: "is there a red circle?" }) };
     expect(classifier.supportsImages).toBeTruthy();
 
-    await classifier.yesNo("a camera frame", question, { images: [png, jpeg] });
+    await classifier.yesNo("a camera frame", question, { inputs: [png, jpeg] });
     await classifier.yesNo("no frame", question);
 
     let body = JSON.parse(requests[0]!.content);
@@ -649,7 +649,7 @@ describe("TestJevClassifier", () => {
     const promise = classifier.yesNo(
       "a frame",
       { answer: new YesNoQuestion({ instructions: "?" }) },
-      { images: [webp] },
+      { inputs: [webp] },
     );
     await expect(promise).rejects.toThrow(ClassifierError);
     await expect(promise).rejects.toThrow(/PNG or JPEG images, got image\/webp/);
@@ -668,7 +668,6 @@ describe("TestJevClassifier", () => {
       baseUrl: "https://jev.test",
       timeout: 1.5,
     });
-    expect((classifier as unknown as { _ownsClient: boolean })._ownsClient).toBeTruthy();
     expect(classifier.client.model).toEqual("jev-x");
     const httpClient = http(classifier.client) as unknown as { _baseUrl: string; _timeout: number };
     expect(httpClient._baseUrl).toEqual("https://jev.test");
@@ -749,10 +748,10 @@ describe("TestJevLive", () => {
       };
       try {
         const red = await classifier.yesNo("A camera frame.", question, {
-          images: [_circle("red")],
+          inputs: [_circle("red")],
         });
         const blue = await classifier.yesNo("A camera frame.", question, {
-          images: [_circle("blue")],
+          inputs: [_circle("blue")],
         });
         expect(red.red!.isYes).toBeTruthy();
         expect(blue.red!.isYes).toBeFalsy();

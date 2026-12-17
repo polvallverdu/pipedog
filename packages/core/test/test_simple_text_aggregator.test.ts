@@ -62,6 +62,52 @@ describe("TestSimpleTextAggregator", () => {
     expect(result!.text).toBe("How are you?");
   });
 
+  test("test_numbered_list", async () => {
+    const text = "1. The morning sun warmed the quiet street.\n2. Birds sang.";
+    for (const chunkSize of [1, 3, text.length]) {
+      const aggregator = new SimpleTextAggregator();
+      const results: string[] = [];
+      for (let i = 0; i < text.length; i += chunkSize) {
+        results.push(
+          ...(await collect(aggregator.aggregate(text.slice(i, i + chunkSize)))).map((a) => a.text),
+        );
+      }
+      results.push((await aggregator.flush())!.text);
+      expect(results).toEqual(["1. The morning sun warmed the quiet street.", "\n2. Birds sang."]);
+    }
+  });
+
+  test("test_emphasis_closer", async () => {
+    const text =
+      "**Great question!** Let me explain. **Note: _this matters!_** " +
+      "I loved *Oklahoma!*. It was great. _Really?_";
+    for (const chunkSize of [1, 3, text.length]) {
+      const aggregator = new SimpleTextAggregator();
+      const results: string[] = [];
+      for (let i = 0; i < text.length; i += chunkSize) {
+        results.push(
+          ...(await collect(aggregator.aggregate(text.slice(i, i + chunkSize)))).map((a) => a.text),
+        );
+      }
+      expect(results).toEqual([
+        "**Great question!**",
+        "Let me explain.",
+        "**Note: _this matters!_**",
+        "I loved *Oklahoma!*.",
+        "It was great.",
+      ]);
+      expect((await aggregator.flush())!.text).toBe("_Really?_");
+    }
+    // A marker after a space, or with no opener before it, doesn't hold the sentence back.
+    for (const [text, sentence] of [
+      ["**Tip:** do it. **", "**Tip:** do it."],
+      ["Set my_var now!_", "Set my_var now!"],
+    ] as const) {
+      const aggregator = new SimpleTextAggregator();
+      expect((await collect(aggregator.aggregate(text))).map((a) => a.text)).toEqual([sentence]);
+    }
+  });
+
   test("test_lookahead_decimal_number", async () => {
     // Test that $29.95 is not split at $29.
     const text = "Ask me for only $29.95/month.";
@@ -142,6 +188,32 @@ describe("TestSimpleTextAggregator", () => {
     // flush() returns any remaining text (the "W" in this case)
     const result = await aggregator.flush();
     expect(result!.text).toBe("W");
+  });
+
+  test("test_marks_inside_words", async () => {
+    // Marks written inside a word stay with it while text streams in.
+    const cases: [string, string[], string][] = [
+      // Armenian question and exclamation marks sit over the stressed vowel.
+      ["Ո՞վ է նա։ Ի՜նչ գեղեցիկ է։", ["Ո՞վ է նա։", "Ի՜նչ գեղեցիկ է։"], "hy"],
+      // The Lao cancellation mark silences the consonant it sits on.
+      ["ໃຊ້ໄຟລ໌ນີ້", ["ໃຊ້ໄຟລ໌ນີ້"], "lo"],
+    ];
+    for (const [text, expected, language] of cases) {
+      for (const lang of [undefined, language]) {
+        for (const chunkSize of [1, 3, text.length]) {
+          const aggregator = new SimpleTextAggregator({ language: lang });
+          const results: string[] = [];
+          for (let i = 0; i < text.length; i += chunkSize) {
+            const chunk = text.slice(i, i + chunkSize);
+            results.push(...(await collect(aggregator.aggregate(chunk))).map((a) => a.text));
+          }
+          results.push((await aggregator.flush())!.text);
+          expect(results, `text=${text} language=${lang} chunk_size=${chunkSize}`).toEqual(
+            expected,
+          );
+        }
+      }
+    }
   });
 
   test("test_japanese_multiple_sentences", async () => {

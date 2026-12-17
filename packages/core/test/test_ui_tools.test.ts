@@ -21,7 +21,6 @@ import { describe, expect, mock, test } from "bun:test";
 
 import type { BusUICommandMessage } from "../src/bus/ui/messages.ts";
 import type { LLMService } from "../src/services/llm_service.ts";
-import { _collectTools } from "../src/workers/llm/tool_decorator.ts";
 import { UIWorker } from "../src/workers/ui/index.ts";
 
 /**
@@ -160,7 +159,7 @@ describe("TestUIWorkerActionHelpers", () => {
 
   test("test_helpers_are_not_llm_tools", async () => {
     const worker = _new(_PlainWorker);
-    const toolNames = _collectTools(worker).map((t) => t.name);
+    const toolNames = worker.buildTools().map((t) => t.name);
     for (const name of ["scrollTo", "highlight", "selectText", "click", "setInputValue"]) {
       expect(toolNames).not.toContain(name);
     }
@@ -178,7 +177,7 @@ describe("TestReplyToolMixin", () => {
 
   test("test_plain_uiworker_has_no_reply_tool", async () => {
     const worker = _new(_PlainWorker);
-    const toolNames = _collectTools(worker).map((t) => t.name);
+    const toolNames = worker.buildTools().map((t) => t.name);
     expect(toolNames).not.toContain("reply");
   });
 

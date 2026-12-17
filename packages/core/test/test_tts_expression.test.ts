@@ -449,7 +449,6 @@ for (const mode of [TextAggregationMode.SENTENCE, TextAggregationMode.TOKEN]) {
         "<<calm>>",
         "Hi there.",
       ]);
-      expect((tts as unknown as { _ttsContexts: Map<string, unknown> })._ttsContexts.size).toBe(0);
     });
   }
 }

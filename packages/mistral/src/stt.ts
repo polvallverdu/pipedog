@@ -66,6 +66,12 @@ function errorText(event: Record<string, any>): string {
   return typeof message === "string" ? message : pyJsonDumps(message);
 }
 
+// Voxtral realtime models that do not accept a session-level language hint.
+// voxtral-mini-transcribe-realtime-3 and later document `language` support.
+const MODELS_WITHOUT_LANGUAGE_SUPPORT: ReadonlySet<string> = new Set([
+  "voxtral-mini-transcribe-realtime-2602",
+]);
+
 // Voxtral realtime models that do not accept session-level context biasing.
 // voxtral-mini-transcribe-realtime-3 and later document `context_bias` support.
 const MODELS_WITHOUT_CONTEXT_BIAS_SUPPORT: ReadonlySet<string> = new Set([
@@ -85,7 +91,8 @@ export interface MistralSTTSettingsOptions extends STTSettingsOptions {
  * Settings for MistralSTTService.
  *
  * - `model`: STT model identifier.
- * - `language`: Language hint for transcription.
+ * - `language`: Language hint for transcription. Requires a model that
+ *   supports language hints (e.g. voxtral-mini-transcribe-realtime-3).
  * - `contextBias`: Keyphrases that steer transcription toward expected names,
  *   terms and acronyms. Requires a model that supports context biasing (e.g.
  *   voxtral-mini-transcribe-realtime-3).
@@ -328,8 +335,20 @@ export class MistralSTTService extends STTService {
         session.target_streaming_delay_ms = this._targetStreamingDelayMs;
       }
       // Upstream also checks that the installed mistralai SDK accepts
-      // `context_bias` (>=3.6.0); the protocol is spoken directly here, so
-      // only the model check applies.
+      // `language` and `context_bias` (>=3.6.0); the protocol is spoken
+      // directly here, so only the model checks apply.
+      const language = this._settings.language;
+      if (typeof language === "string" && language) {
+        if (MODELS_WITHOUT_LANGUAGE_SUPPORT.has(model)) {
+          logger.warning(
+            `${this}: model ${model} does not support a language hint; ` +
+              "ignoring the language setting",
+          );
+        } else {
+          // BCP-47 hints ("fr-FR") are sent as the base ISO-639-1 code.
+          session.language = language.split("-")[0]!.toLowerCase();
+        }
+      }
       const contextBias = this._settings.contextBias;
       if (Array.isArray(contextBias) && contextBias.length > 0) {
         if (MODELS_WITHOUT_CONTEXT_BIAS_SUPPORT.has(model)) {

@@ -6,7 +6,7 @@
 
 /** Tests for WebsocketService reconnection and lifecycle behavior. */
 
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 
 import * as asyncio from "@pipedog/asyncio";
 import { monotonic, TimeoutError } from "@pipedog/asyncio";
@@ -17,6 +17,7 @@ import {
   ConnectionClosedError,
   ConnectionClosedOK,
   type ReportErrorCallback,
+  State,
   WebsocketClientConnection,
   type WebsocketConnectOptions,
   type WebsocketData,
@@ -778,4 +779,157 @@ test("test_bounded_send_against_peer_that_stops_reading", async () => {
   } finally {
     server.stop(true);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Dropped connections — replacing or clearing an open connection aborts it
+// ---------------------------------------------------------------------------
+
+/** A local WebSocket server that records which connections are still open. */
+class _Peer {
+  readonly open = new Set<Bun.ServerWebSocket<unknown>>();
+  readonly closeCodes: (number | null)[] = [];
+  url = "";
+
+  handleOpen(websocket: Bun.ServerWebSocket<unknown>): void {
+    this.open.add(websocket);
+  }
+
+  handleClose(websocket: Bun.ServerWebSocket<unknown>, code: number): void {
+    this.open.delete(websocket);
+    this.closeCodes.push(code);
+  }
+
+  async waitUntilAllClosed(timeout = 2.0): Promise<boolean> {
+    const deadline = monotonic() + timeout;
+    while (this.open.size > 0 && monotonic() < deadline) {
+      await _realSleep(0.01);
+    }
+    return this.open.size === 0;
+  }
+}
+
+/** peer fixture: serve a _Peer on a local port for the duration of `fn`. */
+async function withPeer(fn: (peer: _Peer) => Promise<void>): Promise<void> {
+  const peer = new _Peer();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request, server) {
+      if (server.upgrade(request)) return undefined;
+      return new Response("expected a websocket", { status: 400 });
+    },
+    websocket: {
+      message() {},
+      open: (websocket) => peer.handleOpen(websocket),
+      close: (websocket, code) => peer.handleClose(websocket, code),
+    },
+  });
+  peer.url = `ws://127.0.0.1:${server.port}`;
+  try {
+    await fn(peer);
+  } finally {
+    server.stop(true);
+  }
+}
+
+/** Disconnects the way most services do, with an await before the close. */
+class _CancellableDisconnectService extends ConcreteWebsocketService {
+  readonly disconnecting = new asyncio.Event();
+
+  override async _disconnectWebsocket(): Promise<void> {
+    try {
+      if (this._websocket) {
+        // Stands in for a final message to the provider.
+        this.disconnecting.set();
+        await new asyncio.Event().wait();
+        await this._websocket.close();
+      }
+    } finally {
+      this._websocket = null;
+    }
+  }
+}
+
+test("test_clearing_an_open_connection_aborts_it", async () => {
+  // The service never leaves an open connection behind when it clears the reference.
+  await withPeer(async (peer) => {
+    service._websocket = await service._websocketConnect(peer.url);
+    const websocket = service._websocket;
+
+    service._websocket = null;
+
+    expect(await peer.waitUntilAllClosed()).toBe(true);
+    expect(websocket.state).toBe(State.CLOSED);
+  });
+});
+
+test("test_clearing_a_closed_connection_leaves_its_close_alone", async () => {
+  // A connection closed before it is cleared keeps its clean close.
+  await withPeer(async (peer) => {
+    service._websocket = await service._websocketConnect(peer.url);
+    const websocket = service._websocket;
+    await websocket.close();
+
+    const abort = spyOn(websocket, "abort");
+    try {
+      service._websocket = null;
+    } finally {
+      abort.mockRestore();
+    }
+
+    expect(abort).not.toHaveBeenCalled();
+    expect(await peer.waitUntilAllClosed()).toBe(true);
+    expect(peer.closeCodes).toEqual([1000]);
+  });
+});
+
+test("test_replacing_a_connection_aborts_only_the_old_one", async () => {
+  // The replacement stays open while the connection it replaces is aborted.
+  await withPeer(async (peer) => {
+    const old = await service._websocketConnect(peer.url);
+    const replacement = await service._websocketConnect(peer.url);
+    service._websocket = old;
+
+    service._websocket = replacement;
+
+    await _realSleep(0.05);
+    expect(old.state).toBe(State.CLOSED);
+    expect(replacement.state).toBe(State.OPEN);
+    expect(peer.open.size).toEqual(1);
+    await replacement.close();
+  });
+});
+
+test("test_a_cancelled_disconnect_still_ends_the_connection", async () => {
+  // A disconnect cancelled before its close ends the connection as it clears it.
+  await withPeer(async (peer) => {
+    const service = new _CancellableDisconnectService();
+    service._websocket = await service._websocketConnect(peer.url);
+    const disconnect = asyncio.createTask(() => service._disconnectWebsocket());
+    await service.disconnecting.wait();
+
+    disconnect.cancel();
+    await expect((async () => await disconnect)()).rejects.toBeInstanceOf(asyncio.CancelledError);
+
+    expect(service._websocket).toBeNull();
+    expect(await peer.waitUntilAllClosed()).toBe(true);
+  });
+});
+
+test("test_clearing_something_other_than_a_connection_does_nothing", async () => {
+  // Only real connections are aborted, so test doubles pass through untouched.
+  const fake = { state: State.OPEN, abort: mock(() => {}), close: mock(async () => {}) };
+  service._websocket = fake as unknown as WebsocketClientConnection;
+
+  service._websocket = null;
+
+  expect(fake.abort).not.toHaveBeenCalled();
+});
+
+test("test_the_connection_reads_as_none_before_init", () => {
+  // Subclasses that initialize their other bases first can read it early.
+  const service = Object.create(ConcreteWebsocketService.prototype) as ConcreteWebsocketService;
+
+  expect(service._websocket).toBeNull();
 });

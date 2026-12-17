@@ -5,15 +5,7 @@
 // Ported from pipecat: tests/test_base_worker.py
 
 import { beforeEach, describe, expect, test } from "bun:test";
-import {
-  CancelledError,
-  Event,
-  gather,
-  monotonic,
-  sleep,
-  type Task,
-  waitFor,
-} from "@pipedog/asyncio";
+import { CancelledError, Event, gather, monotonic, sleep, waitFor } from "@pipedog/asyncio";
 import {
   AsyncQueueBus,
   BusActivateWorkerMessage,
@@ -24,6 +16,7 @@ import {
   BusDeactivateWorkerMessage,
   BusEndMessage,
   BusEndWorkerMessage,
+  BusFlushProgressMessage,
   BusFrameMessage,
   BusJobCancelMessage,
   BusJobRequestMessage,
@@ -45,7 +38,7 @@ import {
 } from "../src/pipeline/job_context.ts";
 import { job } from "../src/pipeline/job_decorator.ts";
 import { Pipeline } from "../src/pipeline/pipeline.ts";
-import { PipelineWorker } from "../src/pipeline/worker.ts";
+import { FLUSH_PROGRESS_PERIOD_SECS, PipelineWorker } from "../src/pipeline/worker.ts";
 import { IdentityFilter } from "../src/processors/filters/identity_filter.ts";
 import { FrameDirection, FrameProcessor } from "../src/processors/frame_processor.ts";
 import { WorkerRegistry } from "../src/registry/index.ts";
@@ -112,6 +105,7 @@ function makeStubPipelineTask(
   return new PipelineWorker(new Pipeline([new IdentityFilter()]), {
     name,
     bridged: options.bridged ?? null,
+    active: options.active ?? true,
     cancelOnIdleTimeout: false,
     handleFlushFrame: true,
   });
@@ -134,19 +128,6 @@ class _RunnerProbe extends FrameProcessor {
     }
     await this.pushFrame(frame, direction);
   }
-}
-
-/** Protected/private state the upstream tests reach into directly. */
-interface WorkerInternals {
-  _active: boolean;
-  _pendingActivation: boolean;
-  _finishedEvent: Event;
-  _foreignProbes: Map<number, string>;
-  _jobHandlerTasks: Map<string, Task<unknown>>;
-}
-
-function internals(worker: BaseWorker): WorkerInternals {
-  return worker as unknown as WorkerInternals;
 }
 
 function newWorker(name: string, options: { active?: boolean } = {}): BaseWorker {
@@ -379,8 +360,8 @@ describe("TestDrainBeforeTransition", () => {
 
     // A short wait rather than the production default: a test that stops
     // draining should fail in a second, not a minute.
-    worker.flushPipeline = async (timeout = 1.0) => {
-      const result = await real(timeout);
+    worker.flushPipeline = async ({ timeout = 1.0 } = {}) => {
+      const result = await real({ timeout });
       flushed.push(result);
       return result;
     };
@@ -486,6 +467,7 @@ describe("TestForeignFlushProbes", () => {
 
     const workers = [origin, bystander, holder];
     const runner = new WorkerRunner({ bus, handleSigint: false });
+    const sent = captureBus(bus);
     await runner.addWorkers(...workers);
 
     // The probe crosses the bus, so every pipeline has to be up before it
@@ -500,13 +482,12 @@ describe("TestForeignFlushProbes", () => {
     });
 
     let flushed: boolean | null = null;
-    // Read while the workers are up: cleanup drops whatever is left.
-    let bystanderProbes: Map<number, string> | null = null;
 
     const drive = async () => {
       await gather(...running.map((event) => () => event.wait()));
       flushed = await origin.flushPipeline({ timeout: 1.0 });
-      bystanderProbes = new Map(internals(bystander)._foreignProbes);
+      // A worker holding a probe reports progress on it as soon as a
+      // frame reaches its sink, as the EndFrame does.
       for (const worker of workers) {
         await worker.queueFrame(new EndFrame());
       }
@@ -522,7 +503,8 @@ describe("TestForeignFlushProbes", () => {
     );
 
     expect(flushed).toBe(true);
-    expect(bystanderProbes).toEqual(new Map());
+    const progress = sent.filter((m) => m instanceof BusFlushProgressMessage);
+    expect(new Set(progress.map((m) => m.source)).has("bystander")).toBe(false);
   });
 
   test("test_the_worker_answering_a_probe_lets_go_of_it_once_settled", async () => {
@@ -552,6 +534,7 @@ describe("TestForeignFlushProbes", () => {
 
     const workers = [origin, holder];
     const runner = new WorkerRunner({ bus, handleSigint: false });
+    const sent = captureBus(bus);
     await runner.addWorkers(...workers);
 
     const running = workers.map(() => new Event());
@@ -564,12 +547,16 @@ describe("TestForeignFlushProbes", () => {
     });
 
     let flushed: boolean | null = null;
-    let holderProbes: Map<number, string> | null = null;
+    let progressDuringFlush: BusMessage[] | null = null;
 
     const drive = async () => {
       await gather(...running.map((event) => () => event.wait()));
       flushed = await origin.flushPipeline({ timeout: 1.0 });
-      holderProbes = new Map(internals(holder)._foreignProbes);
+      progressDuringFlush = sent.filter((m) => m instanceof BusFlushProgressMessage);
+      // Progress goes out at most once a period: past it, a holder still
+      // holding the probe would report again when the EndFrame reaches
+      // its sink.
+      await sleep(FLUSH_PROGRESS_PERIOD_SECS);
       for (const worker of workers) {
         await worker.queueFrame(new EndFrame());
       }
@@ -586,7 +573,8 @@ describe("TestForeignFlushProbes", () => {
 
     expect(flushed).toBe(true);
     expect(new Set(tracked).size).toEqual(1);
-    expect(holderProbes).toEqual(new Map());
+    const progress = sent.filter((m) => m instanceof BusFlushProgressMessage);
+    expect(progress).toEqual(progressDuringFlush!);
   });
 });
 
@@ -603,17 +591,13 @@ describe("TestPipelineWorkerLifecycle", () => {
 
   test("test_task_starts_inactive_by_default", async () => {
     // Bridged worker is inactive by default.
-    const worker = makeStubPipelineTask("test", { bridged: [] });
-    internals(worker)._active = false;
-    internals(worker)._pendingActivation = false;
+    const worker = makeStubPipelineTask("test", { bridged: [], active: false });
     expect(worker.active).toBe(false);
   });
 
   test("test_handoff_via_bus_message_after_pipeline_start", async () => {
     // Task activates when BusActivateWorkerMessage received and pipeline started.
-    const worker = makeStubPipelineTask("test", { bridged: [] });
-    internals(worker)._active = false;
-    internals(worker)._pendingActivation = false;
+    const worker = makeStubPipelineTask("test", { bridged: [], active: false });
     await worker.attach({ registry, bus, workerRunner: runner });
 
     const handoffDone = new Event();
@@ -675,8 +659,6 @@ describe("TestPipelineWorkerLifecycle", () => {
     // activateWorker(deactivateSelf: true) deactivates before the bus
     // round-trip, so this worker and the target are never both active.
     const worker = makeStubPipelineTask("test", { bridged: [] });
-    internals(worker)._active = true;
-    internals(worker)._pendingActivation = false;
     await worker.attach({ registry, bus, workerRunner: runner });
 
     const sent: [string, boolean][] = [];
@@ -701,9 +683,7 @@ describe("TestPipelineWorkerLifecycle", () => {
 
   test("test_activation_args_property_set_and_cleared", async () => {
     // activationArgs returns the latest args while active and is cleared on deactivate.
-    const worker = makeStubPipelineTask("test", { bridged: [] });
-    internals(worker)._active = false;
-    internals(worker)._pendingActivation = false;
+    const worker = makeStubPipelineTask("test", { bridged: [], active: false });
 
     const activated = new Event();
     const deactivated = new Event();
@@ -745,9 +725,7 @@ describe("TestPipelineWorkerLifecycle", () => {
 
   test("test_activation_args_none_before_activation", async () => {
     // activationArgs is null before any activation has occurred.
-    const worker = makeStubPipelineTask("test", { bridged: [] });
-    internals(worker)._active = false;
-    internals(worker)._pendingActivation = false;
+    const worker = makeStubPipelineTask("test", { bridged: [], active: false });
     expect(worker.activationArgs).toBeNull();
   });
 
@@ -1165,8 +1143,8 @@ describe("TestPipelineWorkerLifecycle", () => {
     await parent.addWorkers(childB);
 
     // Pre-set children as finished so gather returns immediately
-    internals(childA)._finishedEvent.set();
-    internals(childB)._finishedEvent.set();
+    await childA.stop();
+    await childB.stop();
 
     await parent.onBusMessage(
       new BusEndWorkerMessage({ source: "runner", target: "parent", reason: "shutdown" }),
@@ -1190,7 +1168,7 @@ describe("TestPipelineWorkerLifecycle", () => {
     const delayedChildFinish = async () => {
       await sleep(0.1);
       order.push("child_finished");
-      internals(child)._finishedEvent.set();
+      await child.stop();
     };
 
     const sendEnd = async () => {
@@ -1771,9 +1749,21 @@ describe("TestJobLifecycle", () => {
 
   test("test_stop_cancels_a_job_handler_still_running", async () => {
     // A handler holding a long-lived job open does not outlive the worker.
+
+    const holding = new Event();
+    const cancelled: string[] = [];
+
     class Holder extends BaseWorker {
-      async hold(_message: BusJobRequestMessage): Promise<void> {
-        await new Event().wait();
+      async hold(message: BusJobRequestMessage): Promise<void> {
+        holding.set();
+        try {
+          await new Event().wait();
+        } catch (e) {
+          if (e instanceof CancelledError) {
+            cancelled.push(message.jobId);
+          }
+          throw e;
+        }
       }
 
       static {
@@ -1790,15 +1780,11 @@ describe("TestJobLifecycle", () => {
         jobName: "hold",
       }),
     );
-    await sleep(0.05);
-    const tasks = [...internals(worker)._jobHandlerTasks.values()];
-    expect(tasks.length).toEqual(1);
-    const task = tasks[0]!;
+    await waitFor(() => holding.wait(), 1.0);
 
     await worker.stop();
 
-    expect(task.done()).toBe(true);
-    expect(internals(worker)._jobHandlerTasks).toEqual(new Map());
+    expect(cancelled).toEqual(["t1"]);
   });
 
   test("test_on_job_cancelled_fires", async () => {

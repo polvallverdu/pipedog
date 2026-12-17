@@ -167,6 +167,35 @@ describe("TestDirectFunction", () => {
     });
   });
 
+  test("test_any_params_accept_any_value", () => {
+    // `value: Any` has no type hint (an empty, any-type schema); `list[Any]`
+    // and `dict[str, Any]` are given as the schemas upstream derives from them.
+    const my_function_any_params = Object.assign(
+      async function my_function_any_params(
+        params: FunctionCallParams,
+        value: unknown,
+        tags: unknown[],
+        metadata: Record<string, unknown>,
+      ) {
+        void [params, value, tags, metadata];
+        return [{ status: "success" }, null];
+      },
+      {
+        parameters: {
+          tags: { type: "array", items: {} },
+          metadata: { type: "object", additionalProperties: {} },
+        },
+      },
+    );
+
+    const func = new DirectFunctionWrapper(my_function_any_params);
+    expect(func.properties).toEqual({
+      value: {},
+      tags: { type: "array", items: {} },
+      metadata: { type: "object", additionalProperties: {} },
+    });
+  });
+
   test("test_required_is_set_from_function", () => {
     async function my_function_no_params(params: FunctionCallParams) {
       void params;
@@ -201,6 +230,29 @@ describe("TestDirectFunction", () => {
 
     func = new DirectFunctionWrapper(my_function_complex_params);
     expect(func.required).toEqual(["address_lines"]);
+  });
+
+  test("test_var_args_are_not_tool_parameters", () => {
+    // *args and **kwargs can't be passed by name, so the LLM must not be
+    // told they exist, let alone that they are required.
+    // (JS has a single rest parameter, which must come last: `...args`
+    // stands in for both `*args` and `**kwargs`.)
+    const my_function_var_args = Object.assign(
+      async function my_function_var_args(
+        params: FunctionCallParams,
+        city: string,
+        units = "c",
+        ...args: unknown[]
+      ) {
+        void [params, city, units, args];
+        return [{ status: "success" }, null];
+      },
+      { parameters: { city: String, units: String } },
+    );
+
+    const func = new DirectFunctionWrapper(my_function_var_args);
+    expect(func.properties).toEqual({ city: { type: "string" }, units: { type: "string" } });
+    expect(func.required).toEqual(["city"]);
   });
 
   test("test_property_descriptions_are_set_from_function", () => {

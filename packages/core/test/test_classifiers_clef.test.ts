@@ -657,7 +657,7 @@ describe("TestClefClassifier", () => {
     const question = { answer: new YesNoQuestion({ instructions: "is there a red circle?" }) };
     expect(classifier.supportsImages).toBeTruthy();
 
-    await classifier.yesNo("a camera frame", question, { images: [png] });
+    await classifier.yesNo("a camera frame", question, { inputs: [png] });
     await classifier.yesNo("no frame", question);
 
     expect(bodies[0]!.state).toEqual("a camera frame");
@@ -680,7 +680,7 @@ describe("TestClefClassifier", () => {
     const promise = classifier.yesNo(
       "frames",
       { answer: new YesNoQuestion({ instructions: "?" }) },
-      { images },
+      { inputs: images },
     );
     await expect(promise).rejects.toThrow(ClassifierError);
     await expect(promise).rejects.toThrow(/at most 4 images/);
@@ -701,7 +701,6 @@ describe("TestClefClassifier", () => {
       model: "clef-flash",
       timeout: 1.5,
     });
-    expect((classifier as unknown as { _ownsClient: boolean })._ownsClient).toBeTruthy();
     expect(classifier.model).toEqual("clef-flash");
     expect((http(classifier.client) as unknown as { _timeout: number })._timeout).toEqual(1.5);
   });
@@ -848,10 +847,10 @@ describe("TestClefLive", () => {
         };
         try {
           const red = await classifier.yesNo("A camera frame.", question, {
-            images: [_circle("red")],
+            inputs: [_circle("red")],
           });
           const blue = await classifier.yesNo("A camera frame.", question, {
-            images: [_circle("blue")],
+            inputs: [_circle("blue")],
           });
           expect(red.red!.isYes).toBeTruthy();
           expect(blue.red!.isYes).toBeFalsy();

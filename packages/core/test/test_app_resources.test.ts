@@ -5,22 +5,26 @@
 // Ported from pipecat: tests/test_app_resources.py
 
 import { describe, expect, mock, test } from "bun:test";
-import { DirectFunctionWrapper } from "../src/adapters/llm/schemas/direct_function.ts";
+import { ToolsSchema } from "../src/adapters/llm/schemas/tools_schema.ts";
 import { SystemClock } from "../src/clocks/system_clock.ts";
-import { EndFrame, type Frame, StartFrame } from "../src/frames/frames.ts";
+import {
+  EndFrame,
+  type Frame,
+  FunctionCallFromLLM,
+  LLMContextFrame,
+  StartFrame,
+} from "../src/frames/frames.ts";
 import { Pipeline } from "../src/pipeline/pipeline.ts";
 import { PipelineWorker } from "../src/pipeline/worker.ts";
 import { LLMContext } from "../src/processors/aggregators/llm_context.ts";
 import {
-  type FrameDirection,
+  FrameDirection,
   FrameProcessor,
   FrameProcessorSetup,
   type FrameProcessorSetupOptions,
 } from "../src/processors/frame_processor.ts";
 import {
   FunctionCallParams,
-  FunctionCallRegistryItem,
-  FunctionCallRunnerItem,
   LLMService,
   type LLMServiceOptions,
 } from "../src/services/llm_service.ts";
@@ -78,18 +82,28 @@ class _MockLLMService extends LLMService {
   constructor(options: LLMServiceOptions = {}) {
     super({ ...options, settings: _completeLlmSettings() });
   }
+}
 
-  // Test access to protected members (Python reads/writes them directly).
-  set setupForTest(setup: FrameProcessorSetup) {
-    this._setup = setup;
-  }
+/** Set the service up with a pipeline worker stub holding `pipelineWorker`. */
+async function _setUp(service: LLMService, pipelineWorker: Record<string, unknown>): Promise<void> {
+  await service.setup(
+    frameProcessorSetup(new TaskManager(), { pipelineWorker: { ...pipelineWorker } as never }),
+  );
+}
 
-  get functions(): Map<string | null, FunctionCallRegistryItem> {
-    return this._functions;
-  }
-
-  async runFunctionCallForTest(runnerItem: FunctionCallRunnerItem): Promise<void> {
-    await this._runFunctionCall(runnerItem);
+/** Have the LLM call `functionName`, and wait until the call is done. */
+async function _call(service: LLMService, functionName: string): Promise<void> {
+  service.broadcastFrame = mock(async () => {}) as never;
+  await service.runFunctionCalls([
+    new FunctionCallFromLLM({
+      functionName,
+      toolCallId: "call-1",
+      arguments: {},
+      context: new LLMContext(),
+    }),
+  ]);
+  while (service.runningFunctionCalls().length > 0) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
 
@@ -131,9 +145,7 @@ describe("TestLLMServiceFunctionCallReadsWorkerRunner", () => {
     // A tool handler reaches the runner without the app wiring it through.
     const service = new _MockLLMService();
     const runner = { name: "stub-runner" };
-    service.setupForTest = frameProcessorSetup(new TaskManager(), {
-      pipelineWorker: { appResources: null, workerRunner: runner } as never,
-    });
+    await _setUp(service, { appResources: null, workerRunner: runner });
 
     const captured: Record<string, unknown> = {};
 
@@ -142,24 +154,9 @@ describe("TestLLMServiceFunctionCallReadsWorkerRunner", () => {
       await params.resultCallback({ ok: true });
     };
 
-    service.functions.set(
-      "lookup",
-      new FunctionCallRegistryItem({
-        functionName: "lookup",
-        handler,
-        cancelOnInterruption: true,
-      }),
-    );
-    service.broadcastFrame = mock(async () => {}) as never;
-
-    const runnerItem = new FunctionCallRunnerItem({
-      registryItem: service.functions.get("lookup") as FunctionCallRegistryItem,
-      functionName: "lookup",
-      toolCallId: "call-1",
-      arguments: {},
-      context: new LLMContext(),
-    });
-    await service.runFunctionCallForTest(runnerItem);
+    service.registerFunction("lookup", handler);
+    await _call(service, "lookup");
+    await service.cleanup();
 
     expect(captured.worker_runner).toBe(runner);
   });
@@ -170,9 +167,7 @@ describe("TestLLMServiceFunctionCallReadsAppResources", () => {
     const service = new _MockLLMService();
     const resources = new _Resources({ userName: "John" });
     // Stub the pipeline worker with just the bit LLMService reads.
-    service.setupForTest = frameProcessorSetup(new TaskManager(), {
-      pipelineWorker: { appResources: resources, workerRunner: null } as never,
-    });
+    await _setUp(service, { appResources: resources, workerRunner: null });
 
     const captured: Record<string, FunctionCallParams> = {};
 
@@ -182,24 +177,9 @@ describe("TestLLMServiceFunctionCallReadsAppResources", () => {
       await params.resultCallback({ ok: true });
     };
 
-    service.functions.set(
-      "lookup",
-      new FunctionCallRegistryItem({
-        functionName: "lookup",
-        handler,
-        cancelOnInterruption: true,
-      }),
-    );
-    service.broadcastFrame = mock(async () => {}) as never;
-
-    const runnerItem = new FunctionCallRunnerItem({
-      registryItem: service.functions.get("lookup") as FunctionCallRegistryItem,
-      functionName: "lookup",
-      toolCallId: "call-1",
-      arguments: {},
-      context: new LLMContext(),
-    });
-    await service.runFunctionCallForTest(runnerItem);
+    service.registerFunction("lookup", handler);
+    await _call(service, "lookup");
+    await service.cleanup();
 
     expect(captured.params?.appResources).toBe(resources);
     expect(resources.db.hit).toBeTruthy();
@@ -208,34 +188,21 @@ describe("TestLLMServiceFunctionCallReadsAppResources", () => {
   test("test_direct_function_params_receives_app_resources", async () => {
     const service = new _MockLLMService();
     const resources = new _Resources({ userName: "John" });
-    service.setupForTest = frameProcessorSetup(new TaskManager(), {
-      pipelineWorker: { appResources: resources, workerRunner: null } as never,
-    });
+    await _setUp(service, { appResources: resources, workerRunner: null });
     const captured: Record<string, FunctionCallParams> = {};
 
     async function lookup(params: FunctionCallParams) {
       captured.params = params;
     }
 
-    const wrapper = new DirectFunctionWrapper(lookup);
-    service.functions.set(
-      wrapper.name,
-      new FunctionCallRegistryItem({
-        functionName: wrapper.name,
-        handler: wrapper,
-        cancelOnInterruption: true,
-      }),
-    );
-    service.broadcastFrame = mock(async () => {}) as never;
+    // Python: the docstring "Look something up."
+    lookup.description = "Look something up.";
 
-    const runnerItem = new FunctionCallRunnerItem({
-      registryItem: service.functions.get(wrapper.name) as FunctionCallRegistryItem,
-      functionName: wrapper.name,
-      toolCallId: "call-1",
-      arguments: {},
-      context: new LLMContext(),
-    });
-    await service.runFunctionCallForTest(runnerItem);
+    // A direct function in the context's tools is registered as the service syncs them.
+    const context = new LLMContext({ tools: new ToolsSchema({ standardTools: [lookup] }) });
+    await service.processFrame(new LLMContextFrame({ context }), FrameDirection.DOWNSTREAM);
+    await _call(service, "lookup");
+    await service.cleanup();
 
     expect(captured.params?.appResources).toBe(resources);
   });

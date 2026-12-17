@@ -7,7 +7,7 @@
 /**
  * Unit tests for LLMWithBackend, BackendConnector and the request strategies.
  *
- * The connector is exercised directly with a faked session. The service is
+ * The connector is exercised directly against a fake backend worker. The service is
  * exercised through `runTest` with a scripted backend under a real
  * WorkerRunner, so the whole path runs: the tools installed on the frontend,
  * `delegate` called, the message sent over the session, and the backend's
@@ -16,8 +16,9 @@
 
 import { afterEach, expect, type Mock, mock, spyOn, test } from "bun:test";
 
-import { CancelledError, sleep } from "@pipedog/asyncio";
+import { CancelledError, createTask, Event, gatherSettled, sleep, timeout } from "@pipedog/asyncio";
 
+import type { BusJobRequestMessage } from "../src/bus/messages.ts";
 import {
   BaseClassifier,
   ClassifierError,
@@ -27,6 +28,8 @@ import {
   YesNoResult,
 } from "../src/classifiers/base_classifier.ts";
 import {
+  BackgroundWorkFinishedFrame,
+  BackgroundWorkStartedFrame,
   ExternalFunctionCallInProgressFrame,
   ExternalFunctionCallResultFrame,
   ExternalFunctionCallsStartedFrame,
@@ -35,6 +38,7 @@ import {
   FunctionCallInProgressFrame,
   FunctionCallResultFrame,
   FunctionCallResultProperties,
+  FunctionCallsStartedFrame,
   InterruptionFrame,
   LLMContextFrame,
   LLMFullResponseEndFrame,
@@ -49,9 +53,12 @@ import {
   LLMUpdateSettingsFrame,
   MetricsFrame,
   StartFrame,
+  SystemFrame,
   TextFrame,
 } from "../src/frames/frames.ts";
+import { job } from "../src/pipeline/job_decorator.ts";
 import { ConnectorContext } from "../src/pipeline/llm_with_backend/connector.ts";
+import { PredictiveDelegationRaceLLMExtension } from "../src/pipeline/llm_with_backend/predictive_delegation/llm_extension.ts";
 import {
   BACKEND_MESSAGE_RELAY_INSTRUCTION,
   TRANSCRIPT_FRONTEND_INSTRUCTION,
@@ -71,6 +78,7 @@ import {
 } from "../src/processors/aggregators/llm_context.ts";
 import { FrameDirection } from "../src/processors/frame_processor.ts";
 import { RTVIServerMessageFrame } from "../src/processors/frameworks/rtvi/frames.ts";
+import { BaseLLMExtension } from "../src/services/base_llm_extension.ts";
 import {
   FunctionCallParams,
   LLMService,
@@ -79,13 +87,21 @@ import {
 } from "../src/services/llm_service.ts";
 import { LLMSettings } from "../src/services/settings.ts";
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
+import { LLMTurnCompletionLLMExtension } from "../src/turns/user_stop/llm_turn_completion/llm_extension.ts";
+import {
+  USER_TURN_COMPLETE_MARKER,
+  USER_TURN_INCOMPLETE_LONG_MARKER,
+} from "../src/turns/user_turn_completion.ts";
 import { BaseWorker } from "../src/workers/base_worker.ts";
 import {
+  ATTACH_JOB_NAME,
   BackendError,
   BackendIdle,
   BackendToolCall,
+  MESSAGE_JOB_NAME,
 } from "../src/workers/llm/backend_llm_worker.ts";
 import { BackendLLMWorker, BackendOutput } from "../src/workers/llm/index.ts";
+import { WorkerRunner } from "../src/workers/runner.ts";
 
 type Any = any;
 
@@ -218,11 +234,6 @@ class _TextFrontend extends LLMService {
     await super.processFrame(frame, direction);
     await this.pushFrame(frame, direction);
   }
-
-  // Test access to a protected member (Python reads it directly).
-  get settings(): LLMSettings {
-    return this._settings;
-  }
 }
 
 /** A frontend that announces itself as speech-to-speech. */
@@ -274,7 +285,7 @@ function _params(
     functionName: "delegate",
     toolCallId: "call_1",
     arguments: args ?? {},
-    llm: { pushFrame: mock(async () => {}) } as Any,
+    llm: { pushFrame: mock(async () => {}), broadcastFrame: mock(async () => {}) } as Any,
     pipelineWorker: null as Any,
     context: context ?? new LLMContext(),
     resultCallback: mock(async () => {}),
@@ -285,37 +296,83 @@ function resultCalls(params: FunctionCallParams): unknown[][] {
   return (params.resultCallback as unknown as Mock<(...a: unknown[]) => Promise<void>>).mock.calls;
 }
 
-/** Stands in for the session with the backend. */
-class _FakeSession {
+/**
+ * Stands in for the backend: takes the attachment and records each message.
+ *
+ * Each message is answered with `status`. `leave()` ends the attachment, as a
+ * backend going away does.
+ */
+class _FakeBackend extends BaseWorker {
   requests: string[] = [];
-  reasons: string[] = [];
   protected _status: string;
-  protected _cancelled: boolean;
+  protected _gone = new Event();
 
-  constructor(options: { status?: string; cancelled?: boolean } = {}) {
+  constructor(options: { status?: string } = {}) {
+    super({ name: "backend" });
     this._status = options.status ?? "idle";
-    this._cancelled = options.cancelled ?? true;
   }
 
-  async send(request: string): Promise<string> {
-    this.requests.push(request);
-    return this._status;
+  leave(): void {
+    this._gone.set();
+  }
+
+  async onAttach(message: BusJobRequestMessage): Promise<void> {
+    await this._gone.wait();
+    await this.sendJobResponse(message.jobId, {});
+  }
+
+  async onMessage(message: BusJobRequestMessage): Promise<void> {
+    this.requests.push((message.payload as Record<string, string>).request as string);
+    await this.sendJobResponse(message.jobId, { backend: this._status });
+  }
+
+  static {
+    job({ name: ATTACH_JOB_NAME })(_FakeBackend.prototype.onAttach);
+    job({ name: MESSAGE_JOB_NAME })(_FakeBackend.prototype.onMessage);
   }
 }
 
 function _bound(
   connector: BackendConnector | null = null,
-  options: { realtime?: boolean; session?: _FakeSession | null } = {},
+  options: { realtime?: boolean } = {},
 ): BackendConnector {
   const c = connector ?? new BackendConnector();
   c.bind(
     new ConnectorContext({ backendName: "backend", frontendIsRealtime: options.realtime ?? false }),
   );
-  if (options.session) {
-    (c as Any)._session = options.session;
-    (c as Any)._sessionOpen.set();
-  }
   return c;
+}
+
+/**
+ * Hold the connector's session with the backend under a runner.
+ *
+ * Runs `body` with the task holding the session, which ends when the backend
+ * leaves. (Upstream's async context manager, as a callback.)
+ */
+async function _attached(
+  connector: BackendConnector,
+  backend: _FakeBackend,
+  frontend: unknown,
+  body: (holding: Promise<void>) => Promise<void>,
+): Promise<void> {
+  const worker = new BaseWorker({ name: "frontend" });
+  const runner = new WorkerRunner({ handleSigint: false });
+  await runner.addWorkers(worker, backend);
+  const running = createTask(() => runner.run());
+  const holding = createTask(() => connector.runSession(worker, frontend as Any));
+  try {
+    await timeout(5, async () => {
+      while (connector.session === null) {
+        await sleep(0.01);
+      }
+    });
+    await body(holding.promise);
+  } finally {
+    holding.cancel();
+    await gatherSettled(holding);
+    await runner.cancel();
+    await running;
+  }
 }
 
 function _frontend(): { queueFrame: Mock<Any>; pushFrame: Mock<Any> } {
@@ -423,8 +480,8 @@ test("test_a_strategy_takes_its_three_texts_as_arguments", async () => {
 
 test("test_the_transcript_request_skips_messages_in_a_services_own_format", async () => {
   // A Google frontend records its calls as LLMSpecificMessage; the transcript leaves them out.
-  const session = new _FakeSession();
-  const connector = _bound(null, { session });
+  const backend = new _FakeBackend();
+  const connector = _bound();
   const context = new LLMContext({
     messages: [
       { role: "user", content: "weather in seattle?" },
@@ -433,9 +490,11 @@ test("test_the_transcript_request_skips_messages_in_a_services_own_format", asyn
     ],
   });
 
-  await connector.delegate(_params(context));
+  await _attached(connector, backend, null, async () => {
+    await connector.delegate(_params(context));
+  });
 
-  expect(session.requests).toEqual([
+  expect(backend.requests).toEqual([
     "Voice conversation so far:\n" +
       "USER: weather in seattle?\n" +
       "ASSISTANT: Let me check.\n" +
@@ -445,23 +504,25 @@ test("test_the_transcript_request_skips_messages_in_a_services_own_format", asyn
 });
 
 test("test_the_transcript_request_sends_only_what_the_backend_has_not_seen", async () => {
-  const session = new _FakeSession();
-  const connector = _bound(null, { session });
+  const backend = new _FakeBackend();
+  const connector = _bound();
   const context = new LLMContext({ messages: [{ role: "user", content: "weather in seattle?" }] });
 
-  await connector.delegate(_params(context));
-  context.addMessage({ role: "assistant", content: "It's raining." });
-  context.addMessage({ role: "developer", content: "Backend: Looking it up." });
-  context.addMessage({ role: "user", content: "and boston?" });
-  await connector.delegate(_params(context));
+  await _attached(connector, backend, null, async () => {
+    await connector.delegate(_params(context));
+    context.addMessage({ role: "assistant", content: "It's raining." });
+    context.addMessage({ role: "developer", content: "Backend: Looking it up." });
+    context.addMessage({ role: "user", content: "and boston?" });
+    await connector.delegate(_params(context));
+  });
 
   expect(
-    (session.requests[0] as string).startsWith(
+    (backend.requests[0] as string).startsWith(
       "Voice conversation so far:\nUSER: weather in seattle?\n",
     ),
   ).toBe(true);
   // The backend's own messages are not sent back to it.
-  expect(session.requests[1]).toBe(
+  expect(backend.requests[1]).toBe(
     "Voice conversation since the previous delegation:\n" +
       "ASSISTANT: It's raining.\n" +
       "USER: and boston?\n" +
@@ -472,15 +533,17 @@ test("test_the_transcript_request_sends_only_what_the_backend_has_not_seen", asy
 
 test("test_a_delegate_call_with_nothing_new_sends_nothing", async () => {
   // A second call for the same turn finds the transcript slice empty and settles quietly.
-  const session = new _FakeSession();
-  const connector = _bound(null, { session });
+  const backend = new _FakeBackend();
+  const connector = _bound();
   const context = new LLMContext({ messages: [{ role: "user", content: "weather in seattle?" }] });
 
-  await connector.delegate(_params(context));
   const params = _params(context);
-  await connector.delegate(params);
+  await _attached(connector, backend, null, async () => {
+    await connector.delegate(_params(context));
+    await connector.delegate(params);
+  });
 
-  expect(session.requests).toEqual([session.requests[0] as string]);
+  expect(backend.requests.length).toBe(1);
   expect(resultCalls(params)).toEqual([
     [
       { status: "already_delegated" },
@@ -490,15 +553,16 @@ test("test_a_delegate_call_with_nothing_new_sends_nothing", async () => {
 });
 
 test("test_the_explicit_request_sends_the_model_words", async () => {
-  const session = new _FakeSession();
+  const backend = new _FakeBackend();
   const connector = _bound(
     new BackendConnector({ requestStrategy: new ExplicitBackendRequestStrategy() }),
-    { session },
   );
 
-  await connector.delegate(_params(null, { request: "Weather in Seattle, Fahrenheit." }));
+  await _attached(connector, backend, null, async () => {
+    await connector.delegate(_params(null, { request: "Weather in Seattle, Fahrenheit." }));
+  });
 
-  expect(session.requests).toEqual([
+  expect(backend.requests).toEqual([
     "Weather in Seattle, Fahrenheit.\n\n" +
       "If this request asks for something, tell the user the result as soon as you have it, before going on with other work, in a message that begins with >>. If it only stops or changes work already under way, tell them nothing: the assistant already has.",
   ]);
@@ -512,7 +576,10 @@ test("test_delegate_settles_at_once_with_what_the_backend_was_doing", async () =
   for (const status of ["idle", "working"]) {
     const params = _params(new LLMContext({ messages: [{ role: "user", content: "do it" }] }));
 
-    await _bound(null, { session: new _FakeSession({ status }) }).delegate(params);
+    const connector = _bound();
+    await _attached(connector, new _FakeBackend({ status }), null, async () => {
+      await connector.delegate(params);
+    });
 
     expect(resultCalls(params)).toEqual([
       [
@@ -526,9 +593,10 @@ test("test_delegate_settles_at_once_with_what_the_backend_was_doing", async () =
 test("test_delegate_can_leave_the_frontend_quiet", async () => {
   const params = _params(new LLMContext({ messages: [{ role: "user", content: "do it" }] }));
 
-  await _bound(new BackendConnector({ respondOnDelegate: false }), {
-    session: new _FakeSession(),
-  }).delegate(params);
+  const connector = _bound(new BackendConnector({ respondOnDelegate: false }));
+  await _attached(connector, new _FakeBackend(), null, async () => {
+    await connector.delegate(params);
+  });
 
   const calls = resultCalls(params);
   expect(calls.length).toBe(1);
@@ -545,6 +613,97 @@ test("test_delegate_fails_when_the_backend_never_attaches", async () => {
   await expect(connector.delegate(params)).rejects.toThrow("not attached");
 
   expect(params.resultCallback).not.toHaveBeenCalled();
+});
+
+// ---------------------------------------------------------------------------
+// The backend's work, as the pipeline hears of it
+// ---------------------------------------------------------------------------
+
+type _WorkFrontend = { queueFrame: Mock<Any>; pushFrame: Mock<Any>; broadcastFrame: Mock<Any> };
+
+function _workFrontend(): _WorkFrontend {
+  return {
+    queueFrame: mock(async () => {}),
+    pushFrame: mock(async () => {}),
+    broadcastFrame: mock(async () => {}),
+  };
+}
+
+function _workFrames(frontend: _WorkFrontend): [unknown, string][] {
+  return frontend.broadcastFrame.mock.calls.map(
+    (c) => [c[0], (c[1] as { workId: string }).workId] as [unknown, string],
+  );
+}
+
+test("test_a_delegation_starts_the_backends_work_once_per_lull", async () => {
+  const connector = _bound();
+  const frontend = _workFrontend();
+  const params = new FunctionCallParams({
+    functionName: "delegate",
+    toolCallId: "call_1",
+    arguments: {},
+    llm: frontend as Any,
+    pipelineWorker: null as Any,
+    context: new LLMContext({ messages: [{ role: "user", content: "do it" }] }),
+    resultCallback: mock(async () => {}),
+  });
+
+  await _attached(connector, new _FakeBackend(), null, async () => {
+    await connector.delegate(params);
+    params.context.addMessage({ role: "user", content: "and this" });
+    await connector.delegate(params);
+    expect(_workFrames(frontend)).toEqual([[BackgroundWorkStartedFrame, "backend"]]);
+
+    await connector.deliver(frontend as Any, new BackendIdle());
+    await connector.deliver(frontend as Any, new BackendIdle());
+    expect(_workFrames(frontend)).toEqual([
+      [BackgroundWorkStartedFrame, "backend"],
+      [BackgroundWorkFinishedFrame, "backend"],
+    ]);
+
+    params.context.addMessage({ role: "user", content: "once more" });
+    await connector.delegate(params);
+    const frames = _workFrames(frontend);
+    expect(frames[frames.length - 1]).toEqual([BackgroundWorkStartedFrame, "backend"]);
+  });
+});
+
+test("test_a_backend_error_finishes_its_work", async () => {
+  const connector = _bound();
+  const frontend = _workFrontend();
+  const params = _params(new LLMContext({ messages: [{ role: "user", content: "do it" }] }));
+  params.llm = frontend as Any;
+
+  await _attached(connector, new _FakeBackend(), null, async () => {
+    await connector.delegate(params);
+    await connector.deliver(frontend as Any, new BackendError({ error: "provider down" }));
+  });
+
+  expect(_workFrames(frontend)).toEqual([
+    [BackgroundWorkStartedFrame, "backend"],
+    [BackgroundWorkFinishedFrame, "backend"],
+  ]);
+});
+
+test("test_a_session_ending_mid_work_finishes_it", async () => {
+  const connector = _bound();
+  const frontend = _workFrontend();
+  const params = _params(new LLMContext({ messages: [{ role: "user", content: "do it" }] }));
+  params.llm = frontend as Any;
+
+  const backend = new _FakeBackend({ status: "working" });
+  await _attached(connector, backend, frontend, async (holding) => {
+    await connector.delegate(params);
+    expect(_workFrames(frontend)).toEqual([[BackgroundWorkStartedFrame, "backend"]]);
+
+    backend.leave();
+    await holding;
+  });
+
+  expect(_workFrames(frontend)).toEqual([
+    [BackgroundWorkStartedFrame, "backend"],
+    [BackgroundWorkFinishedFrame, "backend"],
+  ]);
 });
 
 // ---------------------------------------------------------------------------
@@ -685,7 +844,7 @@ test("test_a_frontend_that_declines_the_role_is_refused", () => {
 test("test_the_service_adds_the_connector_guidance_to_the_frontend_prompt", () => {
   const frontend = new _TextFrontend();
   new LLMWithBackend({ frontend, backend: "backend" });
-  const composed = frontend.settings.systemInstruction as string;
+  const composed = (frontend.settings as LLMSettings).systemInstruction as string;
   expect(composed.startsWith("You are a voice assistant.")).toBe(true);
   expect(composed).toContain("delegate tool");
 });
@@ -757,6 +916,42 @@ test("test_client_tracing_sends_each_exchange_as_a_server_message", async () => 
   expect(traced[0]?.text).toContain("weather in seattle?");
   expect(traced[traced.length - 2]?.text).toBe("It's 62 and raining.");
   expect(traced[traced.length - 2]?.spoken).toBe(true);
+});
+
+test("test_a_delegate_call_is_announced_when_it_starts", async () => {
+  // As a call of the application's own tools is, to the app and to the pipeline.
+  const frontend = new _DelegatingFrontend();
+  const service = new LLMWithBackend({
+    frontend,
+    backend: new BackendLLMWorker({
+      name: "backend",
+      llm: new _ScriptedLLM([[["text", ">> Done."]]]),
+      context: new LLMContext(),
+    }),
+  });
+  const announced: string[] = [];
+
+  frontend.eventHandler(
+    "on_function_calls_started",
+    async (_service: unknown, functionCalls: FunctionCallFromLLM[]) => {
+      announced.push(...functionCalls.map((call) => call.functionName));
+    },
+  );
+
+  const [down] = await runTest(service, {
+    framesToSend: [
+      new LLMContextFrame({
+        context: new LLMContext({ messages: [{ role: "user", content: "weather in seattle?" }] }),
+      }),
+      new SleepFrame({ sleep: 1.0 }),
+    ],
+  });
+
+  const startedAll = down.filter((f) => f instanceof FunctionCallsStartedFrame);
+  expect(startedAll.length).toBe(1);
+  const started = startedAll[0] as FunctionCallsStartedFrame;
+  expect(started.functionCalls.map((call) => call.functionName)).toEqual(["delegate"]);
+  expect(announced).toEqual(["delegate"]);
 });
 
 test("test_a_local_backend_is_heard_through_the_frontends_conversation", async () => {
@@ -1160,7 +1355,9 @@ test("test_no_turn_is_raced_while_the_frontend_filters_incomplete_turns", async 
 
   await runTest(service, {
     framesToSend: [
-      new LLMUpdateSettingsFrame({ delta: new LLMSettings({ filterIncompleteUserTurns: true }) }),
+      new LLMUpdateSettingsFrame({
+        delta: new LLMSettings({ extensions: [() => new LLMTurnCompletionLLMExtension()] }),
+      }),
       new SleepFrame({ sleep: 0.1 }),
       _userTurn(),
       new SleepFrame({ sleep: 0.1 }),
@@ -1259,6 +1456,289 @@ test.each([true, false])(
     );
   },
 );
+
+// The race is an LLM extension on the frontend, the innermost one. The tests
+// below hold it beside the frontend's other extensions.
+
+test("test_what_another_extension_adds_is_no_part_of_the_race", async () => {
+  /** Adds text of its own at the start and the end of the frontend's response. */
+  class Speaker extends BaseLLMExtension {
+    override async filterPushFrame(frame: Frame, _direction: FrameDirection): Promise<Frame[]> {
+      if (frame instanceof LLMFullResponseStartFrame) {
+        return [frame, new LLMTextFrame({ text: "at the start" })];
+      }
+      if (frame instanceof LLMFullResponseEndFrame) {
+        await this.pushFrame(new LLMTextFrame({ text: "at the end" }));
+      }
+      return [frame];
+    }
+  }
+
+  const frontend = new _StreamingFrontend({ firstOutputAfter: 0.4 });
+  frontend.addExtension(new Speaker());
+  const classifier = new _ScriptedClassifier({ after: 0.05, yes: ["Fix the flaky test."] });
+  const [service, connector] = _withPredictiveDelegation(frontend, classifier);
+
+  const [down] = await runTest(service, {
+    framesToSend: [_userTurn(), new SleepFrame({ sleep: 0.6 })],
+  });
+
+  // The extension's text at the start isn't the frontend's first output: the
+  // turn is still delegated early. Its text at the end, after that, isn't
+  // dropped with the cancelled inference's output.
+  expect(_earlyDelegations(connector.delegated).length).toBe(1);
+  expect(frontend.cancelled).toBe(true);
+  expect(_texts(down)).toEqual(["at the start", "at the end"]);
+});
+
+/**
+ * Holds the response's text back until the response ends, as turn completion can.
+ *
+ * At turn completion's order, which was the innermost before the race took
+ * that place.
+ */
+class _TextHolder extends BaseLLMExtension {
+  override order = new LLMTurnCompletionLLMExtension().order;
+  protected _held: Frame[] = [];
+
+  override async filterPushFrame(frame: Frame, _direction: FrameDirection): Promise<Frame[]> {
+    if (frame instanceof LLMTextFrame) {
+      this._held.push(frame);
+      return [];
+    }
+    if (frame instanceof LLMFullResponseEndFrame) {
+      const held = this._held;
+      this._held = [];
+      return [...held, frame];
+    }
+    return [frame];
+  }
+}
+
+test("test_the_race_reads_the_frontends_output_before_an_extension_holds_it_back", async () => {
+  const frontend = new _StreamingFrontend({ firstOutputAfter: 0.05, streaming: 0.3 });
+  const classifier = new _ScriptedClassifier({ after: 0.15, yes: ["Fix the flaky test."] });
+  const [service, connector] = _withPredictiveDelegation(frontend, classifier);
+
+  const [down] = await runTest(service, {
+    framesToSend: [
+      // Attached once the frontend runs, as turn completion is, after
+      // the race.
+      new LLMUpdateSettingsFrame({
+        delta: new LLMSettings({ extensions: [() => new _TextHolder()] }),
+      }),
+      new SleepFrame({ sleep: 0.1 }),
+      _userTurn(),
+      new SleepFrame({ sleep: 0.6 }),
+    ],
+  });
+
+  // The frontend's first text decided the race, though none had left the
+  // frontend when the classifier said "yes".
+  expect(connector.delegated).toEqual([]);
+  expect(_texts(down)).toEqual(["Hello", " there"]);
+});
+
+test("test_the_race_stays_innermost_when_turn_completion_is_attached_later", async () => {
+  const frontend = new _StreamingFrontend({ firstOutputAfter: 0.0 });
+  const [service] = _withPredictiveDelegation(frontend, new _ScriptedClassifier({ after: 0.0 }));
+  // An incoming frame reaches the extensions from the outermost in.
+  const order: unknown[] = [];
+
+  function recordingInterruptions(extensionType: { prototype: BaseLLMExtension }): () => void {
+    const processFrame = extensionType.prototype.processFrame;
+
+    async function recording(
+      this: BaseLLMExtension,
+      frame: Frame,
+      direction: FrameDirection,
+    ): Promise<void> {
+      if (frame instanceof InterruptionFrame) {
+        order.push(extensionType);
+      }
+      await processFrame.call(this, frame, direction);
+    }
+
+    extensionType.prototype.processFrame = recording;
+    return () => {
+      extensionType.prototype.processFrame = processFrame;
+    };
+  }
+
+  const restores = [
+    recordingInterruptions(PredictiveDelegationRaceLLMExtension),
+    recordingInterruptions(LLMTurnCompletionLLMExtension),
+  ];
+  try {
+    await runTest(service, {
+      framesToSend: [
+        new LLMUpdateSettingsFrame({
+          delta: new LLMSettings({ extensions: [() => new LLMTurnCompletionLLMExtension()] }),
+        }),
+        new SleepFrame({ sleep: 0.1 }),
+        new InterruptionFrame(),
+      ],
+    });
+  } finally {
+    for (const restore of restores.reverse()) restore();
+  }
+
+  expect(order).toEqual([LLMTurnCompletionLLMExtension, PredictiveDelegationRaceLLMExtension]);
+});
+
+type _ReplyChunk = string | [string];
+
+/**
+ * A text frontend that answers each context with the next scripted reply.
+ *
+ * A reply is the chunks of text the model streams, `between` seconds apart; a
+ * chunk that is a tuple names a function to call instead.
+ */
+class _ScriptedReplyFrontend extends LLMService {
+  protected _replies: _ReplyChunk[][];
+  protected _between: number;
+
+  constructor(replies: _ReplyChunk[][], options: { between?: number } = {}) {
+    super({ settings: _settings("You are a voice assistant.") });
+    this._replies = [...replies];
+    this._between = options.between ?? 0.0;
+  }
+
+  override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+    await super.processFrame(frame, direction);
+    if (!(frame instanceof LLMContextFrame)) {
+      await this.pushFrame(frame, direction);
+      return;
+    }
+    try {
+      await this.pushFrame(new LLMFullResponseStartFrame());
+      for (const chunk of this._replies.shift() as _ReplyChunk[]) {
+        await sleep(this._between);
+        if (Array.isArray(chunk)) {
+          await this.runFunctionCalls([
+            new FunctionCallFromLLM({
+              context: frame.context,
+              toolCallId: "model_call",
+              functionName: chunk[0],
+              arguments: {},
+            }),
+          ]);
+        } else {
+          await this.pushFrame(new LLMTextFrame({ text: chunk }));
+        }
+      }
+    } finally {
+      await this.pushFrame(new LLMFullResponseEndFrame());
+    }
+  }
+}
+
+/** What came out of a service, as each frame's type and what it says. */
+function _shape(frames: Frame[]): unknown[][] {
+  return frames.map((frame) => {
+    const f = frame as Any;
+    return [
+      frame.constructor.name,
+      f.text ?? null,
+      f.marker ?? null,
+      f.kind ?? null,
+      f.functionName ?? null,
+    ];
+  });
+}
+
+// DIVERGENCE: upstream shares one module-level frame between runs; each run
+// here gets its own, since a frame is stamped as it passes through a pipeline.
+function _installTurnCompletion(): LLMUpdateSettingsFrame {
+  return new LLMUpdateSettingsFrame({
+    delta: new LLMSettings({ extensions: [() => new LLMTurnCompletionLLMExtension()] }),
+  });
+}
+
+test.each([
+  ["complete", [`${USER_TURN_COMPLETE_MARKER} Hello`, " there."], false],
+  ["incomplete", [USER_TURN_INCOMPLETE_LONG_MARKER], false],
+  ["no marker", ["Hello", " there."], false],
+  ["tool call", [USER_TURN_COMPLETE_MARKER, ["delegate"]], false],
+  ["interrupted while held", ["Hello", " there.", " And more."], true],
+] as [string, _ReplyChunk[], boolean][])(
+  "test_turn_completion_is_the_same_with_the_race_attached[%s]",
+  async (_id, reply, interrupted) => {
+    // No turn is raced beside turn completion, and the race lets everything through.
+    async function run(predictiveDelegation: boolean): Promise<unknown[]> {
+      const frontend = new _ScriptedReplyFrontend([reply], { between: interrupted ? 0.1 : 0.0 });
+      const connector = new _RecordingConnector();
+      const service = new LLMWithBackend({
+        frontend,
+        backend: "backend",
+        connector,
+        predictiveDelegation: predictiveDelegation
+          ? new PredictiveDelegation(
+              new _ScriptedClassifier({ after: 0.0, yes: ["Fix the flaky test."] }),
+            )
+          : null,
+      });
+      const frames: Frame[] = [
+        _installTurnCompletion(),
+        new SleepFrame({ sleep: 0.1 }),
+        _userTurn(),
+      ];
+      if (interrupted) {
+        frames.push(new SleepFrame({ sleep: 0.25 }), new InterruptionFrame());
+      }
+      frames.push(new SleepFrame({ sleep: 0.3 }));
+      const [down, up] = await runTest(service, { framesToSend: frames });
+      // Upstream frames leave through predictive delegation's processor,
+      // where a system frame overtakes the frames queued ahead of it: the
+      // order holds within system frames and within the rest.
+      const upSystem = up.filter((frame) => frame instanceof SystemFrame);
+      const upRest = up.filter((frame) => !(frame instanceof SystemFrame));
+      return [_shape(down), _shape(upSystem), _shape(upRest), connector.delegated];
+    }
+
+    const withRace = await run(true);
+    const alone = await run(false);
+
+    expect(withRace).toEqual(alone);
+    // The comparison is of a reply that came out, not of two empty runs.
+    expect((alone[0] as unknown[][]).some(([name]) => name === "LLMFullResponseEndFrame")).toBe(
+      true,
+    );
+  },
+);
+
+test("test_turn_completion_turned_on_after_an_early_delegation_is_left_alone", async () => {
+  const frontend = new _ScriptedReplyFrontend(
+    [
+      ["Hello", " there."],
+      [`${USER_TURN_COMPLETE_MARKER} You're`, " welcome."],
+    ],
+    { between: 0.3 },
+  );
+  const classifier = new _ScriptedClassifier({
+    after: 0.05,
+    yes: ["Fix the flaky test.", "Thanks."],
+  });
+  const [service, connector] = _withPredictiveDelegation(frontend, classifier);
+
+  const [down] = await runTest(service, {
+    framesToSend: [
+      _userTurn(),
+      new SleepFrame({ sleep: 0.5 }),
+      _installTurnCompletion(),
+      new SleepFrame({ sleep: 0.1 }),
+      _userTurn("Thanks."),
+      new SleepFrame({ sleep: 1.0 }),
+    ],
+  });
+
+  // The first turn was delegated early, its reply dropped. The second, with
+  // turn completion on, isn't raced, and its reply comes out without its
+  // marker, as turn completion puts it.
+  expect(_earlyDelegations(connector.delegated).length).toBe(1);
+  expect(classifier.states.length).toBe(1);
+  expect(_texts(down).join("").trim()).toBe("You're welcome.");
+});
 
 test("test_predictive_delegation_needs_a_text_frontend", () => {
   expect(

@@ -5,17 +5,17 @@
 // Ported from pipecat: tests/test_backend_llm_worker.py
 
 /**
- * Unit tests for BackendLLMWorker and _BackendSession.
+ * Unit tests for BackendLLMWorker and the session a frontend holds with it.
  *
  * A scripted LLM service stands in for the backend model: each LLMContextFrame
  * plays the next scripted response (text and/or function calls), so the tests
  * exercise the real aggregators, tool loop and job plumbing under a
- * WorkerRunner, driven through a _BackendSession as a frontend drives them.
+ * WorkerRunner, driven through a connector's session as a frontend drives them.
  */
 
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 
-import { Event, gather, sleep, waitFor } from "@pipedog/asyncio";
+import { createTask, Event, gather, Queue, sleep, timeout, waitFor } from "@pipedog/asyncio";
 
 import { toolOptions } from "../src/adapters/llm/schemas/direct_function.ts";
 import type { BusJobRequestMessage } from "../src/bus/messages.ts";
@@ -30,28 +30,33 @@ import {
   LLMThoughtStartFrame,
   LLMThoughtTextFrame,
 } from "../src/frames/frames.ts";
-import { JobError } from "../src/pipeline/job_context.ts";
+import { JobError, JobGroupError, JobGroupParams, JobParams } from "../src/pipeline/job_context.ts";
 import { job } from "../src/pipeline/job_decorator.ts";
+import { ConnectorContext } from "../src/pipeline/llm_with_backend/connector.ts";
+import {
+  BackendConnector,
+  ExplicitBackendRequestStrategy,
+  TranscriptBackendRequestStrategy,
+} from "../src/pipeline/llm_with_backend.ts";
 import {
   LLMContext,
   type LLMContextMessage,
   LLMSpecificMessage,
 } from "../src/processors/aggregators/llm_context.ts";
 import type { FrameDirection } from "../src/processors/frame_processor.ts";
-import { type FunctionCallParams, LLMService } from "../src/services/llm_service.ts";
+import { FunctionCallParams, LLMService } from "../src/services/llm_service.ts";
 import { LLMSettings } from "../src/services/settings.ts";
 import { BaseWorker } from "../src/workers/base_worker.ts";
 import {
-  _BackendSession,
-  _renderExplicitRequest,
-  _renderTranscriptRequest,
-  _splitSpoken,
+  ATTACH_JOB_NAME,
   BACKEND_PAIRING_INSTRUCTION,
   BackendError,
+  type BackendEvent,
   BackendIdle,
   BackendOutput,
   type BackendOutputTransform,
   BackendToolCall,
+  MESSAGE_JOB_NAME,
   SPOKEN_MARK,
 } from "../src/workers/llm/backend_llm_worker.ts";
 import { BackendLLMWorker } from "../src/workers/llm/index.ts";
@@ -205,39 +210,33 @@ function replaceText(output: BackendOutput, text: string): BackendOutput {
   });
 }
 
-/** `pytest.raises(E, match=pattern)` around an awaited call. */
-async function expectRaises(
-  fn: () => Promise<unknown>,
-  errorClass: new (...args: Any[]) => Error,
-  pattern: RegExp,
-): Promise<void> {
-  let caught: unknown = null;
-  try {
-    await fn();
-  } catch (e) {
-    caught = e;
-  }
-  expect(caught).toBeInstanceOf(errorClass);
-  expect((caught as Error).message).toMatch(pattern);
+/** A `delegate` call on a frontend whose context holds the messages. */
+function _delegateCall(
+  messages: LLMContextMessage[] | null = null,
+  args: Record<string, unknown> | null = null,
+): FunctionCallParams {
+  return new FunctionCallParams({
+    functionName: "delegate",
+    toolCallId: "call_1",
+    arguments: args ?? {},
+    llm: { pushFrame: mock(async () => {}), broadcastFrame: mock(async () => {}) } as Any,
+    pipelineWorker: null as Any,
+    context: new LLMContext({ messages: messages ?? [] }),
+    resultCallback: mock(async () => {}),
+  });
 }
 
-test("test_render_transcript_request_is_the_instruction_alone_when_nothing_was_said", () => {
-  expect(_renderTranscriptRequest([], { instruction: "Do it" })).toBe("Do it");
+test("test_an_explicit_request_puts_the_instruction_after_the_request", async () => {
+  const strategy = new ExplicitBackendRequestStrategy({ requestInstruction: "Do it" });
+  const request = await strategy.composeRequest(_delegateCall(null, { request: "Book a taxi" }));
+  expect(request).toBe("Book a taxi\n\nDo it");
 });
 
-test("test_a_mark_on_a_later_line_is_not_spoken_as_text", () => {
-  const [note, spoken] = _splitSpoken("Found it.\n\n>> The test is fixed.\n>> All 42 pass.");
-  expect([note, spoken]).toEqual(["Found it.", "The test is fixed.\nAll 42 pass."]);
-});
-
-test("test_render_explicit_request_puts_the_instruction_after_the_request", () => {
-  expect(_renderExplicitRequest("Book a taxi", { instruction: "Do it" })).toBe(
-    "Book a taxi\n\nDo it",
+test("test_a_transcript_request_points_the_backend_at_the_conversation", async () => {
+  const strategy = new TranscriptBackendRequestStrategy();
+  const rendered = await strategy.composeRequest(
+    _delegateCall([{ role: "user", content: "what's the weather" }]),
   );
-});
-
-test("test_render_transcript_request_points_the_backend_at_the_conversation", () => {
-  const rendered = _renderTranscriptRequest([{ role: "user", content: "what's the weather" }]);
   expect(rendered).toBe(
     "Voice conversation so far:\n" +
       "USER: what's the weather\n" +
@@ -277,25 +276,28 @@ test("test_a_payload_coerces_the_flags_it_carries", () => {
   expect([rebuilt.isThought, rebuilt.prefersSpoken]).toEqual([true, false]);
 });
 
-// A frontend can pass its context slice as-is; only spoken text survives.
-test("test_render_transcript_request_flattens_what_a_transcript_can_hold", () => {
-  const rendered = _renderTranscriptRequest([
-    { role: "system", content: "You are helpful." },
-    { role: "user", content: [{ type: "text", text: "what is this" }] },
-    {
-      role: "assistant",
-      content: "Let me look.",
-      tool_calls: [
-        {
-          id: "call_1",
-          type: "function",
-          function: { name: "look", arguments: "{}" },
-        },
-      ],
-    },
-    { role: "tool", tool_call_id: "call_1", content: '{"seen": true}' },
-    new LLMSpecificMessage({ llm: "anthropic", message: { type: "thought", text: "hmm" } }),
-  ] as LLMContextMessage[]);
+// A frontend's context goes over as-is; only spoken text survives.
+test("test_a_transcript_request_flattens_what_a_transcript_can_hold", async () => {
+  const strategy = new TranscriptBackendRequestStrategy();
+  const rendered = await strategy.composeRequest(
+    _delegateCall([
+      { role: "system", content: "You are helpful." },
+      { role: "user", content: [{ type: "text", text: "what is this" }] },
+      {
+        role: "assistant",
+        content: "Let me look.",
+        tool_calls: [
+          {
+            id: "call_1",
+            type: "function",
+            function: { name: "look", arguments: "{}" },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: "call_1", content: '{"seen": true}' },
+      new LLMSpecificMessage({ llm: "anthropic", message: { type: "thought", text: "hmm" } }),
+    ] as LLMContextMessage[]),
+  );
   expect(rendered).toBe(
     "Voice conversation so far:\n" +
       "USER: what is this\n" +
@@ -355,8 +357,81 @@ async function _drive(
   );
 }
 
+/**
+ * A connector that keeps what the backend produces for the test, in place of a frontend.
+ *
+ * Iterating it yields the backend's events until the session ends.
+ */
+class _Frontend extends BackendConnector implements AsyncIterableIterator<BackendEvent> {
+  #events = new Queue<BackendEvent | null>();
+
+  constructor() {
+    super();
+    this.bind(new ConnectorContext({ backendName: "backend", frontendIsRealtime: false }));
+  }
+
+  get capabilities(): Record<string, boolean> {
+    expect(this.session).not.toBeNull();
+    return (this.session as NonNullable<typeof this.session>).capabilities;
+  }
+
+  async send(request: string): Promise<string> {
+    expect(this.session).not.toBeNull();
+    return await (this.session as NonNullable<typeof this.session>).send(request);
+  }
+
+  override async deliver(_frontend: Any, event: BackendEvent): Promise<void> {
+    await this.#events.put(event);
+  }
+
+  async holdSession(worker: BaseWorker): Promise<void> {
+    await this.runSession(worker, null as Any);
+    await this.#events.put(null);
+  }
+
+  [Symbol.asyncIterator](): this {
+    return this;
+  }
+
+  async next(): Promise<IteratorResult<BackendEvent>> {
+    const event = await this.#events.get();
+    if (event === null) {
+      return { done: true, value: undefined };
+    }
+    return { done: false, value: event };
+  }
+}
+
+/** Wait for a condition to hold. */
+async function _until(condition: () => boolean, timeoutSecs = 5.0): Promise<void> {
+  await timeout(timeoutSecs, async () => {
+    while (!condition()) {
+      await sleep(0.01);
+    }
+  });
+}
+
+/** Attach to the backend as a frontend does, closing the session on the way out. */
+async function _attached(
+  worker: BaseWorker,
+  fn: (session: _Frontend) => Promise<void>,
+): Promise<void> {
+  const frontend = new _Frontend();
+  const holding = createTask(() => frontend.holdSession(worker));
+  await _until(() => frontend.session !== null || holding.done());
+  try {
+    expect(frontend.session).not.toBeNull(); // the backend did not take the attachment
+    await fn(frontend);
+  } finally {
+    if (frontend.session !== null) {
+      await frontend.session.close();
+    }
+    await holding;
+  }
+}
+
 /** Collect the session's events up to and including the next idle. */
-async function _untilIdle(session: _BackendSession): Promise<unknown[]> {
+async function _untilIdle(session: _Frontend): Promise<unknown[]> {
   const events: unknown[] = [];
   for await (const event of session) {
     events.push(event);
@@ -392,7 +467,7 @@ test("test_an_attached_frontend_hears_the_backend_work_a_request_through", async
   const statuses: string[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       statuses.push(await session.send("what's the weather in seattle"));
       events.push(...(await _untilIdle(session)));
       expect(session.capabilities).toEqual({ steering: true, progress: true });
@@ -446,7 +521,7 @@ test("test_a_message_sent_while_the_model_runs_is_taken_up_by_the_next_run", asy
   const events: unknown[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       statuses.push(await session.send("First"));
       await waitFor(() => lookupStarted.wait(), 5);
       statuses.push(await session.send("Second"));
@@ -487,7 +562,7 @@ test("test_a_message_sent_while_a_synchronous_tool_is_in_flight_waits_for_its_re
   const events: unknown[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       await session.send("First");
       await waitFor(() => lookupStarted.wait(), 5);
       expect(await session.send("Second")).toBe("working");
@@ -534,7 +609,7 @@ test("test_a_message_sent_while_only_an_asynchronous_tool_is_in_flight_runs_at_o
   const events: unknown[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       await session.send("First");
       await waitFor(() => lookupStarted.wait(), 5);
       expect(await session.send("Second")).toBe("working");
@@ -580,18 +655,12 @@ test("test_closing_the_session_stops_the_backend_and_the_next_session_starts_cle
   const second: unknown[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       await session.send("First");
       await waitFor(() => started.wait(), 5);
     });
-    for (let i = 0; i < 50; i++) {
-      if ((backend as Any)._attached === null && !backend.working) {
-        break;
-      }
-      await sleep(0.1);
-    }
-    expect((backend as Any)._attached).toBeNull();
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _until(() => !backend.working);
+    await _attached(requester, async (session) => {
       await session.send("Second");
       second.push(...(await _untilIdle(session)));
     });
@@ -621,7 +690,7 @@ test("test_detaching_lets_go_of_a_request_held_for_a_call_in_flight", async () =
   const [backend, requester, runner] = _attachedBackend(llm, { tools: [slow_lookup] });
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       await session.send("First");
       await waitFor(() => lookupStarted.wait(), 5);
       // Held for the synchronous call in flight.
@@ -642,17 +711,31 @@ test("test_a_second_frontend_cannot_attach_and_a_message_needs_an_attached_front
   const other = new BaseWorker({ name: "other" });
 
   const body = async () => {
-    await expectRaises(
-      () => new _BackendSession(requester, "backend").send("Anyone there?"),
-      JobError,
-      /no frontend is attached/,
-    );
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    const message = requester.job("backend", {
+      params: new JobParams({ name: MESSAGE_JOB_NAME, payload: { request: "Anyone there?" } }),
+    });
+    let raised: unknown = null;
+    try {
+      await message.run(async () => {});
+    } catch (e) {
+      raised = e;
+    }
+    expect(raised).toBeInstanceOf(JobError);
+    expect(String(message.response.error)).toContain("no frontend is attached");
+    await _attached(requester, async (session) => {
       await session.send("Hello");
       await _untilIdle(session);
-      await new _BackendSession(other, "backend").run(async (second) => {
-        await expectRaises(() => second.next(), JobError, /already attached/);
+      const second = await other.createJobGroupAndRequestJob(["backend"], {
+        params: new JobGroupParams({ name: ATTACH_JOB_NAME }),
       });
+      let groupRaised: unknown = null;
+      try {
+        await second.wait();
+      } catch (e) {
+        groupRaised = e;
+      }
+      expect(groupRaised).toBeInstanceOf(JobGroupError);
+      expect(String((second.responses.backend as Any).error)).toContain("already attached");
     });
   };
 
@@ -666,7 +749,7 @@ test("test_a_backend_error_reaches_the_frontend_and_the_stream_goes_on", async (
   const events: unknown[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       await session.send("First");
       for await (const event of session) {
         events.push(event);
@@ -726,7 +809,7 @@ test("test_an_attached_frontend_hears_thoughts_and_the_apps_own_outputs", async 
   const events: unknown[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       await session.send("Do it");
       events.push(...(await _untilIdle(session)));
     });
@@ -764,7 +847,7 @@ test("test_the_session_ignores_stream_updates_it_does_not_know", async () => {
 
   const body = async () => {
     try {
-      await new _BackendSession(requester, "backend").run(async (session) => {
+      await _attached(requester, async (session) => {
         events.push(...(await _untilIdle(session)));
       });
     } finally {
@@ -810,7 +893,7 @@ test("test_transform_output_shapes_what_the_model_writes", async () => {
   const events: unknown[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       await session.send("Do it");
       events.push(...(await _untilIdle(session)));
     });
@@ -839,7 +922,7 @@ test("test_a_marked_message_beside_tool_calls_is_spoken_and_the_calls_still_run"
   const events: unknown[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       await session.send("Check my flight and book a taxi");
       events.push(...(await _untilIdle(session)));
     });
@@ -881,7 +964,7 @@ test("test_a_mark_partway_through_a_message_splits_it_into_a_note_and_a_result",
   const events: unknown[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       await session.send("Fix the test and look up the runbook");
       events.push(...(await _untilIdle(session)));
     });
@@ -894,6 +977,26 @@ test("test_a_mark_partway_through_a_message_splits_it_into_a_note_and_a_result",
     ["Found the issue: a fixed backoff. Fixing it next.", false],
     ["The runbook says to check the status page first.", true],
     ["Fixed, and the tests pass.", true],
+  ]);
+});
+
+test("test_a_mark_on_a_later_line_is_not_spoken_as_text", async () => {
+  const llm = new _ScriptedLLM([[["text", "Found it.\n\n>> The test is fixed.\n>> All 42 pass."]]]);
+  const [backend, requester, runner] = _attachedBackend(llm);
+  const events: unknown[] = [];
+
+  const body = async () => {
+    await _attached(requester, async (session) => {
+      await session.send("Fix the test");
+      events.push(...(await _untilIdle(session)));
+    });
+  };
+
+  await _drive(runner, requester, backend, body);
+
+  expect(outputsOf(events).map((e) => [e.text, e.prefersSpoken])).toEqual([
+    ["Found it.", false],
+    ["The test is fixed.\nAll 42 pass.", true],
   ]);
 });
 
@@ -927,7 +1030,7 @@ test("test_an_unmarked_message_is_a_note_and_a_thought_is_never_spoken", async (
   const events: unknown[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       await session.send("Look it up");
       await waitFor(() => lookupStarted.wait(), 5);
       expect(await session.send("Never mind")).toBe("working");
@@ -953,7 +1056,7 @@ test("test_the_model_is_told_how_what_it_writes_reaches_the_user", () => {
   const llm = new _ScriptedLLM([]);
   new BackendLLMWorker({ llm });
 
-  const told = ((llm as Any)._settings.systemInstruction as string | null) || "";
+  const told = (settingsOf(llm).systemInstruction as string | null) || "";
   expect(told).toContain(BACKEND_PAIRING_INSTRUCTION);
   expect(BACKEND_PAIRING_INSTRUCTION).toContain(SPOKEN_MARK);
 });
@@ -965,6 +1068,19 @@ test("test_the_llm_runs_at_its_providers_default_thinking", () => {
   new BackendLLMWorker({ llm });
 
   expect(settingsOf(llm).useProviderThinkingDefault).toBe(true);
+});
+
+test("test_pipeline_worker_arguments_reach_the_worker", () => {
+  // Python patches PipelineWorker.__init__ to see its kwargs; a TS constructor
+  // can't be spied on, so read what it stored from them.
+  const worker = new BackendLLMWorker({
+    llm: new _ScriptedLLM([]),
+    conversationId: "conversation-1",
+    idleTimeoutSecs: 30,
+  });
+
+  expect((worker as Any)._conversationId).toBe("conversation-1");
+  expect((worker as Any)._idleTimeoutSecs).toBe(30);
 });
 
 test("test_an_llm_that_declines_the_backend_role_is_refused", () => {
@@ -982,7 +1098,7 @@ test("test_an_app_can_replace_the_backends_pairing_instruction", () => {
     pairingInstruction: "Begin what the user should hear with >>.",
   });
 
-  const told = ((llm as Any)._settings.systemInstruction as string | null) || "";
+  const told = (settingsOf(llm).systemInstruction as string | null) || "";
   expect(told).toContain("Begin what the user should hear with >>.");
   expect(told).not.toContain(BACKEND_PAIRING_INSTRUCTION);
 });
@@ -996,7 +1112,7 @@ test("test_a_tool_handler_that_raises_leaves_the_backend_working", async () => {
   const events: unknown[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       await session.send("Do it");
       events.push(...(await _untilIdle(session)));
     });
@@ -1026,7 +1142,7 @@ test("test_a_chained_request_reports_at_each_step_and_idles_at_the_end", async (
   const events: unknown[] = [];
 
   const body = async () => {
-    await new _BackendSession(requester, "backend").run(async (session) => {
+    await _attached(requester, async (session) => {
       await session.send("Get me to the airport");
       events.push(...(await _untilIdle(session)));
     });

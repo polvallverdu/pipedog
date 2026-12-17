@@ -20,9 +20,6 @@ import { WorkerParams } from "../src/workers/base_worker.ts";
 
 const RUN_TIMEOUT_SECS = 10;
 
-/** Test access to PipelineWorker's protected state, as the Python test reads it. */
-const internals = (w: PipelineWorker): any => w;
-
 interface ErroringProcessorOptions extends FrameProcessorOptions {
   category?: ErrorCategory;
 }
@@ -64,6 +61,16 @@ class PermanentlyFailingProcessor extends FrameProcessor {
     }
 
     await this.pushFrame(frame, direction);
+  }
+}
+
+/** Counts the stops it schedules: the END policy's action. */
+class StopCountingWorker extends PipelineWorker {
+  stops = 0;
+
+  override async stopWhenDone(): Promise<void> {
+    this.stops += 1;
+    await super.stopWhenDone();
   }
 }
 
@@ -149,24 +156,38 @@ describe("TestProcessorUnusablePolicy", () => {
   });
 
   test("test_default_policy_is_continue", async () => {
-    const worker = new PipelineWorker(new Pipeline([]));
-    expect(internals(worker)._processorUnusablePolicy).toEqual(ProcessorUnusablePolicy.CONTINUE);
+    const worker = new StopCountingWorker(new Pipeline([new ErroringProcessor()]));
+    const unusable = collectUnusable(worker);
+    const finished: Frame[] = [];
+
+    worker.eventHandler("on_pipeline_finished", async (_worker: PipelineWorker, frame: Frame) => {
+      finished.push(frame);
+    });
+
+    await worker.queueFrames([new TextFrame({ text: "hello" }), new EndFrame()]);
+
+    await waitFor(
+      () => worker.run(new WorkerParams({ taskManager: new TaskManager() })),
+      RUN_TIMEOUT_SECS,
+    );
+
+    expect(unusable.length).toEqual(1);
+    expect(worker.stops).toEqual(0);
+    expect(finished.some((frame) => frame instanceof CancelFrame)).toBe(false);
   });
 });
 
 describe("TestErrorsThePipelineActsOn", () => {
   test("test_a_processor_is_acted_on_once", async () => {
-    const processor = new ErroringProcessor();
-    const worker = new PipelineWorker(new Pipeline([processor]), {
-      processorUnusablePolicy: ProcessorUnusablePolicy.CONTINUE,
+    const worker = new StopCountingWorker(new Pipeline([new ErroringProcessor()]), {
+      processorUnusablePolicy: ProcessorUnusablePolicy.END,
     });
-    collectUnusable(worker);
+    const unusable = collectUnusable(worker);
 
     await worker.queueFrames([
       new TextFrame({ text: "one" }),
       new TextFrame({ text: "two" }),
       new TextFrame({ text: "three" }),
-      new EndFrame(),
     ]);
 
     await waitFor(
@@ -175,30 +196,28 @@ describe("TestErrorsThePipelineActsOn", () => {
     );
 
     // Every error is reported, but the policy is applied to the first.
-    const unusableProcessors: Set<FrameProcessor> = internals(worker)._unusableProcessors;
-    expect(unusableProcessors.size).toEqual(1);
-    expect(unusableProcessors.has(processor)).toBe(true);
+    expect(unusable.length).toEqual(3);
+    expect(worker.stops).toEqual(1);
   });
 
   test("test_each_processor_is_acted_on_separately", async () => {
-    const first = new ErroringProcessor({ name: "first" });
-    const second = new ErroringProcessor({ name: "second" });
-    const worker = new PipelineWorker(new Pipeline([first, second]), {
-      processorUnusablePolicy: ProcessorUnusablePolicy.CONTINUE,
-    });
+    const worker = new StopCountingWorker(
+      new Pipeline([
+        new ErroringProcessor({ name: "first" }),
+        new ErroringProcessor({ name: "second" }),
+      ]),
+      { processorUnusablePolicy: ProcessorUnusablePolicy.END },
+    );
 
     // The TextFrame reaches both processors, so both report an error.
-    await worker.queueFrames([new TextFrame({ text: "hello" }), new EndFrame()]);
+    await worker.queueFrames([new TextFrame({ text: "hello" })]);
 
     await waitFor(
       () => worker.run(new WorkerParams({ taskManager: new TaskManager() })),
       RUN_TIMEOUT_SECS,
     );
 
-    const unusableProcessors: Set<FrameProcessor> = internals(worker)._unusableProcessors;
-    expect(unusableProcessors.size).toEqual(2);
-    expect(unusableProcessors.has(first)).toBe(true);
-    expect(unusableProcessors.has(second)).toBe(true);
+    expect(worker.stops).toEqual(2);
   });
 
   test("test_transient_errors_leave_the_pipeline_running", async () => {

@@ -16,7 +16,6 @@ import {
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
   LLMTextFrame,
-  type OutputAudioRawFrame,
   type StartFrame,
   TTSAudioRawFrame,
   TTSStartedFrame,
@@ -135,14 +134,14 @@ test("test_add_and_remove_text_transformer", async () => {
   expect(frames.map((f) => f.text)).toEqual(["Hello there."]);
 });
 
-/** An output transport that takes every audio frame without playing it. */
+/** An output transport that takes every frame without playing it. */
 class _OutputTransport extends BaseOutputTransport {
   override async start(frame: StartFrame): Promise<void> {
     await super.start(frame);
     await this.setTransportReady(frame);
   }
 
-  override async writeAudioFrame(_frame: OutputAudioRawFrame): Promise<boolean> {
+  override async writeFrame(_frame: Frame): Promise<boolean> {
     return true;
   }
 }

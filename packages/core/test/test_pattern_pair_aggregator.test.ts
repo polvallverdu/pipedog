@@ -377,11 +377,15 @@ describe("TestPatternPairAggregator", () => {
    * genuinely unmatched occurrence that follows it.
    */
   test("test_flush_skips_completed_pair_still_in_buffer", async () => {
-    // Seed the buffer directly: aggregate() strips closed REMOVE pairs
-    // eagerly, so flush() seeing one only happens in edge cases (e.g. a
-    // pair completing while _last_processed_position is stale).
-    (aggregator as unknown as { _text: string })._text =
-      "Start <test>closed</test> middle <test>unclosed";
+    // aggregate() strips a closed REMOVE pair as soon as it completes,
+    // except one completed by the character right after another pair was
+    // removed: "[note]" is removed, then ">" closes "<test>closed</test>",
+    // which stays in the buffer.
+    aggregator.addPattern("note", "[", "]");
+    const text = "Start <test>closed</test[note]> middle <test>unclosed";
+    const results = await collect(aggregator.aggregate(text));
+    expect(results).toEqual([]);
+    expect(aggregator.text.text).toEqual("Start <test>closed</test> middle <test>unclosed");
 
     const result = await aggregator.flush();
     expect(result).not.toBeNull();

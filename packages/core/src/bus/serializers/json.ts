@@ -15,7 +15,8 @@
  *   `importlib`. JavaScript has neither module names on classes nor dynamic
  *   synchronous imports, so classes are resolved through a registry
  *   (`registerSerializableType()`). Every class exported by
- *   `frames/frames.ts`, `bus/messages.ts` and `bus/ui/messages.ts` is
+ *   `frames/frames.ts`, `bus/messages.ts`, `bus/ui/messages.ts` and
+ *   `services/settings.ts` is
  *   registered under its upstream name, along with the other Pipecat types
  *   bus messages carry. An instance of an unregistered class is skipped with
  *   the "unserializable type" warning.
@@ -50,6 +51,7 @@ import * as metrics from "../../metrics/metrics.ts";
 import { LLMContext, LLMSpecificMessage } from "../../processors/aggregators/llm_context.ts";
 import { FrameDirection } from "../../processors/frame_processor.ts";
 import * as registryTypes from "../../registry/types.ts";
+import * as settings from "../../services/settings.ts";
 import { Language } from "../../transcriptions/language.ts";
 import { base64ToBytes, bytesToBase64 } from "../../utils/base64.ts";
 import { ErrorCategory } from "../../utils/errors.ts";
@@ -129,6 +131,7 @@ function registerDefaultTypes(): void {
   registerModule("pipecat.bus.ui.messages", uiMessages as unknown as Record<string, unknown>);
   registerModule("pipecat.metrics.metrics", metrics as unknown as Record<string, unknown>);
   registerModule("pipecat.registry.types", registryTypes as unknown as Record<string, unknown>);
+  registerModule("pipecat.services.settings", settings as unknown as Record<string, unknown>);
   registerSerializableType("pipecat.processors.aggregators.llm_context.LLMContext", LLMContext);
   registerSerializableType(
     "pipecat.processors.aggregators.llm_context.LLMSpecificMessage",
@@ -157,6 +160,9 @@ function registerDefaultTypes(): void {
     frames.EagerTranscriptionFrame,
     frames.TranslationFrame,
   ]) {
+    registerEnumField(type, "language", Language);
+  }
+  for (const type of [settings.STTSettings, settings.TTSSettings]) {
     registerEnumField(type, "language", Language);
   }
   for (const type of [

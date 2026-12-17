@@ -14,14 +14,23 @@
  * can reach it by measuring to a transcript from an earlier segment.
  */
 
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import { time } from "@pipedog/asyncio";
 
-import type { Frame } from "../src/frames/frames.ts";
+import {
+  type Frame,
+  MetricsFrame,
+  TranscriptionFrame,
+  type TranscriptionFrameOptions,
+  VADUserStartedSpeakingFrame,
+  VADUserStoppedSpeakingFrame,
+} from "../src/frames/frames.ts";
 import { TTFBMetricsData } from "../src/metrics/metrics.ts";
+import { PipelineParams } from "../src/pipeline/worker.ts";
 import { FrameProcessorMetrics } from "../src/processors/metrics/frame_processor_metrics.ts";
 import { STTService } from "../src/services/stt_service.ts";
+import { runTest, SleepFrame } from "../src/tests/utils.ts";
 
 function _metrics(): FrameProcessorMetrics {
   const metrics = new FrameProcessorMetrics();
@@ -76,54 +85,52 @@ describe("TestStopTTFBMetrics", () => {
   });
 });
 
-/** Test view of the protected members the upstream tests poke at. */
-interface StubSTTInternals {
-  _sttTtfbTimeout: number;
-  _lastTranscriptTime: number;
-  _metrics: { _startTtfbTime: number };
-  _ttfbTimeoutHandler(): Promise<void>;
-}
-
-function makeService() {
-  class _StubSTT extends STTService {
-    override canGenerateMetrics(): boolean {
-      return true;
-    }
-
-    override get metricsEnabled(): boolean {
-      // Enabled by pipeline setup, which these tests bypass. Without
-      // it every measurement call is a no-op and the assertions here
-      // hold for the wrong reason.
-      return true;
-    }
-
-    async *runStt(_audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {}
+/** STT service whose transcripts are sent through it by the test. */
+class TimeoutSTTService extends STTService {
+  override canGenerateMetrics(): boolean {
+    return true;
   }
 
-  const service = new _StubSTT();
-  const internals = service as unknown as StubSTTInternals;
-  internals._sttTtfbTimeout = 0.0;
-  const stopTtfbMetrics = mock(async (_options?: { endTime?: number | null }) => {});
-  service.stopTtfbMetrics = stopTtfbMetrics;
-  return { service, internals, stopTtfbMetrics };
+  async *runStt(_audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {}
 }
 
-describe("TestSTTTTFBTimeout", () => {
-  let fixture: ReturnType<typeof makeService>;
-
-  beforeEach(() => {
-    fixture = makeService();
+/** Run the frames through an STT service and return the TTFB values it reported. */
+async function _sttTtfbValues(frames: Frame[]): Promise<number[]> {
+  const service = new TimeoutSTTService({ sttTtfbTimeout: TTFB_TIMEOUT });
+  const [down] = await runTest(service, {
+    framesToSend: frames,
+    pipelineParams: new PipelineParams({ enableMetrics: true }),
   });
+  // The worker reports zeroed metrics on start.
+  const [, ...reported] = down.filter((frame) => frame instanceof MetricsFrame) as MetricsFrame[];
+  return reported.flatMap((frame) =>
+    frame.data.filter((data) => data instanceof TTFBMetricsData).map((data) => data.value),
+  );
+}
 
-  /** The transcript that arrived is what TTFB measures to. */
+function _transcript(options: Partial<TranscriptionFrameOptions> = {}): TranscriptionFrame {
+  return new TranscriptionFrame({ text: "hello", userId: "user", timestamp: "", ...options });
+}
+
+const TTFB_TIMEOUT = 0.3;
+const STOP_SECS = 0.2;
+
+describe("TestSTTTTFBTimeout", () => {
+  /** The transcript that arrived is what TTFB measures to, not the timeout. */
   test("test_measures_to_the_last_transcript", async () => {
-    const { internals, stopTtfbMetrics } = fixture;
-    internals._lastTranscriptTime = 1000.4;
+    const values = await _sttTtfbValues([
+      new VADUserStartedSpeakingFrame(),
+      new VADUserStoppedSpeakingFrame({ stopSecs: STOP_SECS }),
+      _transcript(),
+      new SleepFrame({ sleep: TTFB_TIMEOUT + 0.2 }),
+    ]);
 
-    await internals._ttfbTimeoutHandler();
-
-    expect(stopTtfbMetrics).toHaveBeenCalledTimes(1);
-    expect(stopTtfbMetrics).toHaveBeenCalledWith({ endTime: 1000.4 });
+    // Measured from the end of speech (STOP_SECS before the VAD stop) to
+    // the transcript, which arrived right after the VAD stop. Measured to
+    // the timeout, it would be at least STOP_SECS + TTFB_TIMEOUT.
+    expect(values).toHaveLength(1);
+    expect(values[0]!).toBeGreaterThanOrEqual(STOP_SECS);
+    expect(values[0]!).toBeLessThan(STOP_SECS + TTFB_TIMEOUT);
   });
 
   /**
@@ -131,32 +138,34 @@ describe("TestSTTTTFBTimeout", () => {
    *
    * The service finalized an earlier segment on its own endpointing, and no
    * transcript arrived for the final segment at all. Measuring to it is
-   * refused where the speech end time lives, rather than compared again
-   * here.
+   * refused, and the measurement is closed rather than left open for a
+   * later transcript.
    */
   test("test_a_transcript_from_before_speech_ended_reports_nothing", async () => {
-    const { service, internals } = fixture;
-    service.stopTtfbMetrics = STTService.prototype.stopTtfbMetrics.bind(service);
-    const pushFrame = mock(async (_frame: Frame) => {});
-    service.pushFrame = pushFrame;
-    await service.startTtfbMetrics({ startTime: 1000.0 });
-    expect(internals._metrics._startTtfbTime).toEqual(1000.0);
-    internals._lastTranscriptTime = 999.6;
+    const values = await _sttTtfbValues([
+      new VADUserStartedSpeakingFrame(),
+      _transcript(),
+      new SleepFrame({ sleep: 0.1 }),
+      // Speech ended after the transcript arrived.
+      new VADUserStoppedSpeakingFrame({ stopSecs: 0.01, timestamp: time() + 1.0 }),
+      // A transcript after the end of speech, had the measurement
+      // been left open, would be measured.
+      new SleepFrame({ sleep: 1.2 }),
+      _transcript({ finalized: true }),
+    ]);
 
-    await internals._ttfbTimeoutHandler();
-
-    expect(pushFrame).not.toHaveBeenCalled();
-    expect(internals._metrics._startTtfbTime).toEqual(0);
+    expect(values).toEqual([]);
   });
 
   /** No transcript since the last VAD start means nothing to measure. */
   test("test_an_utterance_with_no_transcript_at_all_reports_nothing", async () => {
-    const { internals, stopTtfbMetrics } = fixture;
-    internals._lastTranscriptTime = 0;
+    const values = await _sttTtfbValues([
+      new VADUserStartedSpeakingFrame(),
+      new VADUserStoppedSpeakingFrame({ stopSecs: STOP_SECS }),
+      new SleepFrame({ sleep: TTFB_TIMEOUT + 0.2 }),
+    ]);
 
-    await internals._ttfbTimeoutHandler();
-
-    expect(stopTtfbMetrics).not.toHaveBeenCalled();
+    expect(values).toEqual([]);
   });
 
   /**
@@ -168,13 +177,13 @@ describe("TestSTTTTFBTimeout", () => {
    * and entirely fictional latency.
    */
   test("test_an_utterance_with_no_transcript_closes_the_measurement", async () => {
-    const { service, internals } = fixture;
-    await service.startTtfbMetrics({ startTime: 1000.0 });
-    expect(internals._metrics._startTtfbTime).toEqual(1000.0);
-    internals._lastTranscriptTime = 0;
+    const values = await _sttTtfbValues([
+      new VADUserStartedSpeakingFrame(),
+      new VADUserStoppedSpeakingFrame({ stopSecs: STOP_SECS }),
+      new SleepFrame({ sleep: TTFB_TIMEOUT + 0.2 }),
+      _transcript({ finalized: true }),
+    ]);
 
-    await internals._ttfbTimeoutHandler();
-
-    expect(internals._metrics._startTtfbTime).toEqual(0);
+    expect(values).toEqual([]);
   });
 });

@@ -62,6 +62,8 @@ export class TurnTrackingObserver extends BaseObserver {
   // Stands in for upstream's `loop.call_later` handle: a task that sleeps for
   // the timeout and then ends the turn.
   protected _endTurnTimer: Task<void> | null = null;
+  // The frame data the pending timer ends the turn with; cleared on cancel.
+  #endTurnTimerData: { data: FramePushed | null } | null = null;
 
   constructor(options: TurnTrackingObserverOptions = {}) {
     super({ ...options, observeEveryPush: false });
@@ -113,17 +115,24 @@ export class TurnTrackingObserver extends BaseObserver {
     // Cancel any existing timer
     this._cancelTurnEndTimer();
 
-    // Create a new timer
+    // Create a new timer. Like a cancelled `call_later` handle, a cancelled
+    // timer drops the frame data (and the pipeline it reaches) right away,
+    // whenever the task itself gets collected.
+    const pending: { data: FramePushed | null } = { data };
     const timer: Task<void> = createTask(async () => {
       await sleep(this._turnEndTimeoutSecs);
       // The timer has fired: like a `call_later` handle, cancelling it from
       // now on no longer stops the callback.
       if (this._endTurnTimer === timer) {
         this._endTurnTimer = null;
+        this.#endTurnTimerData = null;
       }
-      await this._endTurnAfterTimeout(data);
+      const fired = pending.data;
+      pending.data = null;
+      if (fired) await this._endTurnAfterTimeout(fired);
     }, "TurnTrackingObserver::_end_turn_after_timeout");
     this._endTurnTimer = timer;
+    this.#endTurnTimerData = pending;
   }
 
   /** Cancel the turn end timer if it exists. */
@@ -131,6 +140,10 @@ export class TurnTrackingObserver extends BaseObserver {
     if (this._endTurnTimer) {
       this._endTurnTimer.cancel();
       this._endTurnTimer = null;
+    }
+    if (this.#endTurnTimerData) {
+      this.#endTurnTimerData.data = null;
+      this.#endTurnTimerData = null;
     }
   }
 

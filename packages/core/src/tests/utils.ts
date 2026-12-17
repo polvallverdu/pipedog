@@ -211,6 +211,21 @@ export interface RunTestOptions {
 }
 
 /**
+ * An event set once the worker's pipeline has started.
+ *
+ * Registered outside `runTest` so the handler, which the worker keeps, doesn't
+ * close over `runTest`'s scope: JavaScript closures share their enclosing
+ * scope, so it would keep the frames to send alive as long as the worker.
+ */
+function pipelineStartedEvent(worker: PipelineWorker): Event {
+  const pipelineStarted = new Event();
+  worker.eventHandler("on_pipeline_started", async (_worker: unknown, _frame: unknown) => {
+    pipelineStarted.set();
+  });
+  return pipelineStarted;
+}
+
+/**
  * Run a test pipeline with the specified processor and validate frame flow.
  *
  * This function creates a test pipeline with the given processor, sends the
@@ -266,11 +281,7 @@ export async function runTest(
     params: pipelineParams,
   });
 
-  const pipelineStarted = new Event();
-
-  worker.eventHandler("on_pipeline_started", async (_worker: unknown, _frame: unknown) => {
-    pipelineStarted.set();
-  });
+  const pipelineStarted = pipelineStartedEvent(worker);
 
   const pushFrames = async (): Promise<void> => {
     try {

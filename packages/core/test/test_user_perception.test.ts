@@ -8,7 +8,13 @@
 
 import { expect, test } from "bun:test";
 
-import { formatPerception, PerceptionSignal } from "../src/expressive/perception.ts";
+import {
+  formatPerception,
+  mergePerception,
+  PerceptionCapabilities,
+  PerceptionSignal,
+  PerceptionTerm,
+} from "../src/expressive/perception.ts";
 import {
   EagerTranscriptionFrame,
   type Frame,
@@ -106,6 +112,89 @@ test("test_a_reading_formats_labels_with_confidences_and_values", () => {
   );
 });
 
+test("test_merging_keeps_every_label_with_its_highest_confidence_likeliest_first", () => {
+  const earlier = [
+    new PerceptionSignal({
+      name: "tone",
+      labels: [
+        ["neutral", 0.8],
+        ["frustrated", 0.11],
+      ],
+    }),
+  ];
+  const later = [
+    new PerceptionSignal({
+      name: "tone",
+      labels: [
+        ["frustrated", 0.36],
+        ["happy", 0.3],
+      ],
+    }),
+  ];
+
+  expect(mergePerception(earlier, later)).toEqual([
+    new PerceptionSignal({
+      name: "tone",
+      labels: [
+        ["neutral", 0.8],
+        ["frustrated", 0.36],
+        ["happy", 0.3],
+      ],
+    }),
+  ]);
+});
+
+test("test_merging_keeps_the_higher_value_whichever_comes_first", () => {
+  const unsure = [new PerceptionSignal({ name: "hesitation", value: 0.6 })];
+  const sure = [new PerceptionSignal({ name: "hesitation", value: 0.2 })];
+
+  expect(mergePerception(sure, unsure)).toEqual(unsure);
+  expect(mergePerception(unsure, sure)).toEqual(unsure);
+});
+
+test("test_merging_keeps_the_signals_only_one_reading_has_in_the_order_first_read", () => {
+  const earlier = [...FRUSTRATED, new PerceptionSignal({ name: "hesitation", value: 0.3 })];
+  const later = [new PerceptionSignal({ name: "sarcasm", value: 0.9 }), ...NEUTRAL];
+
+  const merged = mergePerception(earlier, later);
+
+  expect(merged.map((signal) => signal.name)).toEqual(["tone", "hesitation", "sarcasm"]);
+  expect(mergePerception(null, later)).toEqual(later);
+});
+
+test("test_merging_signals_keeps_every_label_and_the_first_description_in_order", () => {
+  const earlier = new PerceptionCapabilities({
+    signals: [
+      new PerceptionTerm({ name: "emotion", labels: ["calm", "angry"] }),
+      new PerceptionTerm({ name: "speech_rate" }),
+    ],
+  });
+  const later = new PerceptionCapabilities({
+    signals: [
+      new PerceptionTerm({
+        name: "emotion",
+        description: "How the user felt.",
+        labels: ["angry", "sad"],
+      }),
+      new PerceptionTerm({ name: "sarcasm", description: "The chance it's sarcastic." }),
+    ],
+  });
+
+  expect(earlier.merge(later)).toEqual(
+    new PerceptionCapabilities({
+      signals: [
+        new PerceptionTerm({
+          name: "emotion",
+          description: "How the user felt.",
+          labels: ["calm", "angry", "sad"],
+        }),
+        new PerceptionTerm({ name: "speech_rate" }),
+        new PerceptionTerm({ name: "sarcasm", description: "The chance it's sarcastic." }),
+      ],
+    }),
+  );
+});
+
 test("test_the_reading_is_written_at_the_head_of_the_user_message", async () => {
   const [messages, down] = await _userMessages([
     _turn("Can you tell me where my order is?", FRUSTRATED),
@@ -140,7 +229,7 @@ test("test_a_provisional_reading_is_not_written", async () => {
   expect(messages).toEqual(["Can you tell me where my order is?"]);
 });
 
-test("test_the_turns_latest_final_reading_is_written", async () => {
+test("test_the_turns_final_readings_are_merged", async () => {
   const [messages] = await _userMessages([
     _turn("where my order is?", FRUSTRATED, {
       before: [
@@ -155,7 +244,7 @@ test("test_the_turns_latest_final_reading_is_written", async () => {
   ]);
 
   expect(messages).toEqual([
-    "([tone frustrated=0.86, neutral=0.10]) Can you tell me where my order is?",
+    "([tone frustrated=0.86, neutral=0.81, positive=0.12]) Can you tell me where my order is?",
   ]);
 });
 
@@ -247,6 +336,23 @@ test("test_the_turn_stops_with_its_final_reading", async () => {
   ]);
 
   expect(stopped.map((m) => m.perception)).toEqual([FRUSTRATED, null]);
+});
+
+test("test_the_turn_stops_with_its_final_readings_merged", async () => {
+  const stopped = await _stopped([
+    _turn("where my order is?", FRUSTRATED, {
+      before: [
+        new TranscriptionFrame({
+          text: "Can you tell me",
+          userId: "",
+          timestamp: "now",
+          perception: NEUTRAL,
+        }),
+      ],
+    }),
+  ]);
+
+  expect(stopped[0]!.perception).toEqual(mergePerception(NEUTRAL, FRUSTRATED));
 });
 
 test("test_a_provisional_reading_is_not_reported_with_the_turn", async () => {

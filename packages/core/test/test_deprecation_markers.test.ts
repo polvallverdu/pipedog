@@ -70,10 +70,13 @@ for (const name of ["EndTaskFrame", "StopTaskFrame", "CancelTaskFrame", "Interru
 
 test("test_no_deprecation_warnings_at_import_time", () => {
   // Importing the modules with deprecated shims upstream must not emit a
-  // pipecat deprecation warning. Done in a subprocess for a fresh import, and
-  // filtered to pipecat's own deprecations (the canonical "... is deprecated
-  // since X.Y.Z ..." message). `pipecat.pipeline.runner` only holds the
-  // deprecated `PipelineRunner` alias, which is not ported.
+  // pipecat deprecation warning (upstream guards the task frame aliases in
+  // frames, the deprecated stop strategies, and the deprecated TTS base
+  // classes in services/tts_service). Done in a subprocess for a fresh import,
+  // and filtered to pipecat's own deprecations (the canonical "... is
+  // deprecated since X.Y.Z ..." message) so unrelated warnings don't trip it.
+  // `pipecat.pipeline.runner` only holds the deprecated `PipelineRunner`
+  // alias, which is not ported.
   const src = new URL("../src/", import.meta.url).pathname;
   const script = `
     const { logger } = await import(${JSON.stringify(`${src}utils/logger.ts`)});
@@ -81,6 +84,7 @@ test("test_no_deprecation_warnings_at_import_time", () => {
     logger.addSink((record) => caught.push(record.message));
     await import(${JSON.stringify(`${src}frames/frames.ts`)});
     await import(${JSON.stringify(`${src}pipeline/worker.ts`)});
+    await import(${JSON.stringify(`${src}services/tts_service.ts`)});
     const bad = caught.filter((m) => m.includes(" is deprecated since "));
     if (bad.length > 0) {
       process.stderr.write("pipecat import-time deprecation warnings:\\n" + bad.join("\\n"));
@@ -124,3 +128,27 @@ test.skip("test_compute_removals_ignores_subject_recorded_by_member", () => {});
 test.skip("test_compute_removals_is_idempotent", () => {});
 test.skip("test_compute_removals_bootstrap_has_no_previous", () => {});
 test.skip("test_compute_removals_records_actual_vs_announced_version", () => {});
+
+// --- Undeprecated moves/removals ----------------------------------------------
+
+// DIVERGENCE: Python build tooling (scripts/deprecations/generate_removals.py drafting
+// records into the committed removals.json); not ported.
+test.skip("test_add_drafts_appends_new_subjects_sorted", () => {});
+test.skip("test_add_drafts_never_overwrites_an_existing_record", () => {});
+test.skip("test_hand_edited_draft_survives_a_rerun", () => {});
+test.skip("test_deleted_draft_is_redrafted_on_rerun", () => {});
+test.skip("test_committed_removals_drafts_are_reviewed_records", () => {});
+test.skip("test_modules_in_tree_skips_private_modules", () => {});
+test.skip("test_vanished_module_without_record_is_flagged", () => {});
+test.skip("test_vanished_module_is_accounted_for_by_a_package_record_or_module_field", () => {});
+test.skip("test_modules_still_present_are_not_flagged", () => {});
+
+// --- Drafting removals automatically ---------------------------------------
+
+// DIVERGENCE: Python build tooling (scripts/deprecations/generate_removals.py, which
+// indexes the Python source tree); not ported.
+test.skip("test_tree_index_finds_public_classes_and_exported_names", () => {});
+test.skip("test_draft_names_the_shortest_reexporting_package", () => {});
+test.skip("test_draft_removals_tracks_classes_by_name", () => {});
+test.skip("test_draft_removals_one_module_record_per_package_root", () => {});
+test.skip("test_drafted_records_have_the_removals_schema_and_merge_into_the_registry", () => {});

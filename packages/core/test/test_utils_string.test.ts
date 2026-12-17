@@ -126,12 +126,13 @@ describe("TestUtilsString", () => {
       "Tamil",
     );
 
-    // Armenian
+    // Armenian: the full stop ends the sentence, and the question and
+    // exclamation marks sit over a vowel inside a word.
     expectSentences(
       [
         "Բարև։", // Armenian full stop
-        "Ինչպես եք՞", // Armenian question mark
-        "Շնորհակալություն՜", // Armenian exclamation
+        "Ինչպե՞ս եք։", // Armenian question mark
+        "Ի՜նչ գեղեցիկ է։", // Armenian exclamation mark
       ],
       "Armenian",
     );
@@ -158,6 +159,28 @@ describe("TestUtilsString", () => {
       ],
       "Latin script",
     );
+  });
+
+  // Upstream pins sentencex==1.0.38; @pipedog/sentencex-wasm still builds the 1.0.32 Rust core,
+  // whose Armenian ("hy") rules split after "՜" inside a word ("Ի՜նչ" -> "Ի՜", "նչ").
+  test.todo("test_endofsentence_ignores_marks_inside_words — unported module: @pipedog/sentencex-wasm on sentencex 1.0.38", async () => {
+    // A mark written inside a word doesn't end a sentence there.
+    // Armenian question and exclamation marks sit over the stressed vowel.
+    for (const language of [null, "hy"]) {
+      expect(matchEndofsentence("Ո՞վ", { language }), `language=${language}`).toEqual(0);
+      expect(matchEndofsentence("Ինչո՞", { language }), `language=${language}`).toEqual(0);
+      expect(matchEndofsentence("Ի՜նչ", { language }), `language=${language}`).toEqual(0);
+      expect(matchEndofsentence("Ո՞վ է նա։ Նա", { language }), `language=${language}`).toEqual(9);
+      expect(
+        matchEndofsentence("Ի՜նչ գեղեցիկ է։ Նա", { language }),
+        `language=${language}`,
+      ).toEqual(15);
+    }
+
+    // The Lao cancellation mark silences the consonant it sits on.
+    for (const language of [null, "lo"]) {
+      expect(matchEndofsentence("ໃຊ້ໄຟລ໌ນີ້", { language }), `language=${language}`).toEqual(0);
+    }
   });
 
   test("test_endofsentence_cjk_with_lookahead", async () => {
@@ -200,6 +223,68 @@ describe("TestUtilsString", () => {
     // These should still return correct values via the tokenizer path
     expect(matchEndofsentence("This is a sentence. This is another one")).toEqual(19);
     expect(matchEndofsentence("For information, call 411.")).toEqual(26);
+  });
+
+  test("test_endofsentence_numbered_list_marker", async () => {
+    // A line-start list marker is not a sentence on its own.
+    expect(matchEndofsentence("1. T")).toBeFalsy();
+    expect(matchEndofsentence("  12. The")).toBeFalsy();
+    expect(matchEndofsentence("Options:\n1. Take")).toBeFalsy();
+    expect(matchEndofsentence("1. Take a walk.\n2. Read")).toEqual(15);
+    expect(matchEndofsentence("Pick one.\n1. Walk")).toEqual(9);
+    // Numbers that end a sentence still split.
+    expect(matchEndofsentence("The answer is 1. Next")).toEqual(16);
+    expect(matchEndofsentence("1990.\nThat was the year")).toEqual(5);
+    // The marker stays masked when an unfinished quote triggers a recheck.
+    expect(matchEndofsentence('1. She said, "Dr. Smith')).toBeFalsy();
+    // Languages whose rules never start a sentence at a digit still split
+    // between items.
+    for (const language of ["de", "da", "fi", "cs", "sk", "ca"]) {
+      expect(
+        matchEndofsentence("1. Zug nehmen.\n2. Auto", { language }),
+        `language=${language}`,
+      ).toEqual(14);
+    }
+  });
+
+  test("test_endofsentence_numbered_list_multilingual", async () => {
+    // (language, first item, start of the next item)
+    const cases: [string, string, string][] = [
+      ["en", "Options:\n1. Take the train.", "\n2. Drive"],
+      ["fr", "Voici les options :\n1. Prendre le train.", "\n2. Prendre"],
+      ["de", "Optionen:\n1. Den Zug nehmen.", "\n2. Mit"],
+      ["es", "Opciones:\n1. Tomar el tren.", "\n2. Ir"],
+      ["it", "Opzioni:\n1. Prendi il treno.", "\n2. Vai"],
+      ["pt", "Opções:\n1. Pegar o trem.", "\n2. Ir"],
+      ["ru", "Варианты:\n1. Поехать на поезде.", "\n2. Поехать"],
+      ["hi", "विकल्प:\n1. ट्रेन लें।", "\n2. कार"],
+      ["hi", "विकल्प:\n१. ट्रेन लें।", "\n२. कार"],
+      ["ar", "الخيارات:\n1. ركوب القطار.", "\n2. قيادة"],
+      ["ar", "الخيارات:\n١. ركوب القطار.", "\n٢. قيادة"],
+      ["ja", "選択肢：\n1. 電車に乗る。", "\n2. 車で"],
+      ["zh", "选项：\n1. 坐火车。", "\n2. 开车"],
+    ];
+    for (const [language, first, rest] of cases) {
+      expect(
+        matchEndofsentence(first + rest, { language }),
+        `language=${language} text=${first + rest}`,
+      ).toEqual(first.length);
+    }
+  });
+
+  test("test_endofsentence_emphasis_closer", async () => {
+    expect(matchEndofsentence("**Great question!** Let")).toEqual(19);
+    expect(matchEndofsentence("**_Wow!_** That")).toEqual(10);
+    expect(matchEndofsentence("*Wow **really**!* Next")).toEqual(17);
+    expect(matchEndofsentence("**Note: _this matters!_** Next")).toEqual(25);
+    expect(matchEndofsentence("**Bold *and italic!*** Next")).toEqual(22);
+    expect(matchEndofsentence("_Set my_var to 2*3!_ Next")).toEqual(20);
+    expect(matchEndofsentence("I loved *Oklahoma!*. It")).toEqual(20);
+    expect(matchEndofsentence("**नमस्ते!**। आप", { language: "hi" })).toEqual(12);
+    // Markers that close no span opened in the sentence stay.
+    expect(matchEndofsentence("*Prices\nvary* by store.* Terms")).toEqual(23);
+    expect(matchEndofsentence("Our **best** plan is free.* Terms")).toEqual(26);
+    expect(matchEndofsentence("* Free shipping on orders.* Some")).toEqual(26);
   });
 
   test("test_endofsentence_streaming_tokens", async () => {

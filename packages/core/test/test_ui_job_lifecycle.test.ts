@@ -18,14 +18,17 @@
  * Porting notes:
  * - `UIJobGroupContext`, `UIWorker.ui_job_group`/`start_ui_job_group` and
  *   `BaseUIWorker` are deprecated upstream and not ported, so the tests that
- *   exercise them are skipped.
+ *   exercise them are skipped, and the `BaseUIWorker` subtests of
+ *   `TestJobGroupCancelledWhileDispatching` are dropped.
  */
 
 import { describe, expect, mock, test } from "bun:test";
 
-import { createTask, sleep } from "@pipedog/asyncio";
+import { CancelledError, createTask, Event, waitFor } from "@pipedog/asyncio";
 
+import { AsyncQueueBus } from "../src/bus/local/async_queue.ts";
 import {
+  BusJobRequestMessage,
   BusJobResponseMessage,
   BusJobUpdateMessage,
   type BusMessage,
@@ -39,11 +42,21 @@ import {
   UI_CANCEL_JOB_GROUP_EVENT_NAME,
 } from "../src/bus/ui/messages.ts";
 import { type Frame, LLMMessagesAppendFrame } from "../src/frames/frames.ts";
-import { JobGroup, JobGroupParams, JobStatus } from "../src/pipeline/job_context.ts";
+import { JobGroupParams, JobStatus } from "../src/pipeline/job_context.ts";
 import { FrameDirection } from "../src/processors/frame_processor.ts";
+import { WorkerRegistry } from "../src/registry/registry.ts";
+import { WorkerReadyData } from "../src/registry/types.ts";
 import type { LLMService } from "../src/services/llm_service.ts";
 import { TaskManager } from "../src/utils/asyncio/task_manager.ts";
+import type { BaseWorker } from "../src/workers/base_worker.ts";
+import { WorkerRunner } from "../src/workers/runner.ts";
 import { UIWorker } from "../src/workers/ui/index.ts";
+
+/**
+ * The workers the tests send jobs to. None of them runs: a test answers for
+ * them with `_respond`, or leaves the group waiting.
+ */
+const JOB_WORKERS = ["w", "w1", "w2", "other", "worker"];
 
 /**
  * Minimal stand-in for `unittest.mock.MagicMock`: every attribute access
@@ -71,70 +84,104 @@ function magicMock(): any {
   });
 }
 
-/** The worker with its protected members and test spies reachable. */
-type AnyWorker = UIWorker & Record<string, any>;
-
 /** An `AsyncMock()` stand-in. */
 function asyncMock() {
   return mock(async (..._args: unknown[]): Promise<void> => {});
 }
 
-/** The first argument of every awaited `sendBusMessage` call. */
-function sent(worker: AnyWorker): BusMessage[] {
-  return (worker.sendBusMessage as ReturnType<typeof asyncMock>).mock.calls.map(
-    (c) => c[0] as BusMessage,
-  );
+/** A bus that records every message sent on it. */
+class CaptureBus extends AsyncQueueBus {
+  sent: BusMessage[] = [];
+
+  override async send(message: BusMessage): Promise<void> {
+    this.sent.push(message);
+    await super.send(message);
+  }
 }
 
-/**
- * A UIWorker with a task manager and a `queueFrame` spy.
- *
- * Suitable for testing forwarding logic by directly invoking `onBusMessage`
- * and asserting on captured `sendBusMessage` calls.
- */
-async function _makeSoloWorker(): Promise<AnyWorker> {
-  const worker = new UIWorker({ name: "ui", llm: magicMock() as LLMService }) as AnyWorker;
-  const tm = new TaskManager();
-  worker._taskManager = tm;
+/** A UIWorker that records the frames it queues instead of running a pipeline. */
+class RecordingUIWorker extends UIWorker {
+  recorded: Frame[] = [];
 
-  const recorded: Frame[] = [];
-
-  const _record = async (
+  override async queueFrame(
     frame: Frame,
     _direction: FrameDirection = FrameDirection.DOWNSTREAM,
-  ): Promise<void> => {
-    recorded.push(frame);
-  };
+  ): Promise<void> {
+    this.recorded.push(frame);
+  }
+}
 
-  worker.queueFrame = _record;
-  worker._recorded = recorded;
+/** The worker with test spies reachable. */
+type AnyWorker = RecordingUIWorker & Record<string, any>;
+
+/** Attach `worker` to a recording bus, with the job workers ready. */
+async function _attach(worker: BaseWorker): Promise<void> {
+  const bus = new CaptureBus();
+  const taskManager = new TaskManager();
+  await bus.setup(taskManager);
+  const registry = new WorkerRegistry("test-runner");
+  for (const name of JOB_WORKERS) {
+    await registry.register(new WorkerReadyData({ workerName: name, runner: "test-runner" }));
+  }
+  await worker.attach({
+    registry,
+    bus,
+    workerRunner: new WorkerRunner({ bus, handleSigint: false }),
+  });
+  await worker.setup(taskManager);
+}
+
+/** The messages `worker` has sent on its bus. */
+function _sent(worker: BaseWorker): BusMessage[] {
+  const bus = worker.bus;
+  expect(bus).toBeInstanceOf(CaptureBus);
+  return (bus as CaptureBus).sent.filter((m) => m.source === worker.name);
+}
+
+/** The client-visible job messages `worker` has sent. */
+function _uiJobMessages(worker: BaseWorker): any[] {
+  return _sent(worker).filter((m) => m.constructor.name.startsWith("BusUIJob"));
+}
+
+/** A UIWorker on a recording bus, for calling `onBusMessage` directly. */
+async function _makeSoloWorker(): Promise<AnyWorker> {
+  const worker = new RecordingUIWorker({ name: "ui", llm: magicMock() as LLMService }) as AnyWorker;
+  await _attach(worker);
   return worker;
 }
 
-/** Put a live job group on the worker, as dispatch would. */
-function _register(
+/** Start a job group the workers haven't answered yet; return its id. */
+async function _startGroup(
   worker: AnyWorker,
-  options: {
-    jobId: string;
-    workerNames: string[];
-    label?: string | null;
-    cancellable?: boolean;
-  },
-): JobGroup {
-  const group = new JobGroup({
-    jobId: options.jobId,
-    workerNames: [...options.workerNames],
-    label: options.label ?? null,
-    cancellable: options.cancellable ?? true,
+  workerNames: string[],
+  options: { label?: string | null; cancellable?: boolean } = {},
+): Promise<string> {
+  return await worker.requestJobGroup(...workerNames, {
+    params: new JobGroupParams({
+      label: options.label ?? null,
+      cancellable: options.cancellable ?? true,
+    }),
   });
-  worker._jobGroups.set(options.jobId, group);
-  return group;
+}
+
+/** Answer `jobId` for each worker, as they would over the bus. */
+async function _respond(worker: AnyWorker, jobId: string, ...workerNames: string[]): Promise<void> {
+  for (const name of workerNames) {
+    await worker.onBusMessage(
+      new BusJobResponseMessage({
+        source: name,
+        target: worker.name,
+        jobId,
+        status: JobStatus.COMPLETED,
+        response: {},
+      }),
+    );
+  }
 }
 
 describe("TestUIWorkerForwarding", () => {
   test("test_unregistered_job_update_is_not_forwarded", async () => {
     const worker = await _makeSoloWorker();
-    worker.sendBusMessage = asyncMock();
 
     await worker.onBusMessage(
       new BusJobUpdateMessage({
@@ -145,53 +192,51 @@ describe("TestUIWorkerForwarding", () => {
       }),
     );
 
-    const forwarded = sent(worker).filter((m) => m instanceof BusUIJobUpdateMessage);
+    const forwarded = _sent(worker).filter((m) => m instanceof BusUIJobUpdateMessage);
     expect(forwarded).toEqual([]);
   });
 
   test("test_registered_job_update_is_forwarded", async () => {
     const worker = await _makeSoloWorker();
-    _register(worker, { jobId: "t1", workerNames: ["worker"], label: "hello", cancellable: true });
-    worker.sendBusMessage = asyncMock();
+    const jobId = await _startGroup(worker, ["worker"], { label: "hello" });
 
     await worker.onBusMessage(
       new BusJobUpdateMessage({
         source: "worker",
         target: worker.name,
-        jobId: "t1",
+        jobId,
         update: { kind: "tool_call", tool: "WebSearch" },
       }),
     );
 
-    const forwarded = sent(worker).filter(
+    const forwarded = _sent(worker).filter(
       (m): m is BusUIJobUpdateMessage => m instanceof BusUIJobUpdateMessage,
     );
     expect(forwarded.length).toEqual(1);
-    expect(forwarded[0]!.jobId).toEqual("t1");
+    expect(forwarded[0]!.jobId).toEqual(jobId);
     expect(forwarded[0]!.workerName).toEqual("worker");
     expect(forwarded[0]!.data).toEqual({ kind: "tool_call", tool: "WebSearch" });
   });
 
   test("test_registered_job_response_is_forwarded", async () => {
     const worker = await _makeSoloWorker();
-    _register(worker, { jobId: "t1", workerNames: ["worker"], label: null, cancellable: true });
-    worker.sendBusMessage = asyncMock();
+    const jobId = await _startGroup(worker, ["worker"]);
 
     await worker.onBusMessage(
       new BusJobResponseMessage({
         source: "worker",
         target: worker.name,
-        jobId: "t1",
+        jobId,
         status: JobStatus.COMPLETED,
         response: { answer: 42 },
       }),
     );
 
-    const forwarded = sent(worker).filter(
+    const forwarded = _sent(worker).filter(
       (m): m is BusUIJobCompletedMessage => m instanceof BusUIJobCompletedMessage,
     );
     expect(forwarded.length).toEqual(1);
-    expect(forwarded[0]!.jobId).toEqual("t1");
+    expect(forwarded[0]!.jobId).toEqual(jobId);
     expect(forwarded[0]!.workerName).toEqual("worker");
     expect(forwarded[0]!.status).toEqual("completed");
     expect(forwarded[0]!.response).toEqual({ answer: 42 });
@@ -201,14 +246,13 @@ describe("TestUIWorkerForwarding", () => {
     const worker = await _makeSoloWorker();
     // Two workers, so the group stays live across both responses
     // (source "w" responds twice here, and "other" never does).
-    _register(worker, { jobId: "t1", workerNames: ["w", "other"] });
-    worker.sendBusMessage = asyncMock();
+    const jobId = await _startGroup(worker, ["w", "other"]);
 
     await worker.onBusMessage(
       new BusJobResponseMessage({
         source: "w",
         target: worker.name,
-        jobId: "t1",
+        jobId,
         status: JobStatus.CANCELLED,
       }),
     );
@@ -216,12 +260,12 @@ describe("TestUIWorkerForwarding", () => {
       new BusJobResponseMessage({
         source: "w",
         target: worker.name,
-        jobId: "t1",
+        jobId,
         status: JobStatus.ERROR,
       }),
     );
 
-    const statuses = sent(worker)
+    const statuses = _sent(worker)
       .filter((m): m is BusUIJobCompletedMessage => m instanceof BusUIJobCompletedMessage)
       .map((m) => m.status);
     // The error cancels the group, so "other", which never reached a
@@ -243,7 +287,7 @@ describe("TestLateMessagesAfterTeardown", () => {
 describe("TestCancelJobEvent", () => {
   test("test_cancel_event_routes_to_cancel_job_group", async () => {
     const worker = await _makeSoloWorker();
-    _register(worker, { jobId: "t1", workerNames: ["w"], label: null, cancellable: true });
+    const jobId = await _startGroup(worker, ["w"]);
     worker.cancelJobGroup = asyncMock();
 
     await worker.onBusMessage(
@@ -251,17 +295,17 @@ describe("TestCancelJobEvent", () => {
         source: "bridge",
         target: worker.name,
         eventName: UI_CANCEL_JOB_GROUP_EVENT_NAME,
-        payload: { job_id: "t1", reason: "user clicked cancel" },
+        payload: { job_id: jobId, reason: "user clicked cancel" },
       }),
     );
 
     expect(worker.cancelJobGroup).toHaveBeenCalledTimes(1);
-    expect(worker.cancelJobGroup).toHaveBeenCalledWith("t1", { reason: "user clicked cancel" });
+    expect(worker.cancelJobGroup).toHaveBeenCalledWith(jobId, { reason: "user clicked cancel" });
   });
 
   test("test_cancel_event_default_reason_when_omitted", async () => {
     const worker = await _makeSoloWorker();
-    _register(worker, { jobId: "t1", workerNames: ["w"], label: null, cancellable: true });
+    const jobId = await _startGroup(worker, ["w"]);
     worker.cancelJobGroup = asyncMock();
 
     await worker.onBusMessage(
@@ -269,7 +313,7 @@ describe("TestCancelJobEvent", () => {
         source: "bridge",
         target: worker.name,
         eventName: UI_CANCEL_JOB_GROUP_EVENT_NAME,
-        payload: { job_id: "t1" },
+        payload: { job_id: jobId },
       }),
     );
 
@@ -280,7 +324,7 @@ describe("TestCancelJobEvent", () => {
 
   test("test_non_cancellable_group_is_ignored", async () => {
     const worker = await _makeSoloWorker();
-    _register(worker, { jobId: "t1", workerNames: ["w"], label: null, cancellable: false });
+    const jobId = await _startGroup(worker, ["w"], { cancellable: false });
     worker.cancelJobGroup = asyncMock();
 
     await worker.onBusMessage(
@@ -288,7 +332,7 @@ describe("TestCancelJobEvent", () => {
         source: "bridge",
         target: worker.name,
         eventName: UI_CANCEL_JOB_GROUP_EVENT_NAME,
-        payload: { job_id: "t1" },
+        payload: { job_id: jobId },
       }),
     );
 
@@ -339,78 +383,16 @@ describe("TestCancelJobEvent", () => {
 describe("TestForwardingDoesNotInjectLLMContext", () => {
   test("test_job_update_forwarding_does_not_queue_append_frames", async () => {
     const worker = await _makeSoloWorker();
-    _register(worker, { jobId: "t1", workerNames: ["w"], label: null, cancellable: true });
+    const jobId = await _startGroup(worker, ["w"]);
 
     await worker.onBusMessage(
-      new BusJobUpdateMessage({ source: "w", target: worker.name, jobId: "t1", update: { x: 1 } }),
+      new BusJobUpdateMessage({ source: "w", target: worker.name, jobId, update: { x: 1 } }),
     );
 
-    const appends = (worker._recorded as Frame[]).filter(
-      (f) => f instanceof LLMMessagesAppendFrame,
-    );
+    const appends = worker.recorded.filter((f) => f instanceof LLMMessagesAppendFrame);
     expect(appends).toEqual([]);
   });
 });
-
-/**
- * Stub the transport under `createJobGroupAndRequestJob`.
- *
- * Patches the ready-wait, the request send, and group creation (for a
- * deterministic `jobId`) while leaving the real `createJobGroupAndRequestJob`
- * -- and therefore the UI registration and `group_started` emission -- in
- * place. Each worker "responds" on the next loop tick through the real
- * `_trackJobGroupResponse` path, so teardown (including `group_completed`
- * emission) is the production code too.
- */
-function _stubJobGroup(worker: AnyWorker, jobId = "t1"): void {
-  const _ready = async (_names: string[]) => {
-    return async () => {};
-  };
-
-  const _send = async (
-    _workerName: string,
-    _jid: string,
-    _options: { jobName?: string | null; payload?: unknown } = {},
-  ): Promise<void> => {};
-
-  const _fakeCreate = (names: string[], options: { params?: JobGroupParams } = {}): JobGroup => {
-    const params = options.params ?? new JobGroupParams();
-    const group = new JobGroup({
-      jobId,
-      workerNames: [...names],
-      cancelOnError: params.cancelOnError,
-      label: params.label,
-      cancellable: params.cancellable,
-    });
-    worker._jobGroups.set(jobId, group);
-
-    const _finish = async (): Promise<void> => {
-      // Yield so JobGroupContext.enter() can set eventQueue first.
-      await sleep(0);
-      // Each worker "responds" through the real bus-message path, so
-      // response recording, group teardown, and envelope forwarding all run
-      // production code.
-      for (const n of names) {
-        await worker.onBusMessage(
-          new BusJobResponseMessage({
-            source: n,
-            target: worker.name,
-            jobId,
-            status: JobStatus.COMPLETED,
-            response: {},
-          }),
-        );
-      }
-    };
-
-    createTask(() => _finish());
-    return group;
-  };
-
-  worker._waitWorkersReady = _ready;
-  worker._sendJobRequest = _send;
-  worker._createJobGroup = _fakeCreate;
-}
 
 describe("TestUIJobGroupContext", () => {
   // Skipped: `UIJobGroupContext` is deprecated upstream (since 1.8.0) and not ported.
@@ -422,89 +404,76 @@ describe("TestUIJobGroupContext", () => {
 
   test("test_context_publishes_started_and_completed", async () => {
     const worker = await _makeSoloWorker();
-    worker.sendBusMessage = asyncMock();
-    _stubJobGroup(worker);
 
+    let jobId = "";
     await worker
       .jobGroup("w1", { params: new JobGroupParams({ label: "My research" }) })
       .run(async (tg) => {
-        expect(tg.jobId).toEqual("t1");
-        expect(worker._jobGroups.has("t1")).toBe(true);
+        jobId = tg.jobId;
+        expect(worker.jobGroups.has(jobId)).toBe(true);
+        await _respond(worker, jobId, "w1");
       });
 
-    expect(worker._jobGroups.has("t1")).toBe(false);
+    expect(worker.jobGroups.has(jobId)).toBe(false);
 
-    const kinds = sent(worker).map((m) => m.constructor.name);
-    expect(kinds).toEqual([
+    const messages = _uiJobMessages(worker);
+    expect(messages.map((m) => m.constructor.name)).toEqual([
       "BusUIJobGroupStartedMessage",
       "BusUIJobCompletedMessage",
       "BusUIJobGroupCompletedMessage",
     ]);
 
-    const started = sent(worker)[0] as BusUIJobGroupStartedMessage;
-    expect(started).toBeInstanceOf(BusUIJobGroupStartedMessage);
-    expect(started.jobId).toEqual("t1");
+    const started = messages[0];
+    expect(started.jobId).toEqual(jobId);
     expect(started.workers).toEqual(["w1"]);
     expect(started.label).toEqual("My research");
     expect(started.cancellable).toBe(true);
 
-    const completed = sent(worker)[2] as BusUIJobGroupCompletedMessage;
-    expect(completed).toBeInstanceOf(BusUIJobGroupCompletedMessage);
-    expect(completed.jobId).toEqual("t1");
+    const completed = messages[2];
+    expect(completed.jobId).toEqual(jobId);
   });
 
   test("test_non_cancellable_group_sets_flag_in_started_message", async () => {
     const worker = await _makeSoloWorker();
-    worker.sendBusMessage = asyncMock();
-    _stubJobGroup(worker);
 
     await worker
       .jobGroup("w1", { params: new JobGroupParams({ cancellable: false }) })
-      .run(async () => {});
+      .run(async (tg) => {
+        await _respond(worker, tg.jobId, "w1");
+      });
 
-    const started = sent(worker)[0] as BusUIJobGroupStartedMessage;
+    const started = _uiJobMessages(worker)[0];
+    expect(started).toBeInstanceOf(BusUIJobGroupStartedMessage);
     expect(started.cancellable).toBe(false);
   });
 
   test("test_unregisters_on_exit", async () => {
     const worker = await _makeSoloWorker();
-    worker.sendBusMessage = asyncMock();
-    _stubJobGroup(worker);
 
     const tg = worker.jobGroup("w1");
-    await tg.run(async () => {});
+    await tg.run(async () => {
+      await _respond(worker, tg.jobId, "w1");
+    });
 
-    expect(worker._jobGroups.has(tg.jobId)).toBe(false);
+    expect(worker.jobGroups.has(tg.jobId)).toBe(false);
   });
 
   test("test_request_job_group_returns_id_and_publishes", async () => {
     const worker = await _makeSoloWorker();
-    worker.sendBusMessage = asyncMock();
-    _stubJobGroup(worker);
 
     const jobId = await worker.requestJobGroup("w1", {
       params: new JobGroupParams({ label: "Background work" }),
     });
-    expect(jobId).toEqual("t1");
 
-    const started = sent(worker)[0] as BusUIJobGroupStartedMessage;
+    const started = _uiJobMessages(worker)[0];
     expect(started).toBeInstanceOf(BusUIJobGroupStartedMessage);
+    expect(started.jobId).toEqual(jobId);
     expect(started.label).toEqual("Background work");
 
-    // The background runner drains the group and publishes completion.
-    let published = false;
-    for (let i = 0; i < 50; i++) {
-      await sleep(0);
-      if (sent(worker).some((m) => m instanceof BusUIJobGroupCompletedMessage)) {
-        published = true;
-        break;
-      }
-    }
-    if (!published) {
-      throw new Error("group_completed envelope was not published");
-    }
+    await _respond(worker, jobId, "w1");
 
-    expect(worker._jobGroups.has("t1")).toBe(false);
+    expect(_uiJobMessages(worker).at(-1)).toBeInstanceOf(BusUIJobGroupCompletedMessage);
+    expect(worker.jobGroups.has(jobId)).toBe(false);
   });
 });
 
@@ -523,4 +492,62 @@ describe("TestBaseUIWorkerJobGroups", () => {
   test.skip("test_cancel_synthesizes_cancelled_envelopes_for_unreported_workers", () => {});
   test.skip("test_stream_end_completion_completes_group", () => {});
   test.skip("test_request_job_group_returns_id_and_publishes", () => {});
+});
+
+/** A requester cancelled while its group is being dispatched leaves the client consistent. */
+describe("TestJobGroupCancelledWhileDispatching", () => {
+  /**
+   * Cancel a job group's requester while a `blockedType` message is being sent.
+   *
+   * Returns the types of the messages the worker sent.
+   */
+  async function _cancelWhileSending(
+    worker: AnyWorker,
+    blockedType: abstract new (...args: any[]) => BusMessage,
+  ): Promise<Function[]> {
+    const sent: Function[] = [];
+    const sending = new Event();
+
+    const _send = async (message: BusMessage): Promise<void> => {
+      sent.push(message.constructor);
+      if (message instanceof blockedType) {
+        sending.set();
+        await new Event().wait();
+      }
+    };
+
+    worker.sendBusMessage = _send;
+
+    const ask = async (): Promise<void> => {
+      await worker.jobGroup("w1").run(async () => {});
+    };
+
+    const task = createTask(() => ask());
+    await waitFor(sending.wait(), 2.0);
+    task.cancel();
+    await expect(waitFor(task, 2.0)).rejects.toBeInstanceOf(CancelledError);
+    return sent;
+  }
+
+  // The upstream test also runs each case on the deprecated `BaseUIWorker`,
+  // which is not ported; only the `UIWorker` subtest is ported.
+  test("test_cancelled_while_requesting_completes_an_announced_group", async () => {
+    for (const make of [_makeSoloWorker]) {
+      const worker = await make();
+      const sent = await _cancelWhileSending(worker, BusJobRequestMessage);
+
+      expect(worker.jobGroups).toEqual(new Map());
+      const groupMessages = sent.filter((t) => t.name.startsWith("BusUIJobGroup"));
+      expect(groupMessages).toEqual([BusUIJobGroupStartedMessage, BusUIJobGroupCompletedMessage]);
+    }
+  });
+
+  test("test_cancelled_while_announcing_leaves_no_group", async () => {
+    for (const make of [_makeSoloWorker]) {
+      const worker = await make();
+      await _cancelWhileSending(worker, BusUIJobGroupStartedMessage);
+
+      expect(worker.jobGroups).toEqual(new Map());
+    }
+  });
 });

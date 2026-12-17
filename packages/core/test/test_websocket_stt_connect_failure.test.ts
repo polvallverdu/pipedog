@@ -63,10 +63,10 @@ class ConnectFailingSTTService extends WebsocketSTTService {
 
   constructor(options: ConnectFailingSTTServiceOptions) {
     const { failures, ...rest } = options;
+    rest.reconnectBackoffMinWait ??= 0.05;
+    rest.reconnectBackoffMaxWait ??= 0.05;
     super({ settings: new STTSettings({ model: null, language: null }), ...rest });
     this._failures = failures;
-    this._reconnectBackoffMinWait = 0.05;
-    this._reconnectBackoffMaxWait = 0.05;
   }
 
   override async setup(setup: FrameProcessorSetup): Promise<void> {
@@ -183,9 +183,12 @@ test("test_failed_connect_is_not_retried_without_reconnect_on_error", async () =
 });
 
 test("test_teardown_stops_a_reconnect_waiting_on_backoff", async () => {
-  const service = new ConnectFailingSTTService({ failures: 100, sampleRate: SAMPLE_RATE });
-  service._reconnectBackoffMinWait = 30;
-  service._reconnectBackoffMaxWait = 30;
+  const service = new ConnectFailingSTTService({
+    failures: 100,
+    sampleRate: SAMPLE_RATE,
+    reconnectBackoffMinWait: 30,
+    reconnectBackoffMaxWait: 30,
+  });
 
   const start = monotonic();
   await _run(service, 0.2);
@@ -195,19 +198,28 @@ test("test_teardown_stops_a_reconnect_waiting_on_backoff", async () => {
 });
 
 const SERVICES: [string, string, Record<string, unknown>][] = [
-  ["aws.stt", "AWSTranscribeSTTService", { region: "us-east-1" }],
+  ["assemblyai.stt", "AssemblyAISTTService", {}],
+  ["aws.stt", "AWSTranscribeSTTService", { region: "us-east-1", awsAccessKeyId: "test-id" }],
+  ["gladia.stt", "GladiaSTTService", {}],
   ["meta.stt", "MetaSTTService", {}],
   ["openai.stt", "OpenAIRealtimeSTTService", {}],
+  ["soniox.stt", "SonioxSTTService", {}],
   ["together.stt", "TogetherSTTService", {}],
   ["xai.stt", "XAISTTService", {}],
 ];
 
-// The receive loop is what retries, so it starts even without a websocket.
-// Each provider lives in its own package (`@pipedog/<provider>`). assemblyai, gladia and soniox run
-// their case in their own package tests; the rest are not ported yet.
+// The parametrized cases below construct each provider's service (Gladia's through a local HTTP
+// server that opens every session at an unreachable websocket URL) and patch
+// `websocket_service.websocket_connect`. Each provider lives in its own package
+// (`@pipedog/<provider>`), which `@pipedog/core` cannot import, so these cases belong in each
+// provider package's tests.
 for (const [module, name] of SERVICES) {
   const provider = module.split(".")[0];
+  const reason = `needs services/${module.replace(".", "/")} from @pipedog/${provider}, which core cannot import`;
+  // The receive loop is what retries, so it starts even without a websocket.
+  test.todo(`test_failed_connect_starts_the_receive_loop[${module}-${name}] (${reason})`);
+  // Ending the pipeline stops a receive loop waiting to reconnect.
   test.todo(
-    `test_failed_connect_starts_the_receive_loop[${module}-${name}] (needs unported services/${module.replace(".", "/")} in @pipedog/${provider})`,
+    `test_teardown_without_a_connection_stops_the_receive_loop[${module}-${name}] (${reason})`,
   );
 }

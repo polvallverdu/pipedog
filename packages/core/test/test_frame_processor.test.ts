@@ -4,9 +4,9 @@
 //
 // Ported from pipecat: tests/test_frame_processor.py
 
-import { describe, expect, mock, spyOn, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 
-import { createTask, Event, sleep, type Task, type TaskFn, waitFor } from "@pipedog/asyncio";
+import { createTask, Event, rethrowIfCancelled, sleep, waitFor } from "@pipedog/asyncio";
 
 import { SystemClock } from "../src/clocks/system_clock.ts";
 import {
@@ -32,7 +32,7 @@ import {
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
 import { type BaseTaskManager, TaskManager } from "../src/utils/asyncio/task_manager.ts";
 import { ErrorCategory } from "../src/utils/errors.ts";
-import { logger } from "../src/utils/logger.ts";
+import { LOG_LEVELS, type LogLevel, logger } from "../src/utils/logger.ts";
 
 /**
  * Build a setup configuration for a processor used outside a pipeline.
@@ -332,6 +332,36 @@ describe("TestFrameProcessor", () => {
       expectedDownFrames: [_CancelInProgressFrame, InterruptionFrame],
     });
     expect(processor.cancelled).toEqual([true]);
+  });
+
+  test("test_cancel_frame_in_progress_refuses_a_frame_cancelling_itself", async () => {
+    class SelfCancellingProcessor extends FrameProcessor {
+      errors: Error[] = [];
+
+      override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+        await super.processFrame(frame, direction);
+        if (frame instanceof TextFrame) {
+          try {
+            await this._cancelFrameInProgress(frame);
+          } catch (e) {
+            rethrowIfCancelled(e);
+            if (!(e instanceof Error)) throw e;
+            this.errors.push(e);
+          }
+        }
+        await this.pushFrame(frame, direction);
+      }
+    }
+
+    const processor = new SelfCancellingProcessor();
+    const [down] = await runTest(processor, {
+      framesToSend: [new TextFrame({ text: "first" }), new TextFrame({ text: "second" })],
+      expectedDownFrames: [TextFrame, TextFrame],
+    });
+
+    // Each frame is refused and goes on being processed.
+    expect(processor.errors.length).toBe(2);
+    expect(down.map((f) => (f as TextFrame).text)).toEqual(["first", "second"]);
   });
 
   test("test_interruptible_flag_decides_for_a_frame", async () => {
@@ -639,6 +669,7 @@ describe("TestFrameProcessor", () => {
   test("test_pause_frames_until_holds_then_delivers_in_order", async () => {
     // Frames arriving before the condition is met are delivered once it is.
     const ready = new Event();
+    const paused = new Event();
     const received: string[] = [];
 
     class HoldingProcessor extends FrameProcessor {
@@ -646,6 +677,7 @@ describe("TestFrameProcessor", () => {
         await super.processFrame(frame, direction);
         if (frame instanceof StartFrame) {
           await this.pauseProcessingAllFramesUntil(() => ready.wait());
+          paused.set();
         } else if (frame instanceof TextFrame) {
           received.push(frame.text);
         }
@@ -654,6 +686,7 @@ describe("TestFrameProcessor", () => {
     }
 
     const releaseLater = async (): Promise<void> => {
+      await paused.wait();
       await sleep(0.2);
       expect(received, "frames should be held while not ready").toEqual([]);
       ready.set();
@@ -711,28 +744,50 @@ describe("TestFrameProcessor", () => {
     // The two queues pause independently, so frames that have already moved
     // to the process queue keep draining unless it is held as well.
     //
-    // DIVERGENCE: upstream reads the name-mangled flags
-    // `_FrameProcessor__should_block_system_frames` / `__should_block_frames`.
-    // They are `#private` here (per CONVENTIONS), so the test observes the
-    // only two methods that set them instead.
-    const processor = new FrameProcessor();
-    const tasks: Task<unknown>[] = [];
-    processor.createTask = <T>(coroutine: TaskFn<T>, _name?: string | null) => {
-      const task = createTask(coroutine) as Task<T | undefined>;
-      tasks.push(task);
-      return task;
-    };
-    const pauseSystem = spyOn(processor, "pauseProcessingSystemFrames");
-    const pauseFrames = spyOn(processor, "pauseProcessingFrames");
+    const ready = new Event();
+    const paused = new Event();
+    const received: string[] = [];
 
-    try {
-      await processor.pauseProcessingAllFramesUntil(() => new Event().wait(), { timeout: 5.0 });
-
-      expect(pauseSystem).toHaveBeenCalledTimes(1);
-      expect(pauseFrames).toHaveBeenCalledTimes(1);
-    } finally {
-      for (const task of tasks) task.cancel();
+    class HoldingProcessor extends FrameProcessor {
+      override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+        await super.processFrame(frame, direction);
+        if (frame instanceof TextFrame) {
+          received.push(frame.text);
+          if (frame.text === "pause") {
+            // Lets the frame sent after this one reach the process queue.
+            await sleep(0.05);
+            await this.pauseProcessingAllFramesUntil(() => ready.wait());
+            paused.set();
+          }
+        } else if (frame instanceof OutputTransportMessageUrgentFrame) {
+          received.push("urgent");
+        }
+        await this.pushFrame(frame, direction);
+      }
     }
+
+    const releaseLater = async (): Promise<void> => {
+      await paused.wait();
+      await sleep(0.4);
+      expect(received, "frames should be held while not ready").toEqual(["pause"]);
+      ready.set();
+    };
+
+    const release = createTask(() => releaseLater());
+    await runTest(new HoldingProcessor(), {
+      framesToSend: [
+        new TextFrame({ text: "pause" }),
+        new TextFrame({ text: "b" }),
+        new SleepFrame({ sleep: 0.2 }),
+        new OutputTransportMessageUrgentFrame({ message: "urgent" }),
+        new SleepFrame({ sleep: 0.4 }),
+      ],
+      expectedDownFrames: [TextFrame, OutputTransportMessageUrgentFrame, TextFrame],
+    });
+    await release;
+
+    // System frames are resumed first.
+    expect(received).toEqual(["pause", "urgent", "b"]);
   });
 
   test("test_pause_frames_until_is_a_no_op_in_direct_mode", async () => {
@@ -750,6 +805,43 @@ describe("TestFrameProcessor", () => {
     } finally {
       removeSink();
     }
+  });
+
+  test("test_push_frame_trace_logs", async () => {
+    // Pushing a frame is logged at the TRACE level in both directions.
+    const first = new IdentityFilter();
+    const second = new IdentityFilter();
+    const pipeline = new Pipeline([first, second]);
+    // Braces in the frame description must be logged as is.
+    const downFrame = new TextFrame({ text: "{down}" });
+    const upFrame = new TextFrame({ text: "{up}" });
+
+    // The logger has one process-wide level rather than a level per sink
+    // (loguru's `logger.add(sink, level="TRACE")`), so raise it and restore it.
+    const levels = Object.keys(LOG_LEVELS) as LogLevel[];
+    const savedLevel = levels.find((level) => logger.isEnabledFor(level)) ?? "CRITICAL";
+    let sink = "";
+    const removeSink = logger.addSink((record) => {
+      sink += `${record.message}\n`;
+    });
+    logger.setLevel("TRACE");
+    try {
+      await runTest(pipeline, {
+        framesToSend: [downFrame],
+        expectedDownFrames: [TextFrame],
+      });
+      await runTest(pipeline, {
+        framesToSend: [upFrame],
+        framesToSendDirection: FrameDirection.UPSTREAM,
+        expectedUpFrames: [TextFrame],
+      });
+    } finally {
+      logger.setLevel(savedLevel);
+      removeSink();
+    }
+
+    expect(sink).toContain(`Pushing ${downFrame} downstream from ${first} to ${second}`);
+    expect(sink).toContain(`Pushing ${upFrame} upstream from ${second} to ${first}`);
   });
 
   test("test_start_frame_is_processed_first", async () => {

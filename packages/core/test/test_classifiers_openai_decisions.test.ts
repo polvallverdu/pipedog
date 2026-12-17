@@ -626,7 +626,7 @@ describe("TestOpenAIDecisionsClassifier", () => {
     const question = { answer: new YesNoQuestion({ instructions: "is there a red circle?" }) };
     expect(classifier.supportsImages).toBe(true);
 
-    await classifier.yesNo("a camera frame", question, { images: [png] });
+    await classifier.yesNo("a camera frame", question, { inputs: [png] });
     await classifier.yesNo("no frame", question);
 
     expect(bodies[0]?.input).toEqual([
@@ -657,7 +657,13 @@ describe("TestOpenAIDecisionsClassifier", () => {
     const circle = _circle("red");
     const images = Array.from({ length: OPENAI_DECISIONS_MAX_IMAGES + 1 }, () => circle);
     await expectRaises(
-      classifier.yesNo("frames", { answer: new YesNoQuestion({ instructions: "?" }) }, { images }),
+      classifier.yesNo(
+        "frames",
+        { answer: new YesNoQuestion({ instructions: "?" }) },
+        {
+          inputs: images,
+        },
+      ),
       ClassifierError,
       /at most 128 images/,
     );
@@ -827,7 +833,6 @@ describe("TestOpenAIDecisionsClassifier", () => {
       baseUrl: "https://eu.api.openai.com/v1",
       timeout: 1.5,
     });
-    expect((classifier as unknown as { _ownsClient: boolean })._ownsClient).toBe(true);
     expect(classifier.model).toBe("gpt-6-sol");
     const client = http(classifier.client) as unknown as { _baseUrl: string; _timeout: number };
     // PORTING NOTE: httpx keeps the base URL with a trailing slash; the
@@ -965,10 +970,10 @@ describe.skipIf(!OPENAI_API_KEY)("TestOpenAIDecisionsLive", () => {
     };
     try {
       const red = await classifier.yesNo("A camera frame.", question, {
-        images: [_circle("red")],
+        inputs: [_circle("red")],
       });
       const blue = await classifier.yesNo("A camera frame.", question, {
-        images: [_circle("blue")],
+        inputs: [_circle("blue")],
       });
       expect(red.red?.isYes).toBe(true);
       expect(blue.red?.isYes).toBe(false);

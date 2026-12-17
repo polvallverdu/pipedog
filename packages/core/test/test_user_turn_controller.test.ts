@@ -17,6 +17,7 @@ import {
   ProposedUserStartedSpeakingFrame,
   ProposedUserStoppedSpeakingFrame,
   STTMetadataFrame,
+  TranscriptionFinalizedFrame,
   TranscriptionFrame,
   UserStartedSpeakingFrame,
   UserStoppedSpeakingFrame,
@@ -58,7 +59,6 @@ import {
   UserTurnStrategiesParams,
 } from "../src/turns/user_turn_strategies.ts";
 import { type BaseTaskManager, TaskManager } from "../src/utils/asyncio/task_manager.ts";
-import type { BaseObject } from "../src/utils/base_object.ts";
 import { logger } from "../src/utils/logger.ts";
 
 /**
@@ -99,6 +99,34 @@ function mockTurnAnalyzer(
 
 const USER_TURN_STOP_TIMEOUT = 0.2;
 const TRANSCRIPTION_TIMEOUT = 0.1;
+
+/** Pushes and broadcasts every VAD frame it sees before deciding on it. */
+class EchoingVADStartStrategy extends VADUserTurnStartStrategy {
+  override async processFrame(frame: Frame): Promise<void> {
+    if (
+      frame instanceof VADUserStartedSpeakingFrame ||
+      frame instanceof VADUserStoppedSpeakingFrame
+    ) {
+      await this.pushFrame(frame);
+      await this.broadcastFrame(frame.constructor as new (options: unknown) => Frame);
+    }
+    return await super.processFrame(frame);
+  }
+}
+
+/** Pushes and broadcasts every VAD frame it sees before deciding on it. */
+class EchoingSpeechTimeoutStopStrategy extends SpeechTimeoutUserTurnStopStrategy {
+  override async processFrame(frame: Frame): Promise<void> {
+    if (
+      frame instanceof VADUserStartedSpeakingFrame ||
+      frame instanceof VADUserStoppedSpeakingFrame
+    ) {
+      await this.pushFrame(frame);
+      await this.broadcastFrame(frame.constructor as new (options: unknown) => Frame);
+    }
+    return await super.processFrame(frame);
+  }
+}
 
 describe("TestUserTurnController", () => {
   let taskManager: TaskManager;
@@ -150,37 +178,51 @@ describe("TestUserTurnController", () => {
     expect(shouldStop).toBeTruthy();
   });
 
-  test("test_update_strategies_does_not_accumulate_event_handlers", async () => {
-    // Regression: re-applying strategies (e.g. realtime mode re-installing the
-    // same instances, or repeated metadata broadcasts) must not accumulate
-    // duplicate controller event handlers on the strategy instances —
-    // _cleanupStrategies removes what _setupStrategies added.
-    const start = new VADUserTurnStartStrategy();
-    const stop = new SpeechTimeoutUserTurnStopStrategy({
-      userSpeechTimeout: TRANSCRIPTION_TIMEOUT,
-    });
+  /** The controller events one turn fires after re-applying its strategies. */
+  async function turnEvents(reapply: number): Promise<string[]> {
+    const start = new EchoingVADStartStrategy();
+    const stop = new EchoingSpeechTimeoutStopStrategy({ userSpeechTimeout: TRANSCRIPTION_TIMEOUT });
     const controller = new UserTurnController({
       userTurnStrategies: new UserTurnStrategies({ start: [start], stop: [stop] }),
     });
     await controller.setup(frameProcessorSetup(taskManager));
     await controller.start();
 
-    // Re-apply the same strategy instances several times.
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < reapply; i++) {
       await controller.updateStrategies(new UserTurnStrategies({ start: [start], stop: [stop] }));
     }
 
-    for (const strategy of [start, stop] as BaseObject[]) {
-      const handlers = (
-        strategy as unknown as { _eventHandlers: Map<string, { handlers: unknown[] }> }
-      )._eventHandlers;
-      for (const [name, handler] of handlers) {
-        expect(
-          handler.handlers.length,
-          `${name} double-registered on ${strategy}`,
-        ).toBeLessThanOrEqual(1);
-      }
+    const events: string[] = [];
+    for (const name of [
+      "on_push_frame",
+      "on_broadcast_frame",
+      "on_user_turn_started",
+      "on_user_turn_inference_triggered",
+      "on_user_turn_stopped",
+    ]) {
+      controller.addEventHandler(name, async () => {
+        events.push(name);
+      });
     }
+
+    await controller.processFrame(new VADUserStartedSpeakingFrame());
+    await controller.processFrame(
+      new TranscriptionFrame({ text: "Hello!", userId: "", timestamp: "now" }),
+    );
+    await controller.processFrame(new VADUserStoppedSpeakingFrame());
+    await sleep(TRANSCRIPTION_TIMEOUT + 0.1);
+    await controller.cleanup();
+    return events;
+  }
+
+  test("test_update_strategies_does_not_accumulate_event_handlers", async () => {
+    // Re-applying the same strategy instances (e.g. realtime mode
+    // re-installing them, or repeated metadata broadcasts) leaves a turn
+    // firing each controller event once, as it does with no re-applying.
+    const expected = await turnEvents(0);
+    expect(expected).toContain("on_user_turn_started");
+    expect(expected).toContain("on_user_turn_stopped");
+    expect(await turnEvents(3)).toEqual(expected);
   });
 
   test("test_inference_triggered_fires_alongside_stopped", async () => {
@@ -926,6 +968,48 @@ describe("TestUserTurnController", () => {
     return [strategy, released];
   }
 
+  test("test_speech_resumed_mid_turn_waits_for_its_own_transcript", async () => {
+    // Speech resumed within a turn needs its own transcript before the turn ends.
+    //
+    // A turn kept open across a pause (the first part judged incomplete)
+    // already holds the first part's transcript. When the user resumes and
+    // the analyzer calls the turn complete, that older transcript must not
+    // release the turn before the resumed speech is transcribed.
+    const verdicts = [EndOfTurnState.INCOMPLETE, EndOfTurnState.COMPLETE][Symbol.iterator]();
+
+    const analyze = async () => [verdicts.next().value, null];
+
+    const analyzer = mockTurnAnalyzer({ analyzeEndOfTurn: analyze });
+    const strategy = new TurnAnalyzerUserTurnStopStrategy({ turnAnalyzer: analyzer });
+    const released = new Event();
+
+    strategy.eventHandler("on_user_turn_stopped", async () => {
+      released.set();
+    });
+
+    await strategy.setup(frameProcessorSetup(taskManager));
+    // A p99 below stop_secs leaves no STT wait once the user stops.
+    await strategy.processFrame(new STTMetadataFrame({ serviceName: "stt", ttfsP99Latency: 0.05 }));
+
+    await strategy.processFrame(new VADUserStartedSpeakingFrame({ startSecs: 0.2 }));
+    await strategy.processFrame(
+      new TranscriptionFrame({ userId: "", text: "I was thinking about buying", timestamp: "now" }),
+    );
+    await strategy.processFrame(new VADUserStoppedSpeakingFrame({ stopSecs: 0.2 }));
+
+    await strategy.processFrame(new VADUserStartedSpeakingFrame({ startSecs: 0.2 }));
+    await strategy.processFrame(new VADUserStoppedSpeakingFrame({ stopSecs: 0.2 }));
+    await sleep(0.1);
+    expect(released.isSet()).toBe(false);
+
+    await strategy.processFrame(
+      new TranscriptionFrame({ userId: "", text: "a pair of running shoes", timestamp: "now" }),
+    );
+    await waitFor(() => released.wait(), 1.0);
+
+    await strategy.cleanup();
+  });
+
   test("test_stt_timeout_anchored_to_speech_end", async () => {
     // The STT safety-net timeout doesn't grow with analyzer inference time.
     //
@@ -991,6 +1075,50 @@ describe("TestUserTurnController", () => {
     await vadTask;
 
     await waitFor(() => released.wait(), 1.0);
+
+    await strategy.cleanup();
+  });
+
+  test("test_finalized_frame_releases_the_text_before_it", async () => {
+    // A finalization confirmed after its text releases the turn.
+    //
+    // A service's own endpointing can deliver the transcript before it is
+    // asked to finalize; the confirmation then has no text to carry and
+    // arrives as a TranscriptionFinalizedFrame. It releases the turn like a
+    // finalized transcript instead of waiting out the safety-net timer.
+    const sttP99 = 5.0; // timer far out, so an immediate release is unambiguous
+
+    const [strategy, released] = makeTurnAnalyzerStrategy({ inferenceSecs: 0.0 });
+    await strategy.setup(frameProcessorSetup(taskManager));
+    await strategy.processFrame(
+      new STTMetadataFrame({ serviceName: "stt", ttfsP99Latency: sttP99 }),
+    );
+    await strategy.processFrame(new VADUserStartedSpeakingFrame({ startSecs: 0.2 }));
+    await strategy.processFrame(
+      new TranscriptionFrame({ userId: "", text: "hello", timestamp: "now", finalized: false }),
+    );
+    await strategy.processFrame(new VADUserStoppedSpeakingFrame({ stopSecs: 0.2 }));
+    expect(released.isSet()).toBe(false);
+
+    await strategy.processFrame(new TranscriptionFinalizedFrame());
+
+    await waitFor(() => released.wait(), 1.0);
+
+    await strategy.cleanup();
+  });
+
+  test("test_finalized_frame_without_text_releases_nothing", async () => {
+    // A confirmation with no transcript before it has no turn to release.
+    const [strategy, released] = makeTurnAnalyzerStrategy({ inferenceSecs: 0.0 });
+    await strategy.setup(frameProcessorSetup(taskManager));
+    await strategy.processFrame(new STTMetadataFrame({ serviceName: "stt", ttfsP99Latency: 5.0 }));
+    await strategy.processFrame(new VADUserStartedSpeakingFrame({ startSecs: 0.2 }));
+    await strategy.processFrame(new VADUserStoppedSpeakingFrame({ stopSecs: 0.2 }));
+
+    await strategy.processFrame(new TranscriptionFinalizedFrame());
+    await sleep(0.05);
+
+    expect(released.isSet()).toBe(false);
 
     await strategy.cleanup();
   });

@@ -4,8 +4,16 @@
 //
 // Ported from pipecat: tests/test_job_group.py
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { CancelledError, createTask, Event, sleep, waitFor } from "@pipedog/asyncio";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import {
+  CancelledError,
+  createTask,
+  Event,
+  monotonic,
+  sleep,
+  type Task,
+  waitFor,
+} from "@pipedog/asyncio";
 import {
   AsyncQueueBus,
   BusDataMessage,
@@ -18,7 +26,7 @@ import {
 import {
   JobError,
   JobEvent,
-  JobGroup,
+  type JobGroup,
   JobGroupError,
   JobGroupEvent,
   JobGroupParams,
@@ -26,6 +34,7 @@ import {
   type JobPayload,
   JobStatus,
 } from "../src/pipeline/job_context.ts";
+import { job } from "../src/pipeline/job_decorator.ts";
 import { WorkerRegistry } from "../src/registry/index.ts";
 import { WorkerReadyData } from "../src/registry/types.ts";
 import { TaskManager } from "../src/utils/asyncio/task_manager.ts";
@@ -116,6 +125,36 @@ class StreamingWorkerTask extends BaseWorker {
   }
 }
 
+/** Worker that only starts streaming once the other requests have gone out. */
+class LateStreamingWorkerTask extends StreamingWorkerTask {
+  override async onJobRequest(message: BusJobRequestMessage): Promise<void> {
+    for (let i = 0; i < 20; i++) {
+      await sleep(0);
+    }
+    await super.onJobRequest(message);
+  }
+}
+
+/** Bus whose publish() awaits before delivering, as a network bus does. */
+class AwaitingPublishBus extends AsyncQueueBus {
+  override async publish(message: BusMessage): Promise<void> {
+    for (let i = 0; i < 10; i++) {
+      await sleep(0);
+    }
+    this.onMessageReceived(message);
+  }
+}
+
+/** Bus whose publish() delivers, then awaits an acknowledgement, as a network bus does. */
+class AcknowledgedPublishBus extends AsyncQueueBus {
+  override async publish(message: BusMessage): Promise<void> {
+    this.onMessageReceived(message);
+    for (let i = 0; i < 20; i++) {
+      await sleep(0);
+    }
+  }
+}
+
 /** Worker that blocks during job execution until cancelled. */
 class SlowWorkerTask extends BaseWorker {
   started = new Event();
@@ -186,14 +225,21 @@ async function catchError(fn: () => Promise<unknown>): Promise<unknown> {
 
 describe("TestJobGroupContext", () => {
   let bus: AsyncQueueBus;
+  let tm: TaskManager;
   let registry: WorkerRegistry;
+  let cleanups: (() => Promise<void>)[];
 
   beforeEach(async () => {
-    [bus, , registry] = await createTestEnv();
+    [bus, tm, registry] = await createTestEnv();
+    cleanups = [];
   });
 
   afterEach(async () => {
     await bus.stop();
+    // addAsyncCleanup: run after tearDown, last in first out.
+    for (const cleanup of cleanups.reverse()) {
+      await cleanup();
+    }
   });
 
   test("test_job_group_collects_responses", async () => {
@@ -416,6 +462,25 @@ describe("TestJobGroupContext", () => {
     expect(completed[0]!.responses).toEqual({ w1: { ok: true } });
   });
 
+  test("test_job_group_on_job_group_created_fires", async () => {
+    // on_job_group_created fires with the group job_group() dispatches.
+    const parent = new StubTask("parent");
+    await setupTask(bus, registry, parent);
+    await setupTask(bus, registry, new JobWorkerTask("w1"));
+
+    const created: JobGroup[] = [];
+
+    parent.eventHandler("on_job_group_created", async (_task, group: JobGroup) => {
+      created.push(group);
+    });
+
+    const tg = parent.jobGroup("w1");
+    await tg.run(async () => {});
+
+    expect(created.map((g) => g.jobId)).toEqual([tg.jobId]);
+    expect(created[0]!.workerNames).toEqual(["w1"]);
+  });
+
   test("test_job_group_iterates_updates", async () => {
     // async for yields update events from workers.
     const parent = new StubTask("parent");
@@ -501,6 +566,71 @@ describe("TestJobGroupContext", () => {
     expect(events[0]!.type).toEqual(JobGroupEvent.UPDATE);
     expect(events[0]!.workerName).toEqual("w1");
     expect(tg.responses).toEqual({ w1: { a: 1 }, w2: { b: 2 } });
+  });
+
+  test("test_job_group_iterates_events_sent_while_requests_go_out", async () => {
+    // async for yields events a worker sends before every request is published.
+    const bus = new AwaitingPublishBus();
+    await bus.setup(tm);
+    await bus.start();
+    cleanups.push(() => bus.stop());
+
+    const parent = new StubTask("parent");
+    await setupTask(bus, registry, parent);
+
+    const names = ["w1", "w2", "w3", "w4", "w5"];
+    await setupTask(
+      bus,
+      registry,
+      new StreamingWorkerTask("w1", { chunks: [{ text: "a" }, { text: "b" }], response: { w: 1 } }),
+    );
+    for (const [i, name] of names.slice(1).entries()) {
+      const index = i + 2;
+      await setupTask(
+        bus,
+        registry,
+        new LateStreamingWorkerTask(name, { chunks: [{ text: "c" }], response: { w: index } }),
+      );
+    }
+
+    const events: JobGroupEvent[] = [];
+    await parent.jobGroup(...names).run(async (tg) => {
+      for await (const event of tg) {
+        events.push(event);
+      }
+    });
+
+    expect(events.filter((e) => e.workerName === "w1").map((e) => e.type)).toEqual([
+      JobGroupEvent.STREAM_START,
+      JobGroupEvent.STREAM_DATA,
+      JobGroupEvent.STREAM_DATA,
+      JobGroupEvent.STREAM_END,
+    ]);
+    expect(events.length).toEqual(16);
+  });
+
+  test("test_job_iteration_ends_when_the_job_finishes_while_its_request_goes_out", async () => {
+    // async for ends when the job finishes before its request's publish() returns.
+    const bus = new AcknowledgedPublishBus();
+    await bus.setup(tm);
+    await bus.start();
+    cleanups.push(() => bus.stop());
+
+    const parent = new StubTask("parent");
+    await setupTask(bus, registry, parent);
+    await setupTask(bus, registry, new JobWorkerTask("worker", { response: { ok: true } }));
+
+    async function runJob(): Promise<JobPayload | null> {
+      const job = parent.job("worker");
+      await job.run(async (job) => {
+        for await (const _ of job) {
+          // pass
+        }
+      });
+      return job.response;
+    }
+
+    expect(await waitFor(runJob(), 1)).toEqual({ ok: true });
   });
 
   test("test_job_group_no_iteration_still_works", async () => {
@@ -599,52 +729,47 @@ describe("TestJobGroupContext", () => {
 describe("TestRequestCancelJobGroup", () => {
   // External cancellation requests, which `cancellable` governs.
 
-  async function _worker(): Promise<BaseWorker> {
+  /** A worker with one job group sent to `w1`, and the group's id. */
+  async function _workerWithGroup(options: {
+    cancellable: boolean;
+  }): Promise<[BaseWorker, string]> {
     const [bus, , registry] = await createTestEnv();
     const parent = new BaseWorker({ name: "parent" });
     await setupTask(bus, registry, parent);
-    return parent;
+    await registry.register(new WorkerReadyData({ workerName: "w1", runner: "test-runner" }));
+    const jobId = await parent.requestJobGroup("w1", {
+      params: new JobGroupParams({ cancellable: options.cancellable }),
+    });
+    return [parent, jobId];
   }
 
   test("test_cancels_a_cancellable_group", async () => {
-    const parent = await _worker();
-    parent.jobGroups.set(
-      "j1",
-      new JobGroup({ jobId: "j1", workerNames: ["w1"], cancellable: true }),
-    );
+    const [parent, jobId] = await _workerWithGroup({ cancellable: true });
 
-    expect(await parent.requestCancelJobGroup("j1", { reason: "user" })).toBe(true);
-    expect(parent.jobGroups.has("j1")).toBe(false);
+    expect(await parent.requestCancelJobGroup(jobId, { reason: "user" })).toBe(true);
+    expect(parent.jobGroups.has(jobId)).toBe(false);
   });
 
   test("test_refuses_a_non_cancellable_group", async () => {
-    const parent = await _worker();
-    parent.jobGroups.set(
-      "j1",
-      new JobGroup({ jobId: "j1", workerNames: ["w1"], cancellable: false }),
-    );
+    const [parent, jobId] = await _workerWithGroup({ cancellable: false });
 
-    expect(await parent.requestCancelJobGroup("j1")).toBe(false);
-    expect(parent.jobGroups.has("j1")).toBe(true);
+    expect(await parent.requestCancelJobGroup(jobId)).toBe(false);
+    expect(parent.jobGroups.has(jobId)).toBe(true);
   });
 
   test("test_refuses_an_unknown_group", async () => {
-    const parent = await _worker();
+    const [parent] = await _workerWithGroup({ cancellable: true });
 
     expect(await parent.requestCancelJobGroup("nope")).toBe(false);
   });
 
   test("test_worker_initiated_cancel_ignores_cancellable", async () => {
     // Shutdown, timeout and cancel_on_error go straight to cancel_job_group.
-    const parent = await _worker();
-    parent.jobGroups.set(
-      "j1",
-      new JobGroup({ jobId: "j1", workerNames: ["w1"], cancellable: false }),
-    );
+    const [parent, jobId] = await _workerWithGroup({ cancellable: false });
 
-    await parent.cancelJobGroup("j1", { reason: "timeout" });
+    await parent.cancelJobGroup(jobId, { reason: "timeout" });
 
-    expect(parent.jobGroups.has("j1")).toBe(false);
+    expect(parent.jobGroups.has(jobId)).toBe(false);
   });
 });
 
@@ -931,5 +1056,132 @@ describe("TestJobContext", () => {
     const responseMsgs = sent.filter((m) => m instanceof BusJobResponseMessage);
     expect(responseMsgs.length).toEqual(1);
     expect(responseMsgs[0]!.status).toEqual(JobStatus.CANCELLED);
+  });
+
+  test("test_job_timeout_covers_the_wait_for_readiness", async () => {
+    // A job's timeout counts the wait for its worker to be ready and the job together.
+    const parent = new StubTask("parent");
+    await setupTask(bus, registry, parent);
+
+    // The loop's clock moves only when the test moves it, so the wait for the
+    // worker takes exactly as long as the test says. (Python patches
+    // loop.time(); here the clock is performance.now() and timers fire once
+    // the patched clock reaches them, as asyncio's do.)
+    let now = monotonic();
+    let nextTimerId = 1;
+    const timers = new Map<number, { due: number; fn: () => void }>();
+    const runDueTimers = (): void => {
+      for (const [id, timer] of [...timers].sort((a, b) => a[1].due - b[1].due)) {
+        if (timer.due <= now && timers.delete(id)) timer.fn();
+      }
+    };
+
+    async function runPending(): Promise<void> {
+      for (let i = 0; i < 20; i++) {
+        runDueTimers();
+        await sleep(0);
+      }
+    }
+
+    async function ask(): Promise<void> {
+      await parent.job("worker", { params: new JobParams({ timeout: 1.0 }) }).run(async () => {});
+    }
+
+    const spies = [
+      spyOn(performance, "now").mockImplementation(() => now * 1000),
+      spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
+        const id = nextTimerId++;
+        timers.set(id, { due: now + (ms ?? 0) / 1000, fn });
+        return id;
+      }) as unknown as typeof setTimeout),
+      spyOn(globalThis, "clearTimeout").mockImplementation(((id: number) => {
+        timers.delete(id);
+      }) as unknown as typeof clearTimeout),
+    ];
+    let asking: Task<void>;
+    try {
+      asking = createTask(() => ask());
+      await runPending();
+
+      now += 0.6;
+      await setupTask(bus, registry, new StubTask("worker"));
+      await runPending();
+
+      // 0.4 s of the timeout is left once the worker is ready.
+      now += 0.3;
+      await runPending();
+      expect(asking.done()).toBe(false);
+
+      now += 0.2;
+      await runPending();
+      expect(asking.done()).toBe(true);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+
+    const err = await catchError(async () => {
+      await asking;
+    });
+    expect(err).toBeInstanceOf(JobError);
+  });
+
+  test("test_job_group_closed_when_its_request_is_cancelled_while_sending", async () => {
+    // A requester cancelled while its request is being sent leaves no group open.
+    const sending = new Event();
+    const send = bus.send.bind(bus);
+
+    bus.send = async (message: BusMessage) => {
+      if (message instanceof BusJobRequestMessage) {
+        sending.set();
+        await new Event().wait();
+      }
+      await send(message);
+    };
+    const parent = new StubTask("parent");
+    await setupTask(bus, registry, parent);
+    await setupTask(bus, registry, new StubTask("worker"));
+
+    async function ask(): Promise<void> {
+      await parent.job("worker").run(async () => {});
+    }
+
+    const task = createTask(() => ask());
+    await waitFor(sending.wait(), 2.0);
+    task.cancel();
+    const err = await catchError(() => waitFor(task, 2.0));
+    expect(err).toBeInstanceOf(CancelledError);
+
+    expect(parent.jobGroups).toEqual(new Map());
+  });
+
+  test("test_job_handler_exception_propagates_error", async () => {
+    // If a @job handler raises an exception, the requester receives JobError.
+    const parent = new StubTask("parent");
+    await setupTask(bus, registry, parent);
+
+    class BrokenWorker extends BaseWorker {
+      async onWork(_message: BusJobRequestMessage): Promise<void> {
+        throw new Error("handler bug");
+      }
+
+      static {
+        job({ name: "work" })(BrokenWorker.prototype.onWork);
+      }
+    }
+
+    const worker = new BrokenWorker({ name: "worker" });
+    await setupTask(bus, registry, worker);
+
+    const t = parent.job("worker", { params: new JobParams({ name: "work" }) });
+
+    async function runJob(): Promise<void> {
+      await t.run(async () => {});
+    }
+
+    const err = await catchError(() => waitFor(runJob(), 2.0));
+    expect(err).toBeInstanceOf(JobError);
+
+    expect(String(err)).toContain("worker 'worker' errored");
+    expect(t.response).toEqual({ error: "handler bug" });
   });
 });

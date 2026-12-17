@@ -138,16 +138,72 @@ if (ALL_SETTINGS_CLASSES.length === 0) throw new Error("No settings classes disc
  *
  * Upstream inspects the `__init__` signature and passes "test" for every
  * required keyword-only parameter. TS options objects carry no runtime
- * signature, so the service is built with an empty options object. Services
- * that need required args or fail for other reasons will throw and be skipped
- * by the test. Abstract classes throw a TypeError, as Python does for an ABC
- * with abstract methods.
+ * signature, so the service is built with an options object holding only
+ * `overrides` (passed as given). Services that need required args or fail for
+ * other reasons will throw and be skipped by the test. Abstract classes throw
+ * a TypeError, as Python does for an ABC with abstract methods.
  */
-function _tryInstantiate(cls: AnyClass): unknown {
+function _tryInstantiate(cls: AnyClass, overrides: Record<string, unknown> = {}): unknown {
   if (ABSTRACT_CLASSES.has(cls)) {
     throw new TypeError(`Can't instantiate abstract class ${cls.name}`);
   }
-  return new (cls as any)({});
+  return new (cls as any)({ ...overrides });
+}
+
+/**
+ * Services that load models or files in their constructor. Each entry, keyed
+ * by "module.Name", holds the constructor options that make construction
+ * succeed offline. The real settings checks still run.
+ *
+ * Upstream also patches the model loaders (`Kokoro`, `Transcriber`,
+ * `WhisperModel`, `load_model`, `AutoModel`, `TTSModel.load_model`) for each
+ * entry. The TS ports load their models asynchronously in `start()` (or on
+ * first use), not in the constructor, so there is nothing to patch here.
+ */
+const _OFFLINE_SERVICES: Record<string, (cls: any) => Record<string, unknown>> = {
+  "pipecat.services.kokoro.tts.KokoroTTSService": (cls) => ({
+    settings: new cls.Settings({ voice: "af_heart" }),
+    // Existing files, so nothing is downloaded.
+    modelPath: import.meta.path,
+    voicesPath: import.meta.path,
+  }),
+  "pipecat.services.moonshine.stt.MoonshineSTTService": () => ({}),
+  "pipecat.services.whisper.stt.WhisperSTTService": () => ({}),
+  "pipecat.services.moondream.vision.MoondreamService": () => ({}),
+  "pipecat.services.funasr.stt.FunASRSTTService": () => ({}),
+  "pipecat.services.pocket_tts.tts.PocketTTSService": () => ({}),
+};
+
+/**
+ * The "module.Name" key of a discovered class. A class may be re-exported by
+ * another module, so a key listed in `_OFFLINE_SERVICES` wins.
+ */
+function _keyOf(cls: AnyClass): string {
+  const keys: string[] = [];
+  for (const [name, classes] of SERVICE_MODULES) {
+    if (classes.includes(cls)) keys.push(`${name}.${cls.name}`);
+  }
+  return keys.find((k) => k in _OFFLINE_SERVICES) ?? keys[0] ?? cls.name;
+}
+
+/**
+ * Instantiate a service, offline where it needs a stub, else skip if it can't be built.
+ *
+ * Returns `{ skip: true }` where upstream calls `pytest.skip()`; for a service
+ * in `_OFFLINE_SERVICES`, a construction error is returned as `{ error }` so the
+ * test fails with it, as upstream re-raises.
+ */
+function _instantiate(cls: AnyClass): { svc: unknown } | { skip: true } | { error: unknown } {
+  const key = _keyOf(cls);
+  const kwargs = _OFFLINE_SERVICES[key] ?? (() => ({}));
+  try {
+    return { svc: _tryInstantiate(cls, kwargs(cls)) };
+  } catch (e) {
+    rethrowIfCancelled(e);
+    if (key in _OFFLINE_SERVICES) return { error: e };
+    // Cannot instantiate with dummy args (needs real args or credentials).
+    return { skip: true };
+  }
 }
 
 /**
@@ -212,35 +268,39 @@ describe("test_service_settings_complete", () => {
   }
   for (const serviceCls of ALL_SERVICE_CLASSES) {
     const name = `test_service_settings_complete[${serviceCls.name}]`;
-    let svc: unknown;
-    try {
-      svc = _tryInstantiate(serviceCls);
-    } catch (e) {
-      rethrowIfCancelled(e);
+    const result = _instantiate(serviceCls);
+    if ("error" in result) {
+      test(name, () => {
+        throw result.error;
+      });
+      continue;
+    }
+    if ("skip" in result) {
       // Cannot instantiate with dummy args (needs real args or credentials);
       // upstream pytest.skip()s the same way.
       test.skip(name, () => {});
       continue;
     }
-    if (typeof svc !== "object" || svc === null || !("_settings" in svc)) {
-      // Service has no _settings (upstream pytest.skip()s too).
+    const svc = result.svc;
+    if (typeof svc !== "object" || svc === null || !("settings" in svc)) {
+      // Service has no settings (upstream pytest.skip()s too).
       test.skip(name, () => {});
       continue;
     }
     /**
-     * After construction, _settings must have no NOT_GIVEN values.
+     * After construction, settings must have no NOT_GIVEN values.
      *
      * This is what validateComplete() checks in start(). Catching it
      * here means we don't need a running pipeline to find missing defaults.
      */
     test(name, () => {
-      const settings = (svc as { _settings: Record<string, unknown> })._settings;
+      const settings = (svc as { settings: Record<string, unknown> }).settings;
       for (const field of Object.keys(settings)) {
         if (field === "extra") continue;
         const val = settings[field];
         expect(
           isGiven(val),
-          `${serviceCls.name}._settings.${field} is NOT_GIVEN after construction`,
+          `${serviceCls.name}.settings.${field} is NOT_GIVEN after construction`,
         ).toBe(true);
       }
     });

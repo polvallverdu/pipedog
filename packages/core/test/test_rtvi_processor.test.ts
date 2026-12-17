@@ -4,10 +4,11 @@
 //
 // Ported from pipecat: tests/test_rtvi_processor.py
 
-import { afterEach, beforeEach, describe, expect, type Mock, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import { Queue } from "@pipedog/asyncio";
+import { Event, waitFor } from "@pipedog/asyncio";
 import { KeypadEntry } from "../src/audio/dtmf/types.ts";
+import { SystemClock } from "../src/clocks/system_clock.ts";
 import {
   type Frame,
   InputAudioRawFrame,
@@ -15,43 +16,42 @@ import {
   InputTransportMessageFrame,
   type InputTransportMessageFrameOptions,
   InputTransportStartAudioStreamingFrame,
+  InterruptionFrame,
   LLMConfigureOutputFrame,
   LLMMessagesAppendFrame,
+  OutputTransportMessageUrgentFrame,
+  StartFrame,
   UserFileRawFrame,
   UserImageRawFrame,
 } from "../src/frames/frames.ts";
-import { RTVISendTextFrame } from "../src/processors/frameworks/rtvi/frames.ts";
+import {
+  FrameDirection,
+  FrameProcessorSetup,
+  type FrameProcessorSetupOptions,
+} from "../src/processors/frame_processor.ts";
+import {
+  RTVIClientMessageFrame,
+  RTVISendTextFrame,
+} from "../src/processors/frameworks/rtvi/frames.ts";
 import * as RTVI from "../src/processors/frameworks/rtvi/models.ts";
 import { RTVIProcessor } from "../src/processors/frameworks/rtvi/processor.ts";
-
-type AnyMock = Mock<(...args: any[]) => any>;
+import { type BaseTaskManager, TaskManager } from "../src/utils/asyncio/task_manager.ts";
 
 /**
- * View of the processor's protected members, which the upstream tests
- * reach into (and monkeypatch) directly.
+ * Build a setup configuration for a processor used outside a pipeline.
+ *
+ * Local port of upstream tests/frame_processor_helpers.py `frame_processor_setup`.
  */
-interface Internals {
-  _sendErrorResponse: AnyMock;
-  setClientReady: AnyMock;
-  pushFrame: AnyMock;
-  interruptBot: AnyMock;
-  _clientVersion: number[];
-  _messageQueue: Queue<[RTVI.Message, string | null]>;
-  _handleClientReady(requestId: string, data: RTVI.ClientReadyData | null): Promise<void>;
-  _handleAudioBuffer(data: unknown): Promise<void>;
-  _handleDtmf(data: RTVI.DTMFInputData): Promise<void>;
-  _handleSendFile(data: RTVI.SendFileData, messageId: string): Promise<void>;
-  _handleSendText(data: RTVI.SendTextData, messageId: string): Promise<void>;
-  _handleTransportMessage(frame: InputTransportMessageFrame): Promise<void>;
-  _handleMessage(message: RTVI.Message, userId: string | null): Promise<void>;
-}
-
-function internals(processor: RTVIProcessor): Internals {
-  return processor as unknown as Internals;
-}
-
-function asyncMock(): AnyMock {
-  return mock(async () => {});
+function frameProcessorSetup(
+  taskManager: BaseTaskManager | null = null,
+  options: Partial<FrameProcessorSetupOptions> = {},
+): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    ...options,
+    taskManager: taskManager as BaseTaskManager,
+  });
 }
 
 function latin1Bytes(s: string): Uint8Array {
@@ -62,50 +62,126 @@ function b64encode(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes));
 }
 
-function pushedFrames(p: Internals): Frame[] {
-  return p.pushFrame.mock.calls.map((c) => c[0] as Frame);
+// The id of the client message that marks the end of the messages before it.
+const _SYNC_ID = "sync";
+
+/** A started RTVIProcessor, the client messages it gets and what it pushes. */
+class _Client {
+  processor: RTVIProcessor;
+  // The transport messages the processor sends, and every other frame it pushes.
+  sent: Record<string, any>[] = [];
+  pushed: Frame[] = [];
+  #synced = new Event();
+
+  constructor() {
+    this.processor = new RTVIProcessor();
+    this.processor.pushFrame = (frame, direction) => this.#record(frame, direction);
+  }
+
+  async start(): Promise<void> {
+    await this.processor.setup(frameProcessorSetup(new TaskManager()));
+    await this.processor.processFrame(new StartFrame(), FrameDirection.DOWNSTREAM);
+    this.pushed.length = 0;
+  }
+
+  async cleanup(): Promise<void> {
+    await this.processor.cleanup();
+  }
+
+  /** Handle a client message, and wait until the processor is done with it. */
+  async receive(type: string, data: unknown = null, id = "msg-1"): Promise<void> {
+    const message: Record<string, unknown> = { label: RTVI.MESSAGE_LABEL, type, id };
+    if (data !== null && data !== undefined) {
+      message.data = data;
+    }
+    await this.receiveFrame(new InputTransportMessageFrame({ message }));
+  }
+
+  /** Handle a transport message, and wait until the processor is done with it. */
+  async receiveFrame(frame: InputTransportMessageFrame): Promise<void> {
+    await this.processor.processFrame(frame, FrameDirection.DOWNSTREAM);
+    // Messages are handled in order, so once this one is, so is the one before.
+    this.#synced.clear();
+    await this.processor.handleMessage(
+      new RTVI.Message({ type: "client-message", id: _SYNC_ID, data: { t: "sync" } }),
+    );
+    await waitFor(this.#synced.wait(), 5);
+  }
+
+  /** The errors the processor answered with. */
+  errors(): string[] {
+    return this.sent.filter((m) => m.type === "error-response").map((m) => m.data.error);
+  }
+
+  async #record(
+    frame: Frame,
+    _direction: FrameDirection = FrameDirection.DOWNSTREAM,
+  ): Promise<void> {
+    if (frame instanceof RTVIClientMessageFrame && frame.msgId === _SYNC_ID) {
+      this.#synced.set();
+    } else if (frame instanceof OutputTransportMessageUrgentFrame) {
+      this.sent.push(frame.message as Record<string, any>);
+    } else {
+      this.pushed.push(frame);
+    }
+  }
 }
 
-describe("TestRTVIClientReadyVersionHandling", () => {
-  let processor: RTVIProcessor;
-  let p: Internals;
+/** Shared setup of the upstream `_ClientTestCase`. */
+function clientTestCase(): { readonly client: _Client; newClient(): Promise<_Client> } {
+  const clients: _Client[] = [];
+  let client: _Client;
 
-  beforeEach(() => {
-    processor = new RTVIProcessor();
-    p = internals(processor);
+  async function newClient(): Promise<_Client> {
+    const c = new _Client();
+    await c.start();
+    clients.push(c);
+    return c;
+  }
+
+  beforeEach(async () => {
+    client = await newClient();
   });
 
   afterEach(async () => {
-    await processor.cleanup();
+    for (const c of clients.splice(0)) {
+      await c.cleanup();
+    }
   });
 
-  /** Helper to call _handleClientReady with a mocked _sendErrorResponse. */
-  async function callHandleClientReady(data: RTVI.ClientReadyData | null): Promise<void> {
-    p._sendErrorResponse = asyncMock();
-    p.setClientReady = asyncMock();
-    await p._handleClientReady("req-1", data);
+  return {
+    get client() {
+      return client;
+    },
+    newClient,
+  };
+}
+
+describe("TestRTVIClientReadyVersionHandling", () => {
+  const ctx = clientTestCase();
+
+  /** Send client-ready with `version`, or with no data when it's null. */
+  async function clientReady(version: string | null, client?: _Client): Promise<void> {
+    const c = client ?? ctx.client;
+    let data: unknown = null;
+    if (version !== null) {
+      data = { version, about: { library: "test-client" } };
+    }
+    await c.receive("client-ready", data, "req-1");
   }
 
   // -- Fully compatible versions (protocol major 2) -------------------------
 
   test("test_valid_version_2_0_0_sends_no_error", async () => {
-    const data = new RTVI.ClientReadyData({
-      version: "2.0.0",
-      about: new RTVI.AboutClientData({ library: "test-client" }),
-    });
-    await callHandleClientReady(data);
-    expect(p._sendErrorResponse).not.toHaveBeenCalled();
-    expect(p._clientVersion).toEqual([2, 0, 0]);
+    await clientReady("2.0.0");
+    expect(ctx.client.errors()).toEqual([]);
+    expect(ctx.client.processor.clientVersion).toEqual([2, 0, 0]);
   });
 
   test("test_valid_version_2_3_1_sends_no_error", async () => {
-    const data = new RTVI.ClientReadyData({
-      version: "2.3.1",
-      about: new RTVI.AboutClientData({ library: "test-client" }),
-    });
-    await callHandleClientReady(data);
-    expect(p._sendErrorResponse).not.toHaveBeenCalled();
-    expect(p._clientVersion).toEqual([2, 3, 1]);
+    await clientReady("2.3.1");
+    expect(ctx.client.errors()).toEqual([]);
+    expect(ctx.client.processor.clientVersion).toEqual([2, 3, 1]);
   });
 
   // -- Deprecated legacy version (1.4.x) ------------------------------------
@@ -116,69 +192,52 @@ describe("TestRTVIClientReadyVersionHandling", () => {
 
   test("test_legacy_version_sets_client_ready", async () => {
     // 1.4.x clients still become client-ready despite the warning.
-    const data = new RTVI.ClientReadyData({
-      version: "1.4.0",
-      about: new RTVI.AboutClientData({ library: "test-client" }),
-    });
-    await callHandleClientReady(data);
-    expect(p.setClientReady).toHaveBeenCalledTimes(1);
+    await clientReady("1.4.0");
+    expect(ctx.client.processor.clientReady).toBe(true);
   });
 
   test("test_legacy_version_1_0_0_sets_client_ready", async () => {
     // Any 1.x client is accepted as legacy.
-    const data = new RTVI.ClientReadyData({
-      version: "1.0.0",
-      about: new RTVI.AboutClientData({ library: "test-client" }),
-    });
-    await callHandleClientReady(data);
-    expect(p._sendErrorResponse).not.toHaveBeenCalled();
-    expect(p.setClientReady).toHaveBeenCalledTimes(1);
+    await clientReady("1.0.0");
+    expect(ctx.client.errors()).toEqual([]);
+    expect(ctx.client.processor.clientReady).toBe(true);
   });
 
   test("test_legacy_version_1_2_0_sets_client_ready", async () => {
     // Any 1.x client is accepted as legacy.
-    const data = new RTVI.ClientReadyData({
-      version: "1.2.0",
-      about: new RTVI.AboutClientData({ library: "test-client" }),
-    });
-    await callHandleClientReady(data);
-    expect(p._sendErrorResponse).not.toHaveBeenCalled();
-    expect(p.setClientReady).toHaveBeenCalledTimes(1);
+    await clientReady("1.2.0");
+    expect(ctx.client.errors()).toEqual([]);
+    expect(ctx.client.processor.clientReady).toBe(true);
   });
 
   // -- Incompatible versions ------------------------------------------------
 
   test("test_version_below_1_0_0_sends_error", async () => {
-    const data = new RTVI.ClientReadyData({
-      version: "0.3.0",
-      about: new RTVI.AboutClientData({ library: "test-client" }),
-    });
-    await callHandleClientReady(data);
-    expect(p._sendErrorResponse).toHaveBeenCalledTimes(1);
-    const errorMsg = p._sendErrorResponse.mock.calls[0]?.[1] as string;
+    await clientReady("0.3.0");
+    const errors = ctx.client.errors();
+    expect(errors.length).toEqual(1);
+    const errorMsg = errors[0] as string;
     expect(errorMsg).toContain("0.3.0");
     expect(errorMsg).toContain("not compatible");
   });
 
   test("test_no_version_sends_error", async () => {
-    // Client sends no data (data=None).
-    await callHandleClientReady(null);
-    expect(p._sendErrorResponse).toHaveBeenCalledTimes(1);
-    const errorMsg = p._sendErrorResponse.mock.calls[0]?.[1] as string;
-    expect(errorMsg).toContain("unknown");
+    // Client sends no data.
+    await clientReady(null);
+    const errors = ctx.client.errors();
+    expect(errors.length).toEqual(1);
+    expect(errors[0]).toContain("unknown");
   });
 
   test("test_invalid_version_format_sends_error", async () => {
     const badVersions = ["not-a-version", "123", "1.2.3.0", "junk", "1.2"];
     for (const version of badVersions) {
       // subTest(version=version)
-      const data = new RTVI.ClientReadyData({
-        version,
-        about: new RTVI.AboutClientData({ library: "test-client" }),
-      });
-      await callHandleClientReady(data);
-      expect(p._sendErrorResponse).toHaveBeenCalledTimes(1);
-      const errorMsg = p._sendErrorResponse.mock.calls[0]?.[1] as string;
+      const client = await ctx.newClient();
+      await clientReady(version, client);
+      const errors = client.errors();
+      expect(errors.length).toEqual(1);
+      const errorMsg = errors[0] as string;
       expect(errorMsg).toContain("Invalid client version format");
       expect(errorMsg).toContain(version);
     }
@@ -188,89 +247,97 @@ describe("TestRTVIClientReadyVersionHandling", () => {
     // Incompatible version errors should append the compatibility warning.
     for (const version of ["0.9.9", "3.0.0"]) {
       // subTest(version=version)
-      const data = new RTVI.ClientReadyData({
-        version,
-        about: new RTVI.AboutClientData({ library: "test-client" }),
-      });
-      await callHandleClientReady(data);
-      const calls = p._sendErrorResponse.mock.calls;
-      const errorMsg = calls[calls.length - 1]?.[1] as string;
-      expect(errorMsg).toContain("Compatibility issues may occur");
+      const client = await ctx.newClient();
+      await clientReady(version, client);
+      const errors = client.errors();
+      expect(errors.length).toEqual(1);
+      expect(errors[0]).toContain("Compatibility issues may occur");
     }
   });
 
   test("test_client_ready_is_set_even_on_version_error", async () => {
     // Client-ready state should be set regardless of version errors.
-    const data = new RTVI.ClientReadyData({
-      version: "0.3.0",
-      about: new RTVI.AboutClientData({ library: "test-client" }),
-    });
-    await callHandleClientReady(data);
-    expect(p.setClientReady).toHaveBeenCalledTimes(1);
+    await clientReady("0.3.0");
+    expect(ctx.client.processor.clientReady).toBe(true);
   });
 
   test("test_client_ready_is_set_when_no_data", async () => {
-    await callHandleClientReady(null);
-    expect(p.setClientReady).toHaveBeenCalledTimes(1);
+    await clientReady(null);
+    expect(ctx.client.processor.clientReady).toBe(true);
   });
 
   test("test_client_ready_pushes_start_audio_streaming_frame", async () => {
-    p.pushFrame = asyncMock();
-    await callHandleClientReady(null);
-    const pushed = pushedFrames(p);
-    expect(pushed.some((f) => f instanceof InputTransportStartAudioStreamingFrame)).toBe(true);
+    await clientReady(null);
+    expect(ctx.client.pushed.some((f) => f instanceof InputTransportStartAudioStreamingFrame)).toBe(
+      true,
+    );
   });
 });
 
 describe("TestRTVIFrameBasedAudio", () => {
-  let processor: RTVIProcessor | undefined;
-
-  afterEach(async () => {
-    await processor?.cleanup();
-    processor = undefined;
-  });
+  const ctx = clientTestCase();
 
   // The `transport` constructor parameter is deprecated upstream and not ported.
   test.skip("test_transport_param_is_deprecated", () => {});
 
-  test("test_audio_buffer_pushes_input_audio_frame_downstream", async () => {
-    processor = new RTVIProcessor();
-    const p = internals(processor);
-    p.pushFrame = asyncMock();
-    await p._handleAudioBuffer({ base64Audio: "AAAA", sampleRate: 16000, numChannels: 1 });
-    const pushed = pushedFrames(p);
+  test("test_raw_audio_pushes_input_audio_frame_downstream", async () => {
+    await ctx.client.receive("raw-audio", {
+      base64Audio: "AAAA",
+      sampleRate: 16000,
+      numChannels: 1,
+    });
+    const pushed = ctx.client.pushed;
+    expect(ctx.client.errors()).toEqual([]);
     expect(pushed.length).toEqual(1);
     expect(pushed[0]).toBeInstanceOf(InputAudioRawFrame);
     expect((pushed[0] as InputAudioRawFrame).sampleRate).toEqual(16000);
   });
+
+  test("test_raw_audio_batch_pushes_one_frame_per_chunk_in_order", async () => {
+    const chunks = [b64encode(new Uint8Array([1, 0])), b64encode(new Uint8Array([2, 0]))];
+    await ctx.client.receive("raw-audio-batch", {
+      base64AudioBatch: chunks,
+      sampleRate: 16000,
+      numChannels: 1,
+    });
+    expect(ctx.client.errors()).toEqual([]);
+    expect(ctx.client.pushed.map((f) => (f as InputAudioRawFrame).audio)).toEqual([
+      new Uint8Array([1, 0]),
+      new Uint8Array([2, 0]),
+    ]);
+  });
+
+  test("test_raw_audio_without_sample_rate_gets_error_response", async () => {
+    await ctx.client.receive("raw-audio", { base64Audio: "AAAA", numChannels: 1 });
+    expect(ctx.client.errors().length).toEqual(1);
+    expect(ctx.client.pushed).toEqual([]);
+  });
+
+  test("test_raw_audio_batch_with_bad_chunk_pushes_nothing", async () => {
+    await ctx.client.receive("raw-audio-batch", {
+      base64AudioBatch: ["AAAA", "not base64!"],
+      sampleRate: 16000,
+      numChannels: 1,
+    });
+    expect(ctx.client.errors().length).toEqual(1);
+    expect(ctx.client.pushed).toEqual([]);
+  });
 });
 
 describe("TestRTVIDTMF", () => {
-  let processor: RTVIProcessor | undefined;
-
-  afterEach(async () => {
-    await processor?.cleanup();
-    processor = undefined;
-  });
+  const ctx = clientTestCase();
 
   test("test_dtmf_pushes_input_dtmf_frame_downstream", async () => {
-    processor = new RTVIProcessor();
-    const p = internals(processor);
-    p.pushFrame = asyncMock();
-    await p._handleDtmf(new RTVI.DTMFInputData({ buttons: [KeypadEntry.ONE] }));
-    const pushed = pushedFrames(p);
+    await ctx.client.receive("dtmf", { buttons: ["1"] });
+    const pushed = ctx.client.pushed;
     expect(pushed.length).toEqual(1);
     expect(pushed[0]).toBeInstanceOf(InputDTMFFrame);
     expect((pushed[0] as InputDTMFFrame).button).toEqual(KeypadEntry.ONE);
   });
 
   test("test_dtmf_sequence_pushes_one_frame_per_key_in_order", async () => {
-    processor = new RTVIProcessor();
-    const p = internals(processor);
-    p.pushFrame = asyncMock();
-    const data = RTVI.DTMFInputData.modelValidate({ buttons: ["1", "2", "#"] });
-    await p._handleDtmf(data);
-    const pushed = pushedFrames(p);
+    await ctx.client.receive("dtmf", { buttons: ["1", "2", "#"] });
+    const pushed = ctx.client.pushed;
     expect(pushed.length).toEqual(3);
     for (const frame of pushed) {
       expect(frame).toBeInstanceOf(InputDTMFFrame);
@@ -298,22 +365,9 @@ describe("TestRTVIDTMF", () => {
 });
 
 describe("TestRTVISendFile", () => {
-  let processor: RTVIProcessor;
-  let p: Internals;
+  const ctx = clientTestCase();
 
-  beforeEach(() => {
-    processor = new RTVIProcessor();
-    p = internals(processor);
-    p.pushFrame = asyncMock();
-    p._sendErrorResponse = asyncMock();
-    p.interruptBot = asyncMock();
-  });
-
-  afterEach(async () => {
-    await processor.cleanup();
-  });
-
-  function makeSendFileData(
+  async function sendFile(
     source: RTVI.FileBytes | RTVI.FileUrl,
     {
       fmt = "application/pdf",
@@ -326,12 +380,22 @@ describe("TestRTVISendFile", () => {
       content?: string;
       options?: RTVI.SendFileOptions | null;
     } = {},
-  ): RTVI.SendFileData {
-    return new RTVI.SendFileData({
+  ): Promise<void> {
+    const data = new RTVI.SendFileData({
       content,
       file: new RTVI.File({ format: fmt, name, source }),
       options: options ?? new RTVI.SendFileOptions({ runImmediately: false, audioResponse: true }),
     });
+    await ctx.client.receive("send-file", data.modelDump());
+  }
+
+  /** What the processor pushed, without the interruptions it broadcast. */
+  function pushedFrames(): Frame[] {
+    return ctx.client.pushed.filter((f) => !(f instanceof InterruptionFrame));
+  }
+
+  function interrupted(): boolean {
+    return ctx.client.pushed.some((f) => f instanceof InterruptionFrame);
   }
 
   // -- FileBytes ------------------------------------------------------------
@@ -339,10 +403,9 @@ describe("TestRTVISendFile", () => {
   test("test_file_bytes_pdf_pushes_user_file_frame", async () => {
     const raw = latin1Bytes("%PDF-1.4 fake content");
     const b64 = b64encode(raw);
-    const data = makeSendFileData(new RTVI.FileBytes({ bytes: b64 }), { fmt: "application/pdf" });
-    await p._handleSendFile(data, "msg-1");
+    await sendFile(new RTVI.FileBytes({ bytes: b64 }), { fmt: "application/pdf" });
 
-    const frames = pushedFrames(p);
+    const frames = pushedFrames();
     expect(frames.length).toEqual(1);
     expect(frames[0]).toBeInstanceOf(UserFileRawFrame);
     const frame = frames[0] as UserFileRawFrame;
@@ -353,23 +416,21 @@ describe("TestRTVISendFile", () => {
   test("test_file_bytes_pdf_stores_filename", async () => {
     const raw = latin1Bytes("%PDF-1.4 fake content");
     const b64 = b64encode(raw);
-    const data = makeSendFileData(new RTVI.FileBytes({ bytes: b64 }), {
+    await sendFile(new RTVI.FileBytes({ bytes: b64 }), {
       fmt: "application/pdf",
       name: "report.pdf",
     });
-    await p._handleSendFile(data, "msg-1");
 
-    const frames = pushedFrames(p);
+    const frames = pushedFrames();
     expect((frames[0] as UserFileRawFrame).filename).toEqual("report.pdf");
   });
 
   test("test_file_bytes_image_pushes_user_image_frame_with_bytes", async () => {
     const raw = latin1Bytes("\x89PNG\r\n\x1a\n fake png");
     const b64 = b64encode(raw);
-    const data = makeSendFileData(new RTVI.FileBytes({ bytes: b64 }), { fmt: "image/png" });
-    await p._handleSendFile(data, "msg-1");
+    await sendFile(new RTVI.FileBytes({ bytes: b64 }), { fmt: "image/png" });
 
-    const frames = pushedFrames(p);
+    const frames = pushedFrames();
     expect(frames.length).toEqual(1);
     expect(frames[0]).toBeInstanceOf(UserImageRawFrame);
     const frame = frames[0] as UserImageRawFrame;
@@ -383,12 +444,9 @@ describe("TestRTVISendFile", () => {
     const raw = latin1Bytes("%PDF-1.4 fake content");
     const b64 = b64encode(raw);
     const dataUrl = `data:application/pdf;base64,${b64}`;
-    const data = makeSendFileData(new RTVI.FileBytes({ bytes: dataUrl }), {
-      fmt: "application/pdf",
-    });
-    await p._handleSendFile(data, "msg-1");
+    await sendFile(new RTVI.FileBytes({ bytes: dataUrl }), { fmt: "application/pdf" });
 
-    const frames = pushedFrames(p);
+    const frames = pushedFrames();
     expect(frames.length).toEqual(1);
     expect(frames[0]).toBeInstanceOf(UserFileRawFrame);
     expect((frames[0] as UserFileRawFrame).file).toEqual(dataUrl);
@@ -398,10 +456,9 @@ describe("TestRTVISendFile", () => {
     const raw = latin1Bytes("\x89PNG\r\n\x1a\n fake png");
     const b64 = b64encode(raw);
     const dataUrl = `data:image/png;base64,${b64}`;
-    const data = makeSendFileData(new RTVI.FileBytes({ bytes: dataUrl }), { fmt: "image/png" });
-    await p._handleSendFile(data, "msg-1");
+    await sendFile(new RTVI.FileBytes({ bytes: dataUrl }), { fmt: "image/png" });
 
-    const frames = pushedFrames(p);
+    const frames = pushedFrames();
     expect(frames.length).toEqual(1);
     expect(frames[0]).toBeInstanceOf(UserImageRawFrame);
     expect((frames[0] as UserImageRawFrame).image).toEqual(raw);
@@ -410,12 +467,11 @@ describe("TestRTVISendFile", () => {
   // -- FileUrl (always passed through unresolved) ----------------------------
 
   test("test_file_url_pushes_user_file_frame_with_url_source", async () => {
-    const data = makeSendFileData(new RTVI.FileUrl({ url: "https://example.com/doc.pdf" }), {
+    await sendFile(new RTVI.FileUrl({ url: "https://example.com/doc.pdf" }), {
       fmt: "application/pdf",
     });
-    await p._handleSendFile(data, "msg-1");
 
-    const frames = pushedFrames(p);
+    const frames = pushedFrames();
     expect(frames.length).toEqual(1);
     expect(frames[0]).toBeInstanceOf(UserFileRawFrame);
     const frame = frames[0] as UserFileRawFrame;
@@ -425,12 +481,11 @@ describe("TestRTVISendFile", () => {
 
   test("test_file_url_image_pushes_user_file_frame_not_image_frame", async () => {
     // A URL-sourced image stays a file frame; resolution happens at the LLM service.
-    const data = makeSendFileData(new RTVI.FileUrl({ url: "https://example.com/photo.png" }), {
+    await sendFile(new RTVI.FileUrl({ url: "https://example.com/photo.png" }), {
       fmt: "image/png",
     });
-    await p._handleSendFile(data, "msg-1");
 
-    const frames = pushedFrames(p);
+    const frames = pushedFrames();
     expect(frames.length).toEqual(1);
     expect(frames[0]).toBeInstanceOf(UserFileRawFrame);
     expect((frames[0] as UserFileRawFrame).type).toEqual("url");
@@ -443,11 +498,10 @@ describe("TestRTVISendFile", () => {
       "pipecat:0123456789abcdef0123456789abcdef",
     ]) {
       // subTest(url=url)
-      p.pushFrame.mockClear();
-      const data = makeSendFileData(new RTVI.FileUrl({ url }), { fmt: "application/pdf" });
-      await p._handleSendFile(data, "msg-1");
+      ctx.client.pushed.length = 0;
+      await sendFile(new RTVI.FileUrl({ url }), { fmt: "application/pdf" });
 
-      const frames = pushedFrames(p);
+      const frames = pushedFrames();
       expect(frames.length).toEqual(1);
       expect(frames[0]).toBeInstanceOf(UserFileRawFrame);
       const frame = frames[0] as UserFileRawFrame;
@@ -459,26 +513,24 @@ describe("TestRTVISendFile", () => {
   // -- Options ---------------------------------------------------------------
 
   test("test_run_immediately_true_interrupts_bot", async () => {
-    const data = makeSendFileData(new RTVI.FileUrl({ url: "https://example.com/doc.pdf" }), {
+    await sendFile(new RTVI.FileUrl({ url: "https://example.com/doc.pdf" }), {
       fmt: "application/pdf",
       options: new RTVI.SendFileOptions({ runImmediately: true }),
     });
-    await p._handleSendFile(data, "msg-1");
 
-    expect(p.interruptBot).toHaveBeenCalledTimes(1);
-    const frames = pushedFrames(p);
+    expect(interrupted()).toBe(true);
+    const frames = pushedFrames();
     expect(frames.length).toEqual(1);
     expect((frames[0] as UserFileRawFrame).runLlm).toBe(true);
   });
 
   test("test_run_immediately_false_does_not_interrupt_bot", async () => {
-    const data = makeSendFileData(new RTVI.FileUrl({ url: "https://example.com/doc.pdf" }), {
+    await sendFile(new RTVI.FileUrl({ url: "https://example.com/doc.pdf" }), {
       fmt: "application/pdf",
     });
-    await p._handleSendFile(data, "msg-1");
 
-    expect(p.interruptBot).not.toHaveBeenCalled();
-    const frames = pushedFrames(p);
+    expect(interrupted()).toBe(false);
+    const frames = pushedFrames();
     expect((frames[0] as UserFileRawFrame).runLlm).toBe(false);
   });
 });
@@ -498,80 +550,70 @@ class ParticipantMessageFrame extends InputTransportMessageFrame {
 }
 
 describe("TestRTVISendText", () => {
-  let processor: RTVIProcessor;
-  let p: Internals;
+  const ctx = clientTestCase();
 
-  beforeEach(() => {
-    processor = new RTVIProcessor();
-    p = internals(processor);
-    p.pushFrame = asyncMock();
-    p.interruptBot = asyncMock();
-    p._messageQueue = new Queue();
-  });
-
-  afterEach(async () => {
-    await processor.cleanup();
-  });
+  function sendTextMessage(options: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      label: RTVI.MESSAGE_LABEL,
+      type: "send-text",
+      id: "msg-1",
+      data: { content: "Hello.", options: { run_immediately: false, ...options } },
+    };
+  }
 
   test("test_the_text_is_acknowledged_once_it_is_appended", async () => {
-    const data = new RTVI.SendTextData({
-      content: "Hello.",
-      options: new RTVI.SendTextOptions({ runImmediately: false }),
-    });
-    await p._handleSendText(data, "msg-1");
+    await ctx.client.receiveFrame(new InputTransportMessageFrame({ message: sendTextMessage() }));
 
-    const frames = pushedFrames(p);
+    const frames = ctx.client.pushed;
     expect(frames.map((f) => f.constructor)).toEqual([LLMMessagesAppendFrame, RTVISendTextFrame]);
     const ack = frames[1] as RTVISendTextFrame;
     expect([ack.msgId, ack.text]).toEqual(["msg-1", "Hello."]);
   });
 
-  async function receive(frame: InputTransportMessageFrame): Promise<void> {
-    await p._handleTransportMessage(frame);
-    await p._handleMessage(...p._messageQueue.getNowait());
-  }
-
-  function sendTextMessage(): Record<string, unknown> {
-    return {
-      label: RTVI.MESSAGE_LABEL,
-      type: "send-text",
-      id: "msg-1",
-      data: { content: "Hello.", options: { run_immediately: false } },
-    };
-  }
-
   test("test_the_text_is_acknowledged_with_the_sender_the_transport_names", async () => {
-    await receive(
+    await ctx.client.receiveFrame(
       new ParticipantMessageFrame({ message: sendTextMessage(), participantId: "user" }),
     );
 
-    const frame = pushedFrames(p).at(-1);
+    const frame = ctx.client.pushed.at(-1);
     expect(frame).toBeInstanceOf(RTVISendTextFrame);
     const ack = frame as RTVISendTextFrame;
     expect([ack.msgId, ack.userId]).toEqual(["msg-1", "user"]);
   });
 
   test("test_the_text_is_acknowledged_without_a_sender_the_transport_doesnt_name", async () => {
-    await receive(new InputTransportMessageFrame({ message: sendTextMessage() }));
+    await ctx.client.receiveFrame(new InputTransportMessageFrame({ message: sendTextMessage() }));
 
-    const frame = pushedFrames(p).at(-1);
+    const frame = ctx.client.pushed.at(-1);
     expect(frame).toBeInstanceOf(RTVISendTextFrame);
     const ack = frame as RTVISendTextFrame;
     expect([ack.msgId, ack.userId]).toEqual(["msg-1", null]);
   });
 
   test("test_the_text_is_acknowledged_before_the_tts_setting_is_restored", async () => {
-    const data = new RTVI.SendTextData({
-      content: "Hello.",
-      options: new RTVI.SendTextOptions({ runImmediately: false, audioResponse: false }),
-    });
-    await p._handleSendText(data, "msg-1");
+    await ctx.client.receiveFrame(
+      new InputTransportMessageFrame({ message: sendTextMessage({ audio_response: false }) }),
+    );
 
-    expect(pushedFrames(p).map((f) => f.constructor)).toEqual([
+    expect(ctx.client.pushed.map((f) => f.constructor)).toEqual([
       LLMConfigureOutputFrame,
       LLMMessagesAppendFrame,
       RTVISendTextFrame,
       LLMConfigureOutputFrame,
     ]);
+  });
+});
+
+describe("TestRTVITransportMessage", () => {
+  const ctx = clientTestCase();
+
+  test("test_a_message_that_isnt_a_dict_is_ignored", async () => {
+    // A client can send any JSON value, but only a dict can be an RTVI message.
+    for (const message of [["hello"], "hello", 1, null]) {
+      // subTest(message=message)
+      await ctx.client.receiveFrame(new InputTransportMessageFrame({ message }));
+      expect(ctx.client.sent).toEqual([]);
+      expect(ctx.client.pushed).toEqual([]);
+    }
   });
 });

@@ -6,7 +6,6 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { TextSegmentMap } from "../src/utils/context/text_segment_map.ts";
 import { WordCompletionTracker } from "../src/utils/context/word_completion_tracker.ts";
 import { alnumOnly } from "../src/utils/text/alnum_utils.ts";
 
@@ -1859,7 +1858,7 @@ describe("TestUserFacingTextStrayAngleBracket", () => {
 
 describe("TestWordBelongsHereLiteralAngleBracketWord", () => {
   // End-to-end companion to
-  // TestClassifyHopLiteralMatchHandlesStrayAngleBracket (test_text_segment_map.py):
+  // TestLiteralAngleBracketWord (test_text_segment_map.py):
   // a literal '<3' arriving as its own word-timestamp token, mid-stream, is
   // recognized by literal matching and consumed normally -- not rejected as
   // an unrecognized word, and not force-completing the frame.
@@ -2138,17 +2137,22 @@ describe("TestWordCompletionTrackerWithTransforms", () => {
       tracker.addWordAndCheckComplete(word);
     }
   }
-  // --- segment map construction ---
+  // --- tracking through the transform ---
 
-  test("test_segment_map_built_when_alnum_differs", () => {
-    // Segment map is created when tts_text and user_facing_text differ in alnum content.
-    expect(_tracker()._segmentMap).not.toBeNull();
+  test("test_transformed_text_is_tracked_to_the_end", () => {
+    // Every word of a text whose alnum content differs from the TTS text is tracked.
+    const tracker = _tracker();
+    _advance(tracker, ..._BILLING_WORDS);
+    expect(tracker.isComplete).toBeTruthy();
+    expect(tracker.getAccumulatedUserFacingText()).toEqual(_BILLING_UF);
   });
 
-  test("test_segment_map_always_built", () => {
-    // A segment map is always built, regardless of whether alnum sequences differ.
+  test("test_untransformed_text_is_tracked_word_by_word", () => {
+    // Without a transform the user-facing cursor follows each word.
     const tracker = new WordCompletionTracker("hello world");
-    expect(tracker._segmentMap).toBeInstanceOf(TextSegmentMap);
+    tracker.addWordAndCheckComplete("hello");
+    expect(tracker.getAccumulatedUserFacingText()).toEqual("hello");
+    expect(tracker.suppressInContext()).toBeFalsy();
   });
   // --- suppress_in_context ---
 
@@ -2190,23 +2194,24 @@ describe("TestWordCompletionTrackerWithTransforms", () => {
   // --- user-facing cursor alignment ---
 
   test("test_user_facing_pos_held_during_transformed_segment", () => {
-    // user_facing_pos must not advance while 'five' is in the transformed segment.
+    // The user-facing cursor must not advance while 'five' is in the transformed segment.
     const tracker = _tracker();
     _advance(tracker, "Your", "balance", "is");
-    const posAfterSeg1 = tracker._userFacingPos;
+    const accumulatedAfterSeg1 = tracker.getAccumulatedUserFacingText();
     tracker.addWordAndCheckComplete("five");
-    expect(tracker._userFacingPos).toEqual(posAfterSeg1);
+    expect(tracker.getAccumulatedUserFacingText()).toEqual(accumulatedAfterSeg1);
   });
 
   test("test_user_facing_pos_jumps_when_segment_completes", () => {
-    // user_facing_pos jumps to end of '$5,' after 'dollars,' is processed.
+    // The user-facing cursor jumps to the end of '$5,' after 'dollars,' is processed.
     const tracker = _tracker();
     _advance(tracker, "Your", "balance", "is", "five");
-    const posBefore = tracker._userFacingPos;
+    const posBefore = tracker.getAccumulatedUserFacingText().length;
     tracker.addWordAndCheckComplete("dollars,");
+    const posAfter = tracker.getAccumulatedUserFacingText().length;
     const expected = _BILLING_UF.indexOf("$5,") + "$5,".length; // 16 + 3 = 19
-    expect(tracker._userFacingPos).toEqual(expected);
-    expect(tracker._userFacingPos).toBeGreaterThan(posBefore);
+    expect(posAfter).toEqual(expected);
+    expect(posAfter).toBeGreaterThan(posBefore);
   });
 
   test("test_accumulated_user_facing_after_transform_segment", () => {
@@ -3521,5 +3526,105 @@ describe("TestTagsOnlyTheLLMTextCarries", () => {
     });
     tracker.addWordAndCheckComplete("I'm");
     expect(tracker.getRemainingLlmText()).toEqual("so sorry.");
+  });
+});
+
+describe("TestWordsCarryingTheirOwnSpacing", () => {
+  // A word that carries its own spacing gets no space put before it downstream,
+  // so the space the text has in front of it comes with the word.
+  test("test_word_brings_the_space_before_it", () => {
+    const text = "ค่ะ คุณ";
+    const tracker = new WordCompletionTracker(text, { llmText: text });
+    tracker.addWordAndCheckComplete("ค่ะ");
+    tracker.addWordAndCheckComplete("คุ");
+    expect(tracker.getWordForFrame(false)).toEqual(" คุ");
+    expect(tracker.getLlmConsumed(false)).toEqual(" คุ");
+  });
+
+  test("test_word_based_timestamps_are_trimmed", () => {
+    const text = "Hello world";
+    const tracker = new WordCompletionTracker(text, { llmText: text });
+    tracker.addWordAndCheckComplete("Hello");
+    tracker.addWordAndCheckComplete("world");
+    expect(tracker.getWordForFrame()).toEqual("world");
+    expect(tracker.getLlmConsumed()).toEqual("world");
+  });
+});
+
+describe("TestComparisonSignsAreSpokenText", () => {
+  // A `<` or `>` used as a comparison is text, and every cursor walks it as
+  // text: nothing reaches past the words reported so far.
+  function _walk(
+    text: string,
+    words: string[],
+  ): [WordCompletionTracker, [string | null, string, string][]] {
+    const tracker = new WordCompletionTracker(text, { llmText: text });
+    const steps: [string | null, string, string][] = [];
+    for (const word of words) {
+      tracker.addWordAndCheckComplete(word);
+      steps.push([
+        tracker.getWordForFrame(),
+        tracker.getAccumulatedLlmText(),
+        tracker.getAccumulatedUserFacingText(),
+      ]);
+    }
+    return [tracker, steps];
+  }
+
+  test("test_signs_reported_as_words", () => {
+    const [tracker, steps] = _walk("Is 3 < 5 and 7 > 2?", [
+      "Is",
+      "3",
+      "<",
+      "5",
+      "and",
+      "7",
+      ">",
+      "2?",
+    ]);
+    expect(steps).toEqual([
+      ["Is", "Is", "Is"],
+      ["3", "Is 3", "Is 3"],
+      ["<", "Is 3 <", "Is 3 <"],
+      ["5", "Is 3 < 5", "Is 3 < 5"],
+      ["and", "Is 3 < 5 and", "Is 3 < 5 and"],
+      ["7", "Is 3 < 5 and 7", "Is 3 < 5 and 7"],
+      [">", "Is 3 < 5 and 7 >", "Is 3 < 5 and 7 >"],
+      ["2?", "Is 3 < 5 and 7 > 2?", "Is 3 < 5 and 7 > 2?"],
+    ]);
+    expect(tracker.isComplete).toBeTruthy();
+  });
+
+  test("test_signs_not_reported", () => {
+    const [tracker, steps] = _walk("Is 3 < 5 and 7 > 2?", ["Is", "3", "5", "and", "7", "2?"]);
+    expect(steps.map(([, llm]) => llm)).toEqual([
+      "Is",
+      "Is 3",
+      "Is 3 < 5",
+      "Is 3 < 5 and",
+      "Is 3 < 5 and 7",
+      "Is 3 < 5 and 7 > 2?",
+    ]);
+    expect(steps.map(([word]) => word)).toEqual(["Is", "3", "5", "and", "7", "2?"]);
+    expect(tracker.isComplete).toBeTruthy();
+  });
+
+  test("test_unspaced_signs", () => {
+    const [tracker, steps] = _walk("Is 3<5 and 7>2?", ["Is", "3<5", "and", "7>2?"]);
+    expect(steps).toEqual([
+      ["Is", "Is", "Is"],
+      ["3<5", "Is 3<5", "Is 3<5"],
+      ["and", "Is 3<5 and", "Is 3<5 and"],
+      ["7>2?", "Is 3<5 and 7>2?", "Is 3<5 and 7>2?"],
+    ]);
+    expect(tracker.isComplete).toBeTruthy();
+  });
+
+  test("test_minimax_pause_tag_is_not_shown", () => {
+    const [tracker, steps] = _walk("Sure <#0.5#> one moment", ["Sure", "one", "moment"]);
+    expect(steps.map(([word]) => word)).toEqual(["Sure", "one", "moment"]);
+    expect(steps.at(-1)![1]).toEqual("Sure <#0.5#> one moment");
+    expect(steps.at(-1)![2]).not.toContain("#");
+    expect(tracker.isComplete).toBeTruthy();
   });
 });

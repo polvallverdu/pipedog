@@ -18,7 +18,15 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { ErrorFrame, TranscriptionFrame } from "../src/frames/frames.ts";
+import {
+  ErrorFrame,
+  InputAudioRawFrame,
+  TranscriptionFrame,
+  VADUserStartedSpeakingFrame,
+  VADUserStoppedSpeakingFrame,
+} from "../src/frames/frames.ts";
+import { PipelineParams } from "../src/pipeline/worker.ts";
+import { runTest } from "../src/tests/utils.ts";
 import { Language } from "../src/transcriptions/language.ts";
 
 // The service module lives in @pipedog/funasr, loaded dynamically after the mock.
@@ -91,9 +99,9 @@ describe("test_funasr_stt", () => {
   test("test_funasr_stt_defaults_use_stt_settings", () => {
     const service = new stt.FunASRSTTService();
 
-    expect(service._settings.model).toBe("iic/SenseVoiceSmall");
-    expect(service._settings.language).toBe("en");
-    expect(service._settings.useItn).toBe(true);
+    expect(service.settings.model).toBe("iic/SenseVoiceSmall");
+    expect(service.settings.language).toBe("en");
+    expect(service.settings.useItn).toBe(true);
     expect(FakeAutoModel.instances.at(-1)!.kwargs).toEqual({
       model: "iic/SenseVoiceSmall",
       device: "cpu",
@@ -111,9 +119,9 @@ describe("test_funasr_stt", () => {
       }),
     });
 
-    expect(service._settings.model).toBe("custom/sensevoice");
-    expect(service._settings.language).toBe("zh");
-    expect(service._settings.useItn).toBe(false);
+    expect(service.settings.model).toBe("custom/sensevoice");
+    expect(service.settings.language).toBe("zh");
+    expect(service.settings.useItn).toBe(false);
     expect(FakeAutoModel.instances.at(-1)!.kwargs).toEqual({
       model: "custom/sensevoice",
       device: "cuda",
@@ -164,7 +172,53 @@ describe("test_funasr_stt", () => {
     expect(generateCall.useItn).toBe(false);
   });
 
+  test("test_segment_reaches_the_model_as_raw_pcm", async () => {
+    const service = new stt.FunASRSTTService({ trailingSilenceSecs: 0 });
+    // np.arange(1, 161, dtype=np.int16)
+    const samples = Int16Array.from({ length: 160 }, (_, i) => i + 1);
+
+    await runTest(service, {
+      framesToSend: [
+        new VADUserStartedSpeakingFrame(),
+        new InputAudioRawFrame({
+          audio: new Uint8Array(samples.buffer),
+          sampleRate: 16000,
+          numChannels: 1,
+        }),
+        new VADUserStoppedSpeakingFrame(),
+      ],
+      pipelineParams: new PipelineParams({ audioInSampleRate: 16000 }),
+    });
+
+    const received = FakeAutoModel.instances.at(-1)!.generateCalls.at(-1)!.input as Float32Array;
+    // (received * 32768.0).astype(np.int16)
+    expect(Array.from(Int16Array.from(received, (x) => Math.trunc(x * 32768.0)))).toEqual(
+      Array.from(samples),
+    );
+  });
+
+  test("test_8khz_input_reaches_the_model_at_16khz", async () => {
+    const service = new stt.FunASRSTTService({ trailingSilenceSecs: 0 });
+    // b"\x00\x00" * 8000
+    const oneSecond = new Uint8Array(16000);
+
+    await runTest(service, {
+      framesToSend: [
+        new VADUserStartedSpeakingFrame(),
+        new InputAudioRawFrame({ audio: oneSecond, sampleRate: 8000, numChannels: 1 }),
+        new VADUserStoppedSpeakingFrame(),
+      ],
+      pipelineParams: new PipelineParams({ audioInSampleRate: 8000 }),
+    });
+
+    const input = FakeAutoModel.instances.at(-1)!.generateCalls.at(-1)!.input as Float32Array;
+    expect(input.length).toBe(16000);
+  });
+
   test("test_run_stt_returns_error_frame_when_model_is_missing", async () => {
+    // DIVERGENCE: upstream monkeypatches `stt.AutoModel` to a factory that
+    // returns None. `new` in JS cannot produce null, so the service's model is
+    // cleared after construction instead.
     const service = new stt.FunASRSTTService();
     service._model = null;
 

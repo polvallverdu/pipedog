@@ -4,183 +4,212 @@
 //
 // Ported from pipecat: tests/test_llm_worker.py
 
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
-import { createTask, Event, sleep } from "@pipedog/asyncio";
-import { type Frame, LLMMessagesAppendFrame, PipelineFlushFrame } from "../src/frames/frames.ts";
-import { PipelineWorker } from "../src/pipeline/worker.ts";
-import { FrameDirection, FrameProcessor } from "../src/processors/frame_processor.ts";
-import type { FunctionCallParams, LLMService } from "../src/services/llm_service.ts";
+import { Event, gather, sleep, timeout, waitFor } from "@pipedog/asyncio";
+import { type Frame, FunctionCallFromLLM, LLMMessagesAppendFrame } from "../src/frames/frames.ts";
+import {
+  PipelineParams,
+  PipelineWorker,
+  type PipelineWorkerOptions,
+} from "../src/pipeline/worker.ts";
+import { LLMContext } from "../src/processors/aggregators/llm_context.ts";
+import type { FrameDirection } from "../src/processors/frame_processor.ts";
+import { type FunctionCallParams, LLMService } from "../src/services/llm_service.ts";
+import { LLMSettings } from "../src/services/settings.ts";
+import { LLMContextWorker } from "../src/workers/llm/llm_context_worker.ts";
 import { LLMWorker } from "../src/workers/llm/llm_worker.ts";
-import { type LLMTool, tool } from "../src/workers/llm/tool_decorator.ts";
-
-type Delivered = [Frame, FrameDirection];
+import { tool } from "../src/workers/llm/tool_decorator.ts";
+import { WorkerRunner } from "../src/workers/runner.ts";
 
 /** Stands in for Python's ValueError. */
 class ValueError extends Error {}
 
-/** Test access to the worker's protected members (Python reads them directly). */
-class StubLLMWorker extends LLMWorker {
-  _deliveredFrames: Delivered[] = [];
-  _restorePtQueueFrame: (() => void) | null = null;
+/** Records the messages frames that reach it, and forwards every frame. */
+class _RecordingLLM extends LLMService {
+  appended: LLMMessagesAppendFrame[] = [];
 
-  /** A quick tool. */
-  async fast_tool(params: FunctionCallParams): Promise<void> {
-    await params.resultCallback("done");
+  constructor() {
+    super({
+      settings: new LLMSettings({
+        model: "test",
+        systemInstruction: null,
+        temperature: null,
+        maxTokens: null,
+        topP: null,
+        topK: null,
+        frequencyPenalty: null,
+        presencePenalty: null,
+        seed: null,
+        filterIncompleteUserTurns: false,
+        userTurnCompletionConfig: null,
+      }),
+    });
   }
 
-  /** A tool that blocks on an event for coordination. */
-  async slow_tool(params: FunctionCallParams, _delay: number): Promise<void> {
-    await params.resultCallback("done");
+  override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+    await super.processFrame(frame, direction);
+    if (frame instanceof LLMMessagesAppendFrame) {
+      this.appended.push(frame);
+    }
+    await this.pushFrame(frame, direction);
+  }
+}
+
+type ToolHandler = (params: FunctionCallParams) => Promise<void>;
+
+/** A worker whose two tools run the handlers the test gives them. */
+class _ToolWorker extends LLMWorker {
+  handlers: Record<string, ToolHandler> = {};
+
+  constructor(name: string) {
+    super({ name, llm: new _RecordingLLM() });
+  }
+
+  get appended(): LLMMessagesAppendFrame[] {
+    return (this.llm as _RecordingLLM).appended;
+  }
+
+  /** Run the first handler. */
+  async first(params: FunctionCallParams): Promise<void> {
+    await (this.handlers.first as ToolHandler)(params);
+  }
+
+  /** Run the second handler. */
+  async second(params: FunctionCallParams): Promise<void> {
+    await (this.handlers.second as ToolHandler)(params);
   }
 
   static {
     // biome-ignore lint/complexity/noThisInStatic: decorates this class's own methods.
-    tool(this.prototype.fast_tool);
+    tool(this.prototype.first);
     // biome-ignore lint/complexity/noThisInStatic: decorates this class's own methods.
-    tool(this.prototype.slow_tool);
+    tool(this.prototype.second);
   }
-
-  get deferredFrames(): [Frame, FrameDirection][] {
-    return this._deferredFrames;
-  }
-
-  get toolCallInflight(): number {
-    return this._toolCallInflight;
-  }
-
-  set toolCallInflight(value: number) {
-    this._toolCallInflight = value;
-  }
-
-  trackToolCall(method: LLMTool): (params: FunctionCallParams) => Promise<void> {
-    return this._trackToolCall(method);
-  }
-}
-
-/** Create a StubLLMWorker with mocked parent queueFrame for testing. */
-function _createWorker(): StubLLMWorker {
-  const llm = new FrameProcessor() as unknown as LLMService & { registerFunction: unknown };
-  llm.registerFunction = mock();
-  const worker = new StubLLMWorker({ name: "test_worker", llm, bridged: [] });
-
-  // Capture frames passed to PipelineWorker.queueFrame (i.e. super.queueFrame).
-  const delivered: Delivered[] = [];
-  const originalPtQueueFrame = PipelineWorker.prototype.queueFrame;
-
-  PipelineWorker.prototype.queueFrame = async function (
-    this: PipelineWorker,
-    frame: Frame,
-    direction: FrameDirection = FrameDirection.DOWNSTREAM,
-  ): Promise<void> {
-    // Only intercept for this specific instance; otherwise fall through.
-    if (this === worker) {
-      delivered.push([frame, direction]);
-      return;
-    }
-    await originalPtQueueFrame.call(this, frame, direction);
-  };
-
-  // flushPipeline() does a real round-trip through the pipeline source/sink,
-  // which this stubbed worker has no running pipeline to service. Complete it
-  // instantly so the deferral logic under test isn't blocked on the probe.
-  worker.flushPipeline = async (_timeout?: number): Promise<boolean> => true;
-  worker._restorePtQueueFrame = () => {
-    PipelineWorker.prototype.queueFrame = originalPtQueueFrame;
-  };
-
-  worker._deliveredFrames = delivered;
-  return worker;
-}
-
-/** Extract non-flush frames delivered to the underlying pipeline. */
-function _getDeliveredFrames(worker: StubLLMWorker): Delivered[] {
-  return worker._deliveredFrames.filter(([frame]) => !(frame instanceof PipelineFlushFrame));
 }
 
 function _makeFrame(content: string, runLlm = true): LLMMessagesAppendFrame {
   return new LLMMessagesAppendFrame({ messages: [{ role: "user", content }], runLlm });
 }
 
-const magicMock = (): any => ({});
+/** Have the worker's LLM call one of its tools, as a model response would. */
+async function _call(worker: _ToolWorker, name: string, toolCallId = "call_1"): Promise<void> {
+  await worker.llm.runFunctionCalls([
+    new FunctionCallFromLLM({
+      context: new LLMContext(),
+      toolCallId,
+      functionName: name,
+      arguments: {},
+    }),
+  ]);
+}
 
-describe("TestToolCallTracking", () => {
-  let workers: StubLLMWorker[] = [];
-
-  const track = (worker: StubLLMWorker): StubLLMWorker => {
-    workers.push(worker);
-    return worker;
-  };
-
-  beforeEach(() => {
-    workers = [];
-  });
-
-  afterEach(() => {
-    // Restore in reverse so the original prototype method ends up in place.
-    for (const worker of [...workers].reverse()) {
-      worker._restorePtQueueFrame?.();
+/** Wait for a condition to hold. */
+async function _until(condition: () => boolean, timeoutSecs = 5.0): Promise<void> {
+  await timeout(timeoutSecs, async () => {
+    while (!condition()) {
+      await sleep(0.01);
     }
   });
+}
 
+/** Run the workers under a runner and `body` once their pipelines have started. */
+async function _run(workers: _ToolWorker[], body: () => Promise<void>): Promise<void> {
+  const runner = new WorkerRunner({ handleSigint: false });
+  await runner.addWorkers(...workers);
+  const started = workers.map(() => new Event());
+  workers.forEach((worker, i) => {
+    const event = started[i] as Event;
+    worker.addEventHandler("on_pipeline_started", async () => event.set());
+  });
+
+  const runBody = async (): Promise<void> => {
+    try {
+      for (const event of started) {
+        await event.wait();
+      }
+      await body();
+    } finally {
+      // A failed assertion can leave a tool blocked on its gate.
+      for (const worker of workers) {
+        await worker.llm.cancelFunctionCalls({ reason: "test over" });
+      }
+      await runner.cancel();
+    }
+  };
+
+  await waitFor(
+    () =>
+      gather(
+        () => runner.run(),
+        () => runBody(),
+      ),
+    15,
+  );
+}
+
+describe("TestToolCallTracking", () => {
   test("test_tool_call_active_initially_false", async () => {
-    const worker = track(_createWorker());
+    const worker = new _ToolWorker("worker");
     expect(worker.toolCallActive).toBe(false);
   });
 
   test("test_tool_call_active_during_execution", async () => {
     // tool_call_active is True while a tool is running.
-    const worker = track(_createWorker());
+    const worker = new _ToolWorker("worker");
     const observed: boolean[] = [];
+    const done = new Event();
 
-    /** Waits on gate. */
-    const gated_tool = tool(async function gated_tool(this: LLMWorker, params: unknown) {
-      void params;
+    worker.handlers.first = async (_params) => {
       observed.push(worker.toolCallActive);
+      done.set();
+    };
+
+    await _run([worker], async () => {
+      await _call(worker, "first");
+      await done.wait();
+      await _until(() => !worker.toolCallActive);
     });
 
-    const wrapped = worker.trackToolCall(gated_tool);
-    const params = magicMock();
-    await wrapped(params);
-
-    expect(observed[0]).toBe(true);
+    expect(observed).toEqual([true]);
     expect(worker.toolCallActive).toBe(false);
   });
 
   test("test_queue_frame_delivers_immediately_when_idle", async () => {
     // queue_frame delivers immediately when no tools are in-flight.
-    const worker = track(_createWorker());
+    const worker = new _ToolWorker("worker");
     const frame = _makeFrame("hello");
 
-    await worker.queueFrame(frame);
+    await _run([worker], async () => {
+      await worker.queueFrame(frame);
+      await worker.flushPipeline();
+    });
 
-    const delivered = _getDeliveredFrames(worker);
-    expect(delivered.length).toBe(1);
-    expect(delivered[0]?.[0]).toBe(frame);
+    expect(worker.appended).toEqual([frame]);
   });
 
   test("test_queue_frame_defers_a_frame_the_tool_queued", async () => {
-    // A frame queued from inside a tool handler is held.
-    const worker = track(_createWorker());
+    // A frame queued from inside a tool handler is held until the tool finishes.
+    const worker = new _ToolWorker("worker");
     const frame = _makeFrame("deferred");
+    const queued = new Event();
     const gate = new Event();
 
-    /** Queues a frame, then blocks. */
-    const queueing_tool = tool(async function queueing_tool(this: LLMWorker, params: unknown) {
-      void params;
+    worker.handlers.first = async (_params) => {
       await worker.queueFrame(frame);
+      queued.set();
       await gate.wait();
+    };
+
+    await _run([worker], async () => {
+      await _call(worker, "first");
+      await queued.wait();
+      await worker.flushPipeline();
+      expect(worker.appended).toEqual([]);
+
+      gate.set();
+      await _until(() => worker.appended.length === 1 && worker.appended[0] === frame);
     });
-
-    const wrapped = worker.trackToolCall(queueing_tool);
-    const runnerTask = createTask(() => wrapped(magicMock()));
-    await sleep(0);
-
-    expect(_getDeliveredFrames(worker).length).toBe(0);
-    expect([...worker.deferredFrames]).toEqual([[frame, FrameDirection.DOWNSTREAM]]);
-
-    gate.set();
-    await runnerTask;
   });
 
   test("test_a_tool_does_not_defer_on_another_worker", async () => {
@@ -188,27 +217,25 @@ describe("TestToolCallTracking", () => {
     //
     // A handler can reach another worker, and that worker would never
     // release a frame it held, since it has no tool of its own to finish.
-    const worker = track(_createWorker());
-    const other = track(_createWorker());
+    const worker = new _ToolWorker("worker");
+    const other = new _ToolWorker("other");
     const frame = _makeFrame("for the other worker");
+    const queued = new Event();
     const gate = new Event();
 
-    /** Queues onto another worker, then blocks. */
-    const reaching_tool = tool(async function reaching_tool(this: LLMWorker, params: unknown) {
-      void params;
+    worker.handlers.first = async (_params) => {
       await other.queueFrame(frame);
+      queued.set();
       await gate.wait();
+    };
+
+    await _run([worker, other], async () => {
+      await _call(worker, "first");
+      await queued.wait();
+      await other.flushPipeline();
+      expect(other.appended).toEqual([frame]);
+      gate.set();
     });
-
-    const wrapped = worker.trackToolCall(reaching_tool);
-    const runnerTask = createTask(() => wrapped(magicMock()));
-    await sleep(0);
-
-    expect(other.deferredFrames.length).toBe(0);
-    expect(_getDeliveredFrames(other).length).toBe(1);
-
-    gate.set();
-    await runnerTask;
   });
 
   test("test_queue_frame_does_not_defer_traffic_from_elsewhere", async () => {
@@ -217,188 +244,212 @@ describe("TestToolCallTracking", () => {
     // Bus traffic and the worker's own lifecycle frames arrive on other
     // tasks, outside the handler's context, and must not be caught by a
     // tool that happens to be running.
-    const worker = track(_createWorker());
+    const worker = new _ToolWorker("worker");
+    const running = new Event();
     const gate = new Event();
 
-    /** Blocks until gate is set. */
-    const blocking_tool = tool(async function blocking_tool(this: LLMWorker, params: unknown) {
-      void params;
+    worker.handlers.first = async (_params) => {
+      running.set();
       await gate.wait();
-    });
-
-    const wrapped = worker.trackToolCall(blocking_tool);
-    const runnerTask = createTask(() => wrapped(magicMock()));
-    await sleep(0);
-    expect(worker.toolCallInflight).toBe(1);
-
+    };
     const frame = _makeFrame("from elsewhere");
-    await worker.queueFrame(frame);
 
-    expect(worker.deferredFrames.length).toBe(0);
-    expect(_getDeliveredFrames(worker).length).toBe(1);
+    await _run([worker], async () => {
+      await _call(worker, "first");
+      await running.wait();
+      expect(worker.toolCallActive).toBe(true);
 
-    gate.set();
-    await runnerTask;
-  });
-
-  test("test_deferred_frames_flush_when_tool_completes", async () => {
-    // Frames deferred during a tool call are delivered when it finishes.
-    const worker = track(_createWorker());
-    const gate = new Event();
-    const frame = _makeFrame("event data");
-
-    /** Queues a frame, then blocks until gate is set. */
-    const blocking_tool = tool(async function blocking_tool(this: LLMWorker, params: unknown) {
-      void params;
       await worker.queueFrame(frame);
-      await gate.wait();
+      await worker.flushPipeline();
+      expect(worker.appended).toEqual([frame]);
+      gate.set();
     });
-
-    const wrapped = worker.trackToolCall(blocking_tool);
-    const params = magicMock();
-
-    const runnerTask = createTask(() => wrapped(params));
-    await sleep(0);
-
-    expect(_getDeliveredFrames(worker).length).toBe(0);
-
-    gate.set();
-    await runnerTask;
-
-    const delivered = _getDeliveredFrames(worker);
-    expect(delivered.length).toBe(1);
-    expect(delivered[0]?.[0]).toBe(frame);
   });
 
   test("test_concurrent_tools_flush_only_when_all_done", async () => {
     // With two parallel tools, flush happens only when the last one completes.
-    const worker = track(_createWorker());
+    const worker = new _ToolWorker("worker");
+    const frame = _makeFrame("queued");
+    const runningA = new Event();
+    const runningB = new Event();
     const gateA = new Event();
     const gateB = new Event();
 
-    /** Queues the frame, then blocks. */
-    const tool_a = tool(async function tool_a(this: LLMWorker, params: unknown) {
-      void params;
+    worker.handlers.first = async (_params) => {
       await worker.queueFrame(frame);
+      runningA.set();
       await gateA.wait();
-    });
-
-    /** Second tool. */
-    const tool_b = tool(async function tool_b(this: LLMWorker, params: unknown) {
-      void params;
+    };
+    worker.handlers.second = async (_params) => {
+      runningB.set();
       await gateB.wait();
+    };
+
+    await _run([worker], async () => {
+      await _call(worker, "first", "call_a");
+      await _call(worker, "second", "call_b");
+      await runningA.wait();
+      await runningB.wait();
+
+      // The first tool finishes, and the frame stays held for the second.
+      gateA.set();
+      await _until(() => worker.llm.runningFunctionCalls().length === 1);
+      await worker.flushPipeline();
+      expect(worker.toolCallActive).toBe(true);
+      expect(worker.appended).toEqual([]);
+
+      gateB.set();
+      await _until(() => worker.appended.length === 1 && worker.appended[0] === frame);
+      expect(worker.toolCallActive).toBe(false);
     });
-
-    const wrappedA = worker.trackToolCall(tool_a);
-    const wrappedB = worker.trackToolCall(tool_b);
-    const params = magicMock();
-
-    const frame = _makeFrame("queued");
-    const taskA = createTask(() => wrappedA(params));
-    const taskB = createTask(() => wrappedB(params));
-    await sleep(0);
-
-    expect(worker.toolCallInflight).toBe(2);
-    expect(_getDeliveredFrames(worker).length).toBe(0);
-
-    // First tool finishes — frame still deferred (second tool running)
-    gateA.set();
-    await taskA;
-    expect(worker.toolCallInflight).toBe(1);
-    expect(_getDeliveredFrames(worker).length).toBe(0);
-
-    // Second tool finishes — NOW flush
-    gateB.set();
-    await taskB;
-    expect(worker.toolCallInflight).toBe(0);
-
-    const delivered = _getDeliveredFrames(worker);
-    expect(delivered.length).toBe(1);
-    expect(delivered[0]?.[0]).toBe(frame);
   });
 
   test("test_queue_frame_preserves_frame_attributes", async () => {
     // Frame attributes like run_llm are preserved through defer and flush.
-    const worker = track(_createWorker());
-    const gate = new Event();
+    const worker = new _ToolWorker("worker");
+    const frame = _makeFrame("no inference", false);
 
-    /** Blocks. */
-    const blocking_tool = tool(async function blocking_tool(this: LLMWorker, params: unknown) {
-      void params;
-      await gate.wait();
+    worker.handlers.first = async (_params) => {
+      await worker.queueFrame(frame);
+    };
+
+    await _run([worker], async () => {
+      await _call(worker, "first");
+      await _until(() => worker.appended.length === 1);
     });
 
-    const wrapped = worker.trackToolCall(blocking_tool);
-    const params = magicMock();
-
-    const runnerTask = createTask(() => wrapped(params));
-    await sleep(0);
-
-    const frame = _makeFrame("no inference", false);
-    await worker.queueFrame(frame);
-
-    gate.set();
-    await runnerTask;
-
-    const delivered = _getDeliveredFrames(worker);
-    expect(delivered.length).toBe(1);
-    expect((delivered[0]?.[0] as LLMMessagesAppendFrame | undefined)?.runLlm).toBe(false);
+    expect(worker.appended[0]).toBe(frame);
+    expect(worker.appended[0]?.runLlm).toBe(false);
   });
 
   test("test_multiple_deferred_frames_flush_in_order", async () => {
     // Multiple deferred frames are delivered in FIFO order.
-    const worker = track(_createWorker());
-    const gate = new Event();
-
-    /** Blocks. */
-    const blocking_tool = tool(async function blocking_tool(this: LLMWorker, params: unknown) {
-      void params;
-      await gate.wait();
-    });
-
-    const wrapped = worker.trackToolCall(blocking_tool);
-    const params = magicMock();
-
-    const runnerTask = createTask(() => wrapped(params));
-    await sleep(0);
-
+    const worker = new _ToolWorker("worker");
     const frameA = _makeFrame("first", false);
     const frameB = _makeFrame("second", true);
-    await worker.queueFrame(frameA);
-    await worker.queueFrame(frameB);
+    const gate = new Event();
 
-    gate.set();
-    await runnerTask;
+    worker.handlers.first = async (_params) => {
+      await worker.queueFrame(frameA);
+      await worker.queueFrame(frameB);
+      await gate.wait();
+    };
 
-    const delivered = _getDeliveredFrames(worker);
-    expect(delivered.length).toBe(2);
-    expect(delivered[0]?.[0]).toBe(frameA);
-    expect(delivered[1]?.[0]).toBe(frameB);
+    await _run([worker], async () => {
+      await _call(worker, "first");
+      gate.set();
+      await _until(() => worker.appended.length === 2);
+    });
+
+    expect(worker.appended).toEqual([frameA, frameB]);
+    expect(worker.appended[0]).toBe(frameA);
+    expect(worker.appended[1]).toBe(frameB);
   });
 
   test("test_tool_error_still_decrements_and_flushes", async () => {
-    // If a tool raises, the counter still decrements and deferred frames flush.
-    const worker = track(_createWorker());
+    // If a tool raises, the tool is no longer active and its held frames flush.
+    const worker = new _ToolWorker("worker");
+    const frame = _makeFrame("recover");
 
-    /** Always fails. */
-    const failing_tool = tool(async function failing_tool(this: LLMWorker, params: unknown) {
-      void params;
+    worker.handlers.first = async (_params) => {
+      await worker.queueFrame(frame);
       throw new ValueError("boom");
+    };
+
+    await _run([worker], async () => {
+      await _call(worker, "first");
+      await _until(() => worker.appended.length === 1 && worker.appended[0] === frame);
     });
 
-    const wrapped = worker.trackToolCall(failing_tool);
-    const params = magicMock();
-
-    const frame = _makeFrame("recover");
-    worker.toolCallInflight = 1;
-    await worker.queueFrame(frame);
-    worker.toolCallInflight = 0;
-
-    await expect(wrapped(params)).rejects.toThrow(ValueError);
-
     expect(worker.toolCallActive).toBe(false);
-    const delivered = _getDeliveredFrames(worker);
-    expect(delivered.length).toBe(1);
-    expect(delivered[0]?.[0]).toBe(frame);
+  });
+});
+
+/**
+ * The options a worker passes to the PipelineWorker constructor.
+ *
+ * Python patches `PipelineWorker.__init__`; here the class a worker's
+ * `super()` call reaches is swapped for a recording subclass for the duration
+ * of `build`.
+ */
+function _pipelineWorkerArguments(build: () => PipelineWorker): PipelineWorkerOptions {
+  const calls: PipelineWorkerOptions[] = [];
+  class RecordingPipelineWorker extends PipelineWorker {
+    constructor(...args: ConstructorParameters<typeof PipelineWorker>) {
+      calls.push((args[1] ?? {}) as PipelineWorkerOptions);
+      super(...args);
+    }
+  }
+  const original = Object.getPrototypeOf(LLMWorker);
+  Object.setPrototypeOf(LLMWorker, RecordingPipelineWorker);
+  try {
+    build();
+  } finally {
+    Object.setPrototypeOf(LLMWorker, original);
+  }
+  const last = calls[calls.length - 1];
+  if (!last) throw new Error("PipelineWorker constructor was not called");
+  return last;
+}
+
+describe("TestPipelineWorkerArguments", () => {
+  test("test_defaults", () => {
+    const args = _pipelineWorkerArguments(
+      () => new LLMWorker({ name: "worker", llm: new _RecordingLLM() }),
+    );
+    expect(args.idleTimeoutSecs).toBeNull();
+    const params = args.params as PipelineParams;
+    expect(params.enableMetrics).toBe(true);
+    expect(params.enableUsageMetrics).toBe(true);
+  });
+
+  test("test_forwards_pipeline_worker_arguments", () => {
+    const args = _pipelineWorkerArguments(
+      () =>
+        new LLMWorker({
+          name: "worker",
+          llm: new _RecordingLLM(),
+          conversationId: "conversation-1",
+          additionalSpanAttributes: { tenant: "acme" },
+        }),
+    );
+    expect(args.conversationId).toBe("conversation-1");
+    expect(args.additionalSpanAttributes).toEqual({ tenant: "acme" });
+  });
+
+  test("test_caller_params_and_idle_timeout_replace_defaults", () => {
+    const params = new PipelineParams({ enableMetrics: false });
+    const worker = new LLMWorker({
+      name: "worker",
+      llm: new _RecordingLLM(),
+      params,
+      idleTimeoutSecs: 30,
+    });
+    expect(worker.params).toBe(params);
+    const args = _pipelineWorkerArguments(
+      () =>
+        new LLMWorker({
+          name: "worker",
+          llm: new _RecordingLLM(),
+          params,
+          idleTimeoutSecs: 30,
+        }),
+    );
+    expect(args.idleTimeoutSecs).toBe(30);
+  });
+
+  test("test_context_worker_forwards_pipeline_worker_arguments", () => {
+    const args = _pipelineWorkerArguments(
+      () =>
+        new LLMContextWorker({
+          name: "worker",
+          llm: new _RecordingLLM(),
+          conversationId: "conversation-1",
+          idleTimeoutSecs: 30,
+        }),
+    );
+    expect(args.conversationId).toBe("conversation-1");
+    expect(args.idleTimeoutSecs).toBe(30);
+    expect((args.params as PipelineParams).enableMetrics).toBe(true);
   });
 });

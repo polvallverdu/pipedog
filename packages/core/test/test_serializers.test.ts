@@ -16,7 +16,7 @@ import {
   BusMessage,
 } from "../src/bus/messages.ts";
 import { JSONMessageSerializer, registerSerializableType } from "../src/bus/serializers/json.ts";
-import { TextFrame } from "../src/frames/frames.ts";
+import { InputImageRawFrame, OutputImageRawFrame, TextFrame } from "../src/frames/frames.ts";
 import { JobStatus } from "../src/pipeline/job_context.ts";
 import { FrameDirection } from "../src/processors/frame_processor.ts";
 
@@ -168,6 +168,39 @@ describe("TestJSONMessageSerializer", () => {
     expect((restored.frame as TextFrame).text).toEqual("hello world");
     expect(restored.direction).toEqual(FrameDirection.DOWNSTREAM);
     expect(restored.source).toEqual("task_a");
+  });
+
+  /** Network bus serialization preserves built-in image frame dimensions. */
+  test("test_round_trip_image_frame_dimensions", () => {
+    for (const FrameType of [InputImageRawFrame, OutputImageRawFrame]) {
+      const frame = new FrameType({
+        image: Uint8Array.from([0, 1, 2, 3, 4, 5]),
+        size: [2, 1],
+        format: "RGB",
+      });
+      const message = new BusFrameMessage({
+        source: "camera",
+        frame,
+        direction: FrameDirection.DOWNSTREAM,
+      });
+
+      const restored = serializer.deserialize(serializer.serialize(message)) as BusFrameMessage;
+
+      expect(restored.frame).toBeInstanceOf(FrameType);
+      const restoredFrame = restored.frame as InstanceType<typeof FrameType>;
+      expect(restoredFrame.image).toEqual(frame.image);
+      expect(restoredFrame.size).toEqual([2, 1]);
+      // Python checks `isinstance(size, tuple)`; TS tuples are arrays.
+      expect(Array.isArray(restoredFrame.size)).toBe(true);
+    }
+  });
+
+  // DIVERGENCE: JS has no tuple type distinct from arrays, so there is no
+  // `tuple` class to register an adapter for (`register_adapter(tuple, ...)`)
+  // and no `builtins.tuple` tag. Arrays are always serialized as lists.
+  /** Registered adapters override built-in tuple serialization. */
+  test.skip("test_registered_tuple_adapter_takes_precedence", () => {
+    // JS has no tuple type: see the DIVERGENCE note above.
   });
 
   /** UPSTREAM direction preserved in round-trip. */

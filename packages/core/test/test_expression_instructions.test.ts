@@ -14,7 +14,11 @@ import {
   ExpressionTerm,
   SPEED_DELIVERY,
 } from "../src/expressive/expression.ts";
-import { expressionInstructions, expressionPolicyWarning } from "../src/expressive/instructions.ts";
+import {
+  expressionInstructions,
+  expressionPolicyWarning,
+  perceptionTurnCompletionInstructions,
+} from "../src/expressive/instructions.ts";
 import { PerceptionCapabilities, PerceptionTerm } from "../src/expressive/perception.ts";
 import {
   ExpressionGuidance,
@@ -37,6 +41,9 @@ const FIXED = new ExpressionCapabilities({
   },
 });
 
+const RCS =
+  "This conversation uses RCS, the Real-time Context Standard, for context beyond plain text.";
+
 const FREE_TEXT = new ExpressionCapabilities({
   sounds: [
     new ExpressionTerm({ name: "laughs" }),
@@ -46,7 +53,8 @@ const FREE_TEXT = new ExpressionCapabilities({
     new ExpressionTerm({ name: "excited" }),
     new ExpressionTerm({ name: "whispers", description: "speaking in a whisper" }),
   ],
-  allowsFreeText: true,
+  allowsFreeTextSounds: true,
+  allowsFreeTextDelivery: true,
   emphasis: true,
   serviceVocabulary: { [ExpressionDelivery.WHISPERING]: ["whispers"] },
 });
@@ -186,7 +194,10 @@ test("test_a_service_that_performs_speed_is_offered_slow_with_when_to_use_it", (
 });
 
 test("test_a_free_text_service_with_no_examples_is_offered_the_core_names", () => {
-  const capabilities = new ExpressionCapabilities({ allowsFreeText: true });
+  const capabilities = new ExpressionCapabilities({
+    allowsFreeTextSounds: true,
+    allowsFreeTextDelivery: true,
+  });
 
   const instructions = expressionInstructions(capabilities);
 
@@ -196,7 +207,11 @@ test("test_a_free_text_service_with_no_examples_is_offered_the_core_names", () =
 });
 
 test("test_a_free_text_service_is_taught_none_of_a_kind_the_policy_names_none_of", () => {
-  const capabilities = new ExpressionCapabilities({ allowsFreeText: true, emphasis: true });
+  const capabilities = new ExpressionCapabilities({
+    allowsFreeTextSounds: true,
+    allowsFreeTextDelivery: true,
+    emphasis: true,
+  });
 
   const instructions = expressionInstructions(
     capabilities,
@@ -204,7 +219,8 @@ test("test_a_free_text_service_is_taught_none_of_a_kind_the_policy_names_none_of
   );
 
   expect(instructions).toEqual(
-    "You can direct how your words are spoken with tags:\n- ^^word^^ stresses a word.",
+    `${RCS}\n\nRCS tags (output only):\nYou can direct how your words are spoken with tags:\n` +
+      "- ^^word^^ stresses a word.",
   );
 });
 
@@ -238,16 +254,51 @@ const PERCEPTION = new PerceptionCapabilities({
   ],
 });
 
-test("test_perception_is_taught_with_an_example_and_its_signals", () => {
+test("test_perception_is_taught_with_its_signals_and_no_example_reading", () => {
   const instructions = expressionInstructions(null, null, { perception: PERCEPTION });
 
-  expect(instructions).toContain(
-    "in parentheses, such as ([tone positive=0.86, neutral=0.10]), each",
-  );
   expect(instructions).toContain("A reading below 0.5 is a guess: don't act on it.");
   expect(
     instructions?.endsWith(
       "- tone: positive, neutral, sad, frustrated.\n- speech_rate: Words per second.",
+    ),
+  ).toBe(true);
+  // An LLM shown a reading learns to write its own.
+  expect(instructions).not.toContain("([");
+});
+
+test("test_readings_are_taught_as_input_and_tags_as_output", () => {
+  const instructions = expressionInstructions(FIXED, null, { perception: PERCEPTION });
+
+  expect(
+    instructions?.startsWith(
+      `${RCS}\n\nRCS readings (the user's input, never your output):\n` +
+        "A user message may start with an RCS reading",
+    ),
+  ).toBe(true);
+  expect(instructions).toContain("in parentheses, each signal in square brackets");
+  expect(instructions).toContain(
+    "Readings appear ONLY in the user's messages, added by a separate system, never by you: " +
+      "a reading is part of the user's input and never part of your output.",
+  );
+  expect(instructions).toContain(
+    "RCS tags (output only):\nYou can direct how your words are spoken",
+  );
+});
+
+test("test_a_reading_is_left_out_of_the_turn_completion_marker", () => {
+  const instructions = perceptionTurnCompletionInstructions("+", "~", "-");
+
+  expect(
+    instructions.startsWith(
+      "When you choose the turn completion marker, decide it from the user's words alone.",
+    ),
+  ).toBe(true);
+  expect(instructions).toContain("still gets ~ when their words are cut off.");
+  expect(
+    instructions.endsWith(
+      "it doesn't make a hesitant user's cut-off words -, and it doesn't make words that " +
+        "haven't answered you +.",
     ),
   ).toBe(true);
 });
@@ -257,8 +308,8 @@ test("test_perception_comes_before_the_tags_and_the_guidance_last", () => {
 
   const instructions = expressionInstructions(FIXED, policy, { perception: PERCEPTION }) as string;
 
-  const reading = instructions.indexOf("([tone");
-  const tags = instructions.indexOf("You can direct how your words are spoken");
+  const reading = instructions.indexOf("RCS readings (the user's input");
+  const tags = instructions.indexOf("RCS tags (output only)");
   expect(reading).toBeGreaterThanOrEqual(0);
   expect(reading).toBeLessThan(tags);
   expect(tags).toBeLessThan(instructions.indexOf(ExpressionGuidance.MATCH_STYLE.value));
