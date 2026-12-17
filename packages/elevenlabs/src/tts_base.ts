@@ -43,6 +43,7 @@ import {
   type WebsocketClientConnection,
 } from "@pipedog/core/services/websocket_service";
 import { Language, resolveLanguage } from "@pipedog/core/transcriptions/language";
+import type { WordTime } from "@pipedog/core/utils/context/word_timestamp_tracker";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps } from "@pipedog/core/utils/py_json";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
@@ -386,6 +387,19 @@ export function outputFormatFromSampleRate(sampleRate: number): string {
   return "pcm_24000";
 }
 
+/**
+ * Get the sample rate of the audio ElevenLabs sends for an output format.
+ *
+ * @param outputFormat An output format from `outputFormatFromSampleRate`.
+ * @returns The sample rate in Hz, such as 24000 for `pcm_24000`.
+ */
+export function _outputFormatSampleRate(outputFormat: string): number {
+  return Number.parseInt(
+    outputFormat.startsWith("pcm_") ? outputFormat.slice("pcm_".length) : outputFormat,
+    10,
+  );
+}
+
 /** Check if the given language is Chinese (including Cantonese) or Japanese. */
 export function _isChineseOrJapaneseLanguage(language: string): boolean {
   const baseLang = (language.split("-")[0] ?? "").toLowerCase();
@@ -492,8 +506,12 @@ export function _stripUtteranceLeadingSpaces(
  *   is one word, spaces and all. Eleven v3 and v4 return the tags they
  *   perform in the alignment, and a tag reported whole matches the text
  *   it was sent in.
+ * @param options.wordEnds Whether to report where each word ends, as the third
+ *   item of its tuple. A word ends where the space after it ends: that space
+ *   holds the pause before the next word, or the silence after the last one.
  * @returns Tuple of [wordTimes, newPartialWord, newPartialWordStartTime]:
- *   - wordTimes: List of [word, timestamp] tuples for complete words
+ *   - wordTimes: List of [word, timestamp] tuples for complete words, or
+ *     [word, timestamp, end] tuples with `wordEnds`
  *   - newPartialWord: Incomplete word at end of chunk (empty if chunk ends
  *     with space)
  *   - newPartialWordStartTime: Start time of the incomplete word
@@ -503,11 +521,13 @@ export function calculateWordTimes(
   cumulativeTime: number,
   partialWord = "",
   partialWordStartTime = 0.0,
-  options: { audioTags?: boolean } = {},
-): [[string, number][], string, number] {
+  options: { audioTags?: boolean; wordEnds?: boolean } = {},
+): [WordTime[], string, number] {
   const audioTags = options.audioTags ?? false;
+  const wordEnds = options.wordEnds ?? false;
   const chars: string[] = alignmentInfo.chars;
   const charStartTimesMs: number[] = alignmentInfo.charStartTimesMs;
+  const charDurationsMs: number[] = alignmentInfo.charDurationsMs || [];
 
   if (chars.length !== charStartTimesMs.length) {
     logger.error(
@@ -519,6 +539,7 @@ export function calculateWordTimes(
   // Build words and track their start positions
   const words: string[] = [];
   const wordStartTimes: number[] = [];
+  const wordEndTimes: number[] = [];
   let currentWord = partialWord; // Start with any partial word from previous chunk
   let wordStartTime: number | null = partialWord ? partialWordStartTime : null;
   let inTag = audioTags && _endsInAudioTag(currentWord);
@@ -534,6 +555,8 @@ export function calculateWordTimes(
         // Only add non-empty words
         words.push(currentWord);
         wordStartTimes.push(wordStartTime as number);
+        const spaceMs = i < charDurationsMs.length ? charDurationsMs[i]! : 0;
+        wordEndTimes.push(cumulativeTime + (charStartTimesMs[i]! + spaceMs) / 1000.0);
         currentWord = "";
         wordStartTime = null;
       }
@@ -549,7 +572,9 @@ export function calculateWordTimes(
   }
 
   // Build result for complete words
-  const wordTimes: [string, number][] = words.map((w, i) => [w, wordStartTimes[i]!]);
+  const wordTimes: WordTime[] = wordEnds
+    ? words.map((w, i) => [w, wordStartTimes[i]!, wordEndTimes[i]!])
+    : words.map((w, i) => [w, wordStartTimes[i]!]);
 
   // Return any incomplete word at the end of this chunk
   const newPartialWord = currentWord ? currentWord : "";
@@ -576,6 +601,19 @@ async function waitClosed(websocket: WebsocketClientConnection): Promise<void> {
   } finally {
     raw.removeEventListener("close", onClose);
   }
+}
+
+/** Word-timestamp state for one context's alignment stream. */
+export class _WordClock {
+  /**
+   * Seconds of this context's audio aligned so far; the offset for the next
+   * chunk, whose alignment times restart at zero.
+   */
+  cumulativeTime = 0.0;
+  /** A word split across alignment chunks, waiting for its end. */
+  partialWord = "";
+  /** Start time of `partialWord`. */
+  partialWordStartTime = 0.0;
 }
 
 export interface ElevenLabsTTSSettingsBaseOptions extends TTSSettingsOptions {}
@@ -636,9 +674,10 @@ export abstract class ElevenLabsTTSBase extends WebsocketTTSService {
   protected _enableLogging: boolean | null;
   protected _outputFormat: string;
   protected _voiceSettings: Dict | null;
-  protected _cumulativeTime: number;
-  protected _partialWord: string;
-  protected _partialWordStartTime: number;
+  /** The rate ElevenLabs synthesizes at; initialized in setup(). */
+  protected _outputSampleRate: number;
+  /** Keyed by context: the server interleaves the alignment of concurrent contexts. */
+  protected _wordClocks: Map<string, _WordClock>;
   protected _receiveTask: Task<unknown> | null;
 
   /**
@@ -657,12 +696,14 @@ export abstract class ElevenLabsTTSBase extends WebsocketTTSService {
     this._enableLogging = options.enableLogging ?? null;
 
     this._outputFormat = ""; // initialized in setup()
+    // The rate ElevenLabs synthesizes at, which differs from the pipeline's
+    // when it has no output format for that rate. Initialized in setup().
+    this._outputSampleRate = 0;
     this._voiceSettings = this._setVoiceSettings();
 
-    this._cumulativeTime = 0.0;
-    // Track partial words that span across alignment chunks
-    this._partialWord = "";
-    this._partialWordStartTime = 0.0;
+    // Keyed by context: the server interleaves the alignment of concurrent
+    // contexts on one socket.
+    this._wordClocks = new Map();
 
     this._receiveTask = null;
   }
@@ -785,6 +826,7 @@ export abstract class ElevenLabsTTSBase extends WebsocketTTSService {
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
     this._outputFormat = outputFormatFromSampleRate(this.sampleRate);
+    this._outputSampleRate = _outputFormatSampleRate(this._outputFormat);
     await this._connect();
   }
 
@@ -890,15 +932,57 @@ export abstract class ElevenLabsTTSBase extends WebsocketTTSService {
     throw new Error("Websocket not connected");
   }
 
-  /** Reset the running word-timestamp clock for a new context. */
-  protected _resetWordClock(): void {
-    this._cumulativeTime = 0.0;
-    this._partialWord = "";
-    this._partialWordStartTime = 0.0;
+  /** Reset the word-timestamp clock of one context. */
+  protected _resetWordClock(contextId: string): void {
+    this._wordClocks.delete(contextId);
   }
 
-  protected _resetAlignmentState(_contextId: string | null): void {
-    this._resetWordClock();
+  /**
+   * Complete words from one alignment chunk, on its context's own clock.
+   *
+   * @param contextId The context the chunk belongs to.
+   * @param alignment The chunk's alignment, in `calculateWordTimes` shape.
+   * @param options.audioTags Whether a bracketed audio tag is one word. See
+   *   `calculateWordTimes`.
+   * @returns The [word, start seconds, end seconds] triples the chunk completes.
+   */
+  protected _wordTimesFromAlignment(
+    contextId: string,
+    alignment: Dict,
+    options: { audioTags?: boolean } = {},
+  ): WordTime[] {
+    let clock = this._wordClocks.get(contextId);
+    if (!clock) {
+      clock = new _WordClock();
+      this._wordClocks.set(contextId, clock);
+    }
+    const [wordTimes, partialWord, partialWordStartTime] = calculateWordTimes(
+      alignment,
+      clock.cumulativeTime,
+      clock.partialWord,
+      clock.partialWordStartTime,
+      { audioTags: options.audioTags ?? false, wordEnds: true },
+    );
+    clock.partialWord = partialWord;
+    clock.partialWordStartTime = partialWordStartTime;
+
+    // Alignment times restart at zero in every message, so the clock
+    // advances by each chunk's span. It has to advance for chunks that
+    // complete no word too (trailing punctuation arrives on its own), or
+    // every later word is timestamped early by the shortfall.
+    const charStartTimesMs: number[] = alignment.charStartTimesMs ?? [];
+    const charDurationsMs: number[] = alignment.charDurationsMs ?? [];
+    if (charStartTimesMs.length > 0 && charDurationsMs.length > 0) {
+      clock.cumulativeTime += (charStartTimesMs.at(-1)! + charDurationsMs.at(-1)!) / 1000.0;
+    } else if (wordTimes.length > 0) {
+      clock.cumulativeTime = wordTimes.at(-1)![1];
+    }
+
+    return wordTimes;
+  }
+
+  protected _resetAlignmentState(contextId: string): void {
+    this._resetWordClock(contextId);
   }
 
   /** Close the ElevenLabs context when the bot is interrupted. */
@@ -938,7 +1022,7 @@ export abstract class ElevenLabsTTSBase extends WebsocketTTSService {
           await this.createAudioContext(contextId);
           await this.startTtfbMetrics();
           yield new TTSStartedFrame({ contextId });
-          this._resetWordClock();
+          this._resetWordClock(contextId);
 
           await this._sendContextInit(contextId);
           logger.trace(`Created new context ${contextId}`);

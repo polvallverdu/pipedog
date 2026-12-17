@@ -35,17 +35,16 @@ returns the frames that completed, so the first calls can be empty and the outpu
 by under one frame, as upstream.
 
 ```ts
-new RNNoiseFilter({ resamplerQuality: "HQ" }); // "VHQ" | "HQ" | "MQ" | "LQ" | "QQ" (default)
+new RNNoiseFilter();
 ```
 
-`FilterEnableFrame` switches the filter on and off. If RNNoise cannot be loaded, `start()` logs
-the error and `filter()` passes audio through, as upstream does when pyrnnoise is missing.
+`FilterEnableFrame` switches the filter on and off. If RNNoise cannot be loaded, `start()` throws
+and `filter()` passes audio through unchanged, as upstream does when pyrnnoise is missing.
 
 ## Options
 
 | option | default | |
 |---|---|---|
-| `resamplerQuality` | `"QQ"` | resampler preset when the transport is not at 48 kHz |
 | `rnnoise` | the bundled WASM build | a factory `({ sampleRate }) => RNNoiseLike`, to supply your own denoiser |
 
 Lower level: `initRnnoise(source?)` loads the module (bytes, a `WebAssembly.Module`, a URL or a

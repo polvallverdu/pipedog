@@ -91,6 +91,11 @@ export interface WordOptions {
   confidence: number;
   /** Whether this word is finalized and won't change. */
   wordIsFinal: boolean;
+  /**
+   * Speaker label for the word (e.g. "A"), or "PENDING" while it is not yet
+   * assigned. Only present on final words when speaker_labels is enabled.
+   */
+  speaker?: string | null;
 }
 
 /** Represents a single word in a transcription with timing and confidence. */
@@ -100,6 +105,7 @@ export class Word {
   text: string;
   confidence: number;
   wordIsFinal: boolean;
+  speaker: string | null;
 
   constructor(options: WordOptions) {
     this.start = options.start;
@@ -107,6 +113,7 @@ export class Word {
     this.text = options.text;
     this.confidence = options.confidence;
     this.wordIsFinal = options.wordIsFinal;
+    this.speaker = options.speaker ?? null;
   }
 
   /** Build a Word from its wire (snake_case) JSON. */
@@ -118,6 +125,7 @@ export class Word {
       text: reqStr("Word", d, "text"),
       confidence: reqNum("Word", d, "confidence"),
       wordIsFinal: reqBool("Word", d, "word_is_final"),
+      speaker: optStr("Word", d, "speaker"),
     });
   }
 }
@@ -181,7 +189,9 @@ export interface TurnMessageOptions extends BaseMessageOptions {
   languageCode?: string | null;
   /** Confidence score (0-1) for language detection. */
   languageConfidence?: number | null;
-  /** Speaker label (e.g. "A", "B"); wire name `speaker_label`. */
+  /**
+   * Speaker label (e.g. "A", "B"), or "PENDING" while the speaker is not yet
+   * assigned; wire name `speaker_label`. */
   speaker?: string | null;
 }
 
@@ -282,5 +292,81 @@ export class TerminationMessage extends BaseMessage {
   }
 }
 
+export interface SpeakerRevisionMessageOptions extends BaseMessageOptions {
+  /** The revised turns, each with its `turn_order`, new `speaker_label` and words. */
+  revisions?: Record<string, unknown>[];
+}
+
+/**
+ * Message correcting the speaker labels of turns already sent.
+ *
+ * Sent with speaker diarization enabled, at the end of the session and, when
+ * configured, periodically during it.
+ */
+export class SpeakerRevisionMessage extends BaseMessage {
+  revisions: Record<string, unknown>[];
+
+  constructor(options: SpeakerRevisionMessageOptions = {}) {
+    super({ ...options, type: options.type ?? "SpeakerRevision" });
+    this.revisions = options.revisions ?? [];
+  }
+
+  static modelValidate(data: unknown): SpeakerRevisionMessage {
+    const m = "SpeakerRevisionMessage";
+    const d = asDict(m, data);
+    checkType(m, d, "SpeakerRevision");
+    const r = d.revisions;
+    if (r === undefined) return new SpeakerRevisionMessage();
+    if (!Array.isArray(r)) fail(m, "revisions", "a list", r);
+    return new SpeakerRevisionMessage({
+      revisions: r.map((item) => asDict(m, item) as Record<string, unknown>),
+    });
+  }
+}
+
+export interface ErrorMessageOptions extends BaseMessageOptions {
+  /** Error code identifier (e.g. 1008, 3005). */
+  errorCode?: number | null;
+  /** Descriptive error message from AssemblyAI. */
+  error?: string;
+}
+
+/** Message sent by AssemblyAI when a server error occurs before session closure. */
+export class ErrorMessage extends BaseMessage {
+  errorCode: number | null;
+  error: string;
+
+  constructor(options: ErrorMessageOptions = {}) {
+    super({ ...options, type: options.type ?? "Error" });
+    this.errorCode = options.errorCode ?? null;
+    this.error = options.error ?? "";
+  }
+
+  static modelValidate(data: unknown): ErrorMessage {
+    const m = "ErrorMessage";
+    const d = asDict(m, data);
+    checkType(m, d, "Error");
+    const code = d.error_code;
+    if (
+      code !== undefined &&
+      code !== null &&
+      (typeof code !== "number" || !Number.isInteger(code))
+    )
+      fail(m, "error_code", "an integer", code);
+    const err = d.error;
+    if (err !== undefined && typeof err !== "string") fail(m, "error", "a string", err);
+    return new ErrorMessage({
+      errorCode: (code as number | null | undefined) ?? null,
+      error: (err as string | undefined) ?? "",
+    });
+  }
+}
+
 /** Union type for all possible message types. */
-export type AnyMessage = BeginMessage | TurnMessage | SpeechStartedMessage | TerminationMessage;
+export type AnyMessage =
+  | BeginMessage
+  | TurnMessage
+  | SpeechStartedMessage
+  | TerminationMessage
+  | SpeakerRevisionMessage
+  | ErrorMessage;

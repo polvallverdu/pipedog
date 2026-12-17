@@ -174,7 +174,7 @@ export class HeyGenClient {
   protected _audioTask: Task<unknown> | null = null;
   protected _videoFrameCallback: VideoFrameCallback | null = null;
   protected _audioFrameCallback: AudioFrameCallback | null = null;
-  // writeAudioFrame() is called quickly, as soon as we get audio (e.g. from
+  // writeFrame() is called quickly, as soon as we get audio (e.g. from
   // the TTS), and since this is just a network connection we would be
   // sending it to quickly. Instead, we want to block to emulate an audio
   // device, this is what the send interval is. It will be computed during

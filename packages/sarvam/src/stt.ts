@@ -7,11 +7,15 @@
 /**
  * Sarvam AI Speech-to-Text service implementations.
  *
- * Both services stream audio to Sarvam's WebSocket API for Indian language
- * speech recognition. `SarvamSTTService` covers the transcription endpoint,
- * with Voice Activity Detection and a choice of audio formats.
- * `SarvamRealtimeSTTService` targets the realtime endpoint, which adds
- * server-side endpointing and in-band configuration updates.
+ * `SarvamSTTService` and `SarvamRealtimeSTTService` stream audio to Sarvam's
+ * WebSocket APIs for Indian language speech recognition. The former covers the
+ * transcription endpoint, with Voice Activity Detection and a choice of audio
+ * formats; the latter targets the realtime endpoint, which adds server-side
+ * endpointing and in-band configuration updates.
+ *
+ * `SarvamHttpSTTService` instead sends each VAD-detected speech segment to
+ * Sarvam's synchronous REST API and yields the transcription inline, so it also
+ * suits callers that use `runStt()` directly.
  *
  * Porting notes:
  * - DIVERGENCE: upstream's `SarvamSTTService` drives Sarvam's `sarvamai`
@@ -47,9 +51,18 @@
  *   wire names (`language_code`, `stream_type`, ...), as Sarvam spells them.
  * - A non-JSON message on the transcription socket is logged and skipped; the
  *   SDK would raise a validation error out of the receive task.
+ * - DIVERGENCE: `SarvamHttpSTTService` calls Sarvam's REST endpoint
+ *   (`POST https://api.sarvam.ai/speech-to-text`, multipart form with `file`,
+ *   `model`, `language_code`, `mode` and `keyterms`, the
+ *   `api-subscription-key` header) with `fetch`, as the `sarvamai` SDK's
+ *   `speech_to_text.transcribe` does. It takes optional `baseUrl` and `fetch`
+ *   options. A non-2xx reply throws an error carrying its status and body (the
+ *   SDK's `ApiError`), and `TranscriptionFrame.result` holds the reply's JSON
+ *   (the SDK's `response.dict()`).
  */
 
-import { Event, rethrowIfCancelled, type Task } from "@pipedog/asyncio";
+import { abortable, currentSignal, Event, rethrowIfCancelled, type Task } from "@pipedog/asyncio";
+import { pcmToWav, readWav } from "@pipedog/core/audio/utils";
 import {
   type CancelFrame,
   type EndFrame,
@@ -65,8 +78,14 @@ import {
 } from "@pipedog/core/frames/frames";
 import type { FrameDirection, FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import { STTSettings, type STTSettingsOptions } from "@pipedog/core/services/settings";
-import { SARVAM_REALTIME_TTFS_P99, SARVAM_TTFS_P99 } from "@pipedog/core/services/stt_latency";
 import {
+  SARVAM_HTTP_TTFS_P99,
+  SARVAM_REALTIME_TTFS_P99,
+  SARVAM_TTFS_P99,
+} from "@pipedog/core/services/stt_latency";
+import {
+  SegmentedSTTService,
+  type SegmentedSTTServiceOptions,
   STTService,
   type STTServiceOptions,
   WebsocketSTTService,
@@ -83,7 +102,7 @@ import {
 import { isLanguage, Language, resolveLanguage } from "@pipedog/core/transcriptions/language";
 import { ExternalUserTurnStrategies } from "@pipedog/core/turns/user_turn_strategies";
 import { bytesToBase64 } from "@pipedog/core/utils/base64";
-import { ErrorCategory } from "@pipedog/core/utils/errors";
+import { classifyHttpStatusCode, ErrorCategory } from "@pipedog/core/utils/errors";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
@@ -157,6 +176,70 @@ export function languageToSarvamLanguage(language: Language): string {
   return resolveLanguage(language, LANGUAGE_MAP, false);
 }
 
+// Sarvam language codes mapped back to pipecat Language values, for the codes
+// Sarvam reports on transcription results.
+const _SARVAM_CODE_TO_LANGUAGE: ReadonlyMap<string, Language> = new Map([
+  ["bn-IN", Language.BN_IN],
+  ["gu-IN", Language.GU_IN],
+  ["hi-IN", Language.HI_IN],
+  ["kn-IN", Language.KN_IN],
+  ["ml-IN", Language.ML_IN],
+  ["mr-IN", Language.MR_IN],
+  ["ta-IN", Language.TA_IN],
+  ["te-IN", Language.TE_IN],
+  ["pa-IN", Language.PA_IN],
+  ["od-IN", Language.OR_IN],
+  ["en-US", Language.EN_US],
+  ["en-IN", Language.EN_IN],
+  ["as-IN", Language.AS_IN],
+  ["ur-IN", Language.UR_IN],
+  ["mai-IN", Language.MAI_IN],
+  ["sd-IN", Language.SD_IN],
+  ["kok-IN", Language.KOK_IN],
+  ["ne-IN", Language.NE_IN],
+  ["ks-IN", Language.KS_IN],
+  ["sa-IN", Language.SA_IN],
+  ["sat-IN", Language.SAT_IN],
+  ["mni-IN", Language.MNI_IN],
+  ["brx-IN", Language.BRX_IN],
+  ["doi-IN", Language.DOI_IN],
+]);
+
+/**
+ * Map a Sarvam language code to a pipecat Language, or null if unresolved.
+ *
+ * Returns null for Sarvam's own "unknown"/auto-detect placeholder and for any
+ * code -- present or future -- the table doesn't have an entry for, rather
+ * than guessing a specific language. A code the table doesn't carry only logs
+ * a warning once per `warned` set, so a long-running session doesn't spam it
+ * every turn.
+ *
+ * @param languageCode The code Sarvam reported, or the configured one.
+ * @param warned The owning service's set of codes already warned about.
+ * @param service The owning service, named in the warning.
+ */
+function _languageCodeToLanguage(
+  languageCode: string | null | undefined,
+  warned: Set<string>,
+  service: unknown,
+): Language | null {
+  // "unknown" is Sarvam's own placeholder for "not detected/configured yet"
+  // (see MODEL_CONFIGS.defaultLanguage), not a data gap worth warning about.
+  if (!languageCode || languageCode === "unknown") {
+    return null;
+  }
+  const language = _SARVAM_CODE_TO_LANGUAGE.get(languageCode) ?? null;
+  if (language === null && !warned.has(languageCode)) {
+    warned.add(languageCode);
+    logger.warning(
+      `${service} received Sarvam language code '${languageCode}', which has no ` +
+        "Language mapping; leaving TranscriptionFrame.language unset for it " +
+        "rather than guessing.",
+    );
+  }
+  return language;
+}
+
 export type SarvamMode = "transcribe" | "translate" | "verbatim" | "translit" | "codemix";
 
 /**
@@ -188,6 +271,20 @@ export const MODEL_CONFIGS: Readonly<Record<string, ModelConfig>> = {
     defaultMode: "transcribe",
   },
 };
+
+/**
+ * Return the Sarvam language code to send for the configured language.
+ *
+ * `STTService` stores the configured language already converted to a Sarvam
+ * code, so it is sent as-is. With no language configured, the model's default
+ * is sent (`"unknown"`, Sarvam's auto-detect).
+ *
+ * @param settings The service's settings.
+ * @param config The capabilities of the configured model.
+ */
+function _configuredLanguageCode(settings: STTSettings, config: ModelConfig): string | null {
+  return (assertGiven(settings.language) as string | null) || config.defaultLanguage;
+}
 
 export interface SarvamSTTSettingsOptions extends STTSettingsOptions {
   vadSignals?: boolean | null | NotGiven;
@@ -438,13 +535,7 @@ export class SarvamSTTService extends STTService {
 
   /** Resolve the current language setting to a Sarvam language code string. */
   _getLanguageString(): string | null {
-    // The stored language is a Sarvam code rather than a Language, but the
-    // mapping keys compare equal either way.
-    const language = assertGiven(this._settings.language) as Language | null;
-    if (language) {
-      return languageToSarvamLanguage(language);
-    }
-    return this._config.defaultLanguage;
+    return _configuredLanguageCode(this._settings, this._config);
   }
 
   /**
@@ -842,49 +933,7 @@ export class SarvamSTTService extends STTService {
    * so a long-running session doesn't spam it every turn.
    */
   _mapLanguageCodeToEnum(languageCode: string | null | undefined): Language | null {
-    const mapping: Record<string, Language> = {
-      "bn-IN": Language.BN_IN,
-      "gu-IN": Language.GU_IN,
-      "hi-IN": Language.HI_IN,
-      "kn-IN": Language.KN_IN,
-      "ml-IN": Language.ML_IN,
-      "mr-IN": Language.MR_IN,
-      "ta-IN": Language.TA_IN,
-      "te-IN": Language.TE_IN,
-      "pa-IN": Language.PA_IN,
-      "od-IN": Language.OR_IN,
-      "en-US": Language.EN_US,
-      "en-IN": Language.EN_IN,
-      "as-IN": Language.AS_IN,
-      "ur-IN": Language.UR_IN,
-      "mai-IN": Language.MAI_IN,
-      "sd-IN": Language.SD_IN,
-      "kok-IN": Language.KOK_IN,
-      "ne-IN": Language.NE_IN,
-      "ks-IN": Language.KS_IN,
-      "sa-IN": Language.SA_IN,
-      "sat-IN": Language.SAT_IN,
-      "mni-IN": Language.MNI_IN,
-      "brx-IN": Language.BRX_IN,
-      "doi-IN": Language.DOI_IN,
-    };
-    // "unknown" is Sarvam's own placeholder for "not detected/configured yet"
-    // (see MODEL_CONFIGS.defaultLanguage), not a data gap worth warning about.
-    if (!languageCode || languageCode === "unknown") {
-      return null;
-    }
-    const language = Object.hasOwn(mapping, languageCode)
-      ? (mapping[languageCode] as Language)
-      : null;
-    if (language === null && !this._unmappedLanguageCodesWarned.has(languageCode)) {
-      this._unmappedLanguageCodesWarned.add(languageCode);
-      logger.warning(
-        `${this} received Sarvam language code '${languageCode}', which has no ` +
-          "Language mapping; leaving TranscriptionFrame.language unset for it " +
-          "rather than guessing.",
-      );
-    }
-    return language;
+    return _languageCodeToLanguage(languageCode, this._unmappedLanguageCodesWarned, this);
   }
 
   protected override _isKeepaliveReady(): boolean {
@@ -908,13 +957,14 @@ export class SarvamSTTService extends STTService {
 // Realtime
 //
 
-const _REALTIME_MODEL = "saaras:v3-realtime";
+const _REALTIME_MODEL = "saaras:v4";
 
 // Sarvam's realtime endpoint serves both generations over the same connection
 // parameters and event protocol, so only the model string differs. The default
-// follows Sarvam's own, which is still v3. The second generation is named
+// follows Sarvam's current default, `saaras:v4`. The newer generation is named
 // `saaras:v4` here, without the `-realtime` suffix its predecessor carries: that
 // is the name the endpoint accepts, and it rejects `saaras:v4-realtime`.
+// `saaras:v3-realtime` is beta-gated and still selectable through settings.
 const _SUPPORTED_REALTIME_MODELS: ReadonlySet<string> = new Set([
   "saaras:v3-realtime",
   "saaras:v4",
@@ -959,15 +1009,29 @@ const _CLIENT_CHUNK_MS = 50;
 // parameter (model, language, VAD tuning) or the account isn't enabled for it.
 const _REJECTED_SETTINGS_CLOSE_CODE = 4000;
 
+// Categories for the `code` of an `error` event that carries no `status_code`.
+// Sarvam closes a rejected key, rate limit and exhausted quota alike with 1003,
+// so the event, not the close code, says whether retrying can help.
+const _ERROR_CODE_CATEGORIES: ReadonlyMap<string, ErrorCategory> = new Map([
+  ["invalid_subscription_key", ErrorCategory.AUTHENTICATION],
+  ["beta_access_required", ErrorCategory.AUTHORIZATION],
+  ["invalid_model", ErrorCategory.INVALID_REQUEST],
+  ["invalid_request", ErrorCategory.INVALID_REQUEST],
+  ["rate_limit_exceeded", ErrorCategory.RATE_LIMIT],
+  ["quota_exceeded", ErrorCategory.QUOTA],
+]);
+
 // Accepted in a `config.update` message, by their wire names. `Settings.language`
 // reaches Sarvam as `language_code`; the rest share their `Settings` names. Of
 // these, `language_code`, `stream_type`, `mode`, and `prompt` are boundary-gated:
-// the server defers them to the next utterance boundary.
+// the server defers them to the next utterance boundary. `keyterms` travels as a
+// JSON array here, unlike the JSON-encoded string the connection query takes.
 const _RUNTIME_CONFIG_FIELDS: ReadonlySet<string> = new Set([
   "language_code",
   "stream_type",
   "mode",
   "prompt",
+  "keyterms",
   "threshold",
   "silence_duration_ms",
   "min_speech_duration_ms",
@@ -979,6 +1043,7 @@ const _SETTINGS_FIELD_FOR_WIRE_NAME: Readonly<Record<string, string>> = {
   stream_type: "streamType",
   mode: "mode",
   prompt: "prompt",
+  keyterms: "keyterms",
   threshold: "threshold",
   silence_duration_ms: "silenceDurationMs",
   min_speech_duration_ms: "minSpeechDurationMs",
@@ -1054,6 +1119,7 @@ export interface SarvamRealtimeSTTSettingsOptions extends STTSettingsOptions {
   streamType?: "fast" | "balanced" | "simulated" | NotGiven;
   mode?: SarvamMode | NotGiven;
   prompt?: string | null | NotGiven;
+  keyterms?: string[] | null | NotGiven;
   threshold?: number | null | NotGiven;
   silenceDurationMs?: number | null | NotGiven;
   minSpeechDurationMs?: number | null | NotGiven;
@@ -1070,6 +1136,9 @@ export interface SarvamRealtimeSTTSettingsOptions extends STTSettingsOptions {
  * - `streamType`: streaming cadence: `fast`, `balanced`, or `simulated`.
  * - `mode`: realtime STT task mode.
  * - `prompt`: optional decoding prompt.
+ * - `keyterms`: recognition hints for saaras:v4. At most 50 terms of 64
+ *   characters each; put each phrase in a separate item. `null` or an empty
+ *   list clears them.
  * - `threshold`: optional VAD sensitivity threshold.
  * - `silenceDurationMs`: optional silence duration for end-of-speech.
  * - `minSpeechDurationMs`: optional minimum speech duration.
@@ -1078,6 +1147,7 @@ export class SarvamRealtimeSTTSettings extends STTSettings {
   streamType: "fast" | "balanced" | "simulated" | NotGiven = NOT_GIVEN;
   mode: SarvamMode | NotGiven = NOT_GIVEN;
   prompt: string | null | NotGiven = NOT_GIVEN;
+  keyterms: string[] | null | NotGiven = NOT_GIVEN;
   threshold: number | null | NotGiven = NOT_GIVEN;
   silenceDurationMs: number | null | NotGiven = NOT_GIVEN;
   minSpeechDurationMs: number | null | NotGiven = NOT_GIVEN;
@@ -1086,6 +1156,32 @@ export class SarvamRealtimeSTTSettings extends STTSettings {
     super(options);
     this._assignOptions(options);
   }
+}
+
+/**
+ * Categorize a Sarvam realtime `error` event.
+ *
+ * Only a fatal event (`is_fatal: true`), which Sarvam sends before closing the
+ * connection, is categorized: a non-fatal one, such as an `invalid_config`
+ * reply to a rejected `config.update`, leaves the session running and must not
+ * cost the service its usability. For a fatal event the HTTP-style
+ * `status_code` decides when present (401 for a bad key, 403 for a model the
+ * account can't use, 400 for a rejected setting, 429, 402); otherwise its
+ * `code` does. Anything else is left for `pushError` to classify.
+ */
+function _errorEventCategory(message: Dict): ErrorCategory | null {
+  if (message.is_fatal !== true) {
+    return null;
+  }
+  const statusCode = message.status_code;
+  if (typeof statusCode === "number" && Number.isInteger(statusCode)) {
+    const category = classifyHttpStatusCode(statusCode);
+    if (category !== ErrorCategory.UNKNOWN) {
+      return category;
+    }
+  }
+  const code = message.code;
+  return typeof code === "string" ? (_ERROR_CODE_CATEGORIES.get(code) ?? null) : null;
 }
 
 export interface SarvamRealtimeSTTServiceOptions extends WebsocketSTTServiceOptions {
@@ -1108,8 +1204,9 @@ export interface SarvamRealtimeSTTServiceOptions extends WebsocketSTTServiceOpti
   /** Whether final transcripts should include segment offsets. Defaults to false. */
   returnTimestamps?: boolean;
   /**
-   * Connection-time recognition hints for saaras:v4. At most 50 terms of 64
-   * characters each; put each phrase in a separate item.
+   * Initial recognition hints for saaras:v4. At most 50 terms of 64
+   * characters each; put each phrase in a separate item. `Settings.keyterms`
+   * takes precedence when both are given, and changes them mid-call.
    */
   keyterms?: string[] | null;
   /** Optional VAD prefix padding, used only under `endpointing="vad"`. */
@@ -1133,7 +1230,7 @@ export interface SarvamRealtimeSTTServiceOptions extends WebsocketSTTServiceOpti
  *
  * Serves `saaras:v3-realtime` and `saaras:v4`, selected with
  * `settings: new SarvamRealtimeSTTService.Settings({ model })` and defaulting to
- * `saaras:v3-realtime`, Sarvam's own default.
+ * `saaras:v4`, Sarvam's current default.
  *
  * With the default `endpointing="vad"` the server drives turn boundaries. With
  * `endpointing="manual"` the pipeline drives them instead, so the pipeline
@@ -1177,7 +1274,6 @@ export class SarvamRealtimeSTTService extends WebsocketSTTService {
   protected _apiKey: string;
   protected _baseUrl: string;
   protected _returnTimestamps: boolean;
-  protected _keyterms: string[] | null;
   protected _prefixPaddingMs: number | null;
   protected _shouldInterrupt: boolean;
   protected _receiveTask: Task<unknown> | null = null;
@@ -1209,8 +1305,10 @@ export class SarvamRealtimeSTTService extends WebsocketSTTService {
    *   `null` adopts the pipeline's input rate.
    * @param options.returnTimestamps Whether final transcripts should include
    *   segment offsets. Defaults to false.
-   * @param options.keyterms Connection-time recognition hints for saaras:v4. At
-   *   most 50 terms of 64 characters each; put each phrase in a separate item.
+   * @param options.keyterms Initial recognition hints for saaras:v4. At most 50
+   *   terms of 64 characters each; put each phrase in a separate item.
+   *   `Settings.keyterms` takes precedence when both are given, and changes
+   *   them mid-call.
    * @param options.prefixPaddingMs Optional VAD prefix padding, used only under
    *   `endpointing="vad"`.
    * @param options.settings Runtime-updatable realtime settings.
@@ -1222,8 +1320,10 @@ export class SarvamRealtimeSTTService extends WebsocketSTTService {
    */
   constructor(options: SarvamRealtimeSTTServiceOptions) {
     const cls = new.target as typeof SarvamRealtimeSTTService;
+    // `keyterms` is also a named constructor option, which upstream's
+    // `**kwargs` never holds.
     const settingsFields = new Set(
-      Object.keys(new cls.Settings()).filter((name) => name !== "extra"),
+      Object.keys(new cls.Settings()).filter((name) => name !== "extra" && name !== "keyterms"),
     );
     const directSettings = Object.keys(options)
       .filter((key) => settingsFields.has(key))
@@ -1246,6 +1346,8 @@ export class SarvamRealtimeSTTService extends WebsocketSTTService {
       streamType: "balanced",
       mode: "transcribe",
       prompt: null,
+      keyterms:
+        options.keyterms !== undefined && options.keyterms !== null ? [...options.keyterms] : null,
       threshold: null,
       silenceDurationMs: null,
       minSpeechDurationMs: null,
@@ -1267,8 +1369,6 @@ export class SarvamRealtimeSTTService extends WebsocketSTTService {
     this._apiKey = options.apiKey;
     this._baseUrl = options.baseUrl ?? "wss://api.sarvam.ai/speech-to-text-realtime/ws";
     this._returnTimestamps = options.returnTimestamps ?? false;
-    this._keyterms =
-      options.keyterms !== undefined && options.keyterms !== null ? [...options.keyterms] : null;
     this._prefixPaddingMs = options.prefixPaddingMs ?? null;
     this._shouldInterrupt = options.shouldInterrupt ?? true;
     this._endpointing = options.endpointing ?? "vad";
@@ -1556,7 +1656,11 @@ export class SarvamRealtimeSTTService extends WebsocketSTTService {
       }
     } catch (e) {
       rethrowIfCancelled(e);
-      if (e instanceof ConnectionClosedError && e.code === _REJECTED_SETTINGS_CLOSE_CODE) {
+      if (
+        e instanceof ConnectionClosedError &&
+        e.code === _REJECTED_SETTINGS_CLOSE_CODE &&
+        this._isServiceUsable
+      ) {
         await this.pushError(`Sarvam realtime STT rejected the connection: ${e.reason}`, {
           exception: e,
           category: ErrorCategory.INVALID_REQUEST,
@@ -1664,7 +1768,7 @@ export class SarvamRealtimeSTTService extends WebsocketSTTService {
    * Send a live Sarvam `config.update` message without reconnecting.
    *
    * @param fields Runtime-updatable Sarvam config values, keyed by their wire
-   *   names (`language_code`, `stream_type`, `mode`, `prompt`, `threshold`,
+   *   names (`language_code`, `stream_type`, `mode`, `prompt`, `keyterms`, `threshold`,
    *   `silence_duration_ms`, `min_speech_duration_ms`). Connection-only values
    *   are rejected; they are fixed for the life of the stream.
    * @throws Error if a connection-only or invalid value is supplied.
@@ -1688,6 +1792,9 @@ export class SarvamRealtimeSTTService extends WebsocketSTTService {
     if ("language_code" in stored) {
       stored.language = _languageFromCode(stored.language_code);
       delete stored.language_code;
+    }
+    if (stored.keyterms !== undefined && stored.keyterms !== null) {
+      stored.keyterms = [...stored.keyterms];
     }
     this._settings.applyUpdate(
       (this.constructor as typeof SarvamRealtimeSTTService).Settings.fromMapping(stored),
@@ -1817,6 +1924,7 @@ export class SarvamRealtimeSTTService extends WebsocketSTTService {
   protected async _handleError(message: Dict): Promise<void> {
     await this.pushError(
       `Sarvam realtime STT error: ${pyJsonDumps(message, { ensureAscii: false })}`,
+      { category: _errorEventCategory(message) },
     );
   }
 
@@ -1884,8 +1992,9 @@ export class SarvamRealtimeSTTService extends WebsocketSTTService {
       mode: s.mode,
       return_timestamps: String(this._returnTimestamps).toLowerCase(),
     };
-    if (this._keyterms !== null) {
-      params.keyterms = pyJsonDumps(this._keyterms);
+    const keyterms = s.keyterms;
+    if (isGiven(keyterms) && keyterms !== null) {
+      params.keyterms = pyJsonDumps(keyterms);
     }
     const optional: [string, unknown][] = [["prompt", s.prompt]];
     if (this._endpointing === "vad") {
@@ -2006,4 +2115,388 @@ export class SarvamRealtimeSTTService extends WebsocketSTTService {
 /** Convert a Sarvam `language_code` to a `language` setting value. */
 function _languageFromCode(languageCode: string): string | null {
   return languageCode === "auto" ? null : languageCode;
+}
+
+//
+// HTTP
+//
+
+// Longest audio, in seconds, Sarvam's synchronous REST endpoint accepts in one
+// request; longer audio is rejected.
+const _HTTP_MAX_REQUEST_SECS = 30;
+
+const DEFAULT_HTTP_STT_URL = "https://api.sarvam.ai";
+
+/** A WAV file of `frames`, laid out as Python's `wave` module writes it. */
+function _wavFile(
+  frames: Uint8Array,
+  sampleRate: number,
+  numChannels: number,
+  sampleWidth: number,
+): Uint8Array {
+  if (sampleWidth === 2) {
+    return pcmToWav(frames, sampleRate, numChannels);
+  }
+  const out = new Uint8Array(44 + frames.length);
+  const view = new DataView(out.buffer);
+  const ascii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i++) out[offset + i] = text.charCodeAt(i);
+  };
+  const blockAlign = sampleWidth * numChannels;
+  ascii(0, "RIFF");
+  view.setUint32(4, 36 + frames.length, true);
+  ascii(8, "WAVE");
+  ascii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // WAVE_FORMAT_PCM
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * blockAlign, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, sampleWidth * 8, true);
+  ascii(36, "data");
+  view.setUint32(40, frames.length, true);
+  out.set(frames, 44);
+  return out;
+}
+
+/**
+ * Split a WAV file into WAV files of at most `maxSecs` each.
+ *
+ * Audio that already fits is returned whole and unchanged, as is audio that
+ * isn't WAV (Sarvam's REST endpoint also accepts other formats).
+ *
+ * @param audio The audio file to split.
+ * @param maxSecs The longest duration of each returned file, in seconds.
+ */
+export function _splitWav(audio: Uint8Array, maxSecs: number): Uint8Array[] {
+  let wav: ReturnType<typeof readWav>;
+  try {
+    wav = readWav(audio);
+  } catch (e) {
+    rethrowIfCancelled(e);
+    return [audio];
+  }
+  const frameSize = wav.sampleWidth * wav.numChannels;
+  if (frameSize <= 0) {
+    return [audio];
+  }
+  const nframes = Math.floor(wav.audio.length / frameSize);
+  const frames = wav.audio.subarray(0, nframes * frameSize);
+
+  const maxFrames = Math.trunc(wav.sampleRate * maxSecs);
+  if (nframes <= maxFrames) {
+    return [audio];
+  }
+
+  const chunkBytes = maxFrames * frameSize;
+  const chunks: Uint8Array[] = [];
+  for (let start = 0; start < frames.length; start += chunkBytes) {
+    chunks.push(
+      _wavFile(
+        frames.subarray(start, start + chunkBytes),
+        wav.sampleRate,
+        wav.numChannels,
+        wav.sampleWidth,
+      ),
+    );
+  }
+  return chunks;
+}
+
+/** Settings for SarvamHttpSTTService. */
+export class SarvamHttpSTTSettings extends STTSettings {}
+
+export interface SarvamHttpSTTServiceOptions extends SegmentedSTTServiceOptions {
+  /** Sarvam API key for authentication. */
+  apiKey: string;
+  /**
+   * Mode of operation. Options: transcribe, translate, verbatim, translit,
+   * codemix. Only applicable to models that support it. Defaults to the
+   * model's default mode.
+   */
+  mode?: SarvamMode | null;
+  /**
+   * Recognition hints for saaras:v4, sent with every request. At most 50 terms
+   * of 64 characters each; put each phrase in a separate item.
+   */
+  keyterms?: string[] | null;
+  /**
+   * Audio sample rate. If null, uses the pipeline's rate. Sarvam's REST API
+   * performs best with 16 kHz audio.
+   */
+  sampleRate?: number | null;
+  /**
+   * Runtime-updatable settings. Defaults to the `saaras:v4` model with
+   * automatic language detection.
+   */
+  settings?: SarvamHttpSTTSettings | null;
+  /** REST API base URL. Defaults to "https://api.sarvam.ai". */
+  baseUrl?: string;
+  /** `fetch` used for HTTP requests. Defaults to the global `fetch`. */
+  fetch?: typeof fetch | null;
+}
+
+/**
+ * Sarvam speech-to-text service using the synchronous REST API.
+ *
+ * The HTTP sibling of the WebSocket `SarvamSTTService`: each VAD-detected
+ * speech segment is sent to Sarvam's REST speech-to-text endpoint and the
+ * transcription is yielded inline from `runStt()`, so it suits pipelines that
+ * prefer per-segment HTTP requests over a long-lived socket, and callers that
+ * use `runStt()` directly.
+ *
+ * The REST endpoint accepts at most 30 seconds of audio per request, so a
+ * longer segment is sent as consecutive 30-second pieces whose transcripts are
+ * joined into one `TranscriptionFrame`. A word spoken across a piece boundary
+ * may be transcribed less accurately.
+ *
+ * Requires VAD to be enabled in the pipeline.
+ */
+export class SarvamHttpSTTService extends SegmentedSTTService {
+  static Settings: typeof SarvamHttpSTTSettings = SarvamHttpSTTSettings;
+  declare protected _settings: SarvamHttpSTTSettings;
+
+  static {
+    installTracedStt(SarvamHttpSTTService.prototype, "_handleTranscription");
+  }
+
+  protected _config: ModelConfig;
+  protected _apiKey: string;
+  protected _baseUrl: string;
+  protected _fetch: typeof fetch;
+  protected _mode: SarvamMode | null;
+  protected _keyterms: string[] | null;
+  // Warn only once per unrecognized language code, so a session stuck
+  // detecting one unmapped language doesn't spam a warning per turn.
+  _unmappedLanguageCodesWarned = new Set<string>();
+  protected _sdkHeaders: Record<string, string>;
+
+  /**
+   * Initialize the Sarvam HTTP STT service.
+   *
+   * @param options.apiKey Sarvam API key for authentication.
+   * @param options.mode Mode of operation. Options: transcribe, translate,
+   *   verbatim, translit, codemix. Only applicable to models that support it.
+   *   Defaults to the model's default mode.
+   * @param options.keyterms Recognition hints for saaras:v4, sent with every
+   *   request. At most 50 terms of 64 characters each; put each phrase in a
+   *   separate item.
+   * @param options.sampleRate Audio sample rate. If null, uses the pipeline's
+   *   rate. Sarvam's REST API performs best with 16 kHz audio.
+   * @param options.settings Runtime-updatable settings. Defaults to the
+   *   `saaras:v4` model with automatic language detection.
+   * @param options.ttfsP99Latency P99 latency from speech end to final
+   *   transcript in seconds. Override for your deployment. See
+   *   https://github.com/pipecat-ai/stt-benchmark.
+   * @param options.baseUrl REST API base URL. Defaults to "https://api.sarvam.ai".
+   * @param options.fetch `fetch` used for HTTP requests. Defaults to the
+   *   global `fetch`.
+   *   Other options are passed to SegmentedSTTService.
+   */
+  constructor(options: SarvamHttpSTTServiceOptions) {
+    const defaultSettings = new (new.target as typeof SarvamHttpSTTService).Settings({
+      model: "saaras:v4",
+      language: null,
+    });
+
+    if (options.settings !== undefined && options.settings !== null) {
+      defaultSettings.applyUpdate(options.settings);
+    }
+
+    const resolvedModel = assertGiven(defaultSettings.model);
+    if (
+      resolvedModel === null ||
+      resolvedModel === undefined ||
+      !Object.hasOwn(MODEL_CONFIGS, resolvedModel)
+    ) {
+      const allowed = Object.keys(MODEL_CONFIGS).sort().join(", ");
+      throw new Error(`Unsupported model '${resolvedModel}'. Allowed values: ${allowed}.`);
+    }
+
+    const config = MODEL_CONFIGS[resolvedModel] as ModelConfig;
+
+    let mode = options.mode ?? null;
+    if (mode !== null && !config.supportsMode) {
+      throw new Error(`Model '${resolvedModel}' does not support mode parameter.`);
+    }
+    if (mode === null) {
+      mode = config.defaultMode;
+    }
+
+    super({
+      ...options,
+      sampleRate: options.sampleRate ?? null,
+      settings: defaultSettings,
+      ttfsP99Latency:
+        options.ttfsP99Latency === undefined ? SARVAM_HTTP_TTFS_P99 : options.ttfsP99Latency,
+    });
+
+    this._config = config;
+    this._mode = mode;
+    this._keyterms =
+      options.keyterms !== undefined && options.keyterms !== null ? [...options.keyterms] : null;
+
+    this._apiKey = options.apiKey;
+    this._baseUrl = options.baseUrl ?? DEFAULT_HTTP_STT_URL;
+    this._fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    this._sdkHeaders = sdkHeaders();
+  }
+
+  /**
+   * Check if this service can generate processing metrics.
+   *
+   * @returns True, as Sarvam HTTP service supports metrics generation.
+   */
+  override canGenerateMetrics(): boolean {
+    return true;
+  }
+
+  /**
+   * Convert pipecat Language enum to Sarvam's language code.
+   *
+   * @param language The Language enum value to convert.
+   * @returns The Sarvam language code string.
+   */
+  override languageToServiceLanguage(language: Language): string | null {
+    return languageToSarvamLanguage(language);
+  }
+
+  /** Resolve the current language setting to a Sarvam language code string. */
+  _getLanguageString(): string | null {
+    return _configuredLanguageCode(this._settings, this._config);
+  }
+
+  /** Map a Sarvam language code to a pipecat Language, or null if unresolved. */
+  _mapLanguageCodeToEnum(languageCode: string | null | undefined): Language | null {
+    return _languageCodeToLanguage(languageCode, this._unmappedLanguageCodesWarned, this);
+  }
+
+  /**
+   * Apply a settings delta; model and language take effect on the next request.
+   *
+   * @param delta A STTSettings (or `SarvamHttpSTTService.Settings`) delta.
+   * @returns Record mapping changed field names to their previous values.
+   * @throws Error if the delta names a model the REST API does not offer.
+   */
+  protected override async _updateSettings(delta: STTSettings): Promise<Record<string, unknown>> {
+    // Validate before applying so a rejected delta leaves the store intact.
+    if (
+      isGiven(delta.model) &&
+      !(typeof delta.model === "string" && Object.hasOwn(MODEL_CONFIGS, delta.model))
+    ) {
+      const allowed = Object.keys(MODEL_CONFIGS).sort().join(", ");
+      throw new Error(`Unsupported model '${delta.model}'. Allowed values: ${allowed}.`);
+    }
+
+    const changed = await super._updateSettings(delta);
+
+    if ("model" in changed) {
+      // The delta was validated above, so the stored model is a known key.
+      this._config = MODEL_CONFIGS[this._settings.model as string] as ModelConfig;
+    }
+
+    return changed;
+  }
+
+  /** Handle a transcription result with tracing. */
+  protected async _handleTranscription(
+    _transcript: string,
+    _isFinal: boolean,
+    _language: Language | null = null,
+  ): Promise<void> {}
+
+  /** Send one request, of at most 30 seconds of audio, to Sarvam's REST API. */
+  protected async _transcribe(audio: Uint8Array): Promise<Dict> {
+    const data = new FormData();
+    data.append(
+      "file",
+      new Blob([audio as Uint8Array<ArrayBuffer>], { type: "audio/wav" }),
+      "segment.wav",
+    );
+    data.append("model", String(this._settings.model));
+
+    const languageString = this._getLanguageString();
+    if (languageString !== null) {
+      data.append("language_code", languageString);
+    }
+
+    if (this._config.supportsMode && this._mode !== null) {
+      data.append("mode", this._mode);
+    }
+
+    if (this._keyterms !== null) {
+      // The REST API takes keyterms as a form field holding a JSON array.
+      data.append("keyterms", pyJsonDumps(this._keyterms));
+    }
+
+    const headers = { ...this._sdkHeaders, "api-subscription-key": this._apiKey };
+    const response = await abortable(
+      this._fetch(`${this._baseUrl}/speech-to-text`, {
+        method: "POST",
+        body: data,
+        headers,
+        signal: currentSignal(),
+      }),
+    );
+    if (response.status < 200 || response.status >= 300) {
+      const body = await abortable(response.text());
+      const error = new Error(`status_code: ${response.status}, body: ${body}`);
+      (error as Error & { status_code?: number }).status_code = response.status;
+      throw error;
+    }
+    return (await abortable(response.json())) as Dict;
+  }
+
+  /**
+   * Transcribe an audio segment using Sarvam's REST API.
+   *
+   * A segment longer than the REST endpoint's 30-second limit is sent as
+   * consecutive pieces, and their transcripts are joined.
+   *
+   * @param audio Audio segment in WAV format (already wrapped by the
+   *   SegmentedSTTService base class).
+   * @yields TranscriptionFrame containing the transcribed text, or ErrorFrame
+   *   on failure. Empty transcriptions are not yielded.
+   */
+  override async *runStt(audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
+    try {
+      await this.startProcessingMetrics();
+
+      const responses: Dict[] = [];
+      for (const chunk of _splitWav(audio, _HTTP_MAX_REQUEST_SECS)) {
+        responses.push(await this._transcribe(chunk));
+      }
+
+      await this.stopProcessingMetrics();
+
+      const transcript = responses
+        .filter((r) => r.transcript && String(r.transcript).trim())
+        .map((r) => String(r.transcript).trim())
+        .join(" ");
+      if (!transcript) {
+        return;
+      }
+
+      // Prefer the language Sarvam detected; fall back to the configured one.
+      // Either can resolve to null -- an unrecognized code, or Sarvam's own
+      // "unknown"/auto-detect placeholder -- in which case the frame is left
+      // without a language rather than guessing one.
+      const detected: string | null = responses.find((r) => r.language_code)?.language_code ?? null;
+      const language = this._mapLanguageCodeToEnum(detected || this._getLanguageString());
+
+      await this._handleTranscription(transcript, true, language);
+      logger.debug(`Transcription: [${transcript}]`);
+      yield new TranscriptionFrame({
+        text: transcript,
+        userId: this._userId,
+        timestamp: timeNowIso8601(),
+        language,
+        result: responses.length === 1 ? responses[0] : responses,
+      });
+    } catch (e) {
+      rethrowIfCancelled(e);
+      yield new ErrorFrame({ error: `Sarvam HTTP STT error: ${errorMessage(e)}`, exception: e });
+    }
+  }
 }

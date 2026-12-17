@@ -14,7 +14,10 @@
  * - The HTTP request goes through `fetch`. Upstream's required `aiohttp_session`
  *   becomes an optional `fetch` function (defaults to the global `fetch`).
  * - Not ported, as deprecated upstream: `InputParams` and the `params`, `model` and
- *   `voice_id` constructor arguments. Use `settings`.
+ *   `voice_id` constructor arguments (use `settings`), and the
+ *   `Settings.text_normalization` field with its deprecation warnings (use
+ *   `textNormalizationMode: "basic"`). A legacy `voice_setting.text_normalization`
+ *   passed to `fromMapping` is therefore not mapped to a field.
  */
 
 import { abortable, currentSignal, rethrowIfCancelled } from "@pipedog/asyncio";
@@ -114,8 +117,11 @@ export interface MiniMaxTTSSettingsOptions extends TTSSettingsOptions {
    * speech-2.6 model.
    */
   emotion?: string | null | NotGiven;
-  /** Enable text normalization (Chinese/English). */
-  textNormalization?: boolean | null | NotGiven;
+  /**
+   * Normalization mode, "basic" (rule-based) or "quality". "quality" applies to non-streaming requests on the
+   * speech-2.6 and speech-2.8 models, and is treated as "basic" elsewhere.
+   */
+  textNormalizationMode?: string | null | NotGiven;
   /** Enable LaTeX formula reading. */
   latexRead?: boolean | null | NotGiven;
   /** Language boost string for multilingual support. */
@@ -139,7 +145,10 @@ export interface MiniMaxTTSSettingsOptions extends TTSSettingsOptions {
  * - `emotion`: emotional tone (options: "happy", "sad", "angry", "fearful",
  *   "disgusted", "surprised", "calm", "fluent", "whisper"). "fluent" and
  *   "whisper" need a speech-2.6 model.
- * - `textNormalization`: enable text normalization (Chinese/English).
+ * - `textNormalizationMode`: normalization mode, "basic" (rule-based) or "quality".
+ *   "quality" applies to non-streaming
+ *   requests on the speech-2.6 and speech-2.8 models, and is treated as "basic"
+ *   elsewhere.
  * - `latexRead`: enable LaTeX formula reading.
  * - `languageBoost`: language boost string for multilingual support.
  * - `pronunciationDict`: pronunciation replacements, each an `"original/replacement"`
@@ -150,7 +159,7 @@ export class MiniMaxTTSSettings extends TTSSettings {
   volume: number | null | NotGiven = NOT_GIVEN;
   pitch: number | null | NotGiven = NOT_GIVEN;
   emotion: string | null | NotGiven = NOT_GIVEN;
-  textNormalization: boolean | null | NotGiven = NOT_GIVEN;
+  textNormalizationMode: string | null | NotGiven = NOT_GIVEN;
   latexRead: boolean | null | NotGiven = NOT_GIVEN;
   languageBoost: string | null | NotGiven = NOT_GIVEN;
   pronunciationDict: string[] | null | NotGiven = NOT_GIVEN;
@@ -183,7 +192,6 @@ export class MiniMaxTTSSettings extends TTSSettings {
       setDefault("volume", (voice as Dict).vol);
       setDefault("pitch", (voice as Dict).pitch);
       setDefault("emotion", (voice as Dict).emotion);
-      setDefault("text_normalization", (voice as Dict).text_normalization);
       setDefault("latex_read", (voice as Dict).latex_read);
     }
 
@@ -193,17 +201,29 @@ export class MiniMaxTTSSettings extends TTSSettings {
   }
 }
 
-/** Python's `bytes.fromhex`: ASCII whitespace is skipped, anything else must be hex pairs. */
+/** Python's `bytes.fromhex`: ASCII whitespace between byte pairs is skipped, anything else must be hex pairs. */
 function bytesFromHex(hex: string): Uint8Array {
-  const clean = hex.replace(/[ \t\n\r\f\v]/g, "");
-  if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) {
-    throw new Error("non-hexadecimal number found in fromhex() arg");
+  const out: number[] = [];
+  const isSpace = (c: string) => c === " " || (c >= "\t" && c <= "\r");
+  const nibble = (c: string | undefined) =>
+    c !== undefined && /^[0-9a-fA-F]$/.test(c) ? Number.parseInt(c, 16) : -1;
+  let i = 0;
+  while (i < hex.length) {
+    if (isSpace(hex[i] as string)) {
+      i++;
+      continue;
+    }
+    const hi = nibble(hex[i]);
+    const lo = nibble(hex[i + 1]);
+    if (hi < 0 || lo < 0) {
+      throw new Error(
+        `non-hexadecimal number found in fromhex() arg at position ${hi < 0 ? i : i + 1}`,
+      );
+    }
+    out.push(hi * 16 + lo);
+    i += 2;
   }
-  const out = new Uint8Array(clean.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
+  return Uint8Array.from(out);
 }
 
 /** Yield a body stream's bytes as they arrive, in chunks of at most `chunkSize` bytes. */
@@ -242,6 +262,22 @@ function findData(buffer: Uint8Array, from = 0): number {
     return i;
   }
   return -1;
+}
+
+/** Python's `repr(bytearray(...))`, for log parity. */
+function bytearrayRepr(bytes: Uint8Array): string {
+  const quote = bytes.includes(0x27) && !bytes.includes(0x22) ? '"' : "'";
+  let out = "";
+  for (const b of bytes) {
+    if (b === 0x5c) out += "\\\\";
+    else if (b === 0x09) out += "\\t";
+    else if (b === 0x0a) out += "\\n";
+    else if (b === 0x0d) out += "\\r";
+    else if (b === quote.charCodeAt(0)) out += `\\${quote}`;
+    else if (b < 0x20 || b >= 0x7f) out += `\\x${b.toString(16).padStart(2, "0")}`;
+    else out += String.fromCharCode(b);
+  }
+  return `bytearray(b${quote}${out}${quote})`;
 }
 
 function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
@@ -330,7 +366,7 @@ export class MiniMaxHttpTTSService extends TTSService {
       pitch: 0,
       languageBoost: null,
       emotion: null,
-      textNormalization: null,
+      textNormalizationMode: null,
       latexRead: null,
       pronunciationDict: null,
     });
@@ -419,9 +455,6 @@ export class MiniMaxHttpTTSService extends TTSService {
     // In expressive conversation, the request's delivery chooses its emotion and
     // its speed.
     Object.assign(voiceSetting, this.expressionSettings);
-    if (this._settings.textNormalization !== null) {
-      voiceSetting.text_normalization = this._settings.textNormalization;
-    }
     if (this._settings.latexRead !== null) {
       voiceSetting.latex_read = this._settings.latexRead;
     }
@@ -444,6 +477,10 @@ export class MiniMaxHttpTTSService extends TTSService {
     };
     if (this._settings.languageBoost !== null) {
       payload.language_boost = this._settings.languageBoost;
+    }
+    const textNormalizationMode = assertGiven(this._settings.textNormalizationMode);
+    if (textNormalizationMode !== null) {
+      payload.text_normalization_mode = textNormalizationMode;
     }
     const pronunciationDict = assertGiven(this._settings.pronunciationDict);
     if (pronunciationDict !== null) {
@@ -511,7 +548,7 @@ export class MiniMaxHttpTTSService extends TTSService {
             rethrowIfCancelled(e);
             if (!(e instanceof SyntaxError)) throw e;
             logger.error(
-              `Error decoding JSON: ${errorMessage(e)}, data: ${new TextDecoder().decode(dataBlock.subarray(0, 100))}`,
+              `Error decoding JSON: ${errorMessage(e)}, data: ${bytearrayRepr(dataBlock.subarray(0, 100))}`,
             );
             continue;
           }

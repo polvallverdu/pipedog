@@ -15,18 +15,20 @@
  * - The socket is opened through `WebsocketService._websocketConnect()` (the
  *   core `websocketConnect`). The credential travels in the handshake frame,
  *   so no handshake header is needed on any runtime.
+ * - The User-Agent travels as `additionalHeaders` on `_websocketConnect()`.
  * - `asyncio.wait_for(websocket.recv(), HANDSHAKE_TIMEOUT)` →
  *   `waitFor(() => websocket.recv(), HANDSHAKE_TIMEOUT)`.
  */
 
-import { Event, rethrowIfCancelled, type Task, TimeoutError, waitFor } from "@pipedog/asyncio";
-import { createStreamResampler } from "@pipedog/core/audio/utils";
+import { Event, rethrowIfCancelled, type Task, waitFor } from "@pipedog/asyncio";
+import { version as pipecatVersion } from "@pipedog/core";
 import {
   type CancelFrame,
   type EndFrame,
   type Frame,
   InterimTranscriptionFrame,
   TranscriptionFrame,
+  type TranscriptionSpeaker,
 } from "@pipedog/core/frames/frames";
 import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import { STTSettings, type STTSettingsOptions } from "@pipedog/core/services/settings";
@@ -36,7 +38,7 @@ import {
   type WebsocketSTTServiceOptions,
 } from "@pipedog/core/services/stt_service";
 import { State } from "@pipedog/core/services/websocket_service";
-import { isLanguage, Language, resolveLanguage } from "@pipedog/core/transcriptions/language";
+import { Language, resolveLanguage } from "@pipedog/core/transcriptions/language";
 import { ErrorCategory } from "@pipedog/core/utils/errors";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
@@ -117,6 +119,7 @@ export interface MetaSTTSettingsOptions extends STTSettingsOptions {
   keywords?: string[] | null | NotGiven;
   emitAudioProgress?: boolean | NotGiven;
   zdrOverride?: boolean | null | NotGiven;
+  speakerFormat?: string | null | NotGiven;
 }
 
 /**
@@ -127,20 +130,31 @@ export interface MetaSTTSettingsOptions extends STTSettingsOptions {
  *   Leave both unset to let the model detect the language.
  * - `mode`: Segmentation mode. `"ENDPOINTING"` has the model mark turn
  *   boundaries; `"PUSH_TO_TALK"` leaves them to the client; `"DIARIZATION"`
- *   attributes turns to speakers.
+ *   attributes turns to speakers: each final transcript carries Meta's label
+ *   for its turn's speaker (e.g. `"A"`) in `speaker`. Interim transcripts are
+ *   not labelled.
  * - `keywords`: Terms to bias recognition toward. Biasing raises the odds a
  *   term is recognized but doesn't guarantee its spelling.
  * - `emitAudioProgress`: Whether the server reports progress for every
  *   processed audio chunk.
  * - `zdrOverride`: Forces metadata-only logging when true, or allows content
  *   retention when false. Leave unset to use the account's setting.
+ * - `speakerFormat`: Optional format string for diarized transcripts. Use
+ *   `{speaker}` for the speaker label, `{text}` for the transcript text, and
+ *   `{speaker_number}` for the speaker's order of first appearance in the
+ *   session (`1`, `2`, ...), e.g. `"{speaker}: {text}"`. If null, transcript
+ *   text is not modified. Applied locally, so changing it does not reconnect.
  */
 export class MetaSTTSettings extends STTSettings {
+  /** Fields applied locally to transcripts: changing them needs no reconnect. */
+  static readonly LOCAL_FIELDS: ReadonlySet<string> = new Set(["speakerFormat"]);
+
   languageBias: Language[] | null | NotGiven = NOT_GIVEN;
   mode: string | NotGiven = NOT_GIVEN;
   keywords: string[] | null | NotGiven = NOT_GIVEN;
   emitAudioProgress: boolean | NotGiven = NOT_GIVEN;
   zdrOverride: boolean | null | NotGiven = NOT_GIVEN;
+  speakerFormat: string | null | NotGiven = NOT_GIVEN;
 
   constructor(options: MetaSTTSettingsOptions = {}) {
     super(options);
@@ -188,7 +202,12 @@ export class MetaSTTService extends WebsocketSTTService {
   protected _sessionReady: Event;
   protected _sessionId: string | null = null;
   protected _turnId: number | null = null;
-  protected _resampler = createStreamResampler();
+  // The turn the latest speechStart opened, which speaker events belong to:
+  // they carry no turnId, and a turn can open before the previous one's
+  // speechComplete arrives.
+  protected _speakingTurnId: number | null = null;
+  // Speaker labels Meta reported for each turn not yet completed.
+  protected _turnSpeakers: Map<number | null, string[]> = new Map();
 
   /**
    * Initialize the Meta STT service.
@@ -215,6 +234,7 @@ export class MetaSTTService extends WebsocketSTTService {
       keywords: null,
       emitAudioProgress: false,
       zdrOverride: null,
+      speakerFormat: null,
     });
     if (options.settings !== undefined && options.settings !== null) {
       defaultSettings.applyUpdate(options.settings);
@@ -234,7 +254,8 @@ export class MetaSTTService extends WebsocketSTTService {
     this._sessionReady = new Event();
     this._sessionId = null;
     this._turnId = null;
-    this._resampler = createStreamResampler();
+    this._speakingTurnId = null;
+    this._turnSpeakers = new Map();
   }
 
   /**
@@ -251,8 +272,12 @@ export class MetaSTTService extends WebsocketSTTService {
     return languageToMetaLanguage(language);
   }
 
-  /** The rate audio is sent at, which the API limits to 24 kHz or 16 kHz. */
-  protected get _sendSampleRate(): number {
+  /**
+   * Get the rate audio is sent at, which the API limits to 24 kHz or 16 kHz.
+   *
+   * @returns The sample rate in Hz.
+   */
+  override get sendSampleRate(): number {
     if (this.sampleRate === META_NATIVE_SAMPLE_RATE) {
       return META_NATIVE_SAMPLE_RATE;
     }
@@ -263,11 +288,13 @@ export class MetaSTTService extends WebsocketSTTService {
    * Apply a settings delta and reconnect to apply changes.
    *
    * Meta fixes a session's configuration when it accepts the handshake, so any
-   * change needs a fresh connection.
+   * change needs a fresh connection, except to `speakerFormat`, which is
+   * applied locally.
    */
   protected override async _updateSettings(delta: STTSettings): Promise<Record<string, unknown>> {
     const changed = await super._updateSettings(delta);
-    if (Object.keys(changed).length === 0) {
+    const localFields = (this.constructor as typeof MetaSTTService).Settings.LOCAL_FIELDS;
+    if (!Object.keys(changed).some((k) => !localFields.has(k))) {
       return changed;
     }
     await this._requestReconnect();
@@ -303,10 +330,6 @@ export class MetaSTTService extends WebsocketSTTService {
    * this generator.
    */
   override async *runStt(audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
-    if (this.sampleRate !== this._sendSampleRate) {
-      audio = await this._resampler.resample(audio, this.sampleRate, this._sendSampleRate);
-    }
-
     if (
       audio.length > 0 &&
       this._websocket &&
@@ -329,7 +352,7 @@ export class MetaSTTService extends WebsocketSTTService {
 
     const handshake: Dict = {
       authorization: { accessToken: `Bearer ${this._apiKey}` },
-      audioEncoding: `PCM_${Math.floor(this._sendSampleRate / 1000)}KHZ`,
+      audioEncoding: `PCM_${Math.floor(this.sendSampleRate / 1000)}KHZ`,
       model: assertGiven(s.model),
       mode: assertGiven(s.mode),
       // Every partial carries the complete current hypothesis, which is what
@@ -405,15 +428,20 @@ export class MetaSTTService extends WebsocketSTTService {
       this._sessionReady.clear();
       this._sessionId = null;
 
-      if (this.sampleRate !== this._sendSampleRate) {
+      if (this.sampleRate !== this.sendSampleRate) {
         logger.debug(
           `${this} resampling audio from ${this.sampleRate} to ` +
-            `${this._sendSampleRate}: Meta accepts only 16 kHz or 24 kHz`,
+            `${this.sendSampleRate}: Meta accepts only 16 kHz or 24 kHz`,
         );
       }
 
       const websocket = await this._websocketConnect(
         `${this._url}?sessionId=stream-${crypto.randomUUID()}`,
+        {
+          additionalHeaders: {
+            "User-Agent": `Meta/1.0 (integration=Pipecat/${pipecatVersion()})`,
+          },
+        },
       );
       this._websocket = websocket;
 
@@ -428,7 +456,7 @@ export class MetaSTTService extends WebsocketSTTService {
       ) as Dict;
 
       if (!("sessionId" in ack)) {
-        const message = ack.message ?? pyJsonDumps(ack);
+        const message = "message" in ack ? ack.message : pyJsonDumps(ack);
         await websocket.close();
         this._websocket = null;
         await this.pushError(`Meta STT rejected the session: ${message}`, {
@@ -447,8 +475,7 @@ export class MetaSTTService extends WebsocketSTTService {
       rethrowIfCancelled(e);
       this._websocket = null;
       this._sessionReady.clear();
-      const detail = e instanceof TimeoutError ? "handshake timed out" : errorMessage(e);
-      await this.pushError(`Unable to connect to Meta STT: ${detail}`, { exception: e });
+      await this.pushError(`Unable to connect to Meta STT: ${errorMessage(e)}`, { exception: e });
     }
   }
 
@@ -469,6 +496,8 @@ export class MetaSTTService extends WebsocketSTTService {
       this._sessionReady.clear();
       this._sessionId = null;
       this._turnId = null;
+      this._speakingTurnId = null;
+      this._turnSpeakers.clear();
       await this._callEventHandler("on_disconnected");
     }
   }
@@ -508,16 +537,29 @@ export class MetaSTTService extends WebsocketSTTService {
       await this._pushFinalTranscript(message);
     } else if (msgType === "speechStart" || msgType === "speechEnd") {
       this._turnId = message.turnId ?? null;
+      if (msgType === "speechStart") {
+        this._speakingTurnId = this._turnId;
+      }
       logger.trace(`${this} Meta STT ${msgType} (turn ${this._turnId})`);
     } else if (msgType === "speaker") {
-      // Diarization marks a possible new speaker mid-turn rather than a
-      // boundary, so the label only rides along on the transcript result.
-      logger.trace(`${this} Meta STT speaker ${message.label}`);
+      // Labels the speech since the previous speechStart or speaker event,
+      // without marking a boundary, so it is kept for the turn's final.
+      const label = message.label ?? null;
+      logger.trace(`${this} Meta STT speaker ${label}`);
+      if (label !== null) {
+        const labels = this._turnSpeakers.get(this._speakingTurnId);
+        if (labels) {
+          labels.push(String(label));
+        } else {
+          this._turnSpeakers.set(this._speakingTurnId, [String(label)]);
+        }
+      }
     } else if (msgType === "audioProgress") {
       // Only arrives when emitAudioProgress is on, and says nothing the
       // transcript events don't already carry.
     } else if (msgType === "error") {
-      await this.pushError(`Meta STT error: ${message.message ?? pyJsonDumps(message)}`, {
+      const detail = "message" in message ? message.message : pyJsonDumps(message);
+      await this.pushError(`Meta STT error: ${detail}`, {
         exception: new Error(pyJsonDumps(message)),
       });
     } else {
@@ -556,10 +598,13 @@ export class MetaSTTService extends WebsocketSTTService {
     message: Dict,
     options: { text?: string | null } = {},
   ): Promise<void> {
-    const text: string =
+    // Meta pads the transcript with spaces.
+    const text: string = (
       options.text !== undefined && options.text !== null
         ? options.text
-        : (message.transcript ?? "");
+        : (message.transcript ?? "")
+    ).trim();
+    const speaker = this._turnSpeaker("turnId" in message ? message.turnId : this._speakingTurnId);
     if (!text) {
       return;
     }
@@ -570,15 +615,35 @@ export class MetaSTTService extends WebsocketSTTService {
     const language = this._languageForFrame();
     await this.pushFrame(
       new TranscriptionFrame({
-        text,
+        text: this._applySpeakerFormat(text, speaker),
         userId: this._userId,
         timestamp: timeNowIso8601(),
         language,
         result: message,
         finalized: true,
+        speaker,
       }),
     );
     await this._traceTranscription(text, true, language);
+  }
+
+  /**
+   * Take the speaker Meta reported for a turn, if it reported one.
+   *
+   * Meta attributes a whole turn to one speaker. A turn with more than one
+   * label is left unlabelled, since speaker events don't say where each
+   * label's part of the final transcript lies.
+   */
+  protected _turnSpeaker(turnId: number | null): TranscriptionSpeaker | null {
+    const labels = new Set(this._turnSpeakers.get(turnId) ?? []);
+    this._turnSpeakers.delete(turnId);
+    if (labels.size > 1) {
+      logger.debug(
+        `${this} turn ${turnId} has several speakers ${pyJsonDumps([...labels])}, not labelling it`,
+      );
+      return null;
+    }
+    return labels.size > 0 ? this._speaker([...labels][0]) : null;
   }
 
   /**
@@ -594,10 +659,10 @@ export class MetaSTTService extends WebsocketSTTService {
     }
 
     const lang = this._settings.language;
+    // Settings always hold the converted service string (an unmapped language
+    // is stored as its base code, which Python's `isinstance(lang, Language)`
+    // does not match), so only the name lookup applies.
     if (typeof lang === "string") {
-      if (isLanguage(lang)) {
-        return lang;
-      }
       return _LANGUAGE_NAMES.get(lang) ?? null;
     }
     return null;

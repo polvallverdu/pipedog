@@ -9,6 +9,7 @@
 import { monotonic, TimeoutError } from "@pipedog/asyncio";
 import { FunctionCallResultProperties } from "@pipedog/core/frames/frames";
 import type { FunctionCallParams } from "@pipedog/core/services/llm_service";
+import { countSpokenWords } from "@pipedog/core/utils/text/word_count";
 import {
   BaseEvalDriver,
   type BaseEvalDriverOptions,
@@ -36,9 +37,20 @@ type Dict = Record<string, unknown>;
 // call has gone out to the bot.
 export const END_CALL_EVENT = "end_call";
 // How long the run waits, after the persona hangs up on its own last line, for
-// the bot's reply to it. A flow makes its final tool calls in that turn, and a
-// caller who hangs up mid-sentence is not what the simulation tests.
+// the bot's reply to it. The wait runs only while neither side is speaking, by
+// the bot's reports, and starts over when one stops: the persona's last line
+// plays out after the call is made, and the bot's reply can be long. A flow
+// makes its final tool calls in that turn, and a caller who hangs up
+// mid-sentence is not what the simulation tests.
 export const CLOSING_REPLY_WAIT_S = 15.0;
+// How long the run waits, after the bot hangs up, for what it said last to close
+// into a turn. The harness hears the bot stop only in the silence that follows,
+// and smart turn may wait out its 3 s silence fallback.
+export const BOT_ENDED_WAIT_S = 5.0;
+// How long the persona's LLM has to finish a reply it was asked for. The wait is
+// the harness's, so it doesn't count as silence, and a reply that never comes
+// ends the run as the harness's error rather than the bot's.
+export const PERSONA_REPLY_TIMEOUT_S = 60.0;
 
 /** Python's `round(x, 3)`. */
 function round3(x: number): number {
@@ -107,6 +119,8 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
   protected _persona: EvalPersona;
   protected _turns = 0;
   protected _endedBy: string | null = null;
+  // When the run ended, on the stream's clock, for a reply still owed then.
+  protected _endedAt: number | null = null;
   protected _durationS = 0.0;
   protected _endCall: Dict | null = null;
   protected _succeeded = false;
@@ -145,6 +159,7 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
     // A lull is measured from the stream's last activity, which a token or a
     // spoken sentence refreshes without making an event, so a reply in
     // progress on either side is never silence, only nothing happening is.
+    // While the persona's LLM owes a reply, its own timeout applies instead.
     this._stream.touch();
     const failures: EvalAssertionFailure[] = [];
     this._trace.log(
@@ -154,9 +169,10 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
     // Set when the persona hangs up on its own last line: the run then waits
     // for the bot's reply to it, or this long, before ending.
     let closingEnds: number | null = null;
+    // Whether the bot hears the persona speaking, by its own reports.
+    let botHearsPersona = false;
     while (this._endedBy === null) {
-      const lullEnds = this._stream.lastActivity + simulation.maxSilenceS;
-      const waits = [deadline, lullEnds, ...(closingEnds !== null ? [closingEnds] : [])];
+      const waits = [deadline, this._lullEnds(), ...(closingEnds !== null ? [closingEnds] : [])];
       let event: EvalEvent;
       try {
         event = await this._stream.nextAny(Math.min(...waits));
@@ -173,8 +189,17 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
           this._endedBy = "max_duration";
           break;
         }
-        if (this._stream.lastActivity + simulation.maxSilenceS > now) {
+        if (this._lullEnds() > now) {
           continue;
+        }
+        if (this._stream.personaAskedAt !== null) {
+          this._endedBy = "error";
+          failures.push(
+            this._harnessFailure(
+              `the persona's LLM gave no reply within ${_formatG(PERSONA_REPLY_TIMEOUT_S)}s`,
+            ),
+          );
+          break;
         }
         this._endedBy = "silence";
         break;
@@ -186,7 +211,16 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
           this._endedBy = "end_call";
         } else {
           this._trace.log("persona: hung up; waiting for the bot's closing turn");
-          closingEnds = monotonic() + CLOSING_REPLY_WAIT_S;
+          closingEnds = this._closingReplyDeadline(botHearsPersona);
+        }
+      } else if (event.type === "user_started_speaking" || event.type === "user_stopped_speaking") {
+        botHearsPersona = event.type === "user_started_speaking";
+        if (closingEnds !== null) {
+          closingEnds = this._closingReplyDeadline(botHearsPersona);
+        }
+      } else if (event.type === "bot_started_speaking" || event.type === "bot_stopped_speaking") {
+        if (closingEnds !== null) {
+          closingEnds = this._closingReplyDeadline(botHearsPersona);
         }
       } else if (event.type === BOT_ENDED_EVENT) {
         this._endedBy = "bot";
@@ -203,16 +237,23 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
         }
       } else if (event.type === this._botSaid && _pyTruthy(event.text)) {
         await this._report("bot", event.text as string);
-        if (closingEnds !== null) {
+        // What an interruption cut the bot off in is not its reply.
+        if (closingEnds !== null && !_pyTruthy(event.stale)) {
           this._endedBy = "end_call";
         }
       }
     }
+    this._endedAt = this._stream.elapsed();
     // The persona has said its last word either way: nothing the bot says
-    // from here on gets an answer.
+    // from here on gets an answer, and a reply still being written never
+    // goes out.
     await this._client.hangUp();
+    await this._client.cutOffPersona();
     this._durationS = round3(monotonic() - started);
     this._trace.log(`persona: ended by ${this._endedBy} after ${this._turns} turn(s)`);
+    if (this._endedBy === "bot") {
+      await this._reportLastWords();
+    }
     // Whatever the bot said last closes the conversation.
     this._observeNewEvents();
     this._conversation.endBotTurn();
@@ -245,6 +286,8 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
       eventsSeen: options.eventsSeen,
       debugLog: options.debugLog,
       success: this._simulation.success,
+      failureKind: failures.length > 0 ? failures[0].kind : null,
+      botMetrics: this.botMetrics(),
     });
   }
 
@@ -286,9 +329,35 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
     return lines;
   }
 
+  /** When a lull ends the run: the persona's reply timeout while it owes one, else the silence cap. */
+  protected _lullEnds(): number {
+    if (this._stream.personaAskedAt !== null) {
+      return this._stream.personaAskedAt + PERSONA_REPLY_TIMEOUT_S;
+    }
+    return this._stream.lastActivity + this._simulation.maxSilenceS;
+  }
+
+  /** When the closing reply wait runs out: never while either side is speaking. */
+  protected _closingReplyDeadline(botHearsPersona: boolean): number {
+    if (botHearsPersona || this._stream.botSpeaking) {
+      return Number.POSITIVE_INFINITY;
+    }
+    return monotonic() + CLOSING_REPLY_WAIT_S;
+  }
+
   /** Emit one line of the conversation, or its end, as progress. */
   protected async _report(status: string, text: string): Promise<void> {
     await this._progress(new EvalSimulationProgress({ status, text, turn: this._turns }));
+  }
+
+  /** Wait for what the bot said before hanging up to close into a turn, and report it. */
+  protected async _reportLastWords(): Promise<void> {
+    await this._stream.waitBotTranscribed(BOT_ENDED_WAIT_S);
+    for (const event of this._stream.eventsSeen.slice(this._observed)) {
+      if (event.type === this._botSaid && _pyTruthy(event.text)) {
+        await this._report("bot", event.text as string);
+      }
+    }
   }
 
   /** The failure a harness pipeline error becomes: the run's error, scored against the current turn. */
@@ -403,9 +472,11 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
     let value: number | null;
     let passed: boolean;
     let reason: string;
+    let failureKind: string | null;
     if (metric.measure === "function_calls") {
       [value, passed, reason] = this._callsOutcome(metric);
       score = passed ? 1.0 : 0.0;
+      failureKind = passed ? null : "function_calls";
     } else {
       let described: string;
       [value, described] = this._measurement(metric.measure ?? "");
@@ -422,11 +493,13 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
       reason = `${described}, ${bound}`;
       if (value === null) {
         score = null;
-        passed = true;
+        passed = false;
+        failureKind = "error";
       } else {
         const inside = (low === null || value >= low) && (high === null || value <= high);
         score = inside ? 1.0 : 0.0;
         passed = inside;
+        failureKind = inside ? null : "out_of_range";
       }
     }
     this._trace.log(
@@ -439,7 +512,7 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
       passed,
       reason,
       value,
-      failureKind: passed ? null : metric.calls === null ? "out_of_range" : "function_calls",
+      failureKind,
     });
   }
 
@@ -454,7 +527,7 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
     if (measure === "words") {
       const lengths = this.conversation()
         .filter((line) => line.role === "assistant")
-        .map((line) => (line.content as string).split(/\s+/).filter((w) => w.length > 0).length);
+        .map((line) => countSpokenWords(line.content as string));
       if (lengths.length === 0) {
         return [null, "no reply to measure"];
       }
@@ -462,35 +535,60 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
       return [longest, `longest reply ${longest} words`];
     }
     if (measure === "latency") {
-      const latencies = this._replyLatencies();
-      if (latencies.length === 0) {
+      const [latencies, unanswered] = this._replyLatencies();
+      const timed = unanswered !== null ? [...latencies, unanswered] : latencies;
+      if (timed.length === 0) {
         return [null, "no reply to time"];
       }
-      const slowest = Math.max(...latencies);
-      const timed = this._simulation.botAudio
-        ? "from the persona stopping to the first spoken sentence"
-        : "to the first token";
-      return [slowest, `slowest reply ${pyFormatFixed(slowest, 2)} s ${timed}`];
+      const slowest = Math.max(...timed);
+      const start = this._simulation.userAudio ? "the persona stopping" : "the persona's send";
+      const end = this._simulation.botAudio ? "the bot starting to speak" : "the first token";
+      let reason = `slowest reply ${pyFormatFixed(slowest, 2)} s from ${start} to ${end}`;
+      if (unanswered !== null && slowest === unanswered) {
+        reason += `, the last turn unanswered when the run ended by ${this._endedBy}`;
+      }
+      return [slowest, reason];
     }
     throw new Error(`unknown measure ${_pyRepr(measure)}`);
   }
 
   /**
-   * Seconds from each persona turn to the bot's first word of the reply.
+   * Seconds from each persona turn to the start of the bot's reply, and the
+   * wait of one never answered.
    *
-   * In text mode, from the send to the first LLM token; in audio mode, from
-   * the bot noticing the persona stop to its first spoken sentence.
+   * Each end follows its own side's modality. The start is the persona's send
+   * for text input, and the bot noticing the persona stop for spoken input,
+   * which the bot reports only for audio and only once its turn strategy has
+   * decided the persona is done, so the bot's end-of-turn wait is left out. The
+   * end is the first LLM token of a reply that has text, for a text judge, and
+   * the bot starting to speak, for an audio judge. An LLM response that only
+   * calls a function has no text, so it is not the reply. The bot's report of
+   * its first spoken word isn't used as the end: it lags the audio by about
+   * 0.1 s with a TTS that reports word timestamps, and by the whole first
+   * sentence with an HTTP TTS that doesn't, which sends a sentence's text after
+   * its audio.
+   *
+   * A turn still unanswered when the run ends by silence or its time limit was
+   * owed a reply, so the wait up to the end is returned as a lower bound on its
+   * latency. Under the time limit that bound can be short. After an `end_call`,
+   * the turn limit, or the bot leaving, no reply was owed, and nothing is
+   * returned for it.
    */
-  protected _replyLatencies(): number[] {
-    const [sent, replied] = this._simulation.botAudio
-      ? ["user_stopped_speaking", "tts_response"]
-      : [PERSONA_TURN_EVENT, "llm_response"];
+  protected _replyLatencies(): [number[], number | null] {
+    const sent = this._simulation.userAudio ? "user_stopped_speaking" : PERSONA_TURN_EVENT;
+    const [replied, needsText] = this._simulation.botAudio
+      ? ["bot_started_speaking", false]
+      : ["llm_response", true];
     const latencies: number[] = [];
     let sentAt: number | null = null;
     for (const event of this._stream.eventsSeen) {
       if (event.type === sent) {
         sentAt = (event.at as number | null | undefined) ?? null;
-      } else if (event.type === replied && sentAt !== null) {
+      } else if (
+        event.type === replied &&
+        sentAt !== null &&
+        (_pyTruthy(event.text) || !needsText)
+      ) {
         const firstWord = (
           Object.hasOwn(event, "started_at") ? event.started_at : (event.at ?? null)
         ) as number | null;
@@ -500,7 +598,15 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
         sentAt = null;
       }
     }
-    return latencies;
+    let unanswered: number | null = null;
+    if (
+      sentAt !== null &&
+      this._endedAt !== null &&
+      (this._endedBy === "silence" || this._endedBy === "max_duration")
+    ) {
+      unanswered = round3(Math.max(0.0, this._endedAt - sentAt));
+    }
+    return [latencies, unanswered];
   }
 
   /**

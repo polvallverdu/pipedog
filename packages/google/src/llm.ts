@@ -49,13 +49,7 @@ import {
   type HttpOptions,
   type SafetySetting,
 } from "@google/genai";
-import {
-  abortable,
-  currentSignal,
-  rethrowIfCancelled,
-  TimeoutError,
-  waitFor,
-} from "@pipedog/asyncio";
+import { abortable, currentSignal, rethrowIfCancelled, TimeoutError } from "@pipedog/asyncio";
 import {
   type BaseLLMAdapter,
   LLMContextConversionError,
@@ -89,69 +83,20 @@ import { logger } from "@pipedog/core/utils/logger";
 import { tracedLlm } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import { LLMSearchOrigin, LLMSearchResponseFrame, LLMSearchResult } from "./frames.ts";
-import { GeminiLLMAdapter, type GeminiLLMInvocationParams } from "./gemini_adapter.ts";
+import {
+  GeminiLLMAdapter,
+  type GeminiLLMInvocationParams,
+  geminiThoughtSignatureMessage,
+} from "./gemini_adapter.ts";
 import { type ImageDecoder, notPortedImageDecoder } from "./image_decoder.ts";
-import { updateGoogleClientHttpOptions } from "./utils.ts";
-
-/**
- * The lowest thinking setting Google documents for each model, sent when the
- * caller doesn't configure `thinking`, keyed by model name. The 2.5 models
- * take a budget, where 0 turns thinking off and 2.5 Pro's minimum is 128;
- * later models take a level. 3.7 Flash, 3.8 Flash, 3.1 Pro and 4 Argon reject
- * "minimal", and the Flash-Lite models already default to it. Aliases such as
- * `gemini-flash-latest` are left out, since the model they name changes.
- */
-const _THINKING_DEFAULTS: Record<string, Record<string, unknown>> = {
-  "gemini-2.5-flash": { thinking_budget: 0 },
-  "gemini-2.5-flash-lite": { thinking_budget: 0 },
-  "gemini-2.5-pro": { thinking_budget: 128 },
-  "gemini-3-flash-preview": { thinking_level: "minimal" },
-  "gemini-3.1-flash-lite": { thinking_level: "minimal" },
-  "gemini-3.1-pro-preview": { thinking_level: "low" },
-  "gemini-3.1-pro-preview-customtools": { thinking_level: "low" },
-  "gemini-3.5-flash": { thinking_level: "minimal" },
-  "gemini-3.5-flash-lite": { thinking_level: "minimal" },
-  "gemini-3.6-flash": { thinking_level: "minimal" },
-  "gemini-3.7-flash": { thinking_level: "low" },
-  "gemini-3.8-flash": { thinking_level: "low" },
-  "gemini-4-argon": { thinking_level: "low" },
-  "gemma-4-26b-a4b-it": { thinking_level: "minimal" },
-  "gemma-4-31b-it": { thinking_level: "minimal" },
-};
-
-/**
- * The name a model id refers to, for looking the model up.
- *
- * `_THINKING_DEFAULTS` and `_MODELS_SUPPORTING_THINKING_LEVEL` are keyed by
- * name. Ids can name a model by resource path (`models/gemini-3.6-flash`,
- * `publishers/google/models/gemini-3.6-flash`) or by version
- * (`gemini-2.5-flash-001`).
- */
-export function _modelName(model: string): string {
-  const parts = model.toLowerCase().split("/");
-  return (parts[parts.length - 1] as string).replace(/-\d{3}$/, "");
-}
-
-/**
- * Models that take their thinking configuration from thinking_level, keyed by
- * model name prefix. Whether one of these honors a thinking_budget set
- * alongside it varies by model and by backend, so such a budget can't be
- * relied on.
- */
-const _MODELS_SUPPORTING_THINKING_LEVEL = ["gemini-3", "gemini-4", "gemma-4"] as const;
-
-/**
- * Whether a model name belongs to a Gemini or Gemma text model that can think.
- *
- * Covers Gemini 2.5 and later, Gemma 4, and aliases such as
- * `gemini-flash-latest`. Image, speech and embedding models are excluded.
- */
-export function _canThink(name: string): boolean {
-  if (["image", "tts", "audio", "live", "embedding"].some((kind) => name.includes(kind))) {
-    return false;
-  }
-  return /^(?:gemini-(2\.5|[3-9])|gemma-4|gemini-[a-z-]+-latest$)/.test(name);
-}
+import {
+  _MODELS_SUPPORTING_THINKING_LEVEL,
+  _modelName,
+  _thinkingDefault,
+  geminiApiHttpOptions,
+  streamWithRetry,
+  updateGoogleClientHttpOptions,
+} from "./utils.ts";
 
 function snakeToCamel(key: string): string {
   return key.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase());
@@ -191,11 +136,13 @@ export interface GoogleThinkingConfigOptions {
  *   accepts "minimal", "low", "medium", and "high", except Gemini 3.7 Flash
  *   and Gemini 3.8 Flash, which accept only "low", "medium", and "high".
  *   Gemini 3 Pro accepts "low" and "high". If not provided, the flash models
- *   default to "medium" and Pro defaults to "high". Note: Gemini 2.5 series
- *   must use thinkingBudget instead.
+ *   default to "medium" and Pro defaults to "high". gemini-2.5-flash and
+ *   gemini-2.5-pro, which Google serves with Gemini 3.5 Flash-Lite and Gemini
+ *   3.8 Flash, take a level too. Note: the other Gemini 2.5 models must use
+ *   thinkingBudget instead.
  * - `thinkingBudget`: token budget for thinking, for the Gemini 2.5 series.
  *   -1 for dynamic thinking (model decides), 0 to disable thinking, or a
- *   specific token count (e.g., 128-32768 for 2.5 Pro). If not provided, most
+ *   specific token count within the model's range. If not provided, most
  *   models today default to dynamic thinking. See
  *   https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking#gemini-2-5-and-earlier-models
  *   for default values and allowed ranges. Note: Gemini 3 models must use
@@ -284,25 +231,10 @@ export class GoogleLLMSettings extends LLMSettings {
     ) => T,
     settings: Record<string, unknown>,
   ): T {
-    // Mapped here rather than through `ServiceSettings.fromMapping`, which
-    // builds a plain `ServiceSettings` (so `thinking` would land in `extra`).
-    const aliases = GoogleLLMSettings._aliases;
-    const fieldNames = new Set(Object.keys(new this()));
-    const kwargs: Record<string, unknown> = {};
-    const extra: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(settings)) {
-      // Resolve aliases first
-      const canonical = aliases[key] ?? key;
-      if (canonical !== "extra" && fieldNames.has(canonical)) {
-        kwargs[canonical] = value;
-      } else if (canonical !== "extra" && fieldNames.has(snakeToCamel(canonical))) {
-        kwargs[snakeToCamel(canonical)] = value;
-      } else {
-        extra[key] = value;
-      }
-    }
-    const instance = new this(kwargs) as unknown as GoogleLLMSettings;
-    instance.extra = extra;
+    // `cls` is the subclass this is called on (Python's `cls`), so its fields
+    // and aliases decide where keys go.
+    // biome-ignore lint/complexity/noThisInStatic: polymorphic static, like Python's classmethod.
+    const instance = LLMSettings.fromMapping.call(this, settings) as unknown as GoogleLLMSettings;
     if (isGiven(instance.thinking) && isPlainObject(instance.thinking)) {
       instance.thinking = new GoogleThinkingConfig(
         instance.thinking as unknown as GoogleThinkingConfigOptions,
@@ -477,7 +409,10 @@ export class GoogleLLMService extends LLMService<GeminiLLMAdapter & BaseLLMAdapt
 
   /** Create the Gemini client instance. Subclasses can override this. */
   createClient(): void {
-    this._client = new GoogleGenAI({ apiKey: this._apiKey, httpOptions: this._httpOptions });
+    this._client = new GoogleGenAI({
+      apiKey: this._apiKey,
+      httpOptions: geminiApiHttpOptions(this._httpOptions) as HttpOptions,
+    });
   }
 
   /**
@@ -575,16 +510,16 @@ export class GoogleLLMService extends LLMService<GeminiLLMAdapter & BaseLLMAdapt
       this._handleFinishReason(first.finishReason);
     }
 
-    // Extract text from response
+    // Extract the answer text, leaving out thought summaries, which come
+    // back as parts with `thought` set when `includeThoughts` is on.
+    let text = "";
     if (first?.content) {
-      for (const part of first.content.parts ?? []) {
-        if (part.text) {
-          return part.text;
-        }
-      }
+      text = (first.content.parts ?? [])
+        .filter((part) => part.text && !part.thought)
+        .map((part) => part.text)
+        .join("");
     }
-
-    return null;
+    return text || null;
   }
 
   /**
@@ -726,7 +661,7 @@ export class GoogleLLMService extends LLMService<GeminiLLMAdapter & BaseLLMAdapt
   /**
    * Send the model's lowest thinking setting when none is configured.
    *
-   * Applies the model's entry in `_THINKING_DEFAULTS`, if it has one.
+   * Applies the model's thinking default from `_thinkingDefault`, if it has one.
    * Generation params that already set `thinking_config`, from the settings
    * or from `extra`, are left as they are, and so are all generation params
    * when `useProviderThinkingDefault` is set. The first request for each
@@ -740,14 +675,13 @@ export class GoogleLLMService extends LLMService<GeminiLLMAdapter & BaseLLMAdapt
       return;
     }
     const model = assertGiven(this._settings.model) || "";
-    const name = _modelName(model);
-    const thinking = _THINKING_DEFAULTS[name];
+    const [thinking, canThink] = _thinkingDefault(model);
     this._applyThinkingDefault(
       generationParams,
       model,
-      thinking !== undefined ? { thinking_config: thinking } : null,
+      thinking !== null ? { thinking_config: thinking } : null,
       {
-        canThink: _canThink(name),
+        canThink,
         provider: "Google",
         settingsFields: "`thinking`",
       },
@@ -763,7 +697,7 @@ export class GoogleLLMService extends LLMService<GeminiLLMAdapter & BaseLLMAdapt
    * `_PREFILL_SUPPORTED_PATTERNS`.
    */
   protected _shouldInjectTrailingUserMessage(): boolean {
-    const model = (isGiven(this._settings.model) ? this._settings.model : null) || "";
+    const model = _modelName((isGiven(this._settings.model) ? this._settings.model : null) || "");
     return !this._PREFILL_SUPPORTED_PATTERNS.some((p) => model.startsWith(p));
   }
 
@@ -840,10 +774,7 @@ export class GoogleLLMService extends LLMService<GeminiLLMAdapter & BaseLLMAdapt
    * stalls.
    *
    * The API client sends the request lazily, when the first chunk is pulled,
-   * so a request that is accepted and then produces nothing shows up as a
-   * first chunk that never arrives. Re-issuing is safe only up to that point:
-   * once a chunk has been yielded, its content is already on its way
-   * downstream.
+   * so a stalled request shows up as a first chunk that never arrives.
    *
    * @param context The context to generate a response for.
    * @throws TimeoutError If the stream stalls past the timeout it is bounded by.
@@ -851,91 +782,15 @@ export class GoogleLLMService extends LLMService<GeminiLLMAdapter & BaseLLMAdapt
   protected async *_streamResponse(
     context: LLMContext,
   ): AsyncGenerator<GenerateContentResponse, void, unknown> {
-    if (this._retryOnTimeout) {
-      const controller = new AbortController();
-      const stream = this._iterStream(await this._streamContent(context, controller.signal), {
-        firstChunkTimeout: this._retryTimeoutSecs,
-        abortController: controller,
-      });
-      try {
-        let first: IteratorResult<GenerateContentResponse, void> | null = null;
-        try {
-          first = await stream.next();
-        } catch (e) {
-          if (!(e instanceof TimeoutError)) throw e;
-          logger.debug(`${this}: retrying content generation due to timeout`);
-        }
-        if (first !== null) {
-          if (first.done) {
-            return;
-          }
-          yield first.value;
-          for await (const chunk of stream) {
-            yield chunk;
-          }
-          return;
-        }
-      } finally {
-        await stream.return(undefined);
-      }
-    }
-
-    // Either retries are disabled, or the initial attempt timed out.
-    const controller = new AbortController();
-    const stream = this._iterStream(await this._streamContent(context, controller.signal), {
-      firstChunkTimeout: this._streamIdleTimeoutSecs,
-      abortController: controller,
-    });
-    try {
-      for await (const chunk of stream) {
-        yield chunk;
-      }
-    } finally {
-      await stream.return(undefined);
-    }
-  }
-
-  /**
-   * Yield streamed chunks, giving up if the stream stalls between them.
-   *
-   * A stream that stops producing without closing would otherwise leave the
-   * response open indefinitely, since the API client applies no timeout of
-   * its own. The timeout covers the gap between chunks rather than the
-   * response as a whole, so a slow but healthy stream is never cut short.
-   *
-   * @param response The streamed response to consume.
-   * @param options.firstChunkTimeout How long to wait for the first chunk.
-   *   Every later chunk is bounded by `streamIdleTimeoutSecs`.
-   * @param options.abortController Aborted when the stream is left, to
-   *   release its HTTP resources.
-   * @throws TimeoutError If the next chunk doesn't arrive in time.
-   */
-  protected async *_iterStream(
-    response: AsyncIterator<GenerateContentResponse>,
-    options: { firstChunkTimeout: number | null; abortController?: AbortController | null },
-  ): AsyncGenerator<GenerateContentResponse, void, unknown> {
-    let timeout = options.firstChunkTimeout;
-    try {
-      while (true) {
-        let result: IteratorResult<GenerateContentResponse>;
-        if (timeout === null) {
-          result = await abortable(response.next());
-        } else {
-          result = await waitFor(() => abortable(response.next()), timeout);
-        }
-        if (result.done) {
-          return;
-        }
-        yield result.value;
-        timeout = this._streamIdleTimeoutSecs;
-      }
-    } finally {
-      // Release the HTTP resources held by a stream we walk away from,
-      // whether that's because it stalled, was interrupted, or is being
-      // re-issued. Aborting the request is the JS counterpart of upstream's
-      // best-effort `aclose()`; a pending `next()` would block `return()`.
-      options.abortController?.abort();
-    }
+    yield* streamWithRetry<GenerateContentResponse>(
+      (signal) => this._streamContent(context, signal),
+      {
+        idleTimeout: this._streamIdleTimeoutSecs,
+        retryTimeout: this._retryTimeoutSecs,
+        retryOnTimeout: Boolean(this._retryOnTimeout),
+        label: String(this),
+      },
+    );
   }
 
   /**
@@ -1087,11 +942,9 @@ export class GoogleLLMService extends LLMService<GeminiLLMAdapter & BaseLLMAdapt
                   await this.pushFrame(
                     new LLMMessagesAppendFrame({
                       messages: [
-                        this.getLlmAdapter().createLlmSpecificMessage({
-                          type: "thought_signature",
-                          signature: part.thoughtSignature,
-                          bookmark,
-                        }),
+                        this.getLlmAdapter().createLlmSpecificMessage(
+                          geminiThoughtSignatureMessage(part.thoughtSignature, bookmark),
+                        ),
                       ],
                     }),
                   );

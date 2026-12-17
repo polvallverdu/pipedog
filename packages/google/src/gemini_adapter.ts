@@ -29,6 +29,7 @@ import {
   BaseLLMAdapter,
   LLMContextConversionError,
 } from "@pipedog/core/adapters/llm/base_llm_adapter";
+import type { FunctionSchema } from "@pipedog/core/adapters/llm/schemas/function_schema";
 import { AdapterType, type ToolsSchema } from "@pipedog/core/adapters/llm/schemas/tools_schema";
 import {
   type LLMContext,
@@ -51,6 +52,212 @@ function dataUrlPayload(url: string): string {
     throw new RangeError("list index out of range");
   }
   return payload;
+}
+
+/**
+ * Recursively adapt a JSON schema to the subset Gemini accepts.
+ *
+ * Tool schemas are JSON Schema, but Gemini takes only a limited subset of
+ * it — its schema object follows OpenAPI 3.0's, which predates JSON Schema
+ * alignment — and it rejects anything outside that subset. Three
+ * constructs need adapting:
+ *
+ * - Keys it has no field for, namely `additionalProperties` and vendor
+ *   extensions (`x-` prefixed, such as the `x-mcp-header` GitHub's MCP
+ *   server attaches to its tool properties), are dropped.
+ * - A union `type` (a list of types) becomes the equivalent `anyOf`.
+ * - `enum` members must be strings, so an `enum` holding other values is
+ *   dropped and its constraint lost.
+ *
+ * @param schema The JSON schema to process.
+ * @param notes Collects one description per kind of adaptation applied.
+ * @returns The schema, in the form Gemini accepts.
+ */
+function adaptGeminiSchema(schema: unknown, notes: Set<string>): unknown {
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) {
+    return schema;
+  }
+
+  const result: Dict = {};
+
+  for (const [key, value] of Object.entries(schema as Dict)) {
+    if (key === "additionalProperties" || key.startsWith("x-")) {
+      notes.add(`dropped unsupported key '${key}'`);
+    } else if (
+      key === "properties" &&
+      value !== null &&
+      typeof value === "object" &&
+      !Array.isArray(value)
+    ) {
+      // Keys here name the tool's parameters rather than schema
+      // keywords, so adapt the values but keep every key.
+      const props: Dict = {};
+      for (const [name, prop] of Object.entries(value as Dict)) {
+        props[name] = adaptGeminiSchema(prop, notes);
+      }
+      result[key] = props;
+    } else if (key === "type" && Array.isArray(value)) {
+      notes.add("converted a union 'type' to 'anyOf'");
+      result.anyOf = value.map((member) => ({ type: member }));
+    } else if (
+      key === "enum" &&
+      Array.isArray(value) &&
+      !value.every((member) => typeof member === "string")
+    ) {
+      notes.add("dropped a non-string 'enum', losing its constraint");
+    } else if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      result[key] = adaptGeminiSchema(value, notes);
+    } else if (Array.isArray(value)) {
+      result[key] = value.map((item) => adaptGeminiSchema(item, notes));
+    } else {
+      result[key] = value;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Report tool schemas that had to be adapted before Gemini would accept them.
+ *
+ * Each (adaptation, tool) pair is reported once, so a stable tool set warns
+ * on the first inference rather than on all of them, while a tool added
+ * later still gets reported.
+ *
+ * @param adapted Adaptation description mapped to the tools it applied to.
+ * @param warned The (adaptation, tool) pairs already reported; updated in place.
+ */
+function warnSchemaAdaptations(adapted: Map<string, string[]>, warned: Set<string>): void {
+  const lines: string[] = [];
+  const notes = [...adapted.keys()].sort();
+  for (const note of notes) {
+    const tools = adapted.get(note) as string[];
+    const key = (t: string) => JSON.stringify([note, t]);
+    const fresh = tools.filter((t) => !warned.has(key(t)));
+    if (fresh.length === 0) {
+      continue;
+    }
+    for (const t of fresh) {
+      warned.add(key(t));
+    }
+    let listed = fresh.slice(0, 3).join(", ");
+    if (fresh.length > 3) {
+      listed += ` and ${fresh.length - 3} more`;
+    }
+    lines.push(`  ${note}: ${listed}`);
+  }
+
+  if (lines.length > 0) {
+    logger.warning(`Adapted tool schemas Gemini doesn't accept as-is:\n${lines.join("\n")}`);
+  }
+}
+
+/**
+ * Convert function schemas to Gemini function declarations.
+ *
+ * Each schema is adapted to the subset of JSON Schema Gemini accepts (see
+ * `adaptGeminiSchema`), and the adaptations are logged as a warning once per
+ * tool, so a stable tool set warns on the first inference rather than on all
+ * of them, while a tool added later still gets reported.
+ *
+ * @param functions The function schemas to convert.
+ * @param warned The (adaptation, tool name) pairs already reported. Updated
+ *   in place with the ones this call reports.
+ * @returns One function declaration per schema, with `name`, `description`
+ *   and `parameters`.
+ */
+export function geminiFunctionDeclarations(
+  functions: FunctionSchema[],
+  warned: Set<string>,
+): Dict[] {
+  const declarations: Dict[] = [];
+  const adapted = new Map<string, string[]>();
+  for (const func of functions) {
+    const funcDict: Dict = func.toDefaultDict();
+    const notes = new Set<string>();
+    funcDict.parameters = adaptGeminiSchema(funcDict.parameters, notes);
+    for (const note of notes) {
+      let tools = adapted.get(note);
+      if (tools === undefined) {
+        tools = [];
+        adapted.set(note, tools);
+      }
+      tools.push(funcDict.name as string);
+    }
+    declarations.push(funcDict);
+  }
+  warnSchemaAdaptations(adapted, warned);
+  return declarations;
+}
+
+// Gemini 3 rejects a model turn whose function calls carry no thought
+// signature, which is what a call from another provider (an LLM switched
+// mid-conversation) or one injected by the application looks like. Google
+// documents this placeholder to skip that check; both the Gemini API and
+// Vertex AI accept it, and the SDK encodes it on the wire as it would a
+// real signature. (Base64 text, as the TS SDK's `thoughtSignature` is a string.)
+export const GEMINI_PLACEHOLDER_THOUGHT_SIGNATURE: string = bytesToBase64(
+  new TextEncoder().encode("skip_thought_signature_validator"),
+);
+
+/**
+ * The Google-specific context message that stores a thought signature.
+ *
+ * Every Gemini service stores signatures this way and every Gemini adapter
+ * reads them back, so a context carries them between the services.
+ *
+ * @param signature The signature, as raw bytes, or as base64 text when it
+ *   arrived in a form that doesn't decode.
+ * @param bookmark What the signature arrived with, for putting it back in
+ *   place: `{ function_call: <call id> }`, `{ text: <text> }` or
+ *   `{ inline_data: <Blob> }`.
+ * @returns The message, to wrap with the adapter's `createLlmSpecificMessage`.
+ */
+export function geminiThoughtSignatureMessage(
+  signature: Uint8Array | string,
+  bookmark: Dict,
+): Dict {
+  return { type: "thought_signature", signature, bookmark };
+}
+
+/**
+ * Whether a thought signature's text bookmark names a reply's text.
+ *
+ * Whitespace is normalized, and either text may be a prefix of the other: an
+ * interruption cuts the stored text short, and a signature can arrive with
+ * the first chunk of a reply.
+ *
+ * @param bookmarkText The text the signature arrived with.
+ * @param text The text of a reply in the context.
+ */
+export function geminiTextBookmarkMatches(bookmarkText: string, text: string): boolean {
+  const normalizedBookmark = normalizeWhitespace(bookmarkText);
+  const normalizedText = normalizeWhitespace(text);
+  return (
+    normalizedText !== "" &&
+    (normalizedBookmark.startsWith(normalizedText) || normalizedText.startsWith(normalizedBookmark))
+  );
+}
+
+/**
+ * Whether the Gemini developer API reads a file URL itself.
+ *
+ * Only its own Files API URIs qualify; other URLs must be inlined.
+ *
+ * @param url The file URL.
+ */
+export function geminiSupportsFileUrl(url: string): boolean {
+  let hostname = "";
+  try {
+    hostname = new URL(url).hostname;
+  } catch (e) {
+    rethrowIfCancelled(e);
+    hostname = "";
+  }
+  return (
+    url.startsWith("https://") &&
+    (hostname === "googleapis.com" || hostname.endsWith(".googleapis.com"))
+  );
 }
 
 /** Context-based parameters for invoking Gemini LLM. */
@@ -236,16 +443,6 @@ export class GeminiLLMAdapter extends BaseLLMAdapter<GeminiLLMInvocationParams> 
   // Gemini's inline_data parts take raw bytes.
   override prefersRawFileBytes = true;
 
-  // Gemini 3 rejects a model turn whose function calls carry no thought
-  // signature, which is what a call from another provider (an LLM switched
-  // mid-conversation) or one injected by the application looks like. Google
-  // documents this placeholder to skip that check; both the Gemini API and
-  // Vertex AI accept it, and the SDK encodes it on the wire as it would a
-  // real signature.
-  protected static _PLACEHOLDER_THOUGHT_SIGNATURE: string = bytesToBase64(
-    new TextEncoder().encode("skip_thought_signature_validator"),
-  );
-
   /** The identifier used in LLMSpecificMessage instances for Google. */
   get idForLlmSpecificMessages(): string {
     return "google";
@@ -295,89 +492,13 @@ export class GeminiLLMAdapter extends BaseLLMAdapter<GeminiLLMInvocationParams> 
    *   Includes both converted standard tools and any custom Gemini-specific tools.
    */
   toProviderToolsFormat(toolsSchema: ToolsSchema): Record<string, unknown>[] {
-    /**
-     * Recursively adapt a JSON schema to the subset Gemini accepts.
-     *
-     * Tool schemas are JSON Schema, but Gemini takes only a limited subset of
-     * it — its schema object follows OpenAPI 3.0's, which predates JSON Schema
-     * alignment — and it rejects anything outside that subset. Three
-     * constructs need adapting:
-     *
-     * - Keys it has no field for, namely `additionalProperties` and vendor
-     *   extensions (`x-` prefixed, such as the `x-mcp-header` GitHub's MCP
-     *   server attaches to its tool properties), are dropped.
-     * - A union `type` (a list of types) becomes the equivalent `anyOf`.
-     * - `enum` members must be strings, so an `enum` holding other values is
-     *   dropped and its constraint lost.
-     *
-     * @param schema The JSON schema to process.
-     * @param notes Collects one description per kind of adaptation applied.
-     * @returns The schema, in the form Gemini accepts.
-     */
-    const adaptSchema = (schema: unknown, notes: Set<string>): unknown => {
-      if (schema === null || typeof schema !== "object" || Array.isArray(schema)) {
-        return schema;
-      }
-
-      const result: Dict = {};
-
-      for (const [key, value] of Object.entries(schema as Dict)) {
-        if (key === "additionalProperties" || key.startsWith("x-")) {
-          notes.add(`dropped unsupported key '${key}'`);
-        } else if (
-          key === "properties" &&
-          value !== null &&
-          typeof value === "object" &&
-          !Array.isArray(value)
-        ) {
-          // Keys here name the tool's parameters rather than schema
-          // keywords, so adapt the values but keep every key.
-          const props: Dict = {};
-          for (const [name, prop] of Object.entries(value as Dict)) {
-            props[name] = adaptSchema(prop, notes);
-          }
-          result[key] = props;
-        } else if (key === "type" && Array.isArray(value)) {
-          notes.add("converted a union 'type' to 'anyOf'");
-          result.anyOf = value.map((member) => ({ type: member }));
-        } else if (
-          key === "enum" &&
-          Array.isArray(value) &&
-          !value.every((member) => typeof member === "string")
-        ) {
-          notes.add("dropped a non-string 'enum', losing its constraint");
-        } else if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-          result[key] = adaptSchema(value, notes);
-        } else if (Array.isArray(value)) {
-          result[key] = value.map((item) => adaptSchema(item, notes));
-        } else {
-          result[key] = value;
-        }
-      }
-
-      return result;
-    };
-
     const functionsSchema = toolsSchema.standardTools;
     let formattedStandardTools: Record<string, unknown>[];
     if (functionsSchema.length > 0) {
-      const formattedFunctions: Dict[] = [];
-      const adapted = new Map<string, string[]>();
-      for (const func of functionsSchema) {
-        const funcDict: Dict = func.toDefaultDict();
-        const notes = new Set<string>();
-        funcDict.parameters = adaptSchema(funcDict.parameters, notes);
-        for (const note of notes) {
-          let tools = adapted.get(note);
-          if (tools === undefined) {
-            tools = [];
-            adapted.set(note, tools);
-          }
-          tools.push(funcDict.name as string);
-        }
-        formattedFunctions.push(funcDict);
-      }
-      this._warnSchemaAdaptations(adapted);
+      const formattedFunctions = geminiFunctionDeclarations(
+        functionsSchema,
+        this._warnedSchemaAdaptations,
+      );
       formattedStandardTools = [{ function_declarations: formattedFunctions }];
     } else {
       formattedStandardTools = [];
@@ -388,40 +509,6 @@ export class GeminiLLMAdapter extends BaseLLMAdapter<GeminiLLMInvocationParams> 
     }
 
     return [...formattedStandardTools, ...customGeminiTools];
-  }
-
-  /**
-   * Report tool schemas that had to be adapted before Gemini would accept them.
-   *
-   * Each (adaptation, tool) pair is reported once, so a stable tool set warns
-   * on the first inference rather than on all of them, while a tool added
-   * later still gets reported.
-   *
-   * @param adapted Adaptation description mapped to the tools it applied to.
-   */
-  protected _warnSchemaAdaptations(adapted: Map<string, string[]>): void {
-    const lines: string[] = [];
-    const notes = [...adapted.keys()].sort();
-    for (const note of notes) {
-      const tools = adapted.get(note) as string[];
-      const key = (t: string) => JSON.stringify([note, t]);
-      const fresh = tools.filter((t) => !this._warnedSchemaAdaptations.has(key(t)));
-      if (fresh.length === 0) {
-        continue;
-      }
-      for (const t of fresh) {
-        this._warnedSchemaAdaptations.add(key(t));
-      }
-      let listed = fresh.slice(0, 3).join(", ");
-      if (fresh.length > 3) {
-        listed += ` and ${fresh.length - 3} more`;
-      }
-      lines.push(`  ${note}: ${listed}`);
-    }
-
-    if (lines.length > 0) {
-      logger.warning(`Adapted tool schemas Gemini doesn't accept as-is:\n${lines.join("\n")}`);
-    }
   }
 
   /**
@@ -509,17 +596,7 @@ export class GeminiLLMAdapter extends BaseLLMAdapter<GeminiLLMInvocationParams> 
    * `GeminiVertexLLMAdapter`.
    */
   override supportsFileUrl(url: string, _mimeType: string): boolean {
-    let hostname = "";
-    try {
-      hostname = new URL(url).hostname;
-    } catch (e) {
-      rethrowIfCancelled(e);
-      hostname = "";
-    }
-    return (
-      url.startsWith("https://") &&
-      (hostname === "googleapis.com" || hostname.endsWith(".googleapis.com"))
-    );
+    return geminiSupportsFileUrl(url);
   }
 
   /**
@@ -962,7 +1039,7 @@ export class GeminiLLMAdapter extends BaseLLMAdapter<GeminiLLMInvocationParams> 
       }
       for (const part of message.parts) {
         if (part.functionCall) {
-          part.thoughtSignature = GeminiLLMAdapter._PLACEHOLDER_THOUGHT_SIGNATURE;
+          part.thoughtSignature = GEMINI_PLACEHOLDER_THOUGHT_SIGNATURE;
         }
       }
     }
@@ -1088,18 +1165,7 @@ export class GeminiLLMAdapter extends BaseLLMAdapter<GeminiLLMInvocationParams> 
 
   protected _thoughtSignatureTextBookmarkMatchesPart(bookmarkText: string, part: Part): boolean {
     if (part.text) {
-      // Normalize whitespace for comparison
-      const normalizedBookmark = normalizeWhitespace(bookmarkText);
-      const partText = normalizeWhitespace(part.text);
-      // Check that either:
-      // - the part text is the same as the bookmark text
-      // - a prefix of the bookmark text (in case the part text was truncated due to interruption)
-      // - the bookmark text is a prefix of the part text (in case the bookmark represents just first chunk of multi-chunk text)
-      if (
-        partText === normalizedBookmark ||
-        normalizedBookmark.startsWith(partText) ||
-        partText.startsWith(normalizedBookmark)
-      ) {
+      if (geminiTextBookmarkMatches(bookmarkText, part.text)) {
         logger.trace(`Thought signature text match: ${logDisplayText(part.text)}`);
         return true;
       }

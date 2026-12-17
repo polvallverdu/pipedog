@@ -13,7 +13,7 @@ import {
   type BaseEvalDriverOptions,
   type EvalDriverResultOptions,
 } from "./base_driver.ts";
-import { EvalBotEndedError } from "./events.ts";
+import { EvalBotEndedError, EvalHarnessError } from "./events.ts";
 import { ExpectationMatcher } from "./matcher.ts";
 import {
   EvalAssertionFailure,
@@ -123,6 +123,7 @@ export class EvalScriptDriver extends BaseEvalDriver<EvalScriptResult> {
       eventsSeen: options.eventsSeen,
       debugLog: options.debugLog,
       skipped,
+      botMetrics: this.botMetrics(),
     });
   }
 
@@ -238,6 +239,9 @@ export class EvalScriptDriver extends BaseEvalDriver<EvalScriptResult> {
         } fired`;
         return await this._sendAfterFailure(sendAfter, turnIdx, reason, "bot_ended");
       }
+      if (e instanceof EvalHarnessError) {
+        return await this._sendAfterFailure(sendAfter, turnIdx, e.message, "error");
+      }
       throw e;
     }
     return null;
@@ -280,6 +284,7 @@ export class EvalScriptDriver extends BaseEvalDriver<EvalScriptResult> {
    *
    * @throws TimeoutError If the event never arrives.
    * @throws EvalBotEndedError If the bot ends the call before the event arrives.
+   * @throws EvalHarnessError If the harness's own pipeline fails first.
    */
   protected async _waitSendAfter(sendAfter: EvalSendAfter): Promise<void> {
     const targetDelayS = sendAfter.delayMs / 1000.0;
@@ -305,6 +310,10 @@ export class EvalScriptDriver extends BaseEvalDriver<EvalScriptResult> {
 
       if (this._stream.botHasEnded) {
         throw new EvalBotEndedError();
+      }
+
+      if (this._stream.harnessError !== null) {
+        throw new EvalHarnessError(this._stream.harnessError);
       }
 
       if (monotonic() >= deadline) {
@@ -365,6 +374,10 @@ export class EvalScriptDriver extends BaseEvalDriver<EvalScriptResult> {
         if (e instanceof EvalBotEndedError) {
           const reason = `the bot ended the call before a matching ${pyStrRepr(expectation.event)} event`;
           failures.push(await this._unmatched(turnIdx, expIdx, expectation, reason, "bot_ended"));
+          break;
+        }
+        if (e instanceof EvalHarnessError) {
+          failures.push(await this._unmatched(turnIdx, expIdx, expectation, e.message, "error"));
           break;
         }
         throw e;

@@ -45,8 +45,10 @@
   "dependencies": {
     "@pipedog/asyncio": "workspace:*",
     "@pipedog/core": "workspace:*",
+    "@pipedog/serializer-amazon-connect": "workspace:*",
     "@pipedog/serializer-exotel": "workspace:*",
     "@pipedog/serializer-plivo": "workspace:*",
+    "@pipedog/serializer-protobuf": "workspace:*",
     "@pipedog/serializer-telnyx": "workspace:*",
     "@pipedog/serializer-twilio": "workspace:*",
     "@pipedog/transport-smallwebrtc": "workspace:*",
@@ -55,7 +57,11 @@
   },
   "peerDependencies": {
     "@pipedog/evals": "workspace:*",
+    "@pipedog/transport-daily": "workspace:*",
     "@pipedog/transport-livekit": "workspace:*",
+    "@pipedog/transport-moq": "workspace:*",
+    "@pipedog/transport-sip": "workspace:*",
+    "@pipedog/transport-vonage": "workspace:*",
     "@pipedog/transport-whatsapp": "workspace:*",
     "ws": "^8.0.0"
   },
@@ -63,7 +69,19 @@
     "@pipedog/evals": {
       "optional": true
     },
+    "@pipedog/transport-daily": {
+      "optional": true
+    },
     "@pipedog/transport-livekit": {
+      "optional": true
+    },
+    "@pipedog/transport-moq": {
+      "optional": true
+    },
+    "@pipedog/transport-sip": {
+      "optional": true
+    },
+    "@pipedog/transport-vonage": {
       "optional": true
     },
     "@pipedog/transport-whatsapp": {
@@ -88,6 +106,7 @@
       "src/pipecat/runner/__init__.py",
       "src/pipecat/runner/livekit.py",
       "src/pipecat/runner/run.py",
+      "src/pipecat/runner/sip.py",
       "src/pipecat/runner/types.py",
       "src/pipecat/runner/utils.py"
     ]

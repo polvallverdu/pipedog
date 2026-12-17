@@ -66,12 +66,60 @@ export class DeepSeekThinkingConfig {
   }
 }
 
+export interface DeepSeekSafetyCheckConfigOptions {
+  /**
+   * Risk review level. "high" reviews the request's input and the model's
+   * output and returns a refusal marker, as ordinary assistant text, in place
+   * of an answer it considers risky. "low" is what DeepSeek applies when no
+   * safety check is sent.
+   */
+  // `| string` keeps the field usable if DeepSeek adds further levels.
+  level: "low" | "high" | (string & {});
+}
+
+/**
+ * Configuration for DeepSeek's safety check.
+ *
+ * - `level`: Risk review level. "high" reviews the request's input and the
+ *   model's output and returns a refusal marker, as ordinary assistant text,
+ *   in place of an answer it considers risky. "low" is what DeepSeek applies
+ *   when no safety check is sent.
+ */
+export class DeepSeekSafetyCheckConfig {
+  level: "low" | "high" | (string & {});
+
+  constructor(options: DeepSeekSafetyCheckConfigOptions) {
+    this.level = options.level;
+  }
+
+  /**
+   * The config as the API's `safety_check` request field (pydantic's
+   * `model_dump`).
+   *
+   * @param options.excludeNone Leave out the fields whose value is null.
+   */
+  modelDump(options: { excludeNone?: boolean } = {}): Record<string, unknown> {
+    const result: Record<string, unknown> = { level: this.level };
+    if (options.excludeNone) {
+      for (const [key, value] of Object.entries(result)) {
+        if (value === null || value === undefined) delete result[key];
+      }
+    }
+    return result;
+  }
+}
+
 export interface DeepSeekLLMSettingsOptions extends OpenAILLMSettingsOptions {
   /**
    * Thinking mode configuration. A plain object is converted to a
    * `DeepSeekThinkingConfig`.
    */
   thinking?: DeepSeekThinkingConfig | DeepSeekThinkingConfigOptions | null | NotGiven;
+  /**
+   * Safety check configuration. A plain object is converted to a
+   * `DeepSeekSafetyCheckConfig`.
+   */
+  safetyCheck?: DeepSeekSafetyCheckConfig | DeepSeekSafetyCheckConfigOptions | null | NotGiven;
 }
 
 /**
@@ -82,9 +130,14 @@ export interface DeepSeekLLMSettingsOptions extends OpenAILLMSettingsOptions {
  *   answer, which delays the first spoken token. Set
  *   `new DeepSeekThinkingConfig({ type: "enabled" })` to turn it on, or `null`
  *   to leave the choice to DeepSeek's own default.
+ * - `safetyCheck`: Safety check configuration. Defaults to `null`, which
+ *   sends no safety check and so asks for no risk review; set
+ *   `new DeepSeekSafetyCheckConfig({ level: "high" })` to have DeepSeek review
+ *   the request's input and the model's output.
  */
 export class DeepSeekLLMSettings extends OpenAILLMSettings {
   thinking: DeepSeekThinkingConfig | null | NotGiven = NOT_GIVEN;
+  safetyCheck: DeepSeekSafetyCheckConfig | null | NotGiven = NOT_GIVEN;
 
   constructor(options: DeepSeekLLMSettingsOptions = {}) {
     super(options);
@@ -98,6 +151,18 @@ export class DeepSeekLLMSettings extends OpenAILLMSettings {
       !(thinking instanceof DeepSeekThinkingConfig)
     ) {
       this.thinking = new DeepSeekThinkingConfig(thinking as DeepSeekThinkingConfigOptions);
+    }
+    // Coerce a plain `safetyCheck` object to a DeepSeekSafetyCheckConfig.
+    const safetyCheck = this.safetyCheck as unknown;
+    if (
+      safetyCheck !== null &&
+      typeof safetyCheck === "object" &&
+      safetyCheck !== NOT_GIVEN &&
+      !(safetyCheck instanceof DeepSeekSafetyCheckConfig)
+    ) {
+      this.safetyCheck = new DeepSeekSafetyCheckConfig(
+        safetyCheck as DeepSeekSafetyCheckConfigOptions,
+      );
     }
   }
 }
@@ -131,6 +196,7 @@ export class DeepSeekLLMService extends OpenAILLMService {
 
   static override Settings: typeof DeepSeekLLMSettings = DeepSeekLLMSettings;
   static ThinkingConfig: typeof DeepSeekThinkingConfig = DeepSeekThinkingConfig;
+  static SafetyCheckConfig: typeof DeepSeekSafetyCheckConfig = DeepSeekSafetyCheckConfig;
   declare protected _settings: DeepSeekLLMSettings;
   static override _requiresApiKey = true;
 
@@ -151,6 +217,7 @@ export class DeepSeekLLMService extends OpenAILLMService {
     const defaultSettings = new cls.Settings({
       model: "deepseek-flash",
       thinking: new DeepSeekThinkingConfig({ type: "disabled" }),
+      safetyCheck: null,
     });
 
     // 2. Apply settings delta (canonical API, always wins)
@@ -213,6 +280,13 @@ export class DeepSeekLLMService extends OpenAILLMService {
     if (thinking !== null) {
       DeepSeekLLMService._mergeExtraBody(params, {
         thinking: thinking.modelDump({ excludeNone: true }),
+      });
+    }
+
+    const safetyCheck = assertGiven(this._settings.safetyCheck);
+    if (safetyCheck !== null) {
+      DeepSeekLLMService._mergeExtraBody(params, {
+        safety_check: safetyCheck.modelDump({ excludeNone: true }),
       });
     }
 

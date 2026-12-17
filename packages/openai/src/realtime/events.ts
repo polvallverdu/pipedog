@@ -323,35 +323,62 @@ const audioFormat: Resolver = (value) => {
 
 export interface InputAudioTranscriptionOptions {
   /**
-   * Transcription model to use (e.g. "gpt-realtime-whisper",
-   * "gpt-4o-transcribe", "whisper-1").
+   * Transcription model to use (e.g. "gpt-realtime-whisper", "gpt-transcribe",
+   * "gpt-live-transcribe").
    */
-  model?: string | null;
+  model?: string;
   /** Optional language code for transcription. */
   language?: string | null;
   /** Optional transcription hint text. */
   prompt?: string | null;
+  /**
+   * How long the model waits before emitting transcription text. Higher
+   * values trade latency for accuracy. Supported by "gpt-realtime-whisper".
+   */
+  delay?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
+  /**
+   * Words or phrases that guide transcription of the input audio. Supported
+   * by "gpt-transcribe" and "gpt-live-transcribe".
+   */
+  keywords?: string[] | null;
+  /**
+   * Possible languages of the input audio, as ISO-639-1 codes. Supported by
+   * "gpt-transcribe" and "gpt-live-transcribe".
+   */
+  languages?: string[] | null;
 }
 
-/** Configuration for audio transcription settings. */
+/**
+ * Configuration for audio transcription settings.
+ *
+ * - `model`: transcription model to use (e.g. "gpt-realtime-whisper",
+ *   "gpt-transcribe", "gpt-live-transcribe").
+ * - `language`: optional language code for transcription.
+ * - `prompt`: optional transcription hint text.
+ * - `delay`: how long the model waits before emitting transcription text.
+ *   Higher values trade latency for accuracy. Supported by
+ *   "gpt-realtime-whisper".
+ * - `keywords`: words or phrases that guide transcription of the input audio.
+ *   Supported by "gpt-transcribe" and "gpt-live-transcribe".
+ * - `languages`: possible languages of the input audio, as ISO-639-1 codes.
+ *   Supported by "gpt-transcribe" and "gpt-live-transcribe".
+ */
 export class InputAudioTranscription extends BaseModel {
   model: string;
   language: string | null;
   prompt: string | null;
+  delay: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
+  keywords: string[] | null;
+  languages: string[] | null;
 
-  /**
-   * Initialize InputAudioTranscription.
-   *
-   * @param options.model Transcription model to use (e.g.
-   *   "gpt-realtime-whisper", "gpt-4o-transcribe", "whisper-1").
-   * @param options.language Optional language code for transcription.
-   * @param options.prompt Optional transcription hint text.
-   */
   constructor(options: InputAudioTranscriptionOptions = {}) {
     super();
     this.model = options.model ?? OPENAI_REALTIME_WHISPER_MODEL;
     this.language = options.language ?? null;
     this.prompt = options.prompt ?? null;
+    this.delay = options.delay ?? null;
+    this.keywords = options.keywords ?? null;
+    this.languages = options.languages ?? null;
   }
 }
 
@@ -360,6 +387,7 @@ export interface TurnDetectionOptions {
   threshold?: number | null;
   prefixPaddingMs?: number | null;
   silenceDurationMs?: number | null;
+  idleTimeoutMs?: number | null;
 }
 
 /**
@@ -370,12 +398,17 @@ export interface TurnDetectionOptions {
  * - `prefixPaddingMs`: padding before speech starts in milliseconds. Defaults to 300.
  * - `silenceDurationMs`: silence duration to detect speech end in milliseconds.
  *   Defaults to 500.
+ * - `idleTimeoutMs`: how long the user may stay silent before the server
+ *   prompts them, in milliseconds, counted from the end of the last
+ *   response's audio. Useful where a long pause is unexpected, such as a
+ *   phone call. Left unset, the user is never prompted.
  */
 export class TurnDetection extends BaseModel {
   type: "server_vad" | null;
   threshold: number | null;
   prefixPaddingMs: number | null;
   silenceDurationMs: number | null;
+  idleTimeoutMs: number | null;
 
   constructor(options: TurnDetectionOptions = {}) {
     super();
@@ -384,6 +417,7 @@ export class TurnDetection extends BaseModel {
     this.prefixPaddingMs = options.prefixPaddingMs === undefined ? 300 : options.prefixPaddingMs;
     this.silenceDurationMs =
       options.silenceDurationMs === undefined ? 500 : options.silenceDurationMs;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? null;
   }
 }
 
@@ -427,19 +461,25 @@ const turnDetection: Resolver = (value) => {
 
 export interface InputAudioNoiseReductionOptions {
   type: "near_field" | "far_field" | null;
+  strength?: number | null;
 }
 
 /**
  * Input audio noise reduction configuration.
  *
  * - `type`: noise reduction type for different microphone scenarios.
+ * - `strength`: suppression strength between 0.0 and 1.0; higher values
+ *   suppress more. Left unset, the server keeps the strength already in
+ *   force, which is 1.0 when noise reduction is first enabled.
  */
 export class InputAudioNoiseReduction extends BaseModel {
   type: "near_field" | "far_field" | null;
+  strength: number | null;
 
   constructor(options: InputAudioNoiseReductionOptions) {
     super();
     this.type = required(options, "type", "InputAudioNoiseReduction");
+    this.strength = options.strength ?? null;
   }
 }
 
@@ -543,7 +583,7 @@ export interface ReasoningOptions {
 }
 
 /**
- * Reasoning configuration for reasoning-capable Realtime models (e.g. `gpt-realtime-2`).
+ * Reasoning configuration for reasoning-capable Realtime models (e.g. `gpt-realtime-2.1`).
  *
  * - `effort`: how much reasoning effort the model should apply. `null` (the
  *   default) leaves the field unset and lets the server pick.
@@ -558,6 +598,77 @@ export class Reasoning extends BaseModel {
     this.effort = options.effort ?? null;
   }
 }
+
+export interface TruncationTokenLimitsOptions {
+  postInstructions?: number | null;
+}
+
+/**
+ * Custom token limits for a retention-ratio truncation strategy.
+ *
+ * - `postInstructions`: maximum input tokens a response may use for the
+ *   conversation after the instructions (which include tool definitions).
+ *   Setting it below the model's own limit caps each response's token usage,
+ *   and so its cost, at the price of the model seeing less of the
+ *   conversation. Cannot exceed the model's context window minus the maximum
+ *   output tokens.
+ */
+export class TruncationTokenLimits extends BaseModel {
+  postInstructions: number | null;
+
+  constructor(options: TruncationTokenLimitsOptions = {}) {
+    super();
+    this.postInstructions = options.postInstructions ?? null;
+  }
+}
+
+export interface TruncationRetentionRatioOptions {
+  type?: "retention_ratio";
+  retentionRatio: number;
+  tokenLimits?: TruncationTokenLimits | null;
+}
+
+/**
+ * Truncation that drops more of the conversation than needed, to truncate less often.
+ *
+ * Once the conversation outgrows the input token limit, the server drops the
+ * oldest messages until `retentionRatio` of the limit is left, leaving
+ * headroom before the next truncation. The `"auto"` strategy instead drops
+ * only as many as each response needs, so a session past the limit truncates
+ * on every turn. Every truncation changes the start of the conversation and
+ * so invalidates the prompt cache; truncating less often keeps more input
+ * cached, which OpenAI recommends for lowering the cost of long sessions. The
+ * model sees less of the conversation after each truncation.
+ *
+ * - `type`: truncation strategy, always "retention_ratio".
+ * - `retentionRatio`: fraction of the token limit to keep after truncating
+ *   (0.0-1.0). 0.8, the value OpenAI's guidance uses, drops messages until
+ *   80% of the limit is used. 1.0 drops only what is necessary, like `"auto"`.
+ * - `tokenLimits`: custom token limits for this strategy. Defaults to the
+ *   model's own limits.
+ */
+export class TruncationRetentionRatio extends BaseModel {
+  static override _nested: Record<string, Resolver> = {
+    tokenLimits: model(TruncationTokenLimits),
+  };
+
+  type: "retention_ratio";
+  retentionRatio: number;
+  tokenLimits: TruncationTokenLimits | null;
+
+  constructor(options: TruncationRetentionRatioOptions) {
+    super();
+    this.type = options.type ?? "retention_ratio";
+    this.retentionRatio = required(options, "retentionRatio", "TruncationRetentionRatio");
+    this.tokenLimits = options.tokenLimits ?? null;
+  }
+}
+
+/** Builds the truncation a wire value describes: a strategy name, or a retention-ratio config. */
+const truncation: Resolver = (value) => {
+  if (value === null || !isPlainObject(value)) return value;
+  return TruncationRetentionRatio.modelValidate(value);
+};
 
 /** The tools a session can carry. */
 export type SessionTools =
@@ -581,6 +692,7 @@ export interface SessionPropertiesOptions {
   expiresAt?: number | null;
   include?: string[] | null;
   reasoning?: Reasoning | null;
+  truncation?: "auto" | "disabled" | TruncationRetentionRatio | null;
 }
 
 /**
@@ -603,12 +715,20 @@ export interface SessionPropertiesOptions {
  * - `expiresAt`: session expiration timestamp.
  * - `include`: additional fields to include in server outputs.
  * - `reasoning`: reasoning configuration. Only supported by reasoning-capable
- *   Realtime models such as `gpt-realtime-2`.
+ *   Realtime models such as `gpt-realtime-2.1`.
+ * - `truncation`: what the server does once the conversation outgrows the
+ *   model's input token limit, which only long sessions reach. `"auto"` (the
+ *   server's default) drops the oldest messages, only as many as each
+ *   response needs. A `TruncationRetentionRatio` drops more at once so it
+ *   truncates less often, which keeps more input in the prompt cache and
+ *   lowers the cost of long sessions. `"disabled"` returns an error instead,
+ *   for applications that manage the conversation's size themselves.
  */
 export class SessionProperties extends BaseModel {
   static override _nested: Record<string, Resolver> = {
     audio: model(AudioConfiguration),
     reasoning: model(Reasoning),
+    truncation,
   };
 
   /** The model's fields (pydantic's `model_fields`): camelCase field name to wire key. */
@@ -628,6 +748,7 @@ export class SessionProperties extends BaseModel {
     expiresAt: "expires_at",
     include: "include",
     reasoning: "reasoning",
+    truncation: "truncation",
   };
 
   type: "realtime" | null;
@@ -650,6 +771,7 @@ export class SessionProperties extends BaseModel {
   expiresAt: number | null;
   include: string[] | null;
   reasoning: Reasoning | null;
+  truncation: "auto" | "disabled" | TruncationRetentionRatio | null;
 
   constructor(options: SessionPropertiesOptions = {}) {
     super();
@@ -668,6 +790,7 @@ export class SessionProperties extends BaseModel {
     this.expiresAt = options.expiresAt ?? null;
     this.include = options.include ?? null;
     this.reasoning = options.reasoning ?? null;
+    this.truncation = options.truncation ?? null;
   }
 
   /**
@@ -2311,9 +2434,9 @@ export class Response extends BaseModel {
 }
 
 /** A server event class `parseServerEvent` can build. */
-type ServerEventClass = { modelValidate(data: unknown): ServerEvent };
+export type ServerEventClass = { modelValidate(data: unknown): ServerEvent };
 
-const _serverEventTypes: Record<string, ServerEventClass> = {
+export const _serverEventTypes: Record<string, ServerEventClass> = {
   error: ErrorEvent,
   "session.created": SessionCreatedEvent,
   "session.updated": SessionUpdatedEvent,

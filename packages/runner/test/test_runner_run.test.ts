@@ -52,7 +52,7 @@ function routesEnabled(enabled: boolean | ((transport: string) => boolean)): voi
   }
   // Map each transport's dependency back to the transport names that need it.
   _deps.isModuleAvailable = (module) =>
-    ["daily", "livekit", "webrtc", "telephony", "websocket", "moq"].some(
+    ["daily", "livekit", "webrtc", "telephony", "websocket", "moq", "sip"].some(
       (t) => _transportRouteDependencies(t).includes(module) && enabled(t),
     );
 }
@@ -90,7 +90,10 @@ function fakeStorage(save: (name: string, contents: Uint8Array) => Promise<strin
 
 describe("TestRunnerRun", () => {
   test("test_transport_route_dependencies_maps_transports_to_modules", () => {
-    expect(_transportRouteDependencies("daily")).toEqual(["@pipedog/transport-daily"]);
+    expect(_transportRouteDependencies("daily")).toEqual([
+      "@pipedog/transport-daily",
+      "@pipedog/runner/daily",
+    ]);
     expect(_transportRouteDependencies("webrtc")).toEqual(["@pipedog/transport-smallwebrtc"]);
     expect(_transportRouteDependencies("websocket")).toEqual(["@pipedog/transport-websocket"]);
     expect(_transportRouteDependencies("telephony")).toEqual(["@pipedog/transport-websocket"]);
@@ -304,7 +307,8 @@ describe("TestRunnerRun", () => {
         "   → Disabled transports: daily (not ported to pipedog yet), " +
         "livekit (install @pipedog/transport-livekit), " +
         "webrtc (install @pipedog/transport-smallwebrtc), " +
-        "moq (not ported to pipedog yet)\n" +
+        "moq (not ported to pipedog yet), " +
+        "sip (install @pipedog/transport-sip)\n" +
         "   → Allowed origins: all (no restriction)\n" +
         "\n",
     );
@@ -323,7 +327,7 @@ describe("TestRunnerRun", () => {
       "\n" +
         "🚀 Bot ready!\n" +
         "   → Open: http://localhost:7860\n" +
-        "   → Enabled transports: daily, livekit, webrtc, telephony, websocket, moq\n" +
+        "   → Enabled transports: daily, livekit, webrtc, telephony, websocket, moq, sip\n" +
         "   → Allowed origins: all (no restriction)\n" +
         "\n",
     );

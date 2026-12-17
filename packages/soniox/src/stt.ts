@@ -27,7 +27,16 @@
  *   goes over the wire exactly as upstream sends it.
  */
 
-import { rethrowIfCancelled, type Task, time } from "@pipedog/asyncio";
+import {
+  Event,
+  Queue,
+  rethrowIfCancelled,
+  sleep,
+  type Task,
+  TimeoutError,
+  time,
+  waitFor,
+} from "@pipedog/asyncio";
 import {
   type CancelFrame,
   type EndFrame,
@@ -36,11 +45,12 @@ import {
   ProposedUserStartedSpeakingFrame,
   ProposedUserStoppedSpeakingFrame,
   type STTMetadataFrame,
-  TranscriptionFrame,
+  type TTSTextFrame,
   VADUserStartedSpeakingFrame,
   VADUserStoppedSpeakingFrame,
 } from "@pipedog/core/frames/frames";
-import type { FrameDirection, FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
+import { BotSpeechObserver } from "@pipedog/core/observers/bot_speech_observer";
+import { FrameDirection, type FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import { STTSettings, type STTSettingsOptions } from "@pipedog/core/services/settings";
 import { SONIOX_TTFS_P99 } from "@pipedog/core/services/stt_latency";
 import {
@@ -52,10 +62,11 @@ import { isLanguage, Language, resolveLanguage } from "@pipedog/core/transcripti
 import { ExternalUserTurnStrategies } from "@pipedog/core/turns/user_turn_strategies";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
-import { timeNowIso8601 } from "@pipedog/core/utils/time";
+import { nanosecondsToSeconds, timeNowIso8601 } from "@pipedog/core/utils/time";
 import { installTracedStt } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import { classifyErrorCode } from "./errors.ts";
+import { SonioxWebSocket } from "./stream_reconnect.ts";
 
 type Dict = Record<string, any>;
 
@@ -67,9 +78,17 @@ export const KEEPALIVE_MESSAGE = '{"type": "keepalive"}';
 
 export const FINALIZE_MESSAGE = '{"type": "finalize"}';
 
+export const DEFAULT_AGENT_TEXT_LEAD_MS = 700;
+
 export const END_TOKEN = "<end>";
 
 export const FINALIZED_TOKEN = "<fin>";
+
+// The versioned real-time model names, e.g. "stt-rt-v6".
+const _VERSIONED_MODEL = /^stt-rt-v(\d+)$/;
+
+// The first real-time model version that accepts agent text input.
+const _AGENT_TEXT_INPUT_MIN_VERSION = 6;
 
 /** Represents a key-value pair for structured general context information. */
 export interface SonioxContextGeneralItem {
@@ -164,6 +183,7 @@ export function languageToSonioxLanguage(language: Language): string {
     [Language.HR]: "hr",
     [Language.HU]: "hu",
     [Language.ID]: "id",
+    [Language.IS]: "is",
     [Language.IT]: "it",
     [Language.JA]: "ja",
     [Language.KK]: "kk",
@@ -187,6 +207,7 @@ export function languageToSonioxLanguage(language: Language): string {
     [Language.SL]: "sl",
     [Language.SQ]: "sq",
     [Language.SR]: "sr",
+    [Language.SU]: "su",
     [Language.SV]: "sv",
     [Language.SW]: "sw",
     [Language.TA]: "ta",
@@ -196,6 +217,7 @@ export function languageToSonioxLanguage(language: Language): string {
     [Language.TR]: "tr",
     [Language.UK]: "uk",
     [Language.UR]: "ur",
+    [Language.UZ]: "uz",
     [Language.VI]: "vi",
     [Language.ZH]: "zh",
   };
@@ -247,6 +269,11 @@ export interface SonioxSTTSettingsOptions extends STTSettingsOptions {
   endpointSensitivity?: number | null | NotGiven;
   endpointLatencyAdjustmentLevel?: number | null | NotGiven;
   clientReferenceId?: string | null | NotGiven;
+  enableAgentTextInput?: boolean | null | NotGiven;
+  enableEchoCancellation?: boolean | null | NotGiven;
+  agentTextLeadMs?: number | NotGiven;
+  enableReconnect?: boolean | null | NotGiven;
+  speakerFormat?: string | null | NotGiven;
 }
 
 /**
@@ -256,18 +283,47 @@ export interface SonioxSTTSettingsOptions extends STTSettingsOptions {
  * - `languageHintsStrict`: if true, strictly enforce language hints.
  * - `context`: customization for transcription. Either a
  *   `SonioxContextObject` or a plain string of background text.
- * - `enableSpeakerDiarization`: whether to enable speaker diarization.
+ * - `enableSpeakerDiarization`: whether to enable speaker diarization. Each
+ *   contiguous speaker run of a final transcript is emitted as its own frame
+ *   with Soniox's speaker label as `speaker.label`. Interim transcripts are
+ *   not labelled.
  * - `enableLanguageIdentification`: whether to enable language identification.
- * - `maxEndpointDelayMs`: max ms before endpoint detection finalizes the turn (500-3000).
+ * - `maxEndpointDelayMs`: max ms after speech ends before endpoint detection returns
+ *   an endpoint (500-3000).
  * - `endpointSensitivity`: endpoint detection sensitivity (-1.0 to 1.0); higher finalizes sooner.
  * - `endpointLatencyAdjustmentLevel`: reduces endpoint latency vs. the default (0-3); higher
  *   finalizes sooner but may reduce accuracy.
  * - `clientReferenceId`: client reference ID to use for transcription.
+ * - `enableAgentTextInput`: whether to send each completed bot reply to
+ *   Soniox as agent text, so words the bot said (e.g. a product name) are
+ *   recognized when the user says them. Defaults to true. Only takes effect
+ *   on models that support agent text input (`stt-rt-v6` and later); it stays
+ *   off for older models. Agent text is billed as input text tokens.
+ * - `enableEchoCancellation`: whether to send the bot's speech to Soniox as
+ *   agent text while it plays, which also lets Soniox cancel the bot's echo in
+ *   the user's audio. Implies `enableAgentTextInput`, and likewise only takes
+ *   effect on models that support it. Needs a TTS service that reports word
+ *   timestamps.
+ * - `agentTextLeadMs`: how far ahead of playback each of the bot's words is
+ *   sent, in milliseconds. Soniox places agent text where it sits among the
+ *   audio frames and wants it a little before the caller hears it; 500 to
+ *   1000 is the documented range. 0 sends each word as it starts playing.
+ *   Only used with `enableEchoCancellation`, and only for a TTS service that
+ *   reports word timestamps.
+ * - `enableReconnect`: whether to reconnect a dropped connection to the same
+ *   Soniox stream, keeping the transcript and the audio sent around the drop.
+ *   Soniox bills the up to 20 s a dropped stream waits for the reconnect.
+ *   Defaults to false.
+ * - `speakerFormat`: optional format string for diarized speaker runs. Use
+ *   `{speaker}` for the speaker label, `{text}` for the transcript text, and
+ *   `{speaker_number}` for the speaker's order of first appearance in the
+ *   session (`1`, `2`, ...), e.g. `"{speaker}: {text}"`. If null, transcript
+ *   text is not modified. Applied locally, so changing it does not reconnect.
  *
- * The `maxEndpointDelayMs`, `endpointSensitivity` and
- * `endpointLatencyAdjustmentLevel` settings only take effect when
- * `vadForceTurnEndpoint` is false; otherwise Soniox endpoint detection is
- * disabled and these settings are ignored.
+ * Endpoint detection runs in both turn detection modes. With
+ * `vadForceTurnEndpoint: true` it only ends transcripts, so
+ * `maxEndpointDelayMs` bounds how long the transcript of speech the local VAD
+ * missed waits.
  */
 export class SonioxSTTSettings extends STTSettings {
   languageHints: Language[] | null | NotGiven = NOT_GIVEN;
@@ -279,6 +335,14 @@ export class SonioxSTTSettings extends STTSettings {
   endpointSensitivity: number | null | NotGiven = NOT_GIVEN;
   endpointLatencyAdjustmentLevel: number | null | NotGiven = NOT_GIVEN;
   clientReferenceId: string | null | NotGiven = NOT_GIVEN;
+  enableAgentTextInput: boolean | null | NotGiven = NOT_GIVEN;
+  enableEchoCancellation: boolean | null | NotGiven = NOT_GIVEN;
+  agentTextLeadMs: number | NotGiven = NOT_GIVEN;
+  enableReconnect: boolean | null | NotGiven = NOT_GIVEN;
+  speakerFormat: string | null | NotGiven = NOT_GIVEN;
+
+  /** Fields applied locally to transcripts: changing them needs no reconnect. */
+  static readonly LOCAL_FIELDS: ReadonlySet<string> = new Set(["speakerFormat"]);
 
   constructor(options: SonioxSTTSettingsOptions = {}) {
     super(options);
@@ -304,7 +368,9 @@ function _moveLanguageToHints(delta: STTSettings): void {
   if (!isGiven(language) || language === null) {
     return;
   }
-  if (isGiven((delta as unknown as Dict).languageHints ?? NOT_GIVEN)) {
+  // `getattr(delta, "language_hints", NOT_GIVEN)`: an explicit null is given.
+  const hints = (delta as unknown as Dict).languageHints;
+  if (hints !== undefined && isGiven(hints)) {
     return;
   }
   if (typeof language !== "string" || !isLanguage(language)) {
@@ -327,13 +393,15 @@ export interface SonioxSTTServiceOptions extends WebsocketSTTServiceOptions {
   numChannels?: number;
   /**
    * Controls turn detection mode.
-   * When true (pipedog mode, default): Soniox endpoint detection is
-   * disabled and a `VADUserStoppedSpeakingFrame` sends a finalize message to
-   * Soniox. When false (Soniox turn detection mode): Soniox endpoint
-   * detection is enabled and controls turn endings. Proposes a turn start on
-   * the local VAD signal when a VAD analyzer is configured (most responsive)
-   * or on the first transcript token otherwise, and a turn stop when the
-   * endpoint is detected.
+   * When true (pipedog mode, default): pipedog's user turn strategies decide
+   * turn endings, and a `VADUserStoppedSpeakingFrame` sends a finalize
+   * message to Soniox so the transcript arrives sooner. Soniox endpoint
+   * detection still ends the transcript when the VAD misses speech, but never
+   * the turn. When false (Soniox turn detection mode): Soniox endpoint
+   * detection controls turn endings. Proposes a turn start on the local VAD
+   * signal when a VAD analyzer is configured (most responsive) or on the
+   * first transcript token otherwise, and a turn stop when the endpoint is
+   * detected.
    */
   vadForceTurnEndpoint?: boolean;
   /**
@@ -377,6 +445,18 @@ export class SonioxSTTService extends WebsocketSTTService {
   // Turn tracking for Soniox turn-detection mode.
   protected _userTurnOpen = false;
   protected _receiveTask: Task<unknown> | null = null;
+  // Present while echo cancellation is on, reporting the bot's words.
+  protected _agentTextObserver: BotSpeechObserver | null = null;
+  // Whether agent text was sent since the last segment was closed.
+  protected _agentTextSegmentOpen = false;
+  protected _warnedUntimedText = false;
+  // Timed words waiting for their moment, each with the turn it belongs to.
+  protected _agentTextWords: Queue<[TTSTextFrame, Event]> = new Queue();
+  protected _agentTextSender: Task<unknown> | null = null;
+  protected _agentTextLastPts = 0;
+  // Set when the turn is interrupted. A word decides whether it is still
+  // wanted when its turn to be sent comes round.
+  protected _agentTextTurn: Event = new Event();
 
   /**
    * Initialize the Soniox STT service.
@@ -398,7 +478,7 @@ export class SonioxSTTService extends WebsocketSTTService {
   constructor(options: SonioxSTTServiceOptions) {
     // --- 1. Hardcoded defaults ---
     const defaultSettings = new (new.target as typeof SonioxSTTService).Settings({
-      model: "stt-rt-v5",
+      model: "stt-rt-v6",
       language: null,
       languageHints: null,
       languageHintsStrict: null,
@@ -409,6 +489,11 @@ export class SonioxSTTService extends WebsocketSTTService {
       endpointSensitivity: null,
       endpointLatencyAdjustmentLevel: null,
       clientReferenceId: null,
+      enableAgentTextInput: true,
+      enableEchoCancellation: false,
+      agentTextLeadMs: DEFAULT_AGENT_TEXT_LEAD_MS,
+      enableReconnect: false,
+      speakerFormat: null,
     });
 
     // --- 2. Settings delta (canonical API, always wins) ---
@@ -436,6 +521,11 @@ export class SonioxSTTService extends WebsocketSTTService {
     // Init-only audio config
     this._audioFormat = options.audioFormat ?? "pcm_s16le";
     this._numChannels = options.numChannels ?? 1;
+
+    const lead = defaultSettings.agentTextLeadMs;
+    if (isGiven(lead) && lead < 0) {
+      throw new Error(`agentTextLeadMs cannot be negative, but got ${lead}`);
+    }
   }
 
   /**
@@ -512,6 +602,10 @@ export class SonioxSTTService extends WebsocketSTTService {
     const changed = await super._updateSettings(delta);
 
     if (Object.keys(changed).length > 0) {
+      await this._updateAgentTextObserver();
+    }
+    const local = SonioxSTTSettings.LOCAL_FIELDS;
+    if (Object.keys(changed).some((k) => !local.has(k))) {
       await this._requestReconnect();
     }
 
@@ -525,7 +619,14 @@ export class SonioxSTTService extends WebsocketSTTService {
    */
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
+    await this._updateAgentTextObserver();
     await this._connect();
+  }
+
+  /** Stop observing the bot's speech and release the service's resources. */
+  override async cleanup(): Promise<void> {
+    await this._stopAgentTextObserver();
+    await super.cleanup();
   }
 
   /**
@@ -601,8 +702,222 @@ export class SonioxSTTService extends WebsocketSTTService {
       // Send finalize message to Soniox so we get the final tokens asap.
       if (this._websocket && this._websocket.state === State.OPEN) {
         await this._websocket.send(FINALIZE_MESSAGE);
-        logger.debug(`Triggered finalize event on: ${frame.name}, ${direction}`);
+        const directionName = direction === FrameDirection.DOWNSTREAM ? "DOWNSTREAM" : "UPSTREAM";
+        logger.debug(
+          `Triggered finalize event on: frame.name='${frame.name}', ` +
+            `direction=<FrameDirection.${directionName}: ${direction}>`,
+        );
       }
+    }
+  }
+
+  /**
+   * Send the bot's completed reply to Soniox as agent text.
+   *
+   * The text arrives without turn completion markers or expression tags, and
+   * goes out as one segment. With echo cancellation enabled the reply was
+   * already sent while it played.
+   *
+   * @param text The assistant's aggregated spoken text for this turn.
+   */
+  protected override async _processAssistantTurn(text: string): Promise<void> {
+    if (this._agentTextObserver === null && text.trim()) {
+      await this._sendAgentText(text);
+    }
+  }
+
+  /**
+   * Whether this session takes agent text: enabled, on a model that supports it.
+   *
+   * Echo cancellation enables it too. Soniox ends the stream on an
+   * `agent_text` message to a session that did not enable it, and on enabling
+   * it for a model without support.
+   */
+  protected _agentTextInputEnabled(): boolean {
+    const s = this._settings;
+    const enabled = Boolean(s.enableAgentTextInput || s.enableEchoCancellation);
+    return enabled && _supportsAgentTextInput(s.model);
+  }
+
+  /** Send text the bot is speaking, which Soniox places by its position in the audio. */
+  protected async _sendAgentText(text: string, endOfSegment = true): Promise<void> {
+    if (!this._agentTextInputEnabled()) {
+      return;
+    }
+    if (this._websocket && this._websocket.state === State.OPEN) {
+      const message = { type: "agent_text", text, end_of_segment: endOfSegment };
+      try {
+        await this._websocket.send(pyJsonDumps(message));
+      } catch (e) {
+        rethrowIfCancelled(e);
+        logger.warning(`${this}: agent text send failed: ${errorMessage(e)}`);
+      }
+    }
+  }
+
+  /** Observe the bot's speech while echo cancellation is on. */
+  protected async _updateAgentTextObserver(): Promise<void> {
+    if (!this._setup) {
+      return;
+    }
+    if (this._settings.enableEchoCancellation && this._agentTextInputEnabled()) {
+      if (!this._agentTextObserver) {
+        const observer = new BotSpeechObserver();
+        observer.addEventHandler("on_bot_text", (o: BotSpeechObserver, frame: TTSTextFrame) =>
+          this._onBotText(o, frame),
+        );
+        observer.addEventHandler(
+          "on_bot_speech_ended",
+          (o: BotSpeechObserver, interrupted: boolean) => this._onBotSpeechEnded(o, interrupted),
+        );
+        this.pipelineWorker.addObserver(observer);
+        this._agentTextObserver = observer;
+      }
+    } else {
+      await this._stopAgentTextObserver();
+    }
+  }
+
+  protected async _stopAgentTextObserver(): Promise<void> {
+    const observer = this._agentTextObserver;
+    this._agentTextObserver = null;
+    if (observer) {
+      await this.pipelineWorker.removeObserver(observer);
+    }
+    if (this._agentTextSender) {
+      await this.cancelTask(this._agentTextSender);
+      this._agentTextSender = null;
+    }
+    this._dropAgentTextWords();
+  }
+
+  /** Time a word the bot will say against its playback, or send untimed text now. */
+  protected async _onBotText(_observer: BotSpeechObserver, frame: TTSTextFrame): Promise<void> {
+    if (frame.pts) {
+      this._queueAgentText(frame);
+      return;
+    }
+    if (!this._warnedUntimedText) {
+      this._warnedUntimedText = true;
+      logger.warning(
+        `${this}: the TTS service does not report word timestamps; ` +
+          "agent text is sent untimed, so echo cancellation will not work",
+      );
+    }
+    await this._sendBotText(frame);
+  }
+
+  /**
+   * Close the turn's segment, and on an interruption drop the words not yet sent.
+   *
+   * Each word still queued is dropped as the sender reaches it, because the
+   * transport drops its audio too.
+   */
+  protected async _onBotSpeechEnded(
+    _observer: BotSpeechObserver,
+    interrupted: boolean,
+  ): Promise<void> {
+    if (interrupted) {
+      this._agentTextTurn.set();
+      this._agentTextTurn = new Event();
+    }
+    await this._closeAgentTextSegment();
+  }
+
+  /** Queue a timed word behind the words reported before it. */
+  protected _queueAgentText(frame: TTSTextFrame): void {
+    const pts = frame.pts as number;
+    if (pts < this._agentTextLastPts) {
+      logger.warning(
+        `${this}: the TTS service reported a word timestamp earlier than ` +
+          "the previous one; agent text keeps the order the words arrived in",
+      );
+    }
+    this._agentTextLastPts = pts;
+    this._agentTextWords.putNowait([frame, this._agentTextTurn]);
+    // `done()` as well as null: a sender that raised is finished, and
+    // without this the words after it would wait on a task that is over.
+    if (this._agentTextSender === null || this._agentTextSender.done()) {
+      this._agentTextSender = this.createTask(
+        () => this._sendAgentTextWords(),
+        "soniox-agent-text",
+      ) as Task<unknown>;
+    }
+  }
+
+  /** Send the queued words one after another, each when its moment comes. */
+  protected async _sendAgentTextWords(): Promise<void> {
+    while (true) {
+      const [frame, interrupted] = await this._agentTextWords.get();
+      await this._sendBotWordAt(frame, interrupted);
+      this._agentTextWords.taskDone();
+    }
+  }
+
+  /**
+   * Send a word `agentTextLeadMs` before it is played.
+   *
+   * Soniox places agent text where it sits among the audio frames, and
+   * recognizes the caller's reply better when the words arrive a little
+   * before the caller hears them. The pts is when the audio reaches the
+   * transport, so the caller hears it that much later again.
+   */
+  protected async _sendBotWordAt(frame: TTSTextFrame, interrupted: Event): Promise<void> {
+    // Read the clock here, not at push time: whatever the frame waited in
+    // the queue is time the lead would otherwise have lost.
+    let delay = nanosecondsToSeconds((frame.pts as number) - this.getClock().getTime());
+    delay -= assertGiven(this._settings.agentTextLeadMs) / 1000;
+    if (!frame.interruptible) {
+      // Uninterruptible speech plays on through an interruption.
+      if (delay > 0) {
+        await sleep(delay);
+      }
+    } else {
+      // An interruption ends the wait: the transport drops this word's
+      // audio, so the caller never hears it.
+      try {
+        await waitFor(() => interrupted.wait(), Math.max(delay, 0));
+      } catch (e) {
+        rethrowIfCancelled(e);
+        if (!(e instanceof TimeoutError)) {
+          throw e;
+        }
+      }
+      if (interrupted.isSet()) {
+        return;
+      }
+    }
+    await this._sendBotText(frame);
+  }
+
+  /** Send one piece of the bot's text, restoring the space the aggregator stripped. */
+  protected async _sendBotText(frame: TTSTextFrame): Promise<void> {
+    let text = frame.text;
+    if (this._agentTextSegmentOpen && !frame.includesInterFrameSpaces) {
+      text = ` ${text}`;
+    }
+    this._agentTextSegmentOpen = true;
+    await this._sendAgentText(text, false);
+  }
+
+  /** Close the open segment, if there is one. Closing it twice would open another. */
+  protected async _closeAgentTextSegment(): Promise<void> {
+    if (!this._agentTextSegmentOpen) {
+      return;
+    }
+    this._agentTextSegmentOpen = false;
+    await this._sendAgentText("", true);
+  }
+
+  /** Drop the words waiting on the clock, uninterruptible ones too. */
+  protected _dropAgentTextWords(): void {
+    this._agentTextTurn.set();
+    this._agentTextTurn = new Event();
+    // The event alone leaves uninterruptible speech, which ignores it, so
+    // the queue itself goes too.
+    while (!this._agentTextWords.empty()) {
+      this._agentTextWords.getNowait();
+      this._agentTextWords.taskDone();
     }
   }
 
@@ -653,8 +968,21 @@ export class SonioxSTTService extends WebsocketSTTService {
     await this._disconnectWebsocket();
   }
 
+  /**
+   * Open a connection to a Soniox URL, authenticated with the API key.
+   *
+   * @param url The URL to connect to.
+   * @returns The connection.
+   */
+  protected async _connectTo(url: string): Promise<WebsocketClientConnection> {
+    return await this._websocketConnect(url, {
+      additionalHeaders: { Authorization: `Bearer ${this._apiKey}` },
+    });
+  }
+
   /** Establish the websocket connection to Soniox. */
   override async _connectWebsocket(): Promise<void> {
+    let websocket: WebsocketClientConnection | null = null;
     try {
       if (this._websocket && this._websocket.state === State.OPEN) {
         return;
@@ -662,13 +990,7 @@ export class SonioxSTTService extends WebsocketSTTService {
 
       logger.debug("Connecting to Soniox STT");
 
-      this._websocket = await this._websocketConnect(this._url, {
-        additionalHeaders: { Authorization: `Bearer ${this._apiKey}` },
-      });
-
-      // If vadForceTurnEndpoint is not enabled, we need to enable endpoint detection.
-      // Either one or the other is required.
-      const enableEndpointDetection = !this._vadForceTurnEndpoint;
+      websocket = await this._connectTo(this._url);
 
       const s = this._settings;
 
@@ -678,11 +1000,14 @@ export class SonioxSTTService extends WebsocketSTTService {
       }
 
       // Send the initial configuration message.
-      const config = {
+      const config: Dict = {
         model: s.model,
         audio_format: this._audioFormat,
         num_channels: this._numChannels,
-        enable_endpoint_detection: enableEndpointDetection,
+        // On in both modes. In pipedog mode a VAD stop finalizes sooner, and
+        // the endpoint still ends the transcript of speech the VAD missed; it
+        // never ends the turn.
+        enable_endpoint_detection: true,
         max_endpoint_delay_ms: s.maxEndpointDelayMs,
         endpoint_sensitivity: s.endpointSensitivity,
         endpoint_latency_adjustment_level: s.endpointLatencyAdjustmentLevel,
@@ -695,14 +1020,40 @@ export class SonioxSTTService extends WebsocketSTTService {
         client_reference_id: s.clientReferenceId,
       };
 
+      // Left out unless enabled: older models reject the field.
+      if (this._agentTextInputEnabled()) {
+        config.enable_agent_text_input = true;
+      }
+      if (s.enableReconnect) {
+        config.enable_reconnect = true;
+      }
+
       // Send the configuration message.
-      await this._websocket.send(pyJsonDumps(config));
+      await websocket.send(pyJsonDumps(config));
+      // Wrapped after the config, which Soniox leaves out of the client
+      // messages it counts. DIVERGENCE: `_websocket` is typed as a
+      // `WebsocketClientConnection`; the wrapper stands in for it (the setter
+      // leaves any other connection for its owner to close).
+      this._websocket = s.enableReconnect
+        ? (new SonioxWebSocket(websocket, (url) =>
+            this._connectTo(url),
+          ) as unknown as WebsocketClientConnection)
+        : websocket;
+      // The new session has no open segment, and words timed against the
+      // old one's audio would be placed where the bot's voice is not,
+      // where they can cancel the caller's own speech.
+      this._agentTextSegmentOpen = false;
+      this._dropAgentTextWords();
 
       await this._callEventHandler("on_connected");
       logger.debug("Connected to Soniox STT");
     } catch (e) {
       rethrowIfCancelled(e);
       this._websocket = null;
+      if (websocket) {
+        // Clearing `_websocket` aborts only a connection stored unwrapped.
+        websocket.abort();
+      }
       await this.pushError(`Unable to connect to Soniox: ${errorMessage(e)}`, { exception: e });
     }
   }
@@ -719,6 +1070,7 @@ export class SonioxSTTService extends WebsocketSTTService {
       await this.pushError(`Error closing websocket: ${errorMessage(e)}`, { exception: e });
     } finally {
       this._websocket = null;
+      this._dropAgentTextWords();
       await this._callEventHandler("on_disconnected");
     }
   }
@@ -747,23 +1099,20 @@ export class SonioxSTTService extends WebsocketSTTService {
 
     const sendEndpointTranscript = async (): Promise<void> => {
       if (this._finalTranscriptionBuffer.length > 0) {
-        const text = this._finalTranscriptionBuffer.map((token) => token.text).join("");
-        const language = _languageFromTokens(this._finalTranscriptionBuffer);
+        const tokens = this._finalTranscriptionBuffer;
+        const text = tokens.map((token) => token.text).join("");
+        const language = _languageFromTokens(tokens);
+        let words: [string, unknown][] | null = null;
+        if (this._settings.enableSpeakerDiarization) {
+          words = tokens.map((token): [string, unknown] => [token.text, token.speaker ?? null]);
+        }
+        const runs = this._diarizedRuns(text, words);
         // Report usage before the transcription frame so tracing can
         // attach it to the STT span the frame closes.
         await this.emitSttUsageMetrics();
         // Soniox only pushes TranscriptionFrame when an end token is received,
         // so every TranscriptionFrame is inherently finalized
-        await this.pushFrame(
-          new TranscriptionFrame({
-            text,
-            userId: this._userId,
-            timestamp: timeNowIso8601(),
-            language,
-            result: this._finalTranscriptionBuffer,
-            finalized: true,
-          }),
-        );
+        await this._pushTranscriptionRuns(runs, { language, result: tokens, finalized: true });
         await this._handleTranscription(text, true, language);
         this._finalTranscriptionBuffer = [];
       }
@@ -869,4 +1218,14 @@ export class SonioxSTTService extends WebsocketSTTService {
     }
     await this._websocket.send(KEEPALIVE_MESSAGE);
   }
+}
+
+/**
+ * Whether a Soniox model accepts agent text input.
+ *
+ * Versioned models before `stt-rt-v6` do not. Any other name is assumed to.
+ */
+function _supportsAgentTextInput(model: string | null | NotGiven): boolean {
+  const match = typeof model === "string" ? _VERSIONED_MODEL.exec(model) : null;
+  return !match || Number(match[1]) >= _AGENT_TEXT_INPUT_MIN_VERSION;
 }

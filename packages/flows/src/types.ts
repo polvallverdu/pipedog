@@ -160,6 +160,17 @@ export class ContextStrategyConfig {
  * - `contextStrategy`: strategy for updating context during transitions.
  * - `respondImmediately`: whether to run LLM inference as soon as the node is
  *   set (default: true).
+ * - `metadata`: JSON-serializable data the application attaches to the node.
+ *   Flows never acts on it and never sends it to the LLM. An RTVI client
+ *   receives it when the node is entered, so keep anything the end user
+ *   should not see out of it.
+ * - `parent`: for a node of a subflow, the name of the node that runs the
+ *   subflow. `Flow` sets it.
+ * - `renderPlaceholders`: whether to fill `{{ key }}` placeholders in the
+ *   node's prompts from `flowManager.state` each time it is entered (default:
+ *   false). `Flow` sets it on every node it builds. Leave it off for a node
+ *   whose prompt text includes caller or LLM input, which would otherwise be
+ *   read as placeholders.
  *
  * @example
  * const node: NodeConfig = {
@@ -181,6 +192,9 @@ export interface NodeConfig {
   postActions?: ActionConfig[];
   contextStrategy?: ContextStrategyConfig;
   respondImmediately?: boolean;
+  metadata?: Record<string, unknown>;
+  parent?: string;
+  renderPlaceholders?: boolean;
 }
 
 /** Type of the `NO_RESPONSE` sentinel. */
@@ -303,6 +317,13 @@ export interface FlowsFunctionSchemaOptions {
    * `functionCallTimeoutSecs`. Defaults to null (use global timeout).
    */
   timeoutSecs?: number | null;
+  /**
+   * JSON-serializable data the application attaches to the function. Flows
+   * never acts on it and never sends it to the LLM. An RTVI client receives
+   * it when the function's call enters a node, so keep anything the end user
+   * should not see out of it.
+   */
+  metadata?: Record<string, unknown> | null;
 }
 
 /**
@@ -319,6 +340,7 @@ export class FlowsFunctionSchema {
   handler: FunctionHandler;
   cancelOnInterruption: boolean;
   timeoutSecs: number | null;
+  metadata: Record<string, unknown> | null;
 
   constructor(options: FlowsFunctionSchemaOptions) {
     if (typeof options.handler !== "function") {
@@ -332,6 +354,7 @@ export class FlowsFunctionSchema {
     this.handler = options.handler;
     this.cancelOnInterruption = options.cancelOnInterruption ?? false;
     this.timeoutSecs = options.timeoutSecs ?? null;
+    this.metadata = options.metadata ?? null;
   }
 
   /**
@@ -346,6 +369,58 @@ export class FlowsFunctionSchema {
       properties: this.properties,
       required: this.required,
     });
+  }
+}
+
+export interface NodeEnteredOptions {
+  /** The node entered, by name. */
+  node: string;
+  /** The node the flow left, or null when this is the first node. */
+  previousNode?: string | null;
+  /**
+   * The function whose call caused the move, or null when the node was set
+   * directly (`initialize`, `setNodeFromConfig`).
+   */
+  function?: string | null;
+  /** The entered node's `metadata`, or null. */
+  metadata?: Record<string, unknown> | null;
+  /** The `metadata` of `function`, or null. */
+  functionMetadata?: Record<string, unknown> | null;
+  /**
+   * When the entered node is a node of a subflow, the name of the node that
+   * runs the subflow; null otherwise.
+   */
+  parent?: string | null;
+}
+
+/**
+ * Where a flow has just arrived, as passed to `on_node_entered` handlers.
+ *
+ * - `node`: the node entered, by name.
+ * - `previousNode`: the node the flow left, or null when this is the first
+ *   node.
+ * - `function`: the function whose call caused the move, or null when the
+ *   node was set directly (`initialize`, `setNodeFromConfig`).
+ * - `metadata`: the entered node's `metadata`, or null.
+ * - `functionMetadata`: the `metadata` of `function`, or null.
+ * - `parent`: when the entered node is a node of a subflow, the name of the
+ *   node that runs the subflow; null otherwise.
+ */
+export class NodeEntered {
+  node: string;
+  previousNode: string | null;
+  function: string | null;
+  metadata: Record<string, unknown> | null;
+  functionMetadata: Record<string, unknown> | null;
+  parent: string | null;
+
+  constructor(options: NodeEnteredOptions) {
+    this.node = options.node;
+    this.previousNode = options.previousNode ?? null;
+    this.function = options.function ?? null;
+    this.metadata = options.metadata ?? null;
+    this.functionMetadata = options.functionMetadata ?? null;
+    this.parent = options.parent ?? null;
   }
 }
 

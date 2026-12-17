@@ -105,7 +105,7 @@ import { EvalScriptResult, EvalSimulationResult } from "./results.ts";
 import { EvalKind, EvalScenarioFile } from "./scenario.ts";
 import type { EvalScriptScenario } from "./script.ts";
 import type { EvalSessionParams } from "./session.ts";
-import { EvalSimulationScenario } from "./simulation.ts";
+import { EvalRubric, EvalSimulationScenario } from "./simulation.ts";
 
 export const DEFAULT_BASE_PORT = 7900;
 export const DEFAULT_CONCURRENCY = 4;
@@ -456,8 +456,9 @@ export class _Process {
  * Append one JSON line describing a finished run, flushed at once.
  *
  * The record carries enough to compute pass rates and group failures by kind,
- * plus paths to the artifacts. `events_seen` is included only for runs that
- * did not pass, since that is what a failure is diagnosed from.
+ * plus paths to the artifacts, and `bot_metrics`, what the bot's processors
+ * measured during the run. `events_seen` is included only for runs that did
+ * not pass, since that is what a failure is diagnosed from.
  */
 export async function _appendResult(
   resultsPath: string,
@@ -521,6 +522,7 @@ export function _scenarioRecord(
         matched: e.matched,
       })),
     })),
+    bot_metrics: result ? result.botMetrics : [],
     artifacts,
   };
   if (result !== null && !record.passed) {
@@ -549,6 +551,7 @@ export function _simulationRecord(
     passed: Boolean(result?.passed),
     succeeded: Boolean(result?.succeeded),
     error: run.error || (result ? result.error : null),
+    failure_kind: result ? result.failureKind : null,
     confidence: result ? result.confidence : null,
     probabilities: result ? result.probabilities : {},
     ended_by: result ? result.endedBy : "error",
@@ -575,6 +578,7 @@ export function _simulationRecord(
     end_call: result ? result.endCall : null,
     duration_ms: run.durationMs,
     messages: result ? result.messages : [],
+    bot_metrics: result ? result.botMetrics : [],
     artifacts,
   };
   if (result !== null && !record.passed) {
@@ -613,6 +617,8 @@ export function _paramsToDict(params: EvalSessionParams | null): Dict {
     record_path: params.recordPath,
     cache_dir: params.cacheDir,
     use_cache: params.useCache,
+    audio_support_check: params.audioSupportCheck,
+    function_call_report_level: params.functionCallReportLevel,
   };
 }
 
@@ -626,6 +632,8 @@ export function _paramsOptionsFromDict(data: Dict): Dict {
     ["record_path", "recordPath"],
     ["cache_dir", "cacheDir"],
     ["use_cache", "useCache"],
+    ["audio_support_check", "audioSupportCheck"],
+    ["function_call_report_level", "functionCallReportLevel"],
   ];
   for (const [key, option] of keys) {
     if (data[key] !== undefined) options[option] = data[key];
@@ -775,13 +783,18 @@ export class EvalRun {
   /**
    * The run's scenario: as loaded when the run was built, else read from its file.
    *
-   * @throws Error If the file is invalid, holds no scenario of this name, or doesn't exist.
+   * @throws Error If the file is invalid, holds no scenario of this name,
+   *   doesn't exist, or the scenario is a rubric, which has nothing to run.
    */
   async load(): Promise<EvalScriptScenario | EvalSimulationScenario> {
     let loaded = this.loaded;
     if (loaded === null) {
       const file = await EvalScenarioFile.load(this.scenarioPath);
-      loaded = this.loaded = file.get(this.scenario);
+      const found = file.get(this.scenario);
+      if (found instanceof EvalRubric) {
+        throw new Error(`${this.scenario} is a rubric, which has nothing to run`);
+      }
+      loaded = this.loaded = found;
     }
     return loaded;
   }
@@ -1015,15 +1028,30 @@ export class EvalManifest {
         );
         // A file that fails to load still gets a run, under the
         // manifest's name for it, so the failure is reported.
-        let named: [string, EvalScriptScenario | EvalSimulationScenario | null][];
+        let named: [string, EvalScriptScenario | EvalSimulationScenario | EvalRubric | null][];
         try {
           const file = await EvalScenarioFile.load(scenarioPath);
           named = file.scenarios.map((one) => [one.name, one]);
         } catch (e) {
           rethrowIfCancelled(e);
+          // Upstream catches only ValueError and FileNotFoundError: any other
+          // filesystem error, or a bug, propagates.
+          const code = (e as { code?: unknown } | null)?.code;
+          if (
+            !(e instanceof Error) ||
+            e instanceof TypeError ||
+            e instanceof ReferenceError ||
+            (typeof code === "string" && code !== "ENOENT")
+          ) {
+            throw e;
+          }
           named = [[fileName, null]];
         }
         for (const [runName, one] of named) {
+          // A rubric judges a call that already happened; there's nothing to run.
+          if (one instanceof EvalRubric) {
+            continue;
+          }
           let kind: EvalKind = EvalKind.SCRIPT;
           let attempts = settings.repeat;
           if (one instanceof EvalSimulationScenario) {

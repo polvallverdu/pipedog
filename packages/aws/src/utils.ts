@@ -104,8 +104,16 @@ export interface GetPresignedUrlOptions {
   region: string;
   /** AWS credentials: `access_key` and `secret_key`, with optional `session_token`. */
   credentials: PresignCredentials;
-  /** Language code for transcription (e.g., "en-US"). */
-  languageCode: string;
+  /** Language code for transcription (e.g., "en-US"). AWS rejects it alongside language identification. */
+  languageCode?: string | null;
+  /** Whether to identify the dominant language among `languageOptions`. */
+  identifyLanguage?: boolean;
+  /** Whether to identify and transcribe each language among `languageOptions` as it is spoken. */
+  identifyMultipleLanguages?: boolean;
+  /** Candidate language codes for language identification. */
+  languageOptions?: string[] | null;
+  /** The most likely of `languageOptions`. */
+  preferredLanguage?: string | null;
   /** Audio encoding format. Defaults to "pcm". */
   mediaEncoding?: string;
   /** Audio sample rate in Hz. Defaults to 16000. */
@@ -154,7 +162,11 @@ export async function getPresignedUrl(options: GetPresignedUrlOptions): Promise<
   // Get the presigned URL
   return urlGenerator.getRequestUrl({
     sampleRate: options.sampleRate ?? 16000,
-    languageCode: options.languageCode,
+    languageCode: options.languageCode ?? null,
+    identifyLanguage: options.identifyLanguage ?? false,
+    identifyMultipleLanguages: options.identifyMultipleLanguages ?? false,
+    languageOptions: options.languageOptions ?? null,
+    preferredLanguage: options.preferredLanguage ?? null,
     mediaEncoding: options.mediaEncoding ?? "pcm",
     vocabularyName: options.vocabularyName ?? null,
     vocabularyFilterName: options.vocabularyFilterName ?? null,
@@ -180,7 +192,16 @@ export interface AWSTranscribePresignedURLOptions {
 
 export interface GetRequestUrlOptions {
   sampleRate: number;
-  languageCode?: string;
+  /** Language code for transcription. */
+  languageCode?: string | null;
+  /** Whether to identify the dominant language. */
+  identifyLanguage?: boolean;
+  /** Whether to identify each language as it is spoken. */
+  identifyMultipleLanguages?: boolean;
+  /** Candidate language codes for language identification. */
+  languageOptions?: string[] | null;
+  /** The most likely of `languageOptions`. */
+  preferredLanguage?: string | null;
   mediaEncoding?: string;
   vocabularyName?: string | null;
   vocabularyFilterName?: string | null;
@@ -259,14 +280,25 @@ export class AWSTranscribePresignedURL {
     }
     qs += `&X-Amz-SignedHeaders=${this.signedHeaders}`;
 
+    // SigV4 signs the canonical query string with its parameters sorted by
+    // name, so each one is appended in name order.
     if (options.enableChannelIdentification) {
       qs += "&enable-channel-identification=true";
     }
     if (options.enablePartialResultsStabilization) {
       qs += "&enable-partial-results-stabilization=true";
     }
+    if (options.identifyLanguage) {
+      qs += "&identify-language=true";
+    }
+    if (options.identifyMultipleLanguages) {
+      qs += "&identify-multiple-languages=true";
+    }
     if (languageCode) {
       qs += `&language-code=${languageCode}`;
+    }
+    if (options.languageOptions?.length) {
+      qs += `&language-options=${uriEscape(options.languageOptions.join(","))}`;
     }
     if (mediaEncoding) {
       qs += `&media-encoding=${mediaEncoding}`;
@@ -276,6 +308,9 @@ export class AWSTranscribePresignedURL {
     }
     if (partialResultsStability) {
       qs += `&partial-results-stability=${partialResultsStability}`;
+    }
+    if (options.preferredLanguage) {
+      qs += `&preferred-language=${options.preferredLanguage}`;
     }
     if (options.sampleRate) {
       qs += `&sample-rate=${options.sampleRate}`;

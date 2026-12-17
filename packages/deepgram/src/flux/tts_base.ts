@@ -12,16 +12,21 @@
  * float with an integral value (`speed=1.0` upstream) is written `speed=1`.
  */
 
-import { rethrowIfCancelled } from "@pipedog/asyncio";
+import { monotonic, rethrowIfCancelled, sleep, type Task } from "@pipedog/asyncio";
 import {
   type CancelFrame,
   type EndFrame,
   ErrorFrame,
   type Frame,
+  type InterruptionFrame,
+  LLMMessagesTransformFrame,
+  PipelineFlushFrame,
   TTSAudioRawFrame,
   TTSStoppedFrame,
+  TTSTextFrame,
 } from "@pipedog/core/frames/frames";
-import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
+import type { LLMContextMessage } from "@pipedog/core/processors/aggregators/llm_context";
+import { FrameDirection, type FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import { TTSSettings, type TTSSettingsOptions } from "@pipedog/core/services/settings";
 import {
   TextAggregationMode,
@@ -49,6 +54,12 @@ function pyStr(value: unknown): string {
   return value === null || value === undefined ? "None" : String(value);
 }
 
+/** Python's `repr()` of a value that is a string or None. */
+function pyRepr(value: unknown): string {
+  if (value === null || value === undefined) return "None";
+  return typeof value === "string" ? `'${value}'` : String(value);
+}
+
 /** Expressive range values Flux accepts. */
 export type DeepgramFluxExpressivity = -2 | -1 | 0 | 1 | 2;
 
@@ -57,6 +68,8 @@ export interface DeepgramFluxTTSSettingsOptions extends TTSSettingsOptions {
   speed?: number | null | NotGiven;
   /** Expressive range on a calm-to-animated axis. */
   expressivity?: DeepgramFluxExpressivity | null | NotGiven;
+  /** Whether Flux levels the loudness of the generated speech. */
+  normalizeVolume?: boolean | null | NotGiven;
 }
 
 /**
@@ -73,14 +86,51 @@ export interface DeepgramFluxTTSSettingsOptions extends TTSSettingsOptions {
  * - `expressivity`: expressive range on a calm-to-animated axis. `null`
  *   leaves Flux at its default range. Flux fixes expressivity when the
  *   connection opens, so a change reconnects.
+ * - `normalizeVolume`: whether Flux levels the loudness of the generated
+ *   speech across voices and turns. `null` leaves Flux at its default, which
+ *   normalizes. Fixed when the connection opens, so a change reconnects.
  */
 export class DeepgramFluxTTSSettings extends TTSSettings {
   speed: number | null | NotGiven = NOT_GIVEN;
   expressivity: DeepgramFluxExpressivity | null | NotGiven = NOT_GIVEN;
+  normalizeVolume: boolean | null | NotGiven = NOT_GIVEN;
 
   constructor(options: DeepgramFluxTTSSettingsOptions = {}) {
     super(options);
     this._assignOptions(options);
+  }
+}
+
+/** Warnings for an Interrupt the server ignored, so no SpeechInterrupted answers it. */
+const _IGNORED_INTERRUPT_WARNINGS: readonly string[] = [
+  "NO_ACTIVE_SPEECH",
+  "NO_AUDIO_GENERATED",
+  "INTERRUPT_IN_PROGRESS",
+  "INVALID_INTERRUPT_OFFSET",
+];
+
+/**
+ * How long a pipeline flush waits for Flux to say which words of an interrupted
+ * turn were played. Flux answers in about a network round trip.
+ */
+const _FLUSH_HOLD_TIMEOUT_S = 0.5;
+
+/** The audio context whose audio or text was pushed downstream last. */
+class _PlayedContext {
+  /** The context's ID. */
+  contextId: string;
+  /** Whether an interruption may discard the context. */
+  interruptible: boolean;
+  /**
+   * The first words of the context's text, when that text goes into the
+   * conversation context; they identify the message to correct.
+   */
+  prefix: string | null;
+
+  constructor(contextId: string, interruptible: boolean, prefix: string | null = null) {
+    this.contextId = contextId;
+    this.interruptible = interruptible;
+    this.prefix = prefix;
   }
 }
 
@@ -151,6 +201,14 @@ export abstract class DeepgramFluxTTSBase extends TTSService {
 
   protected _mipOptOut: boolean | null;
   protected _tag: string[];
+  protected _interruptSent = false;
+  protected _pendingInterrupts: (string | null)[] = [];
+  protected _heldFlushProbes: PipelineFlushFrame[] = [];
+  protected _flushHoldTask: Task<unknown> | null = null;
+  protected _audioPushedS = 0.0;
+  protected _playoutEndsAt = 0.0;
+  protected _lastInterruptOffsetMs = 0;
+  protected _played: _PlayedContext | null = null;
 
   /**
    * Initialize the Deepgram Flux TTS base service.
@@ -189,6 +247,16 @@ export abstract class DeepgramFluxTTSBase extends TTSService {
 
     this._mipOptOut = options.mipOptOut ?? null;
     this._tag = options.tag ?? [];
+    this._resetPlaybackState();
+  }
+
+  /** Forget the audio played and the interrupts sent on the connection. */
+  protected _resetPlaybackState(): void {
+    this._audioPushedS = 0.0;
+    this._playoutEndsAt = 0.0;
+    this._lastInterruptOffsetMs = 0;
+    this._played = null;
+    this._pendingInterrupts.length = 0;
   }
 
   /** The class of this instance, for its class-level configuration. */
@@ -306,6 +374,10 @@ export abstract class DeepgramFluxTTSBase extends TTSService {
       params.push(`expressivity=${this._settings.expressivity}`);
     }
 
+    if (this._settings.normalizeVolume !== null) {
+      params.push(`normalize_volume=${String(this._settings.normalizeVolume)}`);
+    }
+
     if (this._mipOptOut !== null) {
       params.push(`mip_opt_out=${String(this._mipOptOut)}`);
     }
@@ -374,6 +446,117 @@ export abstract class DeepgramFluxTTSBase extends TTSService {
   // ------------------------------------------------------------------
 
   /**
+   * Track the audio and assistant text sent downstream for barge-in.
+   *
+   * A pipeline flush started after an interruption is held here until Flux
+   * says which words were played and the context is corrected, so whoever
+   * flushes before running the LLM (e.g. RTVI's `send-text`) sees only the
+   * words the user heard.
+   *
+   * @param frame The frame to push.
+   * @param direction The direction of frame flow in the pipeline.
+   */
+  override async pushFrame(
+    frame: Frame,
+    direction: FrameDirection = FrameDirection.DOWNSTREAM,
+  ): Promise<void> {
+    if (direction === FrameDirection.DOWNSTREAM) {
+      if ((frame instanceof TTSAudioRawFrame || frame instanceof TTSTextFrame) && frame.contextId) {
+        if (!this._played || this._played.contextId !== frame.contextId) {
+          const context = this._ttsContexts.get(frame.contextId);
+          const interruptible = context ? context.interruptible : true;
+          this._played = new _PlayedContext(frame.contextId, interruptible);
+        }
+      }
+      if (frame instanceof TTSAudioRawFrame) {
+        const duration = frame.numFrames / frame.sampleRate;
+        this._audioPushedS += duration;
+        this._playoutEndsAt = Math.max(monotonic(), this._playoutEndsAt) + duration;
+      } else if (frame instanceof TTSTextFrame && this._played && frame.appendToContext) {
+        const prefix = frame.text.split(/\s+/).filter(Boolean).join(" ");
+        if (prefix && !this._played.prefix) {
+          this._played.prefix = prefix;
+        }
+      } else if (
+        frame instanceof PipelineFlushFrame &&
+        !frame.returning &&
+        this._pendingInterrupts.some(Boolean)
+      ) {
+        this._holdFlushProbe(frame);
+        return;
+      }
+    }
+    await super.pushFrame(frame, direction);
+  }
+
+  /**
+   * Hold a flush probe until Flux's correction is on its way to the context.
+   *
+   * Why: Flux reports no word timestamps, so each sentence reaches the
+   * context whole, when its audio starts playing. After a barge-in the
+   * context still holds the words the user never heard, until Flux says
+   * which were played, about a network round trip later. (Services with word
+   * timestamps don't need this: their words reach the context only as they
+   * play, so it is right as soon as the interruption happens.)
+   *
+   * A voice barge-in gives Flux that time: the LLM runs only once the user
+   * stops talking. Text typed by the user does not. When a client sends RTVI
+   * `send-text` while the bot is speaking, `RTVIProcessor`:
+   *
+   * 1. interrupts the bot,
+   * 2. calls `PipelineWorker.flushPipeline()`, which sends a
+   *    `PipelineFlushFrame` through the pipeline and returns once it comes
+   *    out the end,
+   * 3. adds the user's text to the context and runs the LLM.
+   *
+   * Without the hold, step 3 runs on the unheard words before Flux answers.
+   *
+   * Holding that frame here until Flux answers, and pushing it right after
+   * the correction, makes the flush return only once the context holds just
+   * the words that were played. Only its first trip down is held; by its trip
+   * back there is nothing left to wait for.
+   */
+  protected _holdFlushProbe(probe: PipelineFlushFrame): void {
+    this._heldFlushProbes.push(probe);
+    if (!this._flushHoldTask) {
+      this._flushHoldTask = this.createTask(
+        () => this._releaseFlushProbesOnTimeout(),
+        `${this}::flush_hold`,
+      );
+    }
+  }
+
+  /** Let held probes go if Flux hasn't answered in time. */
+  protected async _releaseFlushProbesOnTimeout(): Promise<void> {
+    await sleep(_FLUSH_HOLD_TIMEOUT_S);
+    this._flushHoldTask = null;
+    // A correction this late would land after the turn that needed it.
+    this._pendingInterrupts = this._pendingInterrupts.map(() => null);
+    await this._releaseFlushProbes();
+  }
+
+  protected async _releaseFlushProbes(): Promise<void> {
+    // Taken before awaiting, so a probe held meanwhile waits for its own release.
+    const probes = this._heldFlushProbes;
+    this._heldFlushProbes = [];
+    const task = this._flushHoldTask;
+    this._flushHoldTask = null;
+    if (task) {
+      await this.cancelTask(task);
+    }
+    for (const probe of probes) {
+      await super.pushFrame(probe);
+    }
+  }
+
+  /** Let held probes go once Flux has answered every Interrupt that owed a correction. */
+  protected async _releaseSettledFlushProbes(): Promise<void> {
+    if (this._heldFlushProbes.length > 0 && !this._pendingInterrupts.some(Boolean)) {
+      await this._releaseFlushProbes();
+    }
+  }
+
+  /**
    * Cancel the turn on the Flux connection when the user barges in.
    *
    * Flux's `Interrupt` message ends the active turn without closing the
@@ -382,16 +565,55 @@ export abstract class DeepgramFluxTTSBase extends TTSService {
    * @param contextId The ID of the audio context that was interrupted.
    */
   override async onAudioContextInterrupted(contextId: string): Promise<void> {
-    if (this._transportIsActive()) {
-      try {
-        await this._transportSendJson({ type: "Interrupt" });
-      } catch (e) {
-        rethrowIfCancelled(e);
-        logger.error(`${this} error sending Interrupt message: ${errorMessage(e)}`);
-      }
-    }
-
+    const played = this._played;
+    await this._sendInterrupt(played && played.contextId === contextId ? played.prefix : null);
     await super.onAudioContextInterrupted(contextId);
+  }
+
+  protected override async _handleInterruption(
+    frame: InterruptionFrame,
+    direction: FrameDirection,
+  ): Promise<void> {
+    this._interruptSent = false;
+    await super._handleInterruption(frame, direction);
+    // Flux generates faster than real time, so a turn it has finished can
+    // still be playing; it still reports which of its words were played.
+    // Speech that must not be interrupted is left to play out.
+    const played = this._played;
+    if (!this._interruptSent && played && played.interruptible && this._playbackBacklogS() > 0) {
+      await this._sendInterrupt(played.prefix);
+    }
+  }
+
+  protected _playbackBacklogS(): number {
+    return Math.max(0.0, this._playoutEndsAt - monotonic());
+  }
+
+  /** Send Interrupt with how much audio has played, to learn which words were heard. */
+  protected async _sendInterrupt(spokenPrefix: string | null): Promise<void> {
+    this._interruptSent = true;
+    if (!this._transportIsActive()) {
+      return;
+    }
+    const offsetMs = Math.trunc((this._audioPushedS - this._playbackBacklogS()) * 1000);
+    const message: Dict = { type: "Interrupt" };
+    // Flux ignores a non-advancing offset, but a bare Interrupt still cancels speech.
+    const advances = offsetMs > this._lastInterruptOffsetMs;
+    if (advances) {
+      message.playback_offset = { type: "time_ms", value: offsetMs };
+      logger.debug(`${this}: interrupt with playback offset ${offsetMs}ms`);
+    }
+    this._pendingInterrupts.push(advances ? spokenPrefix : null);
+    try {
+      await this._transportSendJson(message);
+      if (advances) {
+        this._lastInterruptOffsetMs = offsetMs;
+      }
+    } catch (e) {
+      rethrowIfCancelled(e);
+      this._pendingInterrupts.pop();
+      logger.error(`${this} error sending Interrupt message: ${errorMessage(e)}`);
+    }
   }
 
   /**
@@ -471,11 +693,63 @@ export abstract class DeepgramFluxTTSBase extends TTSService {
     await this.appendToAudioContext(ctxId, frame);
   }
 
+  /** Rebase the playout clock and correct the assistant's interrupted message. */
+  protected async _handleSpeechInterrupted(msg: Dict): Promise<void> {
+    const prefix = this._pendingInterrupts.length > 0 ? this._pendingInterrupts.shift()! : null;
+    const audioPlayedMs = msg.audio_played_ms ?? null;
+    const textSpoken = msg.text_spoken ?? null;
+    logger.debug(
+      `${this}: speech interrupted at ${pyStr(audioPlayedMs)}ms; text_spoken=${pyRepr(textSpoken)}`,
+    );
+    if (typeof audioPlayedMs === "number") {
+      this._audioPushedS = audioPlayedMs / 1000;
+      this._playoutEndsAt = 0.0;
+    }
+    if (!prefix || typeof textSpoken !== "string") {
+      return;
+    }
+
+    const spoken = textSpoken.trim();
+    // Flux reports whole words only, so nothing reported doesn't mean
+    // nothing was heard (e.g. a long token without spaces partly played).
+    if (!spoken) {
+      return;
+    }
+
+    const transform = (messages: LLMContextMessage[]): LLMContextMessage[] => {
+      for (let index = messages.length - 1; index >= 0; index--) {
+        const message = messages[index] as Dict;
+        if (
+          typeof message !== "object" ||
+          message === null ||
+          Array.isArray(message) ||
+          message.role !== "assistant"
+        ) {
+          continue;
+        }
+        const content = message.content;
+        if (typeof content !== "string") {
+          continue;
+        }
+        if (content.split(/\s+/).filter(Boolean).join(" ").startsWith(prefix)) {
+          const replacement = { ...message, content: spoken } as LLMContextMessage;
+          return [...messages.slice(0, index), replacement, ...messages.slice(index + 1)];
+        }
+        break;
+      }
+      return messages;
+    };
+
+    await this.pushFrame(new LLMMessagesTransformFrame({ transform }));
+  }
+
   /** Handle a JSON control message from Flux. */
   protected async _handleMessage(msg: Dict): Promise<void> {
     const msgType = msg?.type;
 
     if (msgType === "Connected") {
+      this._resetPlaybackState();
+      await this._releaseFlushProbes();
       logger.debug(
         `${this}: connected (request_id: ${pyStr(msg.request_id)}, ` +
           `model: ${pyStr(msg.model_name)})`,
@@ -497,13 +771,8 @@ export abstract class DeepgramFluxTTSBase extends TTSService {
       await this.appendToAudioContext(ctxId, new TTSStoppedFrame({ contextId: ctxId }));
       await this.removeAudioContext(ctxId);
     } else if (msgType === "SpeechInterrupted") {
-      // Acknowledges an Interrupt. The reported total covers audio the server
-      // generated, not audio the user heard, since the request carries no
-      // playback offset.
-      logger.trace(
-        `${this}: speech interrupted (speech_id: ${pyStr(msg.speech_id)}, ` +
-          `audio played: ${pyStr(msg.audio_played_ms)}ms)`,
-      );
+      await this._handleSpeechInterrupted(msg);
+      await this._releaseSettledFlushProbes();
     } else if (msgType === "SessionMetadata") {
       logger.debug(`${this}: session totals: ${pyJsonDumps(msg)}`);
     } else if (msgType === "ConfigureSuccess") {
@@ -519,6 +788,10 @@ export abstract class DeepgramFluxTTSBase extends TTSService {
       await this.pushError(errorMsg);
     } else if (msgType === "Warning") {
       const code = msg.code;
+      if (_IGNORED_INTERRUPT_WARNINGS.includes(code) && this._pendingInterrupts.length > 0) {
+        this._pendingInterrupts.shift();
+        await this._releaseSettledFlushProbes();
+      }
       if (code === "NO_ACTIVE_SPEECH") {
         // Routine: an audio context outlives the turn that filled it, so a
         // barge-in late in playback sends an Interrupt the server has nothing

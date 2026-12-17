@@ -53,6 +53,8 @@ import {
   NOT_GIVEN,
   type NotGiven,
 } from "@pipedog/core/processors/aggregators/llm_context";
+import { RTVIFlowNodeEnteredFrame } from "@pipedog/core/processors/frameworks/rtvi/frames";
+import { FlowNodeEnteredMessageData } from "@pipedog/core/processors/frameworks/rtvi/models";
 import type {
   FunctionCallHandler,
   FunctionCallParams,
@@ -60,8 +62,10 @@ import type {
 } from "@pipedog/core/services/llm_service";
 import { LLMSettings } from "@pipedog/core/services/settings";
 import type { BaseTransport } from "@pipedog/core/transports/base_transport";
+import { BaseObject } from "@pipedog/core/utils/base_object";
 import { warnDeprecated } from "@pipedog/core/utils/deprecation";
 import { logger } from "@pipedog/core/utils/logger";
+import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { ActionManager, type ActionWorker } from "./actions.ts";
 import { LLMAdapter, type SummaryInferenceLLM } from "./adapters.ts";
 import {
@@ -84,6 +88,7 @@ import {
   getOrGenerateNodeName,
   NO_RESPONSE,
   type NodeConfig,
+  NodeEntered,
   TRANSITION_IN_YAML,
 } from "./types.ts";
 
@@ -145,6 +150,37 @@ function renderValue(value: unknown): string {
 }
 
 /**
+ * `value` as a client receives it, or null when it isn't a JSON object.
+ *
+ * @param value The metadata to send.
+ * @param field Name of the field, for the warning.
+ * @param node Name of the node, for the warning.
+ */
+function asJsonObject(
+  value: Record<string, unknown> | null | undefined,
+  field: string,
+  node: string,
+): Record<string, unknown> | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  let sent: unknown = null;
+  try {
+    sent = pyJsonLoads(pyJsonDumps(value));
+  } catch (e) {
+    rethrowIfCancelled(e);
+    sent = null;
+  }
+  if (sent === null || typeof sent !== "object" || Array.isArray(sent)) {
+    logger.warning(
+      `Node '${node}': ${field} is not a JSON object, so it is left out of the RTVI message`,
+    );
+    return null;
+  }
+  return sent as Record<string, unknown>;
+}
+
+/**
  * Manages conversation flows.
  *
  * The FlowManager orchestrates conversation flows by managing state
@@ -154,14 +190,51 @@ function renderValue(value: unknown): string {
  * The manager coordinates all aspects of a conversation including LLM context
  * management, function registration, state transitions, and action execution.
  *
- * A node's prompts may refer to `state` with `{{ key }}` placeholders, in
- * `roleMessage`, `taskMessages` content, and `tts_say` text. They are filled
- * in each time the node is entered, so a value a handler stored earlier in the
- * conversation can appear in a later prompt, including after a context reset.
- * `{{ order.size }}` walks into a stored object, a key that is missing throws
- * `FlowError` on entry, and `\{{ key }}` is left as the literal `{{ key }}`.
+ * A node with `renderPlaceholders` set may refer to `state` with `{{ key }}`
+ * placeholders, in `roleMessage`, `taskMessages` content, and `tts_say` text.
+ * They are filled in each time the node is entered, so a value a handler
+ * stored earlier in the conversation can appear in a later prompt, including
+ * after a context reset. `{{ order.size }}` walks into a stored object, a key
+ * that is missing throws `FlowError` on entry, and `\{{ key }}` is left as the
+ * literal `{{ key }}`. `Flow` sets `renderPlaceholders` on the nodes it builds.
+ * Any other node is sent as written, so text a handler builds from caller or
+ * LLM input is never read as a placeholder.
+ *
+ * Event handlers available:
+ *
+ * - on_node_entered: Called each time the flow enters a node, including the
+ *   first node and a node it re-enters, with a `NodeEntered`. Handlers run in
+ *   order before the node's LLM response starts, so they must be fast; create a
+ *   task for slow work.
+ *
+ * @example
+ * flowManager.addEventHandler("on_node_entered", async (flowManager, entered: NodeEntered) => {
+ *   // ...
+ * });
+ *
+ * An RTVI client is told about each node too, so it can follow the
+ * conversation through the flow. On entering a node the manager sends an RTVI
+ * `flow-node-entered` message whose data is:
+ *
+ * ```json
+ * {
+ *   "node": "booking.find_slot",
+ *   "previous_node": "start",
+ *   "function": "begin",
+ *   "metadata": {"step": 2},
+ *   "function_metadata": {"exit": "chosen"},
+ *   "parent": "booking"
+ * }
+ * ```
+ *
+ * The fields are those of `NodeEntered`; `node` is always present, and a field
+ * with no value is left out. The message is sent to RTVI clients of protocol
+ * 2.4.0 or later, and to any client before it sends `client-ready`, so keep
+ * anything the end user should not see out of node names, function names and
+ * metadata. Metadata that is not a JSON object is left out of the message,
+ * with a warning; `on_node_entered` handlers still receive it.
  */
-export class FlowManager {
+export class FlowManager extends BaseObject {
   _worker: FlowWorker;
   _llm: LLMService<any> | LLMSwitcher<any> | SummaryInferenceLLM;
   _actionManager: ActionManager;
@@ -175,6 +248,7 @@ export class FlowManager {
 
   _state: Record<string, any> = {}; // Internal state storage
   _currentFunctions = new Set<string>(); // Track registered functions
+  _currentFunctionMetadata = new Map<string, Record<string, unknown>>();
   _currentNode: string | null = null;
 
   protected _showedDeprecationWarningForResetWithSummary = false;
@@ -185,6 +259,8 @@ export class FlowManager {
    * @throws Error If no `worker` is given.
    */
   constructor(options: FlowManagerOptions) {
+    super();
+
     if (!options.worker) {
       throw new Error("FlowManager requires a 'worker' (PipelineWorker).");
     }
@@ -198,6 +274,8 @@ export class FlowManager {
       options.contextStrategy ?? new ContextStrategyConfig({ strategy: ContextStrategy.APPEND });
     this._transport = options.transport ?? null;
     this._globalFunctions = options.globalFunctions ?? [];
+
+    this._registerEventHandler("on_node_entered", true);
   }
 
   /**
@@ -481,7 +559,7 @@ export class FlowManager {
       if (nextNode) {
         const nodeName = getOrGenerateNodeName(nextNode);
         logger.debug(`Transition to function-returned node: ${nodeName}`);
-        await this._setNode(nodeName, nextNode);
+        await this._setNode(nodeName, nextNode, transitionInfo.functionName);
       }
     } catch (e) {
       rethrowIfCancelled(e);
@@ -537,20 +615,38 @@ export class FlowManager {
     await this._setNode(getOrGenerateNodeName(nodeConfig), nodeConfig);
   }
 
+  /** The `flow-node-entered` message data that announces a node; see the class docs. */
+  protected static _nodeEnteredData(entered: NodeEntered): FlowNodeEnteredMessageData {
+    return new FlowNodeEnteredMessageData({
+      node: entered.node,
+      previousNode: entered.previousNode,
+      function: entered.function,
+      metadata: asJsonObject(entered.metadata, "metadata", entered.node),
+      functionMetadata: asJsonObject(entered.functionMetadata, "function_metadata", entered.node),
+      parent: entered.parent,
+    });
+  }
+
   /**
-   * Fill `{{ key }}` placeholders in the node's prompts from `this.state`.
+   * Copy the node for one entry, filling placeholders if it asks for it.
    *
-   * Placeholders are rendered in `roleMessage`, each `taskMessages` content,
-   * and `tts_say` action text. `{{ order.size }}` walks into a stored object,
-   * and `\{{ key }}` is left as the literal `{{ key }}`. Rendering happens on
-   * every entry, so a prompt sees whatever handlers have stored by then.
+   * Every `taskMessages` entry and action is copied, so the context and
+   * deferred post-actions never hold the application's own objects and lists:
+   * an in-place edit to them can't change a node that is entered again or
+   * shared by other conversations.
+   *
+   * With `renderPlaceholders` set, `{{ key }}` placeholders are filled from
+   * `this.state` in `roleMessage`, each `taskMessages` content, and `tts_say`
+   * action text. `{{ order.size }}` walks into a stored object, and
+   * `\{{ key }}` is left as the literal `{{ key }}`. This happens on every
+   * entry, so a prompt sees whatever handlers have stored by then.
    *
    * DIVERGENCE: values render with `String()` (objects as JSON), where upstream
    * uses Python's `str()`.
    *
    * @throws FlowError If a placeholder names a key that is not in state.
    */
-  _renderNode(nodeId: string, nodeConfig: NodeConfig): NodeConfig {
+  _prepareNode(nodeId: string, nodeConfig: NodeConfig): NodeConfig {
     const value = (path: string): string => {
       let current: unknown = this.state;
       for (const part of path.split(".")) {
@@ -567,31 +663,36 @@ export class FlowManager {
       return renderValue(current);
     };
 
-    const render = (text: string): string =>
-      text.replace(PLACEHOLDER, (match: string, escaped: string, path: string) =>
-        escaped ? match.slice(1) : value(path),
-      );
+    const substitute = (match: string, escaped: string, path: string): string =>
+      escaped ? match.slice(1) : value(path);
 
-    const rendered: NodeConfig = { ...nodeConfig };
+    const render = (text: unknown): unknown => {
+      if (nodeConfig.renderPlaceholders && typeof text === "string") {
+        return text.replace(PLACEHOLDER, substitute);
+      }
+      return text;
+    };
+
+    const prepared: NodeConfig = { ...nodeConfig };
     if (nodeConfig.roleMessage) {
-      rendered.roleMessage = render(nodeConfig.roleMessage);
+      prepared.roleMessage = render(nodeConfig.roleMessage) as string;
     }
-    rendered.taskMessages = nodeConfig.taskMessages.map((message: LLMStandardMessage) =>
-      typeof message.content === "string"
-        ? { ...message, content: render(message.content) }
-        : message,
+    prepared.taskMessages = nodeConfig.taskMessages.map((message: LLMStandardMessage) =>
+      "content" in message
+        ? ({ ...message, content: render(message.content) } as LLMStandardMessage)
+        : ({ ...message } as LLMStandardMessage),
     );
     for (const key of ["preActions", "postActions"] as const) {
       const actions = nodeConfig[key];
       if (actions && actions.length > 0) {
-        rendered[key] = actions.map((action) =>
-          action.type === "tts_say" && typeof action.text === "string"
-            ? { ...action, text: render(action.text) }
-            : action,
+        prepared[key] = actions.map((action) =>
+          action.type === "tts_say" && "text" in action
+            ? { ...action, text: render(action.text) as string }
+            : { ...action },
         );
       }
     }
-    return rendered;
+    return prepared;
   }
 
   /**
@@ -603,19 +704,24 @@ export class FlowManager {
    * 3. Register node functions
    * 4. Update LLM context with messages and tools
    * 5. Update state (current node and functions)
-   * 6. Trigger LLM completion with new context
-   * 7. Execute post-actions (if any)
+   * 6. Call `on_node_entered` handlers and tell an RTVI client
+   * 7. Trigger LLM completion with new context
+   * 8. Execute post-actions (if any)
    *
    * @param nodeId Identifier for the new node.
    * @param nodeConfig Complete configuration for the node.
+   * @param via Name of the function whose call caused the move, if any.
    * @throws FlowTransitionError If manager not initialized.
    * @throws FlowError If node setup fails.
    */
-  async _setNode(nodeId: string, nodeConfig: NodeConfig): Promise<void> {
+  async _setNode(nodeId: string, nodeConfig: NodeConfig, via: string | null = null): Promise<void> {
     if (!this._initialized) {
       throw new FlowTransitionError(`${this.constructor.name} must be initialized first`);
     }
 
+    const previousNode = this._currentNode;
+    let previousPostActions: ActionConfig[] = [];
+    let tookOver = false;
     try {
       // Clear any pending transition state when starting a new node
       // This ensures clean state regardless of how we arrived here:
@@ -624,11 +730,12 @@ export class FlowManager {
       this._pendingTransition = null;
 
       this._validateNodeConfig(nodeId, nodeConfig);
-      nodeConfig = this._renderNode(nodeId, nodeConfig);
+      nodeConfig = this._prepareNode(nodeId, nodeConfig);
       logger.debug(`Setting node: ${nodeId}`);
 
-      // Clear any deferred post-actions from previous node
-      this._actionManager.clearDeferredPostActions();
+      // Set aside the previous node's deferred post-actions, so they can't
+      // run while this node is set up, and are back if setup fails.
+      previousPostActions = this._actionManager.clearDeferredPostActions();
 
       // Register action handlers from config
       for (const actionList of [nodeConfig.preActions ?? [], nodeConfig.postActions ?? []]) {
@@ -645,6 +752,7 @@ export class FlowManager {
 
       // Build the node's function schemas (carrying handlers)
       const newFunctions = new Set<string>();
+      const newFunctionMetadata = new Map<string, Record<string, unknown>>();
 
       // Mix in global functions that should be available at every node
       const functionsList = [...this._globalFunctions, ...(nodeConfig.functions ?? [])];
@@ -664,6 +772,9 @@ export class FlowManager {
         }
         standardFunctions.push(await this._createFunctionSchema(tool));
         newFunctions.add(tool.name);
+        if (tool instanceof FlowsFunctionSchema && tool.metadata !== null) {
+          newFunctionMetadata.set(tool.name, tool.metadata);
+        }
       }
 
       const formattedTools =
@@ -680,9 +791,25 @@ export class FlowManager {
       });
       logger.debug("Updated LLM context");
 
-      // Update state
+      // Update state. `via` is a function of the node being left, so its
+      // metadata is read before that node's functions are replaced.
+      const entered = new NodeEntered({
+        node: nodeId,
+        previousNode: this._currentNode,
+        function: via,
+        metadata: nodeConfig.metadata ?? null,
+        functionMetadata: via ? (this._currentFunctionMetadata.get(via) ?? null) : null,
+        parent: nodeConfig.parent ?? null,
+      });
       this._currentNode = nodeId;
+      tookOver = true;
       this._currentFunctions = newFunctions;
+      this._currentFunctionMetadata = newFunctionMetadata;
+
+      await this._callEventHandler("on_node_entered", entered);
+      await this._worker.queueFrame(
+        new RTVIFlowNodeEnteredFrame({ data: FlowManager._nodeEnteredData(entered) }),
+      );
 
       // Trigger completion with new context
       const respondImmediately = nodeConfig.respondImmediately ?? true;
@@ -704,6 +831,11 @@ export class FlowManager {
       logger.debug(`Successfully set node: ${nodeId}`);
     } catch (e) {
       rethrowIfCancelled(e);
+      // A pre-action may itself have moved the flow on; the previous node's
+      // post-actions only come back if it is still current.
+      if (!tookOver && this._currentNode === previousNode && previousPostActions.length > 0) {
+        this._scheduleDeferredPostActions(previousPostActions);
+      }
       const message = e instanceof Error ? e.message : String(e);
       logger.error(`Error setting node ${nodeId}: ${message}`);
       throw new FlowError(`Failed to set node ${nodeId}: ${message}`, { cause: e });
@@ -840,7 +972,8 @@ export class FlowManager {
       await this._worker.queueFrames(frames);
 
       logger.debug(
-        `Updated LLM context using ${contextFrame.constructor.name} with strategy ${updateConfig.strategy}`,
+        `Updated LLM context using ${contextFrame.constructor.name} with strategy ` +
+          `ContextStrategy.${updateConfig.strategy.toUpperCase()}`,
       );
     } catch (e) {
       rethrowIfCancelled(e);

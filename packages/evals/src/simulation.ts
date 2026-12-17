@@ -72,11 +72,17 @@
  *   value from the run, no judge involved, and the metric scores 1 inside the
  *   range and 0 outside, which fails the run. `turns` is the persona's
  *   turns, `duration` the conversation's seconds from its first line to the
- *   hang-up, `words` the longest bot reply in words, and `latency` the slowest
- *   reply in seconds: from the persona's send to the reply's first token in
- *   text mode, from the bot noticing the persona stop to its first spoken
- *   sentence in audio mode, which a failure's reason spells out, since the two
- *   are not comparable. The per-reply measures bound every reply.
+ *   hang-up, `words` the longest bot reply in words (each Chinese or Japanese
+ *   character counts as one), and `latency` the slowest reply in seconds, each
+ *   end following its own side's modality: from the persona's send for text
+ *   input, or the bot noticing the persona stop for spoken input, to the
+ *   reply's first token for a text judge, or the bot starting to speak for an
+ *   audio judge. A failure's reason spells out which, since they are not
+ *   comparable. For spoken input this leaves out the bot's end-of-turn wait
+ *   (its VAD `stop_secs`, any smart-turn wait), so it isn't voice-to-voice
+ *   latency, which `UserBotLatencyObserver` reports on the bot's side. A turn
+ *   still unanswered when the run ends by silence or its time limit counts
+ *   with its wait up to the end. The per-reply measures bound every reply.
  *   `function_calls` takes a `calls:` list instead of a range: the calls the
  *   bot should make, each a name or a `name` with `args` (a subset of the
  *   call's arguments), in any order. Every listed call must have happened and
@@ -89,7 +95,8 @@
  *   never greets, or stops answering, ends the run as `silence` instead of
  *   running out the clock. A run they end has not succeeded. A failure of the
  *   harness's own pipeline, the persona LLM first among them, ends the run at
- *   once as an error.
+ *   once as an error. Waiting on the persona's LLM is not a lull: a reply it
+ *   hasn't finished within 60 s ends the run as an error too.
  * - `runs`: how many times the suite runs the simulation (default 1). Every
  *   run must pass: a persona does not say the same thing twice, so one run is
  *   an anecdote and three are a check.
@@ -177,6 +184,88 @@ export class EvalSimulationMetric {
     this.minValue = options.minValue ?? null;
     this.maxValue = options.maxValue ?? null;
     this.calls = options.calls ?? null;
+  }
+}
+
+export interface EvalRubricOptions {
+  name: string;
+  success: string;
+  metrics?: EvalSimulationMetric[];
+  judge?: ServiceConfig;
+}
+
+/**
+ * What a conversation is judged on, without the caller a simulation plays.
+ *
+ * It judges a conversation the harness didn't drive, such as a production
+ * call recorded by `EvalConversationObserver`, with `EvalSimulationJudge`. In
+ * a scenario file (`scenario.ts`), an entry with a `success:` and neither
+ * `persona:` nor `turns:` is a rubric. Its metrics are judged ones: a measured
+ * metric needs a live run.
+ */
+export class EvalRubric {
+  /** The rubric's name. */
+  name: string;
+  /** What counts as the bot having done its job, judged over the whole conversation. */
+  success: string;
+  /** The criteria every reply is judged on. */
+  metrics: EvalSimulationMetric[];
+  /** Judge LLM config, as a simulation's `judge`. */
+  judge: ServiceConfig;
+
+  /**
+   * @param options See {@link EvalRubricOptions}.
+   * @throws Error (upstream: ValueError) If the rubric has a measured metric.
+   */
+  constructor(options: EvalRubricOptions) {
+    this.name = options.name;
+    this.success = options.success;
+    this.metrics = options.metrics ?? [];
+    this.judge = options.judge ?? { ..._DEFAULT_JUDGE };
+    for (const metric of this.metrics) {
+      if (metric.measure !== null) {
+        throw new Error(
+          `rubric ${_pyRepr(this.name)}: metric ${_pyRepr(metric.name)} is measured; a rubric's ` +
+            "metrics are judged ('criterion:'), since a measure needs a live run",
+        );
+      }
+    }
+  }
+
+  /**
+   * Build a rubric from a mapping with a rubric entry's keys.
+   *
+   * @param data `name`, `success`, and the optional `metrics` and `judge`
+   *   block, each as a scenario file writes it; other keys are ignored.
+   * @param source Where the mapping came from, for error messages.
+   * @returns The rubric.
+   * @throws Error (upstream: ValueError) If a key is invalid, or `name` or
+   *   `success` is missing.
+   */
+  static fromDict(data: Record<string, unknown>, source = "rubric"): EvalRubric {
+    const where = source;
+    const name = _get(data, "name");
+    if (!_pyTruthy(name) || typeof name !== "string") {
+      throw new Error(`${where}: missing or invalid 'name:' field`);
+    }
+    const success = _get(data, "success");
+    if (!_pyTruthy(success) || typeof success !== "string" || !success.trim()) {
+      throw new Error(`${where}: missing or invalid 'success:' field (a non-empty string)`);
+    }
+    const [, , judge] = _parseJudgeBlock(_get(data, "judge"), where);
+    try {
+      return new EvalRubric({
+        name,
+        success: success.trim(),
+        metrics: _parseMetrics(_get(data, "metrics"), where),
+        judge,
+      });
+    } catch (e) {
+      if (e instanceof Error && e.constructor === Error) {
+        throw new Error(`${where}: ${e.message}`, { cause: e });
+      }
+      throw e;
+    }
   }
 }
 
@@ -477,8 +566,8 @@ function _positiveNumber(
   path: string,
 ): number {
   const value = _get(data, key, fallback);
-  if (typeof value !== "number" || !(value > 0)) {
-    throw new Error(`${path}: '${key}:' must be a positive number`);
+  if (typeof value !== "number" || !(value > 0 && value < Number.POSITIVE_INFINITY)) {
+    throw new Error(`${path}: '${key}:' must be a finite positive number`);
   }
   return value;
 }

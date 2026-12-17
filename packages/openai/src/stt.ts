@@ -27,9 +27,7 @@
  *   `noiseReduction` (`OpenAIRealtimeSTTService`) constructor options.
  */
 
-import { rethrowIfCancelled, type Task } from "@pipedog/asyncio";
-import type { BaseAudioResampler } from "@pipedog/core/audio/resamplers/base_audio_resampler";
-import { createStreamResampler } from "@pipedog/core/audio/utils";
+import { abortable, currentSignal, rethrowIfCancelled, type Task } from "@pipedog/asyncio";
 import {
   type CancelFrame,
   type EndFrame,
@@ -73,12 +71,24 @@ function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+function _isDiarizationModel(model: string): boolean {
+  return model.includes("diarize");
+}
+
 export interface OpenAISTTSettingsOptions extends BaseWhisperSTTSettingsOptions {
   /**
    * Words or phrases that guide transcription of the input audio, such as
    * product names or acronyms. Supported by "gpt-transcribe".
    */
   keywords?: string[] | null | NotGiven;
+  /**
+   * Optional format string for diarized speaker runs. Use `{speaker}` for the
+   * speaker label, `{text}` for the transcript text, and `{speaker_number}`
+   * for the speaker's order of first appearance in the session (`1`, `2`,
+   * ...), e.g. `"{speaker}: {text}"`. If `null`, transcript text is not
+   * modified.
+   */
+  speakerFormat?: string | null | NotGiven;
 }
 
 /**
@@ -87,9 +97,15 @@ export interface OpenAISTTSettingsOptions extends BaseWhisperSTTSettingsOptions 
  * - `keywords`: words or phrases that guide transcription of the input
  *   audio, such as product names or acronyms. Supported by
  *   "gpt-transcribe".
+ * - `speakerFormat`: optional format string for diarized speaker runs. Use
+ *   `{speaker}` for the speaker label, `{text}` for the transcript text, and
+ *   `{speaker_number}` for the speaker's order of first appearance in the
+ *   session (`1`, `2`, ...), e.g. `"{speaker}: {text}"`. If `null`,
+ *   transcript text is not modified.
  */
 export class OpenAISTTSettings extends BaseWhisperSTTSettings {
   keywords: string[] | null | NotGiven = NOT_GIVEN;
+  speakerFormat: string | null | NotGiven = NOT_GIVEN;
 
   constructor(options: OpenAISTTSettingsOptions = {}) {
     super(options);
@@ -112,6 +128,10 @@ export interface OpenAISTTServiceOptions extends BaseWhisperSTTServiceOptions {
  * With `includeProbMetrics: true`, GPT transcription models report per-token
  * logprobs and Whisper models report per-segment logprobs. Diarization models
  * support neither, so they report no probabilities.
+ *
+ * Diarization models (e.g. "gpt-4o-transcribe-diarize") label each speaker:
+ * every contiguous speaker run of a segment is emitted as its own frame with
+ * OpenAI's speaker label (e.g. "A") as `speaker.label`.
  */
 export class OpenAISTTService extends BaseWhisperSTTService {
   static override Settings: typeof OpenAISTTSettings = OpenAISTTSettings;
@@ -143,6 +163,7 @@ export class OpenAISTTService extends BaseWhisperSTTService {
       prompt: null,
       temperature: null,
       keywords: null,
+      speakerFormat: null,
     });
 
     // --- 2. Settings delta (canonical API, always wins) ---
@@ -175,13 +196,20 @@ export class OpenAISTTService extends BaseWhisperSTTService {
       language: this._settings.language,
     };
 
+    if (_isDiarizationModel(model)) {
+      // Speakers come back only in "diarized_json", and diarization models
+      // require a chunking strategy for audio longer than 30 seconds.
+      kwargs.response_format = "diarized_json";
+      kwargs.chunking_strategy = "auto";
+    }
+
     if (this._includeProbMetrics) {
       // GPT transcription models return logprobs alongside a "json" response;
       // Whisper models carry per-segment logprobs in "verbose_json" instead.
       // Diarization models support neither and reject the logprobs request.
       if (model.startsWith("whisper")) {
         kwargs.response_format = "verbose_json";
-      } else if (model.includes("diarize")) {
+      } else if (_isDiarizationModel(model)) {
         if (this._probMetricsWarnedModel !== model) {
           this._probMetricsWarnedModel = model;
           logger.warning(
@@ -208,7 +236,24 @@ export class OpenAISTTService extends BaseWhisperSTTService {
       kwargs.keywords = keywords;
     }
 
-    return (await this._client.audio.transcriptions.create(kwargs as any)) as Transcription;
+    return (await abortable(
+      this._client.audio.transcriptions.create(kwargs as any, { signal: currentSignal() }),
+    )) as Transcription;
+  }
+
+  /** Return a diarized response's `[segment text, speaker]` pairs. */
+  protected override _speakerWords(response: Transcription): [string, unknown][] | null {
+    // A diarized response's segments carry a speaker; Whisper's verbose
+    // segments don't. Read it by property so older openai releases, which
+    // lack the diarized response type, still work.
+    const segments = (response as unknown as { segments?: Dict[] | null }).segments;
+    if (!segments || segments.length === 0 || (segments[0]?.speaker ?? null) === null) {
+      return null;
+    }
+    return segments.map((segment): [string, unknown] => [
+      String(segment.text).trim(),
+      segment.speaker ?? null,
+    ]);
   }
 }
 
@@ -308,7 +353,8 @@ export interface OpenAIRealtimeSTTServiceOptions extends WebsocketSTTServiceOpti
  *
  * Audio is sent as 24 kHz 16-bit mono PCM as required by the OpenAI Realtime
  * API. If the pipeline runs at a different sample rate (e.g. 16 kHz for
- * Silero VAD compatibility), audio is automatically upsampled before sending.
+ * Silero VAD compatibility), the base class resamples it to `sendSampleRate`
+ * before it reaches this service.
  *
  * @example
  * const stt = new OpenAIRealtimeSTTService({
@@ -333,7 +379,6 @@ export class OpenAIRealtimeSTTService extends WebsocketSTTService {
   protected _shouldInterrupt: boolean;
   protected _receiveTask: Task<unknown> | null = null;
   protected _sessionReady = false;
-  protected _resampler: BaseAudioResampler;
   protected _serverVadEnabled: boolean;
 
   /**
@@ -355,7 +400,8 @@ export class OpenAIRealtimeSTTService extends WebsocketSTTService {
    */
   constructor(options: OpenAIRealtimeSTTServiceOptions) {
     // --- 1. Hardcoded defaults ---
-    const defaultSettings = new (new.target as typeof OpenAIRealtimeSTTService).Settings({
+    const cls = new.target as typeof OpenAIRealtimeSTTService;
+    const defaultSettings = new cls.Settings({
       model: OPENAI_REALTIME_WHISPER_MODEL,
       language: Language.EN,
       prompt: null,
@@ -368,7 +414,7 @@ export class OpenAIRealtimeSTTService extends WebsocketSTTService {
       defaultSettings.applyUpdate(options.settings);
     }
 
-    OpenAIRealtimeSTTService._omitUnsupportedPrompt(defaultSettings);
+    cls._omitUnsupportedPrompt(defaultSettings);
 
     super({
       ...options,
@@ -383,8 +429,6 @@ export class OpenAIRealtimeSTTService extends WebsocketSTTService {
     const turnDetection = options.turnDetection === undefined ? false : options.turnDetection;
     this._turnDetection = turnDetection;
     this._shouldInterrupt = options.shouldInterrupt ?? true;
-
-    this._resampler = createStreamResampler();
 
     // Server-side VAD is disabled by default (turnDetection: false).
     // Set to null or an object to enable server-side VAD.
@@ -426,6 +470,15 @@ export class OpenAIRealtimeSTTService extends WebsocketSTTService {
   }
 
   /**
+   * Get the rate audio is sent at, the 24 kHz the Realtime API takes.
+   *
+   * @returns The sample rate in Hz.
+   */
+  override get sendSampleRate(): number {
+    return OPENAI_SAMPLE_RATE;
+  }
+
+  /**
    * Request external turn strategies when server-side VAD drives turns.
    *
    * With server-side VAD enabled the OpenAI server detects speech boundaries
@@ -456,7 +509,7 @@ export class OpenAIRealtimeSTTService extends WebsocketSTTService {
   protected override async _updateSettings(delta: STTSettings): Promise<Record<string, unknown>> {
     const changed = await super._updateSettings(delta);
     for (const [fieldName, previousValue] of Object.entries(
-      OpenAIRealtimeSTTService._omitUnsupportedPrompt(this._settings),
+      (this.constructor as typeof OpenAIRealtimeSTTService)._omitUnsupportedPrompt(this._settings),
     )) {
       if (!Object.hasOwn(changed, fieldName)) {
         changed[fieldName] = previousValue;
@@ -507,8 +560,7 @@ export class OpenAIRealtimeSTTService extends WebsocketSTTService {
    * asynchronously via the receive task and are pushed as
    * `InterimTranscriptionFrame` or `TranscriptionFrame`.
    *
-   * @param audio Raw audio bytes (16-bit mono PCM at the pipeline sample
-   *   rate). Automatically resampled to 24 kHz.
+   * @param audio Raw audio bytes (16-bit mono PCM at 24 kHz).
    * @returns null — results are delivered via the WebSocket receive task.
    */
   override async *runStt(audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
@@ -684,16 +736,13 @@ export class OpenAIRealtimeSTTService extends WebsocketSTTService {
   /**
    * Send audio data via `input_audio_buffer.append`.
    *
-   * Resamples from the pipeline sample rate to 24 kHz if needed.
-   *
-   * @param audio Raw audio bytes at the pipeline sample rate.
+   * @param audio Raw audio bytes at 24 kHz.
    */
   protected async _sendAudio(audio: Uint8Array): Promise<void> {
-    const resampled = await this._resampler.resample(audio, this.sampleRate, OPENAI_SAMPLE_RATE);
-    if (!resampled || resampled.length === 0) {
+    if (!audio || audio.length === 0) {
       return;
     }
-    const payload = bytesToBase64(resampled);
+    const payload = bytesToBase64(audio);
     await this._wsSend({
       type: "input_audio_buffer.append",
       audio: payload,

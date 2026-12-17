@@ -313,7 +313,7 @@ export class BaseWhisperSTTService extends SegmentedSTTService {
    * @yields Either a TranscriptionFrame containing the transcribed text or an
    *   ErrorFrame if transcription fails.
    */
-  override async *runStt(audio: Uint8Array): AsyncGenerator<Frame, void, unknown> {
+  override async *runStt(audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
     try {
       await this.startProcessingMetrics();
 
@@ -330,17 +330,33 @@ export class BaseWhisperSTTService extends SegmentedSTTService {
       if (text || this._pushEmptyTranscripts) {
         await this._handleTranscription(text, true, assertGiven(this._settings.language));
         logger.debug(`Transcription: [${text}]`);
-        yield new TranscriptionFrame({
-          text,
-          userId: this._userId,
-          timestamp: timeNowIso8601(),
-          result: response,
-        });
+        const timestamp = timeNowIso8601();
+        const runs = this._diarizedRuns(text, this._speakerWords(response));
+        for (const [speaker, runText] of runs) {
+          yield new TranscriptionFrame({
+            text: runText,
+            userId: this._userId,
+            timestamp,
+            result: response,
+            speaker,
+          });
+        }
       }
     } catch (e) {
       rethrowIfCancelled(e);
       yield new ErrorFrame({ error: `Unknown error occurred: ${errorMessage(e)}` });
     }
+  }
+
+  /**
+   * Return a diarized response's `[text, speaker]` pairs in transcript order.
+   *
+   * @param _response The transcription returned by `_transcribe()`.
+   * @returns The pairs to split the transcript by speaker, or `null` when the
+   *   response carries no speakers.
+   */
+  protected _speakerWords(_response: Transcription): [string, unknown][] | null {
+    return null;
   }
 
   /**

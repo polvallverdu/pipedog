@@ -43,7 +43,8 @@ export const FAILURE_KINDS = [
   "connect_failed", // never connected to the bot's eval transport
   "closed_before_ready", // connected, but the bot closed the connection before bot-ready
   "handshake_timeout", // connected, but the bot never sent bot-ready
-  "judge_no_verdict", // the judge answered nothing usable about a simulation's goal
+  "audio_unsupported", // bot-ready said the transport is off for audio the run uses
+  "judge_no_verdict", // a judge call failed, so it decided nothing
   "error", // the harness itself raised (a sub-pipeline, the judge, ...), not the bot
 ] as const;
 
@@ -279,7 +280,13 @@ export interface EvalScriptResultOptions {
   turns?: EvalScriptTurnResult[];
   /** Wall-clock time the run took, in milliseconds. */
   durationMs?: number;
-  /** Every friendly event observed, for diagnostics. */
+  /**
+   * Every friendly event observed apart from metrics, in arrival order, for
+   * diagnostics; `events.ts` gives each event's keys. A `function_call` event
+   * holds the call's name and arguments when the bot reports them: the
+   * scenario's expectations, the run's `functionCallReportLevel` or the bot's
+   * own settings can ask for them.
+   */
   eventsSeen?: EvalDict[];
   /**
    * Timestamped trace of the harness's own decisions (events received, audio
@@ -293,6 +300,13 @@ export interface EvalScriptResultOptions {
    * failed.
    */
   skipped?: string | null;
+  /**
+   * Every metrics report the bot sent during the run, in order: `at` (seconds
+   * since the run's stream began) and `data`, the report as the bot sent it,
+   * its measurements grouped by kind (`ttfb`, `processing`, `tokens`, ...).
+   * Empty for a bot that runs without metrics.
+   */
+  botMetrics?: EvalDict[];
 }
 
 /** Outcome of running a scenario in an `EvalScriptSession`. */
@@ -305,6 +319,7 @@ export class EvalScriptResult {
   eventsSeen: EvalDict[];
   debugLog: string[];
   skipped: string | null;
+  botMetrics: EvalDict[];
 
   constructor(options: EvalScriptResultOptions) {
     this.scenarioName = options.scenarioName;
@@ -315,6 +330,7 @@ export class EvalScriptResult {
     this.eventsSeen = options.eventsSeen ?? [];
     this.debugLog = options.debugLog ?? [];
     this.skipped = options.skipped ?? null;
+    this.botMetrics = options.botMetrics ?? [];
   }
 
   /** The snake_case JSON upstream's `dataclasses.asdict` produces. */
@@ -328,6 +344,7 @@ export class EvalScriptResult {
       events_seen: this.eventsSeen,
       debug_log: this.debugLog,
       skipped: this.skipped,
+      bot_metrics: this.botMetrics,
     };
   }
 
@@ -349,6 +366,7 @@ export class EvalScriptResult {
       eventsSeen: (data.events_seen as EvalDict[] | undefined) ?? [],
       debugLog: (data.debug_log as string[] | undefined) ?? [],
       skipped: (data.skipped as string | null | undefined) ?? null,
+      botMetrics: (data.bot_metrics as EvalDict[] | undefined) ?? [],
     });
   }
 }
@@ -458,7 +476,8 @@ export interface EvalSimulationMetricScoreOptions {
    * How the metric failed, for grouping across runs: `judge_no` when the judge
    * rejected a turn, `judge_no_verdict` when it only left turns unanswered,
    * `out_of_range` for a measure outside its bounds, `function_calls` for a call
-   * list that did not match; null when it passed.
+   * list that did not match, `error` when a required measurement was
+   * unavailable; null when it passed.
    */
   failureKind?: string | null;
   /**
@@ -538,6 +557,13 @@ export interface EvalSimulationResultOptions {
    * failure.
    */
   error?: string | null;
+  /**
+   * What kind of failure `error` is, one of `FAILURE_KINDS`: `connect_failed`
+   * for a bot that couldn't be reached, `error` for a failed harness service,
+   * and so on. Null when no failure ended the run (it reached a verdict, or
+   * was skipped), and in saved results without the field.
+   */
+  failureKind?: string | null;
   /** The quality metrics' outcomes. */
   metrics?: EvalSimulationMetricScore[];
   /**
@@ -562,7 +588,10 @@ export interface EvalSimulationResultOptions {
   endCall?: EvalDict | null;
   /** Wall-clock time the run took, in milliseconds. */
   durationMs?: number;
-  /** Every friendly event observed, for diagnostics. */
+  /**
+   * Every friendly event observed apart from metrics, in arrival order, for
+   * diagnostics; `events.ts` gives each event's keys.
+   */
   eventsSeen?: EvalDict[];
   /** Timestamped trace of the harness's own decisions. */
   debugLog?: string[];
@@ -572,6 +601,13 @@ export interface EvalSimulationResultOptions {
   probabilities?: Record<string, number>;
   /** The goal the conversation was judged on, the simulation's `success` as it was worded. */
   success?: string;
+  /**
+   * Every metrics report the bot sent during the run, in order: `at` (seconds
+   * since the run's stream began) and `data`, the report as the bot sent it.
+   * These are the bot's own measurements, not the quality `metrics` the run
+   * was scored on.
+   */
+  botMetrics?: EvalDict[];
 }
 
 /** Outcome of one run of a simulation. */
@@ -592,6 +628,8 @@ export class EvalSimulationResult {
   confidence: number | null;
   probabilities: Record<string, number>;
   success: string;
+  failureKind: string | null;
+  botMetrics: EvalDict[];
 
   constructor(options: EvalSimulationResultOptions) {
     this.simulationName = options.simulationName;
@@ -610,6 +648,8 @@ export class EvalSimulationResult {
     this.confidence = options.confidence ?? null;
     this.probabilities = options.probabilities ?? {};
     this.success = options.success ?? "";
+    this.failureKind = options.failureKind ?? null;
+    this.botMetrics = options.botMetrics ?? [];
   }
 
   /** Whether the run completed, achieved its goal, and no metric fell short. */
@@ -660,6 +700,8 @@ export class EvalSimulationResult {
       confidence: this.confidence,
       probabilities: { ...this.probabilities },
       success: this.success,
+      failure_kind: this.failureKind,
+      bot_metrics: this.botMetrics,
     };
   }
 
@@ -687,6 +729,8 @@ export class EvalSimulationResult {
       eventsSeen: (data.events_seen as EvalDict[] | undefined) ?? [],
       debugLog: (data.debug_log as string[] | undefined) ?? [],
       success: (data.success as string | undefined) ?? "",
+      failureKind: (data.failure_kind as string | null | undefined) ?? null,
+      botMetrics: (data.bot_metrics as EvalDict[] | undefined) ?? [],
     });
   }
 }

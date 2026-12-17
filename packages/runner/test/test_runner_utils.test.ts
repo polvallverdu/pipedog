@@ -37,7 +37,6 @@ import {
   MOQRunnerArguments,
   RunnerArguments,
   TelnyxCallData,
-  VonageRunnerArguments,
   WebSocketRunnerArguments,
 } from "../src/types.ts";
 import {
@@ -48,7 +47,6 @@ import {
   TelephonyHandshakeError,
   type TelephonyWebsocket,
   type TelephonyWebsocketMessage,
-  TransportNotPortedError,
 } from "../src/utils.ts";
 
 /** Mock WebSocket: hands out `messages` as text, then a disconnect. */
@@ -414,17 +412,6 @@ describe("pipedog: createTransport", () => {
       websocket: () => new FastAPIWebsocketParams({ allowedOrigins: [] }),
     });
     expect(transport).toBeInstanceOf(FastAPIWebsocketTransport);
-  });
-
-  test("unported transports fail clearly", async () => {
-    for (const args of [
-      new DailyRunnerArguments({ roomUrl: "https://x.daily.co/r" }),
-      new VonageRunnerArguments({ applicationId: "a", vonageSessionId: "s", token: "t" }),
-      new MOQRunnerArguments({ serve: true }),
-    ]) {
-      const any = { daily: () => ({}), livekit: () => ({}), vonage: () => ({}), moq: () => ({}) };
-      await expect(createTransport(args, any)).rejects.toBeInstanceOf(TransportNotPortedError);
-    }
   });
 
   test("LiveKitRunnerArguments build a LiveKitTransport", async () => {

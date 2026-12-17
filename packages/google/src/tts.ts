@@ -61,6 +61,7 @@
 
 import { GoogleGenAI, type HttpOptions } from "@google/genai";
 import { abortable, currentSignal, rethrowIfCancelled } from "@pipedog/asyncio";
+import type { BaseExpressionAdapter } from "@pipedog/core/adapters/tts/base_expression_adapter";
 import {
   type CancelFrame,
   type EndFrame,
@@ -79,6 +80,8 @@ import { ErrorCategory } from "@pipedog/core/utils/errors";
 import { logger } from "@pipedog/core/utils/logger";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
+import { Gemini38ExpressionAdapter } from "./gemini_tts_adapter.ts";
+import { geminiApiHttpOptions } from "./utils.ts";
 
 /**
  * Whether the GenAI SDK can send `speechMetadata` (needed by Gemini 3.8 TTS
@@ -1847,11 +1850,11 @@ export interface GeminiTTSServiceOptions extends TTSServiceOptions {
  *
  * Model names differ by backend. Cloud Text-to-Speech takes
  * `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-tts`,
- * `gemini-2.5-flash-lite-preview-tts` and `gemini-2.5-pro-tts`; the Gemini
- * API takes `gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`,
- * `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-preview-tts` and
- * `gemini-2.5-pro-preview-tts`. Defaults to `gemini-3.1-flash-tts-preview`,
- * which both backends accept.
+ * `gemini-2.5-flash-lite-preview-tts` and `gemini-2.5-pro-tts`, and defaults
+ * to `gemini-3.1-flash-tts-preview`; the Gemini API takes
+ * `gemini-3.8-flash-tts` and `gemini-3.8-flash-lite-tts`, defaults to
+ * `gemini-3.8-flash-lite-tts`, and shuts `gemini-3.1-flash-tts-preview` down
+ * on December 18, 2026.
  *
  * Gemini 3.8 TTS models (Gemini API backend) treat the input text strictly as
  * a verbatim transcript: the `prompt` setting is sent as a structured
@@ -1926,6 +1929,7 @@ export class GeminiTTSService extends GoogleBaseTTSService {
   protected _httpOptions: GeminiTTSServiceOptions["httpOptions"] | null;
   /** See `GeminiTTSServiceOptions.retryOnBlocked`; null when off. pipedog-only. */
   protected _retryOnBlocked: GeminiTTSRetryOnBlockedOptions | null;
+  protected _gemini38ExpressionAdapter: Gemini38ExpressionAdapter;
 
   /**
    * Initializes the Gemini TTS service.
@@ -1963,16 +1967,20 @@ export class GeminiTTSService extends GoogleBaseTTSService {
     const apiKey = useGenai ? options.apiKey || getEnv("GOOGLE_API_KEY") || null : null;
 
     const sampleRate = options.sampleRate ?? null;
-    if (sampleRate && sampleRate !== GeminiTTSService.GOOGLE_SAMPLE_RATE) {
+    // The Gemini API backend resamples its 24 kHz stream to any rate.
+    if (!useGenai && sampleRate && sampleRate !== GeminiTTSService.GOOGLE_SAMPLE_RATE) {
       logger.warning(
         `Google TTS only supports ${GeminiTTSService.GOOGLE_SAMPLE_RATE}Hz sample rate. ` +
           `Current rate of ${sampleRate}Hz may cause issues.`,
       );
     }
 
-    // 1. Initialize defaultSettings with hardcoded defaults
+    // 1. Initialize defaultSettings with hardcoded defaults. The backends' TTS
+    // catalogues are disjoint at the top: Cloud Text-to-Speech serves no
+    // Gemini 3.8 model, and the Gemini API retires gemini-3.1-flash-tts-preview
+    // on December 18, 2026 in favour of gemini-3.8-flash-lite-tts.
     const defaultSettings = new GeminiTTSSettings({
-      model: "gemini-3.1-flash-tts-preview",
+      model: useGenai ? "gemini-3.8-flash-lite-tts" : "gemini-3.1-flash-tts-preview",
       voice: "Kore",
       language: "en-US",
       prompt: null,
@@ -2006,6 +2014,7 @@ export class GeminiTTSService extends GoogleBaseTTSService {
     this._useGenai = useGenai;
     this._apiKey = apiKey;
     this._httpOptions = options.httpOptions ?? null;
+    this._gemini38ExpressionAdapter = new Gemini38ExpressionAdapter();
 
     this._location = options.location ?? null;
     this._clientOptions = options.clientOptions ?? null;
@@ -2040,6 +2049,19 @@ export class GeminiTTSService extends GoogleBaseTTSService {
     return `${super._audioCacheKey(text)}#${this._useGenai ? "genai" : "gcp"}`;
   }
 
+  /**
+   * The adapter for the model: Gemini 3.8 on the Gemini API, otherwise none.
+   *
+   * @returns The expression adapter for the current model and backend.
+   */
+  override getExpressionAdapter(): BaseExpressionAdapter {
+    const model = this._settings.model;
+    if (this._useGenai && typeof model === "string" && GeminiTTSService._isGemini38Tts(model)) {
+      return this._gemini38ExpressionAdapter;
+    }
+    return super.getExpressionAdapter();
+  }
+
   protected override _createClient(
     credentials: string | null,
     credentialsPath: string | null,
@@ -2047,7 +2069,7 @@ export class GeminiTTSService extends GoogleBaseTTSService {
     if (this._useGenai) {
       return new GoogleGenAI({
         apiKey: this._apiKey ?? undefined,
-        httpOptions: this._httpOptions ?? undefined,
+        httpOptions: geminiApiHttpOptions(this._httpOptions ?? null) ?? undefined,
       });
     }
     return super._createClient(credentials, credentialsPath);
@@ -2093,7 +2115,8 @@ export class GeminiTTSService extends GoogleBaseTTSService {
    * Whether the model follows the Gemini 3.8 TTS request contract.
    *
    * Gemini 3.8 TTS models treat input text as a verbatim transcript, take
-   * style instructions via `speechMetadata`, and return WAV by default.
+   * style instructions via `speechMetadata`, and return WAV by default
+   * on unary requests (streaming returns raw L16 PCM).
    * Covers the official `gemini-3.8-*-tts` names and the `sonic-*` preview
    * codenames.
    */
@@ -2150,7 +2173,8 @@ export class GeminiTTSService extends GoogleBaseTTSService {
    */
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
-    if (this.sampleRate !== GeminiTTSService.GOOGLE_SAMPLE_RATE) {
+    // The Gemini API backend resamples its 24 kHz stream to any rate.
+    if (!this._useGenai && this.sampleRate !== GeminiTTSService.GOOGLE_SAMPLE_RATE) {
       logger.warning(
         `Google TTS requires ${GeminiTTSService.GOOGLE_SAMPLE_RATE}Hz sample rate. ` +
           `Current rate of ${this.sampleRate}Hz may cause issues.`,
@@ -2371,14 +2395,15 @@ export class GeminiTTSService extends GoogleBaseTTSService {
     let contents: unknown = text;
     if (isGemini38) {
       // Gemini 3.8 TTS treats the input strictly as a verbatim
-      // transcript: sustained style goes in speechMetadata. The response
-      // defaults to WAV (the SDK offers no way to request raw PCM via
-      // GenerateContentConfig), so the audio streaming below strips a RIFF
-      // header when one arrives.
+      // transcript: sustained style goes in speechMetadata. In expressive
+      // conversation, the request's delivery adds to the prompt's style.
       const part: Record<string, unknown> = { text };
       const prompt = settings.prompt;
-      if (isGiven(prompt) && prompt) {
-        part.speechMetadata = { style: prompt };
+      const styles = [isGiven(prompt) ? prompt : null, this.expressionSettings.style].filter(
+        (style): style is string => typeof style === "string" && style.length > 0,
+      );
+      if (styles.length > 0) {
+        part.speechMetadata = { style: styles.join("; ") };
       }
       contents = [{ role: "user", parts: [part] }];
     }
@@ -2436,6 +2461,9 @@ export class GeminiTTSService extends GoogleBaseTTSService {
 
     yield* this._streamAudioFramesFromIterator(audioChunks, {
       stripWavHeader: isGemini38,
+      // Streamed audio is headerless 24 kHz L16 (WAV is only the unary
+      // default), so the source rate is given rather than read from a header.
+      inSampleRate: GeminiTTSService.GOOGLE_SAMPLE_RATE,
       contextId,
     });
   }

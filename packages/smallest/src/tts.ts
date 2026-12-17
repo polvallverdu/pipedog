@@ -37,7 +37,7 @@ import {
   type InterruptibleTTSServiceOptions,
 } from "@pipedog/core/services/tts_service";
 import { State, type WebsocketClientConnection } from "@pipedog/core/services/websocket_service";
-import { Language, resolveLanguage } from "@pipedog/core/transcriptions/language";
+import { isLanguage, Language, resolveLanguage } from "@pipedog/core/transcriptions/language";
 import { base64ToBytes } from "@pipedog/core/utils/base64";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
@@ -113,6 +113,8 @@ export interface SmallestTTSSettingsOptions extends TTSSettingsOptions {
   mathNotation?: boolean | null | NotGiven;
   contentFilter?: "reject" | "flag" | "redact" | string | null | NotGiven;
   dateFormat?: "EU" | "US" | string | null | NotGiven;
+  numberPronunciationLanguage?: Language | string | null | NotGiven;
+  completeBackoffMs?: number | null | NotGiven;
 }
 
 /**
@@ -132,12 +134,21 @@ export interface SmallestTTSSettingsOptions extends TTSSettingsOptions {
  *   synthesis voice: `"EU"` reads `05/03/2024` day-first ("fifth March,
  *   twenty twenty four"), `"US"` month-first ("May third, twenty twenty
  *   four"). If null, the API default (`"US"`) applies.
+ * - `numberPronunciationLanguage`: Language used to read numerals, currency,
+ *   times and dates, independent of the synthesis language. If null, the API
+ *   reads them in the synthesis language.
+ * - `completeBackoffMs`: How long, in milliseconds (0-10000), the server waits
+ *   after the last audio chunk before sending the `complete` status that ends
+ *   the generation; the service stops its metrics on that status. If null,
+ *   the API default (4000ms) applies.
  */
 export class SmallestTTSSettings extends TTSSettings {
   speed: number | null | NotGiven = NOT_GIVEN;
   mathNotation: boolean | null | NotGiven = NOT_GIVEN;
   contentFilter: "reject" | "flag" | "redact" | string | null | NotGiven = NOT_GIVEN;
   dateFormat: "EU" | "US" | string | null | NotGiven = NOT_GIVEN;
+  numberPronunciationLanguage: Language | string | null | NotGiven = NOT_GIVEN;
+  completeBackoffMs: number | null | NotGiven = NOT_GIVEN;
 
   constructor(options: SmallestTTSSettingsOptions = {}) {
     super(options);
@@ -224,7 +235,7 @@ export class SmallestTTSService extends InterruptibleTTSService {
   // detected by a change in the message `request_id` (Smallest emits a single
   // `complete` for the whole turn, not one per request). Reset per turn in
   // onTurnContextCreated(). This mirrors the cumulative-offset pattern used by
-  // the Rime, Inworld, and Hume TTS services.
+  // the Rime and Inworld TTS services.
   _cumulativeTime = 0.0; // offset from prior requests in the turn
   protected _requestEndTime = 0.0; // max word end seen in the in-flight request
   _wtRequestId: string | null = null; // request_id of the in-flight request
@@ -262,6 +273,8 @@ export class SmallestTTSService extends InterruptibleTTSService {
       mathNotation: null,
       contentFilter: null,
       dateFormat: null,
+      numberPronunciationLanguage: null,
+      completeBackoffMs: null,
     });
 
     if (options.settings !== undefined && options.settings !== null) {
@@ -367,6 +380,21 @@ export class SmallestTTSService extends InterruptibleTTSService {
       msg.date_format = this._settings.dateFormat;
     }
 
+    const npl = this._settings.numberPronunciationLanguage;
+    if (npl !== null) {
+      // Unlike `language`, which the base class converts on write, this
+      // field is service-specific and is mapped here.
+      // (Language values are plain strings here, so a string that is a known
+      // language code is mapped too.)
+      msg.number_pronunciation_language = isLanguage(npl as string)
+        ? this.languageToServiceLanguage(npl as Language)
+        : npl;
+    }
+
+    if (this._settings.completeBackoffMs !== null) {
+      msg.complete_backoff_ms = this._settings.completeBackoffMs;
+    }
+
     if (this._wordTimestamps) {
       msg.word_timestamps = true;
     }
@@ -418,8 +446,8 @@ export class SmallestTTSService extends InterruptibleTTSService {
   /**
    * Apply a settings delta.
    *
-   * All fields (model, speed, mathNotation, contentFilter, dateFormat, voice,
-   * language) take effect on the next `_buildMsg` call without reconnecting.
+   * All fields (model, speed, mathNotation, contentFilter, dateFormat,
+   * numberPronunciationLanguage, completeBackoffMs, voice, language) take effect on the next `_buildMsg` call without reconnecting.
    */
   protected override async _updateSettings(delta: TTSSettings): Promise<Record<string, unknown>> {
     return await super._updateSettings(delta);

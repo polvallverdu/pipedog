@@ -1,0 +1,50 @@
+{
+  "name": "@pipedog/bus-redis",
+  "version": "0.11.0",
+  "description": "Redis pub/sub worker bus for distributed pipedog workers.",
+  "keywords": [
+    "pipecat",
+    "pipedog",
+    "voice-ai",
+    "redis",
+    "bus",
+    "pubsub"
+  ],
+  "license": "BSD-2-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polvallverdu/pipedog.git",
+    "directory": "packages/bus-redis"
+  },
+  "homepage": "https://github.com/polvallverdu/pipedog/tree/main/packages/bus-redis#readme",
+  "bugs": {
+    "url": "https://github.com/polvallverdu/pipedog/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./*": "./src/*.ts"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@pipedog/asyncio": "workspace:*",
+    "@pipedog/core": "workspace:*"
+  },
+  "pipecat": {
+    "runtimes": [
+      "bun",
+      "node",
+      "deno",
+      "workerd"
+    ],
+    "upstream": [
+      "src/pipecat/bus/network/redis.py"
+    ]
+  }
+}

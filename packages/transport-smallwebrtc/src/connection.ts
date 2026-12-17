@@ -17,9 +17,8 @@ import { createTask, rethrowIfCancelled, sleep, type Task, time } from "@pipedog
 import { BaseObject } from "@pipedog/core/utils/base_object";
 import { getEnv } from "@pipedog/core/utils/env";
 import { logger } from "@pipedog/core/utils/logger";
-import { pyJsonDumps } from "@pipedog/core/utils/py_json";
+import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 
-import { JitterBuffer } from "./jitter_buffer.ts";
 import { type AudioFrame, type MediaStreamTrack, RemoteStreamTrack } from "./media.ts";
 import type { OpusCodec } from "./opus.ts";
 import {
@@ -31,17 +30,6 @@ import {
   RTCSessionDescription,
 } from "./rtc.ts";
 import type { VideoDecoderFactory, VideoEncoderFactory, VideoFrame } from "./video.ts";
-
-/**
- * Packets the screen share receiver's jitter buffer holds, which bounds the
- * size of a frame it can assemble. aiortc's 128 packets (about 150 KB) is
- * smaller than a keyframe of a detailed, high-resolution screen share, so such
- * a keyframe is dropped, the next keyframe requested is as large, and no frame
- * ever decodes. 512 packets, libwebrtc's initial packet buffer size, fit frames
- * of about 600 KB. The capacity doesn't delay frames, but it is how many packets
- * arrive before a lost one is given up on, so the camera keeps the default.
- */
-export const SCREEN_VIDEO_JITTER_BUFFER_CAPACITY = 512;
 
 /**
  * Clamp the SCTP DATA-chunk payload size so the on-wire UDP packet fits
@@ -63,6 +51,13 @@ function sctpMaxChunkSize(): number {
   const value = getEnv("PIPECAT_SCTP_MAX_CHUNK_SIZE");
   const parsed = value === undefined ? Number.NaN : Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : _SCTP_MAX_CHUNK_SIZE_DEFAULT;
+}
+
+/** Python's truthiness of a JSON value: null, false, 0, "", [] and {} are falsy. */
+function _pyTruthy(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object" && value !== null) return Object.keys(value).length > 0;
+  return Boolean(value);
 }
 
 export const SIGNALLING_TYPE = "signalling";
@@ -176,16 +171,11 @@ export class SmallWebRTCTrack {
    * Initialize the WebRTC track wrapper.
    *
    * @param receiver The RTCRtpReceiver instance.
-   * @param jitterBufferCapacity Packets the video receiver's jitter buffer
-   *   holds, or null for the default.
    */
-  constructor(receiver: RTCRtpReceiver, jitterBufferCapacity: number | null = null) {
+  constructor(receiver: RTCRtpReceiver) {
     this._receiver = receiver;
     // Configuring the receiver for not consuming the track by default to prevent memory grow
     this._receiver._enabled = false;
-    if (jitterBufferCapacity !== null) {
-      receiver._jitterBuffer = new JitterBuffer({ capacity: jitterBufferCapacity, isVideo: true });
-    }
     this._track = receiver.track;
   }
 
@@ -456,8 +446,17 @@ export class SmallWebRTCConnection extends BaseObject {
             this._lastReceivedTime = time();
           } else {
             const text = typeof message === "string" ? message : new TextDecoder().decode(message);
-            const jsonMessage = JSON.parse(text);
-            if (jsonMessage.type === SIGNALLING_TYPE && jsonMessage.message) {
+            const jsonMessage = pyJsonLoads(text) as Record<string, unknown>;
+            // Python's `json_message["type"]` raises on anything but a dict with a "type" key.
+            if (
+              typeof jsonMessage !== "object" ||
+              jsonMessage === null ||
+              Array.isArray(jsonMessage) ||
+              !("type" in jsonMessage)
+            ) {
+              throw new TypeError("'type'");
+            }
+            if (jsonMessage.type === SIGNALLING_TYPE && _pyTruthy(jsonMessage.message)) {
               await this._handleSignallingMessage(jsonMessage.message);
             } else if (this.isConnected()) {
               await this._callEventHandler("app-message", jsonMessage);
@@ -798,12 +797,7 @@ export class SmallWebRTCConnection extends BaseObject {
     return time() - this._lastReceivedTime < 3;
   }
 
-  #inputTrack(
-    index: number,
-    minTransceivers: number,
-    name: string,
-    capacity: number | null,
-  ): SmallWebRTCTrack | null {
+  #inputTrack(index: number, minTransceivers: number, name: string): SmallWebRTCTrack | null {
     const existing = this._trackMap.get(index);
     if (existing) return existing;
 
@@ -817,29 +811,24 @@ export class SmallWebRTCConnection extends BaseObject {
     }
 
     const receiver = transceivers[index]!.receiver;
-    const track = receiver ? new SmallWebRTCTrack(receiver, capacity) : null;
+    const track = receiver ? new SmallWebRTCTrack(receiver) : null;
     this._trackMap.set(index, track);
     return track;
   }
 
   /** The audio input track wrapper, or null if unavailable. */
   audioInputTrack(): SmallWebRTCTrack | null {
-    return this.#inputTrack(AUDIO_TRANSCEIVER_INDEX, 1, "audio", null);
+    return this.#inputTrack(AUDIO_TRANSCEIVER_INDEX, 1, "audio");
   }
 
   /** The video input track wrapper, or null if unavailable. */
   videoInputTrack(): SmallWebRTCTrack | null {
-    return this.#inputTrack(VIDEO_TRANSCEIVER_INDEX, 2, "video", null);
+    return this.#inputTrack(VIDEO_TRANSCEIVER_INDEX, 2, "video");
   }
 
   /** The screen video input track wrapper, or null if unavailable. */
   screenVideoInputTrack(): SmallWebRTCTrack | null {
-    return this.#inputTrack(
-      SCREEN_VIDEO_TRANSCEIVER_INDEX,
-      3,
-      "screen video",
-      SCREEN_VIDEO_JITTER_BUFFER_CAPACITY,
-    );
+    return this.#inputTrack(SCREEN_VIDEO_TRANSCEIVER_INDEX, 3, "screen video");
   }
 
   /**

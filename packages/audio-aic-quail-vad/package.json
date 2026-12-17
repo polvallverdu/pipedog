@@ -1,0 +1,46 @@
+{
+  "name": "@pipedog/audio-aic-quail-vad",
+  "version": "0.11.0",
+  "description": "Standalone ai-coustics Quail VAD analyzer (AICQuailVADAnalyzer) for pipedog. The ai-coustics SDK is supplied by the caller.",
+  "keywords": [
+    "pipecat",
+    "pipedog",
+    "voice-ai",
+    "conversational-ai",
+    "realtime",
+    "vad",
+    "ai-coustics",
+    "voice-activity-detection"
+  ],
+  "license": "BSD-2-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polvallverdu/pipedog.git",
+    "directory": "packages/audio-aic-quail-vad"
+  },
+  "homepage": "https://github.com/polvallverdu/pipedog/tree/main/packages/audio-aic-quail-vad#readme",
+  "bugs": {
+    "url": "https://github.com/polvallverdu/pipedog/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./*": "./src/*.ts"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@pipedog/core": "workspace:*"
+  },
+  "pipecat": {
+    "runtimes": [],
+    "upstream": [
+      "src/pipecat/audio/vad/aic_quail_vad.py"
+    ]
+  }
+}

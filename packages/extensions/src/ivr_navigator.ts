@@ -17,6 +17,7 @@ import {
   AggregatedTextFrame,
   EndFrame,
   type Frame,
+  InterruptionFrame,
   LLMContextFrame,
   LLMFullResponseEndFrame,
   LLMMessagesUpdateFrame,
@@ -160,6 +161,10 @@ export class IVRProcessor extends FrameProcessor {
       ];
       const llmUpdateFrame = new LLMMessagesUpdateFrame({ messages });
       await this.pushFrame(llmUpdateFrame, FrameDirection.UPSTREAM);
+    } else if (frame instanceof InterruptionFrame) {
+      // Drop the text of the interrupted response, including a tag left open
+      await this.#aggregator.handleInterruption();
+      await this.pushFrame(frame, direction);
     } else if (frame instanceof LLMTextFrame) {
       // Process text through the pattern aggregator
       for await (const result of this.#aggregator.aggregate(frame.text)) {

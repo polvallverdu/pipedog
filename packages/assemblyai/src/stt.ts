@@ -55,6 +55,7 @@ import {
   type STTMetadataFrame,
   type StartFrame,
   TranscriptionFrame,
+  type TranscriptionSpeaker,
   type VADUserStartedSpeakingFrame,
   VADUserStoppedSpeakingFrame,
 } from "@pipedog/core/frames/frames";
@@ -70,6 +71,7 @@ import {
 import { State, type WebsocketClientConnection } from "@pipedog/core/services/websocket_service";
 import { isLanguage, Language, resolveLanguage } from "@pipedog/core/transcriptions/language";
 import { ExternalUserTurnStrategies } from "@pipedog/core/turns/user_turn_strategies";
+import { ErrorCategory } from "@pipedog/core/utils/errors";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
@@ -78,6 +80,8 @@ import { assertGiven, isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/ut
 import {
   type BaseMessage,
   BeginMessage,
+  ErrorMessage,
+  SpeakerRevisionMessage,
   SpeechStartedMessage,
   TerminationMessage,
   TurnMessage,
@@ -100,14 +104,28 @@ export const MAX_AGENT_CONTEXT_CHARS = 1500;
  * Model-name prefixes shared by every Universal-3 Pro streaming variant, all of
  * which expose the full U3 Pro feature set: built-in turn detection, prompting,
  * continuous partials, interruption_delay, context carryover, and voice focus.
- * universal-3-6-pro and universal-3-5-pro share that feature set; 3.6 covers 32
- * declared languages against 3.5's 19.
+ * universal-3-5-pro, universal-3-6-pro and assemblyai-stt-3-7-realtime-agent share
+ * that feature set; 3.6 and 3.7 cover 32 declared languages against 3.5's 19.
  */
 export const U3_PRO_MODEL_PREFIXES: readonly string[] = [
   "u3-rt-pro",
   "universal-3-5-pro",
   "universal-3-6-pro",
+  "assemblyai-stt-3-7-realtime-agent",
 ];
+
+/**
+ * Model-name prefixes of the speech models that accept `mode: "manual"`, where
+ * the client ends every turn with ForceEndpoint. The server rejects manual mode
+ * for any other model with error 3006.
+ */
+export const MANUAL_MODE_MODEL_PREFIXES: readonly string[] = ["assemblyai-stt-3-7-realtime-agent"];
+
+/**
+ * Shortest audio chunk AssemblyAI accepts. A shorter one closes the session with
+ * error 3007.
+ */
+export const MIN_AUDIO_CHUNK_MS = 20;
 
 /**
  * Settings AssemblyAI accepts in an `UpdateConfiguration` message, so changing
@@ -119,20 +137,40 @@ export const HOT_UPDATABLE_SETTINGS: ReadonlySet<string> = new Set([
   "languageCodes",
 ]);
 
+/** Settings applied locally to the transcripts AssemblyAI returns; never sent. */
+export const LOCAL_SETTINGS: ReadonlySet<string> = new Set(["speakerFormat"]);
+
+/** Labels AssemblyAI gives a turn whose speaker is not assigned yet. */
+export const UNASSIGNED_SPEAKER_LABELS: ReadonlySet<string> = new Set(["PENDING", "UNKNOWN"]);
+
 /**
- * Longest declared-language list the streaming API accepts. The Sync API sets no
- * such limit, so it prepares its codes without a cap.
+ * Longest declared-language list the streaming API accepts, on every U3 Pro model
+ * including Universal-3.6 Pro. AssemblyAI's docs don't state it, but the server
+ * rejects a longer list with error 3006 and closes the session. The Sync API sets
+ * no such limit, so it prepares its codes without a cap.
  */
 export const MAX_LANGUAGE_CODES = 10;
+
+/**
+ * Categories of the codes an Error message carries; any other code is UNKNOWN.
+ * 3006 and 3007 reject the session's own settings or audio, so they recur on
+ * every reconnect until the configuration changes.
+ */
+export const ERROR_CODE_CATEGORIES: ReadonlyMap<number, ErrorCategory> = new Map([
+  [1008, ErrorCategory.AUTHENTICATION],
+  [3006, ErrorCategory.INVALID_REQUEST],
+  [3007, ErrorCategory.INVALID_REQUEST],
+  [3009, ErrorCategory.RATE_LIMIT],
+]);
 
 /**
  * Return whether a model name is a Universal-3 Pro streaming variant.
  *
  * Matches the `u3-rt-pro` family (`u3-rt-pro`, `u3-rt-pro-beta-1`, and any
- * `u3-rt-pro-*` variant) and the `universal-3-5-pro` / `universal-3-6-pro`
- * releases (and any `universal-3-5-pro-*` / `universal-3-6-pro-*` variant) so U3
- * Pro-only features are gated on the whole family rather than a single exact
- * string.
+ * `u3-rt-pro-*` variant), the `universal-3-5-pro` / `universal-3-6-pro`
+ * releases (and any `universal-3-5-pro-*` / `universal-3-6-pro-*` variant), and
+ * `assemblyai-stt-3-7-realtime-agent`, so U3 Pro-only features are gated on the
+ * whole family rather than a single exact string.
  *
  * @param model The model identifier. Anything that is not a matching string
  *   returns false.
@@ -140,6 +178,40 @@ export const MAX_LANGUAGE_CODES = 10;
  */
 export function isU3ProModel(model: unknown): boolean {
   return typeof model === "string" && U3_PRO_MODEL_PREFIXES.some((p) => model.startsWith(p));
+}
+
+/**
+ * Return whether a model name accepts `mode: "manual"`.
+ *
+ * @param model The model identifier. Anything that is not a matching string
+ *   returns false.
+ * @returns True if `model` supports manual turn detection.
+ */
+export function isManualModeModel(model: unknown): boolean {
+  return typeof model === "string" && MANUAL_MODE_MODEL_PREFIXES.some((p) => model.startsWith(p));
+}
+
+/**
+ * Return whether a session with these settings runs in manual mode.
+ *
+ * An explicit `mode: "manual"` always does. With `mode` unset, Pipecat mode
+ * uses manual mode on a model that supports it, except with speaker labels,
+ * where the server keeps its own turn detection.
+ *
+ * @param settings The service settings.
+ * @param vadForceTurnEndpoint Whether Pipecat's VAD ends turns.
+ * @returns True if the session should be opened with `mode: "manual"`.
+ */
+function _usesManualMode(settings: AssemblyAISTTSettings, vadForceTurnEndpoint: boolean): boolean {
+  if (settings.mode === "manual") {
+    return true;
+  }
+  return Boolean(
+    vadForceTurnEndpoint &&
+      settings.mode === null &&
+      isManualModeModel(settings.model) &&
+      !settings.speakerLabels,
+  );
 }
 
 /**
@@ -266,8 +338,34 @@ export interface AssemblyAISTTSettingsOptions extends STTSettingsOptions {
   languageCodes?: Language[] | null | NotGiven;
   /** Whether to format transcript turns. */
   formatTurns?: boolean | NotGiven;
-  /** Enable speaker diarization. */
+  /**
+   * Enable speaker diarization. Final transcripts carry AssemblyAI's speaker
+   * label (e.g. "A", "B") as `speaker.label`; interim transcripts, and turns
+   * whose speaker is not assigned yet, have none. Labels AssemblyAI later
+   * revises are not applied to frames already sent.
+   */
   speakerLabels?: boolean | null | NotGiven;
+  /**
+   * Hard cap on the number of speaker labels, an integer in [1, 10]. Once the
+   * cap is reached, further speakers are merged into the closest existing label
+   * rather than given a new one, so leave a little headroom above the number of
+   * speakers expected; a cap set too high can over-split a single speaker. Only
+   * used when `speakerLabels` is enabled. Defaults to null (not sent).
+   */
+  maxSpeakers?: number | null | NotGiven;
+  /**
+   * Optional format string for diarized transcripts. Use `{speaker}` for the
+   * speaker label, `{text}` for the transcript text, and `{speaker_number}` for
+   * the speaker's order of first appearance in the session (1, 2, ...), e.g.
+   * "{speaker}: {text}". If null, transcript text is not modified. Applied
+   * locally, so changing it does not reconnect.
+   */
+  speakerFormat?: string | null | NotGiven;
+  /**
+   * Replace profanity in transcribed text with asterisks. Defaults to null (not
+   * sent; the server leaves text unfiltered).
+   */
+  filterProfanity?: boolean | null | NotGiven;
   /** VAD confidence threshold (0.0-1.0). U3 Pro only. */
   vadThreshold?: number | null | NotGiven;
   /** Domain for specialized recognition modes (e.g. "medical-v1"). */
@@ -284,8 +382,32 @@ export interface AssemblyAISTTSettingsOptions extends STTSettingsOptions {
   voiceFocus?: "near-field" | "far-field" | null | NotGiven;
   /** How aggressively background audio is suppressed ([0.0, 1.0]). U3 Pro only. */
   voiceFocusThreshold?: number | null | NotGiven;
-  /** Latency/accuracy preset. U3 Pro only. */
-  mode?: "min_latency" | "balanced" | "max_accuracy" | null | NotGiven;
+  /**
+   * Latency/accuracy preset: "min_latency", "balanced" or "max_accuracy", or
+   * "manual". U3 Pro only; the server defaults to "balanced" and rejects this
+   * parameter for other models. Defaults to null (not sent, unless Pipecat mode
+   * picks "manual" as below).
+   *
+   * "manual" turns AssemblyAI's turn detection off so Pipecat decides where each
+   * turn ends: at every VAD stop the service sends its buffered audio and a
+   * `ForceEndpoint`, and AssemblyAI answers with exactly one final for the turn,
+   * empty when nothing was said since the last one. Pauses shorter than the
+   * VAD's `stop_secs` don't end the turn, so entities such as phone numbers stay
+   * in one final. Without a `ForceEndpoint`, the server ends a turn only after
+   * `max_turn_silence` of silence (10000 ms by default in this mode) or 60
+   * seconds of speech; `min_turn_silence` ends no turns, so leave it unset. See
+   * https://www.assemblyai.com/docs/streaming/turn-detection#manual-mode.
+   *
+   * With `vadForceTurnEndpoint: true` and `mode` unset, the service uses
+   * "manual" on its own with the assemblyai-stt-3-7-realtime-agent model, unless
+   * `speakerLabels` is on. Set a preset to keep AssemblyAI's turn detection
+   * running under the VAD's `ForceEndpoint`. Setting "manual" explicitly
+   * requires `vadForceTurnEndpoint: true` and that model, and doesn't support
+   * `speakerLabels` yet. Manual mode is decided at construction: an update can
+   * leave it (a preset, a model without it, or `speakerLabels`), but not enter
+   * it.
+   */
+  mode?: "min_latency" | "balanced" | "max_accuracy" | "manual" | null | NotGiven;
 }
 
 /**
@@ -309,6 +431,9 @@ export class AssemblyAISTTSettings extends STTSettings {
   languageCodes: Language[] | null | NotGiven = NOT_GIVEN;
   formatTurns: boolean | NotGiven = NOT_GIVEN;
   speakerLabels: boolean | null | NotGiven = NOT_GIVEN;
+  maxSpeakers: number | null | NotGiven = NOT_GIVEN;
+  speakerFormat: string | null | NotGiven = NOT_GIVEN;
+  filterProfanity: boolean | null | NotGiven = NOT_GIVEN;
   vadThreshold: number | null | NotGiven = NOT_GIVEN;
   domain: string | null | NotGiven = NOT_GIVEN;
   continuousPartials: boolean | NotGiven = NOT_GIVEN;
@@ -317,7 +442,7 @@ export class AssemblyAISTTSettings extends STTSettings {
   previousContextNTurns: number | null | NotGiven = NOT_GIVEN;
   voiceFocus: "near-field" | "far-field" | null | NotGiven = NOT_GIVEN;
   voiceFocusThreshold: number | null | NotGiven = NOT_GIVEN;
-  mode: "min_latency" | "balanced" | "max_accuracy" | null | NotGiven = NOT_GIVEN;
+  mode: "min_latency" | "balanced" | "max_accuracy" | "manual" | null | NotGiven = NOT_GIVEN;
 
   constructor(options: AssemblyAISTTSettingsOptions = {}) {
     super(options);
@@ -333,9 +458,14 @@ export interface AssemblyAISTTServiceOptions extends WebsocketSTTServiceOptions 
   /** Audio encoding format. Defaults to "pcm_s16le". */
   encoding?: string;
   /**
-   * Controls turn detection mode. When true (Pipecat mode, default), AssemblyAI
-   * is forced to return finals ASAP so Pipecat's turn detection decides when the
-   * user is done. When false (AssemblyAI turn detection mode, U3 Pro models
+   * Controls turn detection mode. When true (Pipecat mode, default), Pipecat's
+   * turn detection (e.g. Smart Turn) decides when the user is done, and each VAD
+   * stop sends a `ForceEndpoint`. On assemblyai-stt-3-7-realtime-agent with
+   * `mode` unset, the session uses `mode: "manual"`: AssemblyAI ends no turns on
+   * its own, each VAD stop's `ForceEndpoint` ends the turn, and the turn silence
+   * values are left to the server. Otherwise AssemblyAI returns finals ASAP and
+   * the `ForceEndpoint` is the ceiling: `min_turn_silence` defaults to 100ms and
+   * `max_turn_silence` is always set equal to it. When false (AssemblyAI turn detection mode, U3 Pro models
    * only), AssemblyAI's model controls turn endings and the service proposes
    * turn starts and stops.
    */
@@ -345,11 +475,6 @@ export interface AssemblyAISTTServiceOptions extends WebsocketSTTServiceOptions 
    * turn detection mode (`vadForceTurnEndpoint: false`). Defaults to true.
    */
   shouldInterrupt?: boolean;
-  /**
-   * Format string for speaker labels when diarization is enabled; use
-   * `{speaker}` and `{text}`. Example: "<{speaker}>{text}</{speaker}>".
-   */
-  speakerFormat?: string | null;
   /** Runtime-updatable settings. */
   settings?: AssemblyAISTTSettings | null;
 }
@@ -382,10 +507,9 @@ export class AssemblyAISTTService extends WebsocketSTTService {
   protected _apiEndpointBaseUrl: string;
   protected _vadForceTurnEndpoint: boolean;
   protected _shouldInterrupt: boolean;
-  protected _speakerFormat: string | null;
+  protected _manualMode: boolean;
   protected _encoding: string;
   protected _terminationEvent = new Event();
-  protected _connected = false;
   protected _receiveTask: Task<unknown> | null = null;
   protected _audioBuffer: Uint8Array = new Uint8Array(0);
   protected _chunkSizeMs = 50;
@@ -412,7 +536,6 @@ export class AssemblyAISTTService extends WebsocketSTTService {
    *   `ForceEndpoint`.
    * @param options.shouldInterrupt Whether AssemblyAI turn starts interrupt the
    *   bot. Passed to the user turn strategies this service recommends.
-   * @param options.speakerFormat Format string for speaker labels.
    * @param options.settings Runtime-updatable settings.
    * @param options.ttfsP99Latency P99 latency from speech end to final transcript
    *   in seconds. See https://github.com/pipecat-ai/stt-benchmark. Other options
@@ -421,7 +544,7 @@ export class AssemblyAISTTService extends WebsocketSTTService {
   constructor(options: AssemblyAISTTServiceOptions) {
     // 1. Initialize default settings with hardcoded defaults
     const defaultSettings = new (new.target as typeof AssemblyAISTTService).Settings({
-      model: "universal-3-6-pro",
+      model: "assemblyai-stt-3-7-realtime-agent",
       language: Language.EN,
       formattedFinals: true,
       wordFinalizationMaxWaitTime: null,
@@ -435,6 +558,9 @@ export class AssemblyAISTTService extends WebsocketSTTService {
       languageCodes: null,
       formatTurns: true,
       speakerLabels: null,
+      maxSpeakers: null,
+      speakerFormat: null,
+      filterProfanity: null,
       vadThreshold: null,
       domain: null,
       continuousPartials: true,
@@ -460,7 +586,7 @@ export class AssemblyAISTTService extends WebsocketSTTService {
         "AssemblyAI turn detection mode (vadForceTurnEndpoint=false) requires " +
           "a U3 Pro model for SpeechStarted support. Either set " +
           `vadForceTurnEndpoint=true for ${defaultSettings.model}, ` +
-          "or use model='universal-3-6-pro'.",
+          "or use model='assemblyai-stt-3-7-realtime-agent'.",
       );
     }
 
@@ -530,6 +656,29 @@ export class AssemblyAISTTService extends WebsocketSTTService {
       );
     }
 
+    if (defaultSettings.mode === "manual") {
+      if (!isManualModeModel(defaultSettings.model)) {
+        throw new Error(
+          "mode='manual' is only supported with the " +
+            `${MANUAL_MODE_MODEL_PREFIXES.join(", ")} model, not ` +
+            `'${defaultSettings.model}'.`,
+        );
+      }
+      if (!vadForceTurnEndpoint) {
+        // Nothing would send ForceEndpoint, so turns would only end after
+        // max_turn_silence.
+        throw new Error(
+          "mode='manual' requires vadForceTurnEndpoint=true: Pipecat's VAD " +
+            "ends each turn with a ForceEndpoint.",
+        );
+      }
+      if (defaultSettings.speakerLabels) {
+        // The server applies its speaker-label turn defaults instead of
+        // manual mode.
+        throw new Error("mode='manual' can't be combined with speaker_labels yet.");
+      }
+    }
+
     // mode (latency/accuracy preset) is U3 Pro-only; the server rejects it for
     // other models.
     if (!isU3Pro && defaultSettings.mode !== null) {
@@ -579,13 +728,15 @@ export class AssemblyAISTTService extends WebsocketSTTService {
       );
     }
 
-    // 4. Configure pipecat turn mode (mutates defaultSettings)
-    if (vadForceTurnEndpoint) {
+    // 4. Configure pipecat turn mode (mutates defaultSettings). Manual mode
+    // leaves the turn silences to the server: max_turn_silence is its only
+    // turn end, a fallback for when no ForceEndpoint arrives.
+    const manualMode = _usesManualMode(defaultSettings, vadForceTurnEndpoint);
+    if (vadForceTurnEndpoint && !manualMode) {
       AssemblyAISTTService._configurePipecatTurnMode(defaultSettings, isU3Pro);
     }
 
-    const { apiKey, apiEndpointBaseUrl, encoding, shouldInterrupt, speakerFormat, ...rest } =
-      options;
+    const { apiKey, apiEndpointBaseUrl, encoding, shouldInterrupt, ...rest } = options;
     super({
       ...rest,
       sampleRate: options.sampleRate ?? null,
@@ -598,7 +749,7 @@ export class AssemblyAISTTService extends WebsocketSTTService {
     this._apiEndpointBaseUrl = apiEndpointBaseUrl ?? "wss://streaming.assemblyai.com/v3/ws";
     this._vadForceTurnEndpoint = vadForceTurnEndpoint;
     this._shouldInterrupt = shouldInterrupt ?? true;
-    this._speakerFormat = speakerFormat ?? null;
+    this._manualMode = manualMode;
 
     // Init-only audio config (not runtime-updatable)
     this._encoding = encoding ?? "pcm_s16le";
@@ -621,6 +772,8 @@ export class AssemblyAISTTService extends WebsocketSTTService {
    * universal-streaming-*: `end_of_turn_confidence_threshold` = 1.0 (disable
    * semantic turn detection), `min_turn_silence` = 160, `max_turn_silence` not
    * set (API default).
+   *
+   * Not called in manual mode, which leaves the settings as given.
    */
   protected static _configurePipecatTurnMode(
     settings: AssemblyAISTTSettings,
@@ -687,7 +840,8 @@ export class AssemblyAISTTService extends WebsocketSTTService {
    * Most settings are connection-time WebSocket query parameters, so changing
    * them reconnects. The fields in `HOT_UPDATABLE_SETTINGS` are the exception:
    * they are applied live via an `UpdateConfiguration` message and do not
-   * require a reconnect.
+   * require a reconnect. `LOCAL_SETTINGS` only affect how transcripts are
+   * formatted, so they need neither.
    *
    * @param delta A settings delta with updated values.
    * @returns Dict mapping changed field names to their previous values.
@@ -708,6 +862,33 @@ export class AssemblyAISTTService extends WebsocketSTTService {
       }
     }
 
+    // Outside manual mode, the turn silences Pipecat mode configured would end
+    // turns on every short pause, so a session can't enter it here.
+    if (d.mode === "manual" && !this._manualMode) {
+      logger.warning(
+        `${this} ignoring mode update: switching into 'manual' is only supported at construction.`,
+      );
+      d = d.copy();
+      d.mode = NOT_GIVEN;
+    }
+    // An explicit mode="manual" stays, so drop what it can't run with.
+    if (this._settings.mode === "manual" && (d.mode === NOT_GIVEN || d.mode === "manual")) {
+      if (d.speakerLabels) {
+        logger.warning(
+          `${this} ignoring speaker_labels update: mode='manual' doesn't support it yet.`,
+        );
+        d = d.copy();
+        d.speakerLabels = NOT_GIVEN;
+      }
+      if (isGiven(d.model) && !isManualModeModel(d.model)) {
+        logger.warning(
+          `${this} ignoring model update: mode='manual' isn't supported with '${d.model}'.`,
+        );
+        d = d.copy();
+        d.model = NOT_GIVEN;
+      }
+    }
+
     const changed = await super._updateSettings(d);
 
     const changedNames = Object.keys(changed);
@@ -715,7 +896,19 @@ export class AssemblyAISTTService extends WebsocketSTTService {
       return changed;
     }
 
-    if (changedNames.some((name) => !HOT_UPDATABLE_SETTINGS.has(name))) {
+    if (this._manualMode && !_usesManualMode(this._settings, this._vadForceTurnEndpoint)) {
+      // A preset, a model without manual mode, or speaker labels left it.
+      // Each is a connect-time field, so the reconnect below applies this.
+      this._manualMode = false;
+      AssemblyAISTTService._configurePipecatTurnMode(
+        this._settings,
+        isU3ProModel(this._settings.model),
+      );
+    }
+
+    if (
+      changedNames.some((name) => !HOT_UPDATABLE_SETTINGS.has(name) && !LOCAL_SETTINGS.has(name))
+    ) {
       // A connect-time-only field changed (they become WS query params, which
       // can only be set when the connection is opened). Reconnect; the new
       // connection's URL re-seeds the hot-updatable fields too.
@@ -825,6 +1018,29 @@ export class AssemblyAISTTService extends WebsocketSTTService {
     yield null;
   }
 
+  /** Return the size of the shortest audio chunk AssemblyAI accepts. */
+  protected _minAudioChunkBytes(): number {
+    return Math.trunc((MIN_AUDIO_CHUNK_MS * this.sampleRate * 2) / 1000);
+  }
+
+  /**
+   * Send the audio buffered since the last full chunk.
+   *
+   * A tail shorter than the shortest chunk AssemblyAI accepts stays buffered
+   * and starts the next chunk. Padding it would insert audio and shift the
+   * timestamp of every later word.
+   *
+   * @param websocket The open websocket to send on.
+   */
+  protected async _sendAudioTail(websocket: WebsocketClientConnection): Promise<void> {
+    if (this._audioBuffer.length === 0 || this._audioBuffer.length < this._minAudioChunkBytes()) {
+      return;
+    }
+    const tail = this._audioBuffer;
+    this._audioBuffer = new Uint8Array(0);
+    await websocket.send(tail);
+  }
+
   /**
    * Forward a Pipecat-detected turn end to AssemblyAI as a ForceEndpoint.
    *
@@ -834,9 +1050,12 @@ export class AssemblyAISTTService extends WebsocketSTTService {
   override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
     await super.processFrame(frame, direction);
     if (frame instanceof VADUserStoppedSpeakingFrame) {
-      if (this._vadForceTurnEndpoint && this._websocket && this._websocket.state === State.OPEN) {
+      const websocket = this._websocket;
+      if (this._vadForceTurnEndpoint && websocket && websocket.state === State.OPEN) {
         this.requestFinalize();
-        await this._websocket.send(pyJsonDumps({ type: "ForceEndpoint" }));
+        // The final covers only the audio sent before the ForceEndpoint.
+        await this._sendAudioTail(websocket);
+        await websocket.send(pyJsonDumps({ type: "ForceEndpoint" }));
       }
     }
   }
@@ -883,6 +1102,8 @@ export class AssemblyAISTTService extends WebsocketSTTService {
     add("language_code", s.languageCode);
     add("format_turns", s.formatTurns);
     add("speaker_labels", s.speakerLabels);
+    add("max_speakers", s.maxSpeakers);
+    add("filter_profanity", s.filterProfanity);
     add("vad_threshold", s.vadThreshold, true);
     add("domain", s.domain);
 
@@ -895,7 +1116,7 @@ export class AssemblyAISTTService extends WebsocketSTTService {
       add("previous_context_n_turns", s.previousContextNTurns);
       add("voice_focus", s.voiceFocus);
       add("voice_focus_threshold", s.voiceFocusThreshold, true);
-      add("mode", s.mode);
+      add("mode", this._manualMode ? "manual" : s.mode);
       if (typeof s.agentContext === "string") {
         add("agent_context", this._clipAgentContext(s.agentContext));
       }
@@ -923,12 +1144,14 @@ export class AssemblyAISTTService extends WebsocketSTTService {
    * value is too long.
    */
   protected _clipAgentContext(text: string): string {
-    if (text.length > MAX_AGENT_CONTEXT_CHARS) {
+    // Python's len() and slicing count code points, not UTF-16 units.
+    const chars = Array.from(text);
+    if (chars.length > MAX_AGENT_CONTEXT_CHARS) {
       logger.warning(
-        `${this} agent_context is ${text.length} chars; clipping to the last ` +
+        `${this} agent_context is ${chars.length} chars; clipping to the last ` +
           `${MAX_AGENT_CONTEXT_CHARS}.`,
       );
-      return text.slice(-MAX_AGENT_CONTEXT_CHARS);
+      return chars.slice(-MAX_AGENT_CONTEXT_CHARS).join("");
     }
     return text;
   }
@@ -1040,55 +1263,47 @@ export class AssemblyAISTTService extends WebsocketSTTService {
   /**
    * Disconnect from the AssemblyAI service.
    *
-   * Sends the termination message, waits for acknowledgment, and cleans up.
+   * On an open connection, sends any buffered audio and a termination message
+   * and waits for the acknowledgment. Then stops the receive loop, including a
+   * reconnect it has in progress, and closes the websocket.
    */
   override async _disconnect(): Promise<void> {
     await super._disconnect();
 
-    if (!this._connected || !this._websocket) {
-      return;
-    }
-
-    try {
-      this._terminationEvent.clear();
-
-      if (this._websocket.state === State.OPEN) {
-        // Send any remaining audio
+    if (this._websocket && this._websocket.state === State.OPEN) {
+      try {
         if (this._audioBuffer.length > 0) {
-          await this._websocket.send(this._audioBuffer);
+          // No audio follows the last tail, so a short one is padded with
+          // silence up to the shortest chunk AssemblyAI accepts.
+          const silence = this._encoding === "pcm_mulaw" ? 0xff : 0x00;
+          const size = Math.max(this._audioBuffer.length, this._minAudioChunkBytes());
+          const tail = new Uint8Array(size).fill(silence);
+          tail.set(this._audioBuffer, 0);
+          await this._websocket.send(tail);
           this._audioBuffer = new Uint8Array(0);
         }
 
-        // Send termination message and wait for acknowledgment
-        try {
-          await this._websocket.send(pyJsonDumps({ type: "Terminate" }));
-
-          try {
-            await waitFor(() => this._terminationEvent.wait(), 5.0);
-          } catch (e) {
-            rethrowIfCancelled(e);
-            if (!(e instanceof TimeoutError)) {
-              throw e;
-            }
-            logger.warning("Timed out waiting for termination message from server");
-          }
-        } catch (e) {
-          rethrowIfCancelled(e);
-          await this.pushError(`Unknown error occurred: ${errorMessage(e)}`, { exception: e });
+        // The receive loop sets the event on the acknowledgment, so it must
+        // still be running while we wait.
+        this._terminationEvent.clear();
+        await this._websocket.send(pyJsonDumps({ type: "Terminate" }));
+        await waitFor(() => this._terminationEvent.wait(), 5.0);
+      } catch (e) {
+        rethrowIfCancelled(e);
+        if (e instanceof TimeoutError) {
+          logger.warning(`${this} timed out waiting for termination message from server`);
+        } else {
+          await this.pushError(`Error terminating session: ${errorMessage(e)}`, { exception: e });
         }
       }
-    } catch (e) {
-      rethrowIfCancelled(e);
-      await this.pushError(`Unknown error occurred: ${errorMessage(e)}`, { exception: e });
-    } finally {
-      // Clean up tasks and connection
-      if (this._receiveTask) {
-        await this.cancelTask(this._receiveTask);
-        this._receiveTask = null;
-      }
-
-      await this._disconnectWebsocket();
     }
+
+    if (this._receiveTask) {
+      await this.cancelTask(this._receiveTask);
+      this._receiveTask = null;
+    }
+
+    await this._disconnectWebsocket();
   }
 
   /** Establish the websocket connection to AssemblyAI. */
@@ -1106,13 +1321,11 @@ export class AssemblyAISTTService extends WebsocketSTTService {
         "User-Agent": `AssemblyAI/1.0 (integration=Pipecat/${pipecatVersion()})`,
       };
       this._websocket = await this._websocketConnect(wsUrl, { additionalHeaders: headers });
-      this._connected = true;
       await this._callEventHandler("on_connected");
       logger.debug(`${this} Connected to AssemblyAI WebSocket`);
     } catch (e) {
       rethrowIfCancelled(e);
       this._websocket = null;
-      this._connected = false;
       await this.pushError(`Unable to connect to AssemblyAI: ${errorMessage(e)}`, {
         exception: e,
       });
@@ -1131,7 +1344,6 @@ export class AssemblyAISTTService extends WebsocketSTTService {
       await this.pushError(`Error closing websocket: ${errorMessage(e)}`, { exception: e });
     } finally {
       this._websocket = null;
-      this._connected = false;
       await this._callEventHandler("on_disconnected");
     }
   }
@@ -1165,7 +1377,7 @@ export class AssemblyAISTTService extends WebsocketSTTService {
       }
       // Log raw JSON for Turn messages to debug speaker_label
       if (data?.type === "Turn") {
-        logger.trace(`${this} RAW JSON from AssemblyAI: ${JSON.stringify(data, null, 2)}`);
+        logger.trace(`${this} RAW JSON from AssemblyAI: ${pyJsonDumps(data, { indent: 2 })}`);
       }
       await this._handleMessage(data);
     }
@@ -1183,8 +1395,12 @@ export class AssemblyAISTTService extends WebsocketSTTService {
       return SpeechStartedMessage.modelValidate(message);
     } else if (msgType === "Termination") {
       return TerminationMessage.modelValidate(message);
+    } else if (msgType === "SpeakerRevision") {
+      return SpeakerRevisionMessage.modelValidate(message);
+    } else if (msgType === "Error") {
+      return ErrorMessage.modelValidate(message);
     }
-    throw new Error(`Unknown message type: ${msgType}`);
+    throw new Error(`Unknown message type: ${msgType ?? "None"}`);
   }
 
   /** Handle AssemblyAI WebSocket messages. */
@@ -1200,11 +1416,34 @@ export class AssemblyAISTTService extends WebsocketSTTService {
         await this._handleSpeechStarted(parsedMessage);
       } else if (parsedMessage instanceof TerminationMessage) {
         await this._handleTermination(parsedMessage);
+      } else if (parsedMessage instanceof SpeakerRevisionMessage) {
+        // The revised turns were already pushed, so their frames keep the
+        // labels they were sent with.
+        const turns = parsedMessage.revisions.map((revision) =>
+          revision.turn_order === undefined || revision.turn_order === null
+            ? "None"
+            : String(revision.turn_order),
+        );
+        logger.debug(`${this} speaker labels revised for turns [${turns.join(", ")}]`);
+      } else if (parsedMessage instanceof ErrorMessage) {
+        await this._handleError(parsedMessage);
       }
     } catch (e) {
       rethrowIfCancelled(e);
       await this.pushError(`Unknown error occurred: ${errorMessage(e)}`, { exception: e });
     }
+  }
+
+  /** Report an Error message from AssemblyAI, categorized by its code. */
+  protected async _handleError(message: ErrorMessage): Promise<void> {
+    const code = message.errorCode;
+    let label = "";
+    let category: ErrorCategory = ErrorCategory.UNKNOWN;
+    if (code !== null) {
+      label = ` [${code}]`;
+      category = ERROR_CODE_CATEGORIES.get(code) ?? ErrorCategory.UNKNOWN;
+    }
+    await this.pushError(`AssemblyAI STT error${label}: ${message.error}`, { category });
   }
 
   /**
@@ -1250,7 +1489,18 @@ export class AssemblyAISTTService extends WebsocketSTTService {
    * InterimTranscriptionFrame.
    */
   protected async _handleTranscription(message: TurnMessage): Promise<void> {
+    // Determine if this is a final turn from AssemblyAI
+    const isFinalTurn =
+      message.endOfTurn && (!this._settings.formatTurns || message.turnIsFormatted);
+
     if (!message.transcript) {
+      // A ForceEndpoint gets a final even when nothing was said since the last
+      // one. It still confirms the finalize, so the user turn doesn't wait out
+      // the STT timeout for a transcript that isn't coming.
+      if (this._vadForceTurnEndpoint && isFinalTurn) {
+        this.confirmFinalize();
+        await this._pushTranscriptionFinalized();
+      }
       return;
     }
 
@@ -1267,27 +1517,9 @@ export class AssemblyAISTTService extends WebsocketSTTService {
       }
     }
 
-    // Handle speaker diarization
-    let speakerId = this._userId;
-    let transcriptText = message.transcript;
-
-    if (message.speaker) {
-      speakerId = message.speaker;
-      // Format transcript with speaker labels if format string provided
-      if (this._speakerFormat) {
-        const speaker = message.speaker;
-        const text = message.transcript;
-        transcriptText = this._speakerFormat.replace(
-          /\{\{|\}\}|\{(speaker|text)\}/g,
-          (m, key: string | undefined) =>
-            m === "{{" ? "{" : m === "}}" ? "}" : key === "speaker" ? speaker : text,
-        );
-      }
-    }
-
-    // Determine if this is a final turn from AssemblyAI
-    const isFinalTurn =
-      message.endOfTurn && (!this._settings.formatTurns || message.turnIsFormatted);
+    // Only final turns carry speakers, so only they are split and formatted.
+    const runs = isFinalTurn ? this._turnRuns(message) : [];
+    const transcriptText = runs.map(([, text]) => text).join(" ") || message.transcript;
 
     if (this._vadForceTurnEndpoint) {
       // --- Pipecat turn detection mode ---
@@ -1301,22 +1533,14 @@ export class AssemblyAISTTService extends WebsocketSTTService {
         // Report usage before the transcription frame so tracing can attach it
         // to the STT span the frame closes.
         await this.emitSttUsageMetrics();
-        await this.pushFrame(
-          new TranscriptionFrame({
-            text: transcriptText,
-            userId: speakerId,
-            timestamp: timeNowIso8601(),
-            language,
-            result: message,
-          }),
-        );
+        await this._pushTranscriptionRuns(runs, { language, result: message });
         await this._traceTranscription(transcriptText, true, language);
         await this._callEventHandler("on_end_of_turn", transcriptText);
       } else {
         await this.pushFrame(
           new InterimTranscriptionFrame({
             text: transcriptText,
-            userId: speakerId,
+            userId: this._userId,
             timestamp: timeNowIso8601(),
             language,
             result: message,
@@ -1332,16 +1556,7 @@ export class AssemblyAISTTService extends WebsocketSTTService {
         // Report usage before the transcription frame so tracing can attach it
         // to the STT span the frame closes.
         await this.emitSttUsageMetrics();
-        await this.pushFrame(
-          new TranscriptionFrame({
-            text: transcriptText,
-            userId: speakerId,
-            timestamp: timeNowIso8601(),
-            language,
-            result: message,
-            finalized: true,
-          }),
-        );
+        await this._pushTranscriptionRuns(runs, { language, result: message, finalized: true });
         await this._traceTranscription(transcriptText, true, language);
         // Propose the turn stop immediately. broadcastFrame pushes downstream
         // (same queue as the TranscriptionFrame above, so ordering is
@@ -1353,7 +1568,7 @@ export class AssemblyAISTTService extends WebsocketSTTService {
         await this.pushFrame(
           new InterimTranscriptionFrame({
             text: transcriptText,
-            userId: speakerId,
+            userId: this._userId,
             timestamp: timeNowIso8601(),
             language,
             result: message,
@@ -1361,6 +1576,33 @@ export class AssemblyAISTTService extends WebsocketSTTService {
         );
       }
     }
+  }
+
+  /**
+   * Split a turn's transcript into runs by speaker, with formatted text.
+   *
+   * A turn can hold more than one speaker, so it is split by the speaker of
+   * each final word. A word whose speaker is not assigned yet takes the turn's
+   * label. Without word speakers, or when the words can't be matched to the
+   * transcript, the whole turn goes to the turn's label.
+   */
+  protected _turnRuns(message: TurnMessage): [TranscriptionSpeaker | null, string][] {
+    const turnLabel =
+      message.speaker !== null && !UNASSIGNED_SPEAKER_LABELS.has(message.speaker)
+        ? message.speaker
+        : null;
+    if (message.words.some((word) => word.speaker)) {
+      const words: [string, unknown][] = message.words.map((word) => [
+        word.text,
+        word.speaker && !UNASSIGNED_SPEAKER_LABELS.has(word.speaker) ? word.speaker : turnLabel,
+      ]);
+      const runs = this._diarizedRuns(message.transcript, words);
+      if ((runs[0] as [TranscriptionSpeaker | null, string])[0] !== null) {
+        return runs;
+      }
+    }
+    const speaker = this._speaker(turnLabel || null);
+    return [[speaker, this._applySpeakerFormat(message.transcript, speaker)]];
   }
 }
 
@@ -1619,7 +1861,7 @@ export class AssemblyAISyncSTTService extends SegmentedSTTService {
     while (
       this._contextTurns.length > 1 &&
       (this._contextTurns.length > this._maxContextTurns ||
-        this._contextTurns.reduce((n, t) => n + t.length, 0) > this._maxContextChars)
+        this._contextTurns.reduce((n, t) => n + Array.from(t).length, 0) > this._maxContextChars)
     ) {
       this._contextTurns.shift();
     }

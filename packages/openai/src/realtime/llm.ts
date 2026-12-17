@@ -74,7 +74,6 @@ import {
   type WebsocketClientConnection,
   websocketConnect,
 } from "@pipedog/core/services/websocket_service";
-import { Language } from "@pipedog/core/transcriptions/language";
 import { ExternalUserTurnStrategies } from "@pipedog/core/turns/user_turn_strategies";
 import { base64ToBytes, bytesToBase64 } from "@pipedog/core/utils/base64";
 import { encodeImage } from "@pipedog/core/utils/image";
@@ -82,8 +81,8 @@ import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
 import {
-  installTracedStt,
   tracedOpenaiRealtime,
+  tracedRealtimeLlm,
 } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import { OPENAI_REALTIME_WHISPER_MODEL, OPENAI_SAMPLE_RATE } from "../_constants.ts";
@@ -394,11 +393,8 @@ export class OpenAIRealtimeLLMService extends LLMService<RealtimeAdapter> {
     proto._handleEvtSessionCreated = tracedOpenaiRealtime("llm_setup")(
       proto._handleEvtSessionCreated,
     );
-    proto._handleEvtResponseDone = tracedOpenaiRealtime("llm_response")(
-      proto._handleEvtResponseDone,
-    );
-    proto._createResponse = tracedOpenaiRealtime("llm_request")(proto._createResponse);
-    installTracedStt(OpenAIRealtimeLLMService.prototype, "_handleUserTranscription");
+    // Tracing, as upstream's @traced_realtime_llm class decorator.
+    tracedRealtimeLlm(OpenAIRealtimeLLMService);
   }
 
   apiKey: string;
@@ -936,7 +932,7 @@ export class OpenAIRealtimeLLMService extends LLMService<RealtimeAdapter> {
         message instanceof LLMSpecificMessage
           ? null
           : (message as unknown as Record<string, unknown>).role;
-      await this._sendMessageItem(text, role === "assistant" ? "assistant" : "system");
+      await this._sendMessageItem(text, role === "user" || role === "assistant" ? role : "system");
     }
     this._resultsAwaitingResponse = true;
   }
@@ -1282,13 +1278,6 @@ export class OpenAIRealtimeLLMService extends LLMService<RealtimeAdapter> {
     );
   }
 
-  /** Handle a transcription result with tracing. */
-  protected async _handleUserTranscription(
-    _transcript: string,
-    _isFinal: boolean,
-    _language: Language | null = null,
-  ): Promise<void> {}
-
   /**
    * Handle completion of input audio transcription.
    *
@@ -1309,7 +1298,6 @@ export class OpenAIRealtimeLLMService extends LLMService<RealtimeAdapter> {
       }),
       FrameDirection.UPSTREAM,
     );
-    await this._handleUserTranscription(evt.transcript, true, Language.EN);
   }
 
   protected async _handleConversationItemRetrieved(
@@ -1330,7 +1318,6 @@ export class OpenAIRealtimeLLMService extends LLMService<RealtimeAdapter> {
     this._resultsAwaitingResponse = false;
   }
 
-  // Traced with tracedOpenaiRealtime("llm_response") (see the static block).
   protected async _handleEvtResponseDone(evt: events.ResponseDone): Promise<void> {
     // todo: figure out whether there's anything we need to do for "cancelled" events
     // usage metrics
@@ -1565,7 +1552,6 @@ export class OpenAIRealtimeLLMService extends LLMService<RealtimeAdapter> {
     await this._connect();
   }
 
-  // Traced with tracedOpenaiRealtime("llm_request") (see the static block).
   protected async _createResponse(): Promise<void> {
     if (!this._apiSessionReady) {
       this._runLlmWhenApiSessionReady = true;
@@ -1831,11 +1817,17 @@ export class OpenAIRealtimeLLMService extends LLMService<RealtimeAdapter> {
 
   /** Put text into the conversation for the model to take in, without answering it. */
   protected async _sendMessageItem(text: string, role = "system"): Promise<void> {
+    // An assistant message's text is output_text. Any other message's is
+    // input_text.
+    const contentType = role === "assistant" ? "output_text" : "input_text";
     const item = new events.ConversationItem({
       type: "message",
       role: role as "user" | "assistant" | "system",
-      content: [new events.ItemContent({ type: "input_text", text })],
+      content: [new events.ItemContent({ type: contentType, text })],
     });
+    // The API will report the item back as added. Make sure we don't treat
+    // that as the model starting a response.
+    this._messagesAddedManually.set(item.id, true);
     await this.sendClientEvent(new events.ConversationItemCreateEvent({ item }));
   }
 
@@ -1849,9 +1841,10 @@ export class OpenAIRealtimeLLMService extends LLMService<RealtimeAdapter> {
    * answer, in which case it goes in as a message too.
    */
   protected async _handleFunctionCallResult(frame: FunctionCallResultFrame): Promise<void> {
-    const result = pyTruthy(frame.result)
-      ? pyJsonDumps(frame.result, { ensureAscii: false })
-      : "COMPLETED";
+    const result =
+      frame.result !== null && frame.result !== undefined
+        ? pyJsonDumps(frame.result, { ensureAscii: false })
+        : "COMPLETED";
     const isFinal = frame.properties ? frame.properties.isFinal : true;
 
     if (!isFinal) {

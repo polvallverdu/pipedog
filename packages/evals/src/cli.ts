@@ -42,6 +42,7 @@ import {
   describeConfig,
   describeSimulation,
   EvalKind,
+  EvalRubric,
   EvalScenarioFile,
   EvalSimulationScenario,
   isScenarioFile,
@@ -307,6 +308,8 @@ async function _buildScenarioRuns(paths: string[], botUrl: string): Promise<Eval
       continue;
     }
     for (const loaded of file) {
+      // A rubric judges a call that already happened; there's nothing to run.
+      if (loaded instanceof EvalRubric) continue;
       const kind = loaded instanceof EvalSimulationScenario ? EvalKind.SIMULATION : EvalKind.SCRIPT;
       runs.push(
         new EvalRun({
@@ -449,14 +452,14 @@ async function _runScenariosAll(
 }
 
 // ---------------------------------------------------------------------------
-// `pipedog-eval judge` — judge saved conversations against a simulation.
+// `pipedog-eval judge` — judge saved conversations against a simulation or a rubric.
 // ---------------------------------------------------------------------------
 
-/** The simulation in `path` to judge with: the one called `name`, or the file's only one. */
-async function _judgedSimulation(
+/** The simulation or rubric in `path` to judge with: the one called `name`, or the file's only one. */
+async function _judgedScenario(
   path: string,
   name: string | null,
-): Promise<EvalSimulationScenario> {
+): Promise<EvalSimulationScenario | EvalRubric> {
   let file: EvalScenarioFile;
   try {
     file = await EvalScenarioFile.load(path);
@@ -464,18 +467,19 @@ async function _judgedSimulation(
     rethrowIfCancelled(e);
     throw new BadParameter(_errorMessage(e), "SCENARIO_PATH");
   }
-  const simulations = [...file].filter(
-    (s): s is EvalSimulationScenario => s instanceof EvalSimulationScenario,
+  const judging = [...file].filter(
+    (s): s is EvalSimulationScenario | EvalRubric =>
+      s instanceof EvalSimulationScenario || s instanceof EvalRubric,
   );
-  const names = simulations.map((s) => s.name).join(", ") || "none";
-  if (name === null && simulations.length !== 1) {
-    throw new BadParameter(`pick one of the file's simulations: ${names}`, "-s");
+  const names = judging.map((s) => s.name).join(", ") || "none";
+  if (name === null && judging.length !== 1) {
+    throw new BadParameter(`pick one of the file's simulations and rubrics: ${names}`, "-s");
   }
-  const matches = simulations.filter(
+  const matches = judging.filter(
     (s) => name === null || s.name === name || s.name === `${file.name}/${name}`,
   );
   if (!matches.length) {
-    throw new BadParameter(`no simulation '${name}'; the file has: ${names}`, "-s");
+    throw new BadParameter(`no simulation or rubric '${name}'; the file has: ${names}`, "-s");
   }
   return matches[0]!;
 }
@@ -485,7 +489,7 @@ async function _judgedSimulation(
  * A file that can't be read or judged is the result's error.
  */
 async function _judgeConversation(
-  simulation: EvalSimulationScenario,
+  simulation: EvalSimulationScenario | EvalRubric,
   path: string,
 ): Promise<EvalSimulationResult> {
   let messages: Dict[];
@@ -578,7 +582,7 @@ function _printJudgement(path: string, result: EvalSimulationResult, verbose: bo
 
 /** Judge every conversation, `concurrency` at a time, writing each line as it is judged. */
 async function _judgeAll(
-  simulation: EvalSimulationScenario,
+  simulation: EvalSimulationScenario | EvalRubric,
   paths: string[],
   output: string,
   concurrency: number,
@@ -1309,7 +1313,7 @@ Options:
 
 Commands:
   run    Run one or more scenarios against an already-running bot.
-  judge  Judge saved conversations against a simulation.
+  judge  Judge saved conversations against a simulation or a rubric.
   suite  Spawn the bots in a manifest and run their scenarios concurrently.
 `;
 
@@ -1358,22 +1362,23 @@ Options:
 
 const JUDGE_HELP = `Usage: ${PROG} judge [OPTIONS] SCENARIO_PATH CONVERSATIONS...
 
-  Judge saved conversations against a simulation's success and its criterion
-  metrics.
+  Judge saved conversations against a simulation's or a rubric's success and
+  criterion metrics.
 
-  Each conversation gets the verdicts the simulation's own run would, with a
-  reason for every one, passes included. Measured metrics are left out, since
+  Each conversation gets the verdicts a simulation's own run would, with a
+  reason for every one, passes included. A rubric judges a recorded call the
+  same way, with no simulation behind it. Measured metrics are left out, since
   they come from a live run. Exits non-zero when a conversation did not pass.
 
 Arguments:
-  SCENARIO_PATH             Scenario YAML file holding the simulation.
+  SCENARIO_PATH             Scenario YAML file holding the simulation or rubric.
   CONVERSATIONS...          Conversation files to judge: a run's
                             <stem>.conversation.json, or the same format saved
                             from a real call.
 
 Options:
-  -s, --scenario TEXT       The simulation to judge with when the file holds
-                            several, with or without the file's name
+  -s, --scenario TEXT       The simulation or rubric to judge with when the file
+                            holds several, with or without the file's name
                             (book_table/available or available).
   -o, --output PATH         JSONL file to write, one line per file.
                             [default: judged.jsonl]
@@ -1481,6 +1486,13 @@ async function _runCommand(args: string[]): Promise<number> {
   logger.setSink();
 
   const runs = await _buildScenarioRuns(await _expandScenarioPaths(positionals), values["bot-url"]);
+  if (!runs.length) {
+    print(
+      "Nothing to run: the given paths hold no scripted scenario or simulation " +
+        "(a rubric is judged with `pipedog-eval judge`).",
+    );
+    return 1;
+  }
   await _printScenarioConfigs(runs);
   // Printed only under -a, to say which of the runs will actually record.
   if (values.audio) {
@@ -1534,7 +1546,7 @@ async function _judgeCommand(args: string[]): Promise<number> {
   if (!conversations.length) throw new BadParameter("Missing argument 'CONVERSATIONS...'.");
   const concurrency = _intOption(values.concurrency, "-c") ?? 4;
   logger.setSink();
-  const simulation = await _judgedSimulation(scenarioPath, values.scenario ?? null);
+  const simulation = await _judgedScenario(scenarioPath, values.scenario ?? null);
   const results = await _judgeAll(
     simulation,
     conversations,

@@ -24,6 +24,7 @@
  */
 
 import { rethrowIfCancelled, type Task } from "@pipedog/asyncio";
+import type { BaseExpressionAdapter } from "@pipedog/core/adapters/tts/base_expression_adapter";
 import {
   type CancelFrame,
   type EndFrame,
@@ -47,6 +48,7 @@ import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
 import { NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import { classifyErrorCode } from "./errors.ts";
+import { SonioxExpressionAdapter } from "./soniox_adapter.ts";
 
 type Dict = Record<string, any>;
 
@@ -218,10 +220,14 @@ export class SonioxTTSService extends WebsocketTTSService {
   // Tracks which contextIds have had their per-stream config sent.
   // Soniox rejects duplicate config for the same stream_id.
   protected _configuredContexts: Set<string> = new Set();
+  // Streams cancelled on this connection. A stream can end on its own as its
+  // cancel goes out, and Soniox answers that cancel with `invalid_stream_state`.
+  protected _cancelledContexts: Set<string> = new Set();
   // Per-stream word still being assembled across timestamp messages (a word's
   // characters can arrive split across messages). stream_id -> [word, start_s].
   protected _partials: Map<string, [string, number]> = new Map();
   protected _receiveTask: Task<unknown> | null = null;
+  protected _v2ExpressionAdapter: SonioxExpressionAdapter = new SonioxExpressionAdapter();
 
   /**
    * Initialize the Soniox TTS service.
@@ -276,6 +282,19 @@ export class SonioxTTSService extends WebsocketTTSService {
   }
 
   /**
+   * The adapter for the model: audio tags on tts-rt-v2, otherwise none.
+   *
+   * @returns The expression adapter for the current model.
+   */
+  override getExpressionAdapter(): BaseExpressionAdapter {
+    const model = this._settings.model;
+    if (typeof model === "string" && model.startsWith("tts-rt-v2")) {
+      return this._v2ExpressionAdapter;
+    }
+    return super.getExpressionAdapter();
+  }
+
+  /**
    * Check if this service can generate processing metrics.
    *
    * @returns True, as Soniox TTS supports metrics generation.
@@ -303,7 +322,7 @@ export class SonioxTTSService extends WebsocketTTSService {
     await super.setup(setup);
     if (this._audioFormat.startsWith("pcm_") && !VALID_SAMPLE_RATES.has(this.sampleRate)) {
       logger.warning(
-        `${this}: sampleRate=${this.sampleRate} is not in Soniox supported rates ` +
+        `${this}: sample_rate=${this.sampleRate} is not in Soniox supported rates ` +
           `[${[...VALID_SAMPLE_RATES].sort((a, b) => a - b).join(", ")}]; the server may reject the stream.`,
       );
     }
@@ -349,10 +368,11 @@ export class SonioxTTSService extends WebsocketTTSService {
   /**
    * Cancel a Soniox stream and forget local state.
    *
-   * `cancel: true` works on any currently-open stream (Soniox replies with
+   * `cancel: true` works on a stream in any state (Soniox replies with
    * `terminated`). Gated on `_configuredContexts` because `cancel` on a
-   * stream_id Soniox never saw would error. Do not call after
-   * `text_end: true`: that already terminates the stream.
+   * stream_id Soniox never saw would error. A stream that ends on its own as
+   * the cancel goes out has Soniox answer `invalid_stream_state` instead,
+   * which `_receiveMessages` expects for a cancelled stream.
    */
   protected async _closeStream(contextId: string): Promise<void> {
     if (this._configuredContexts.has(contextId)) {
@@ -360,6 +380,7 @@ export class SonioxTTSService extends WebsocketTTSService {
         try {
           const msg = { stream_id: contextId, cancel: true };
           await this._websocket.send(pyJsonDumps(msg));
+          this._cancelledContexts.add(contextId);
         } catch (e) {
           rethrowIfCancelled(e);
           logger.warning(`${this}: failed to cancel stream ${contextId}: ${errorMessage(e)}`);
@@ -521,6 +542,7 @@ export class SonioxTTSService extends WebsocketTTSService {
       await this.pushError(`Error closing Soniox websocket: ${errorMessage(e)}`, { exception: e });
     } finally {
       this._configuredContexts.clear();
+      this._cancelledContexts.clear();
       this._partials.clear();
       this._websocket = null;
       await this._callEventHandler("on_disconnected");
@@ -609,6 +631,9 @@ export class SonioxTTSService extends WebsocketTTSService {
    *     character_start_times_seconds: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
    *
    * which this turns into `[["Hi", 0.1], ["you", 0.4]]`.
+   *
+   * An audio tag is one word, spaces and all, such as `[long pause]`, and the
+   * asterisks that stress a word, as in `*really*`, are left out of it.
    */
   _toWordTimes(streamId: string, timestamps: Dict): [string, number][] {
     const chars: string[] = timestamps.characters ?? [];
@@ -629,7 +654,11 @@ export class SonioxTTSService extends WebsocketTTSService {
     const wordsWithStartTimes: [string, number][] = [];
     chars.forEach((char, i) => {
       const start = starts[i] as number;
-      if (char === " ") {
+      if (char === "*") {
+        return;
+      }
+      const inTag = currentWord.lastIndexOf("[") > currentWord.lastIndexOf("]");
+      if (char === " " && !inTag) {
         if (currentWord) {
           wordsWithStartTimes.push([currentWord, wordStartTime]);
           currentWord = "";
@@ -671,10 +700,19 @@ export class SonioxTTSService extends WebsocketTTSService {
       if (errorCode !== undefined && errorCode !== null) {
         const errorMsg = msg.error_message ?? "";
         const errorType = msg.error_type ?? "";
-        await this.pushError(
-          `Soniox TTS error ${errorCode} ${errorType} (stream ${streamId}): ${errorMsg}`,
-          { category: classifyErrorCode(errorCode) },
-        );
+        if (
+          errorType === "invalid_stream_state" &&
+          streamId !== null &&
+          this._cancelledContexts.has(streamId)
+        ) {
+          // The stream ended before its cancel arrived: it is gone, as asked.
+          logger.debug(`${this}: stream ${streamId} had already ended when cancelled`);
+        } else {
+          await this.pushError(
+            `Soniox TTS error ${errorCode} ${errorType} (stream ${streamId}): ${errorMsg}`,
+            { category: classifyErrorCode(errorCode) },
+          );
+        }
         if (streamId && this.audioContextAvailable(streamId)) {
           await this.appendToAudioContext(streamId, new TTSStoppedFrame({ contextId: streamId }));
           await this.removeAudioContext(streamId);
@@ -682,6 +720,7 @@ export class SonioxTTSService extends WebsocketTTSService {
         if (streamId !== null) {
           this._partials.delete(streamId);
           this._configuredContexts.delete(streamId);
+          this._cancelledContexts.delete(streamId);
         }
         continue;
       }

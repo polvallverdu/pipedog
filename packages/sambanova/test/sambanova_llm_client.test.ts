@@ -41,9 +41,9 @@ describe("SambaNovaLLMService client", () => {
     expect(service._client.baseURL).toBe("https://api.sambanova.ai/v1");
   });
 
-  test("defaults to Meta-Llama-3.3-70B-Instruct", () => {
+  test("defaults to gemma-4-31B-it", () => {
     const service: any = new SambaNovaLLMService({ apiKey: "provider-key" });
-    expect(service._settings.model).toBe("Meta-Llama-3.3-70B-Instruct");
+    expect(service._settings.model).toBe("gemma-4-31B-it");
   });
 
   test("sends developer messages as user messages", () => {
@@ -78,7 +78,7 @@ describe("SambaNovaLLMService with a local OpenAI-compatible server", () => {
 
     const request = server.chatRequests.at(-1)!;
     expect(request.authorization).toBe("Bearer provider-key");
-    expect(request.body.model).toBe("Meta-Llama-3.3-70B-Instruct");
+    expect(request.body.model).toBe("gemma-4-31B-it");
     expect(request.body.stream).toBe(true);
     expect(request.body.messages.at(-1)).toEqual({ role: "user", content: "Hello" });
   });

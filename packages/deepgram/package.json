@@ -39,7 +39,10 @@
   },
   "dependencies": {
     "@pipedog/asyncio": "workspace:*",
-    "@pipedog/core": "workspace:*"
+    "@pipedog/aws": "workspace:*",
+    "@pipedog/core": "workspace:*",
+    "@pipedog/openai": "workspace:*",
+    "openai": "^6.49.0"
   },
   "pipecat": {
     "runtimes": [

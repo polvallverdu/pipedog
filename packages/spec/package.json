@@ -1,0 +1,40 @@
+{
+  "name": "@pipedog/spec",
+  "version": "0.11.0",
+  "description": "Machine-readable specification of the RTVI protocol for pipedog: a port of Pipecat's RTVI spec module.",
+  "keywords": [
+    "pipecat",
+    "pipedog",
+    "voice-ai",
+    "rtvi",
+    "asyncapi"
+  ],
+  "license": "BSD-2-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polvallverdu/pipedog.git",
+    "directory": "packages/spec"
+  },
+  "homepage": "https://github.com/polvallverdu/pipedog/tree/main/packages/spec#readme",
+  "bugs": {
+    "url": "https://github.com/polvallverdu/pipedog/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./*": "./src/*.ts"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "dependencies": {
+    "@pipedog/core": "workspace:*"
+  },
+  "pipecat": {
+    "runtimes": [],
+    "upstream": [
+      "src/pipecat/processors/frameworks/rtvi/spec"
+    ]
+  }
+}

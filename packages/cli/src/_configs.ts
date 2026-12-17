@@ -124,7 +124,7 @@ export const COMPATIBLE_LLMS: readonly CompatibleLlm[] = [
     pkg: "@pipedog/novita",
     cls: "NovitaLLMService",
     env: "NOVITA_API_KEY",
-    model: "moonshotai/kimi-k2.5",
+    model: "deepseek/deepseek-v4.1-flash",
   },
   {
     value: "ollama_llm",
@@ -156,7 +156,7 @@ export const COMPATIBLE_LLMS: readonly CompatibleLlm[] = [
     pkg: "@pipedog/sambanova",
     cls: "SambaNovaLLMService",
     env: "SAMBANOVA_API_KEY",
-    model: "Meta-Llama-3.3-70B-Instruct",
+    model: "gemma-4-31B-it",
   },
   {
     value: "sarvam_llm",
@@ -193,7 +193,7 @@ function compatibleLlmConfig(llm: CompatibleLlm): string {
   const key = llm.env ? `\n  apiKey: process.env.${llm.env} ?? "",` : "";
   return `new ${llm.cls}({${key}
   settings: new ${llm.cls}.Settings({
-    model: process.env.${compatibleLlmModelEnv(llm)} ?? ${JSON.stringify(llm.model)},
+    model: process.env.${compatibleLlmModelEnv(llm)} || ${JSON.stringify(llm.model)},
     systemInstruction: SYSTEM_INSTRUCTION,
   }),
 })`;
@@ -237,7 +237,10 @@ ${CLOUDFLARE_CREDENTIALS}
   deepgram_flux_stt: keyed("DeepgramFluxSTTService", "DEEPGRAM_API_KEY"),
   elevenlabs_stt: keyed("ElevenLabsSTTService", "ELEVENLABS_API_KEY"),
   elevenlabs_realtime_stt: keyed("ElevenLabsRealtimeSTTService", "ELEVENLABS_API_KEY"),
-  gladia_stt: keyed("GladiaSTTService", "GLADIA_API_KEY"),
+  gladia_stt: `new GladiaSTTService({
+  apiKey: process.env.GLADIA_API_KEY ?? "",
+  url: process.env.GLADIA_URL ?? "https://eu.api.gladia.io/v2/live",
+})`,
   gemini_stt: keyed("GeminiSTTService", "GOOGLE_API_KEY"),
   google_stt: `new GoogleSTTService({
   credentialsPath: process.env.GOOGLE_APPLICATION_CREDENTIALS ?? "",
@@ -248,7 +251,7 @@ ${CLOUDFLARE_CREDENTIALS}
   mistral_stt: keyed("MistralSTTService", "MISTRAL_API_KEY"),
   moonshine_stt: `new MoonshineSTTService({
   settings: new MoonshineSTTService.Settings({
-    model: process.env.MOONSHINE_MODEL ?? "small-streaming",
+    model: process.env.MOONSHINE_MODEL || "small-streaming",
   }),
 })`,
   openai_stt: keyed("OpenAISTTService", "OPENAI_API_KEY"),
@@ -261,11 +264,12 @@ ${CLOUDFLARE_CREDENTIALS}
   speechmatics_stt: keyed("SpeechmaticsSTTService", "SPEECHMATICS_API_KEY"),
   sarvam_stt: keyed("SarvamSTTService", "SARVAM_API_KEY"),
   sarvam_realtime_stt: keyed("SarvamRealtimeSTTService", "SARVAM_API_KEY"),
+  funasr_stt: `new FunASRSTTService()`,
   smallest_stt: keyed("SmallestSTTService", "SMALLEST_API_KEY"),
   together_stt: keyed("TogetherSTTService", "TOGETHER_API_KEY"),
   whisper_stt: `new WhisperSTTService({
   settings: new WhisperSTTService.Settings({
-    model: process.env.WHISPER_MODEL ?? "Systran/faster-distil-whisper-medium.en",
+    model: process.env.WHISPER_MODEL || "Systran/faster-distil-whisper-medium.en",
   }),
 })`,
   xai_stt: keyed("XAISTTService", "XAI_API_KEY"),
@@ -275,7 +279,7 @@ ${CLOUDFLARE_CREDENTIALS}
   // A model ID string goes through the AI Gateway. Any AI SDK model works in its place, e.g.
   // `google("gemini-3.5-flash-lite")` from @ai-sdk/google or `openai("gpt-4.1-mini")`.
   ai_sdk_llm: `new AISDKLLMService({
-  model: process.env.AI_SDK_MODEL ?? "google/gemini-3.5-flash-lite",
+  model: process.env.AI_SDK_MODEL || "google/gemini-3.5-flash-lite",
   settings: new AISDKLLMService.Settings({
     systemInstruction: SYSTEM_INSTRUCTION,
     maxTokens: 1024,
@@ -284,7 +288,7 @@ ${CLOUDFLARE_CREDENTIALS}
   anthropic_llm: keyed(
     "AnthropicLLMService",
     "ANTHROPIC_API_KEY",
-    `    model: process.env.ANTHROPIC_MODEL ?? "claude-sonnet-4-6",
+    `    model: process.env.ANTHROPIC_MODEL || "claude-sonnet-4-6",
     systemInstruction: SYSTEM_INSTRUCTION,
     maxTokens: 1024,`,
   ),
@@ -294,7 +298,7 @@ ${AWS_CREDENTIALS}
   awsSecretKey: process.env.AWS_SECRET_ACCESS_KEY,
   awsRegion: process.env.AWS_REGION ?? "us-east-1",
   settings: new AWSBedrockLLMService.Settings({
-    model: process.env.AWS_BEDROCK_MODEL ?? "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+    model: process.env.AWS_BEDROCK_MODEL || "us.amazon.nova-lite-v1:0",
     systemInstruction: SYSTEM_INSTRUCTION,
     maxTokens: 1024,
   }),
@@ -312,21 +316,21 @@ ${AWS_CREDENTIALS}
   cloudflare_llm: `new WorkersAILLMService({
 ${CLOUDFLARE_CREDENTIALS}
   settings: new WorkersAILLMService.Settings({
-    model: process.env.CLOUDFLARE_MODEL ?? "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    model: process.env.CLOUDFLARE_MODEL || "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     systemInstruction: SYSTEM_INSTRUCTION,
   }),
 })`,
   google_gemini_llm: keyed(
     "GoogleLLMService",
     "GOOGLE_API_KEY",
-    `    model: process.env.GOOGLE_MODEL ?? "gemini-3.6-flash",
+    `    model: process.env.GOOGLE_MODEL || "gemini-3.6-flash",
     systemInstruction: SYSTEM_INSTRUCTION,`,
   ),
   google_vertex_llm: `new GoogleVertexLLMService({
   credentialsPath: process.env.GOOGLE_APPLICATION_CREDENTIALS ?? "",
   projectId: process.env.GOOGLE_CLOUD_PROJECT_ID ?? "",
   settings: new GoogleVertexLLMService.Settings({
-    model: process.env.GOOGLE_MODEL ?? "gemini-3.6-flash",
+    model: process.env.GOOGLE_MODEL || "gemini-3.8-flash",
     systemInstruction: SYSTEM_INSTRUCTION,
   }),
 })`,
@@ -334,26 +338,26 @@ ${CLOUDFLARE_CREDENTIALS}
   nvidia_llm: keyed(
     "NvidiaLLMService",
     "NVIDIA_API_KEY",
-    `    model: process.env.NVIDIA_MODEL ?? "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    `    model: process.env.NVIDIA_MODEL || "nvidia/nemotron-3.5-super-vl-120b-a12b",
     systemInstruction: SYSTEM_INSTRUCTION,`,
   ),
   openai_llm: keyed(
     "OpenAILLMService",
     "OPENAI_API_KEY",
-    `    model: process.env.OPENAI_MODEL ?? "gpt-4.1",
+    `    model: process.env.OPENAI_MODEL || "gpt-4.1",
     systemInstruction: SYSTEM_INSTRUCTION,`,
   ),
   openai_responses_llm: keyed(
     "OpenAIResponsesLLMService",
     "OPENAI_API_KEY",
-    `    model: process.env.OPENAI_MODEL ?? "gpt-4.1",
+    `    model: process.env.OPENAI_MODEL || "gpt-4.1",
     systemInstruction: SYSTEM_INSTRUCTION,`,
   ),
   // Perplexity's Agent API speaks the OpenAI Responses protocol, so it isn't in COMPATIBLE_LLMS.
   perplexity_llm: keyed(
     "PerplexityAgentHttpLLMService",
     "PERPLEXITY_API_KEY",
-    `    model: process.env.PERPLEXITY_MODEL ?? "openai/gpt-5.6-luna",
+    `    model: process.env.PERPLEXITY_MODEL || "openai/gpt-5.6-luna",
     systemInstruction: SYSTEM_INSTRUCTION,`,
   ),
   ...Object.fromEntries(COMPATIBLE_LLMS.map((llm) => [llm.value, compatibleLlmConfig(llm)])),
@@ -362,7 +366,7 @@ ${CLOUDFLARE_CREDENTIALS}
   assemblyai_tts: keyed(
     "AssemblyAITTSService",
     "ASSEMBLYAI_API_KEY",
-    `    voice: process.env.ASSEMBLYAI_VOICE_ID ?? "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3",`,
+    `    voice: process.env.ASSEMBLYAI_VOICE_ID || "aai-montgomery",`,
   ),
   aws_polly_tts: `new AWSPollyTTSService({
 ${AWS_CREDENTIALS}
@@ -370,14 +374,14 @@ ${AWS_CREDENTIALS}
   apiKey: process.env.AWS_SECRET_ACCESS_KEY,
   region: process.env.AWS_REGION ?? "us-east-1",
   settings: new AWSPollyTTSService.Settings({
-    voice: process.env.AWS_POLLY_VOICE ?? "Joanna",
+    voice: process.env.AWS_POLLY_VOICE || "Joanna",
   }),
 })`,
   azure_tts: `new AzureTTSService({
   apiKey: process.env.AZURE_SPEECH_API_KEY ?? "",
   region: process.env.AZURE_SPEECH_REGION ?? "eastus",
   settings: new AzureTTSService.Settings({
-    voice: process.env.AZURE_SPEECH_VOICE ?? "en-US-AvaMultilingualNeural",
+    voice: process.env.AZURE_SPEECH_VOICE || "en-US-SaraNeural",
   }),
 })`,
   asyncai_tts: keyed(
@@ -388,20 +392,28 @@ ${AWS_CREDENTIALS}
   bland_tts: keyed(
     "BlandTTSService",
     "BLAND_API_KEY",
-    `    voice: process.env.BLAND_VOICE_ID ?? "29158307-9893-4149-8a75-bc9ce313d64e",`,
+    `    voice: process.env.BLAND_VOICE_ID || "29158307-9893-4149-8a75-bc9ce313d64e",`,
   ),
-  camb_tts: keyed("CambTTSService", "CAMB_API_KEY"),
+  camb_tts: keyed(
+    "CambTTSService",
+    "CAMB_API_KEY",
+    `    voice: Number(process.env.CAMB_VOICE_ID || "147320"),`,
+  ),
   cartesia_tts: keyed(
     "CartesiaTTSService",
     "CARTESIA_API_KEY",
-    `    voice: process.env.CARTESIA_VOICE_ID ?? "86e30c1d-714b-4074-a1f2-1cb6b552fb49",`,
+    `    voice: process.env.CARTESIA_VOICE_ID || "86e30c1d-714b-4074-a1f2-1cb6b552fb49",`,
   ),
   deepgram_tts: keyed(
     "DeepgramTTSService",
     "DEEPGRAM_API_KEY",
-    `    voice: process.env.DEEPGRAM_VOICE_ID ?? "aura-2-helena-en",`,
+    `    voice: process.env.DEEPGRAM_VOICE_ID || "aura-2-helena-en",`,
   ),
-  deepgram_flux_tts: keyed("DeepgramFluxTTSService", "DEEPGRAM_API_KEY"),
+  deepgram_flux_tts: keyed(
+    "DeepgramFluxTTSService",
+    "DEEPGRAM_API_KEY",
+    `    voice: process.env.DEEPGRAM_VOICE_ID || "flux-heather-en",`,
+  ),
   elevenlabs_tts: keyed(
     "ElevenLabsTTSService",
     "ELEVENLABS_API_KEY",
@@ -417,33 +429,44 @@ ${AWS_CREDENTIALS}
     "FISH_API_KEY",
     `    voice: process.env.FISH_VOICE_ID ?? "",`,
   ),
-  gemini_tts: keyed("GeminiTTSService", "GOOGLE_API_KEY"),
+  gemini_tts: keyed(
+    "GeminiTTSService",
+    "GOOGLE_API_KEY",
+    `    voice: process.env.GOOGLE_VOICE_ID || "Kore",`,
+  ),
   google_tts: `new GoogleTTSService({
   credentialsPath: process.env.GOOGLE_APPLICATION_CREDENTIALS ?? "",
   settings: new GoogleTTSService.Settings({
-    voice: process.env.GOOGLE_VOICE_ID ?? "en-US-Chirp3-HD-Charon",
+    voice: process.env.GOOGLE_VOICE_ID || "en-US-Chirp3-HD-Charon",
   }),
 })`,
-  gradium_tts: keyed("GradiumTTSService", "GRADIUM_API_KEY"),
+  gradium_tts: keyed(
+    "GradiumTTSService",
+    "GRADIUM_API_KEY",
+    `    voice: process.env.GRADIUM_VOICE_ID || "_6Aslh2DxfmnRLmP",`,
+  ),
   groq_tts: keyed(
     "GroqTTSService",
     "GROQ_API_KEY",
-    `    voice: process.env.GROQ_VOICE_ID ?? "autumn",`,
+    `    voice: process.env.GROQ_VOICE_ID || "autumn",`,
   ),
   hume_tts: keyed("HumeTTSService", "HUME_API_KEY", `    voice: process.env.HUME_VOICE_ID ?? "",`),
   inworld_tts: keyed(
     "InworldTTSService",
     "INWORLD_API_KEY",
-    `    voice: process.env.INWORLD_VOICE_ID ?? "Ashley",`,
+    `    voice: process.env.INWORLD_VOICE_ID || "Ashley",`,
   ),
   kokoro_tts: `new KokoroTTSService({
   settings: new KokoroTTSService.Settings({
-    voice: process.env.KOKORO_VOICE_ID ?? "af_heart",
+    voice: process.env.KOKORO_VOICE_ID || "af_heart",
   }),
 })`,
   minimax_tts: `new MiniMaxHttpTTSService({
   apiKey: process.env.MINIMAX_API_KEY ?? "",
   groupId: process.env.MINIMAX_GROUP_ID ?? "",
+  settings: new MiniMaxHttpTTSService.Settings({
+    voice: process.env.MINIMAX_VOICE_ID || "Calm_Woman",
+  }),
 })`,
   mistral_tts: keyed(
     "MistralTTSService",
@@ -458,45 +481,72 @@ ${AWS_CREDENTIALS}
   openai_tts: keyed(
     "OpenAITTSService",
     "OPENAI_API_KEY",
-    `    voice: process.env.OPENAI_VOICE_ID ?? "marin",`,
+    `    voice: process.env.OPENAI_VOICE_ID || "marin",`,
   ),
   piper_tts: `new PiperTTSService({
   settings: new PiperTTSService.Settings({
-    voice: process.env.PIPER_VOICE_ID ?? "en_US-ryan-high",
+    voice: process.env.PIPER_VOICE_ID || "en_US-ryan-high",
   }),
 })`,
   pockettts_tts: `new PocketTTSService({
   settings: new PocketTTSService.Settings({
-    voice: process.env.POCKET_TTS_VOICE_ID ?? "alba",
+    voice: process.env.POCKET_TTS_VOICE_ID || "alba",
   }),
 })`,
   rime_tts: keyed(
     "RimeTTSService",
     "RIME_API_KEY",
-    `    voice: process.env.RIME_VOICE_ID ?? "luna",`,
+    `    voice: process.env.RIME_VOICE_ID || "luna",`,
   ),
-  soniox_tts: keyed("SonioxTTSService", "SONIOX_API_KEY"),
-  speechmatics_tts: keyed("SpeechmaticsTTSService", "SPEECHMATICS_API_KEY"),
+  rime_v1_tts: keyed(
+    "RimeV1TTSService",
+    "RIME_API_KEY",
+    `    model: process.env.RIME_MODEL || "coda",
+    voice: process.env.RIME_VOICE_ID ?? "",`,
+  ),
+  soniox_tts: keyed(
+    "SonioxTTSService",
+    "SONIOX_API_KEY",
+    `    voice: process.env.SONIOX_VOICE_ID || "Bryce",`,
+  ),
+  speechmatics_tts: keyed(
+    "SpeechmaticsTTSService",
+    "SPEECHMATICS_API_KEY",
+    `    voice: process.env.SPEECHMATICS_VOICE_ID || "sarah",`,
+  ),
   resembleai_tts: keyed(
     "ResembleAITTSService",
     "RESEMBLE_API_KEY",
     `    voice: process.env.RESEMBLE_VOICE_UUID ?? "",`,
   ),
-  speechify_tts: keyed("SpeechifyHttpTTSService", "SPEECHIFY_API_KEY"),
+  speechify_tts: keyed(
+    "SpeechifyHttpTTSService",
+    "SPEECHIFY_API_KEY",
+    `    voice: process.env.SPEECHIFY_VOICE_ID || "geffen_32",`,
+  ),
   together_tts: keyed(
     "TogetherTTSService",
     "TOGETHER_API_KEY",
-    `    voice: process.env.TOGETHER_VOICE_ID ?? "af_heart",`,
+    `    voice: process.env.TOGETHER_VOICE_ID || "af_heart",`,
   ),
   cloudflare_aura_tts: `new WorkersAIAuraTTSService({
 ${CLOUDFLARE_CREDENTIALS}
   settings: new WorkersAIAuraTTSService.Settings({
-    voice: process.env.CLOUDFLARE_AURA_SPEAKER ?? "luna",
+    voice: process.env.CLOUDFLARE_AURA_SPEAKER || "luna",
   }),
 })`,
-  sarvam_tts: keyed("SarvamTTSService", "SARVAM_API_KEY"),
-  smallest_tts: keyed("SmallestTTSService", "SMALLEST_API_KEY"),
-  xai_tts: keyed("XAITTSService", "XAI_API_KEY", `    voice: process.env.XAI_VOICE_ID ?? "eve",`),
+  sarvam_tts: keyed(
+    "SarvamTTSService",
+    "SARVAM_API_KEY",
+    `    voice: process.env.SARVAM_VOICE_ID || "shubh_en_narration_gentle",`,
+  ),
+  // The service picks its default voice by model.
+  smallest_tts: keyed(
+    "SmallestTTSService",
+    "SMALLEST_API_KEY",
+    `    voice: process.env.SMALLEST_VOICE_ID || "meher",`,
+  ),
+  xai_tts: keyed("XAITTSService", "XAI_API_KEY", `    voice: process.env.XAI_VOICE_ID || "eve",`),
 
   // Realtime (speech-to-speech) services
   aws_nova_realtime: `new AWSNovaSonicLLMService({
@@ -505,7 +555,7 @@ ${AWS_CREDENTIALS}
   secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
   region: process.env.AWS_REGION ?? "us-east-1",
   settings: new AWSNovaSonicLLMService.Settings({
-    voice: process.env.AWS_NOVA_VOICE ?? "tiffany",
+    voice: process.env.AWS_NOVA_VOICE || "matthew",
     systemInstruction: SYSTEM_INSTRUCTION,
   }),
 })`,
@@ -522,7 +572,7 @@ ${AWS_CREDENTIALS}
   apiKey: process.env.AZURE_VOICE_LIVE_API_KEY ?? "",
   endpoint: process.env.AZURE_VOICE_LIVE_ENDPOINT ?? "",
   settings: new AzureVoiceLiveLLMService.Settings({
-    model: process.env.AZURE_VOICE_LIVE_MODEL ?? "gpt-4o-mini",
+    model: process.env.AZURE_VOICE_LIVE_MODEL || "gpt-4o-mini",
     systemInstruction: SYSTEM_INSTRUCTION,
   }),
 })`,
@@ -530,7 +580,8 @@ ${AWS_CREDENTIALS}
   apiKey: process.env.GOOGLE_API_KEY ?? "",
   systemInstruction: SYSTEM_INSTRUCTION,
   settings: new GeminiLiveLLMService.Settings({
-    voice: process.env.GOOGLE_VOICE_ID ?? "Puck",
+    model: process.env.GOOGLE_MODEL || "models/gemini-live-1",
+    voice: process.env.GOOGLE_VOICE_ID || "Charon",
   }),
 })`,
   gemini_vertex_live_realtime: `new GeminiLiveVertexLLMService({
@@ -538,9 +589,15 @@ ${AWS_CREDENTIALS}
   projectId: process.env.GOOGLE_CLOUD_PROJECT_ID ?? "",
   location: process.env.GOOGLE_CLOUD_LOCATION ?? "us-east4",
   systemInstruction: SYSTEM_INSTRUCTION,
+  settings: new GeminiLiveVertexLLMService.Settings({
+    model: process.env.GOOGLE_MODEL || "google/gemini-3.8-live",
+    voice: process.env.GOOGLE_VOICE_ID || "Charon",
+  }),
 })`,
   inworld_realtime: `new InworldRealtimeLLMService({
   apiKey: process.env.INWORLD_API_KEY ?? "",
+  llmModel: process.env.INWORLD_MODEL || "openai/gpt-4.1-mini",
+  voice: process.env.INWORLD_VOICE_ID || "Clive",
   settings: new InworldRealtimeLLMService.Settings({
     systemInstruction: SYSTEM_INSTRUCTION,
   }),
@@ -569,6 +626,9 @@ ${AWS_CREDENTIALS}
   apiKey: process.env.XAI_API_KEY ?? "",
   settings: new GrokRealtimeLLMService.Settings({
     systemInstruction: SYSTEM_INSTRUCTION,
+    sessionProperties: new SessionProperties({
+      voice: process.env.XAI_VOICE_ID || "eve",
+    }),
   }),
 })`,
 

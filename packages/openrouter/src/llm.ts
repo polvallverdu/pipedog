@@ -36,6 +36,7 @@ export interface OpenRouterProviderPreferencesOptions {
   requireParameters?: boolean | null;
   dataCollection?: "allow" | "deny" | (string & {}) | null;
   zdr?: boolean | null;
+  tee?: boolean | null;
   enforceDistillableText?: boolean | null;
   only?: string[] | null;
   ignore?: string[] | null;
@@ -59,6 +60,7 @@ const PROVIDER_FIELDS = [
   ["requireParameters", "require_parameters"],
   ["dataCollection", "data_collection"],
   ["zdr", "zdr"],
+  ["tee", "tee"],
   ["enforceDistillableText", "enforce_distillable_text"],
   ["only", "only"],
   ["ignore", "ignore"],
@@ -89,6 +91,8 @@ type ProviderField = (typeof PROVIDER_FIELDS)[number][0];
  * - `dataCollection`: "deny" restricts routing to providers that do not
  *   collect user data. Defaults to "allow".
  * - `zdr`: Whether to route only to zero-data-retention endpoints.
+ * - `tee`: Whether to route only to TEE endpoints, where the request is
+ *   encrypted to a key held inside the provider's enclave.
  * - `enforceDistillableText`: Whether to route only to models that allow text
  *   distillation.
  * - `only`: Provider slugs to route to, to the exclusion of all others.
@@ -117,6 +121,7 @@ export class OpenRouterProviderPreferences {
   requireParameters: boolean | null = null;
   dataCollection: "allow" | "deny" | (string & {}) | null = null;
   zdr: boolean | null = null;
+  tee: boolean | null = null;
   enforceDistillableText: boolean | null = null;
   only: string[] | null = null;
   ignore: string[] | null = null;
@@ -317,7 +322,7 @@ export class OpenRouterLLMService extends OpenAILLMService {
     const params = super.buildChatCompletionParams(paramsFromContext);
     this._applyProviderPreferences(params);
     const model = assertGiven(this._settings.model);
-    if (model !== null && model.toLowerCase().includes("gemini")) {
+    if (model?.toLowerCase().includes("gemini")) {
       const messages: Record<string, any>[] = params.messages ?? [];
       if (messages.length === 0) {
         return params;

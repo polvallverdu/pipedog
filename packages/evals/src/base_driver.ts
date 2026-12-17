@@ -104,6 +104,11 @@ export abstract class BaseEvalDriver<R> {
    */
   abstract result(options: EvalDriverResultOptions): R;
 
+  /** The metrics reports the bot sent during the run, for the result: each one's time and data. */
+  botMetrics(): Array<{ at: number; data: unknown }> {
+    return this._stream.metrics.map((m) => ({ at: m.at as number, data: m.data }));
+  }
+
   /**
    * Note a run-level failure the session raised while the driver was running.
    *

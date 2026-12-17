@@ -1,7 +1,7 @@
 {
   "name": "@pipedog/zoom-ai",
   "version": "0.11.0",
-  "description": "Zoom AI services (Scribe Live STT) for pipedog.",
+  "description": "Zoom AI services (Scribe Live STT, TTS, Voice Agent, Decisions) for pipedog.",
   "keywords": [
     "pipecat",
     "pipedog",
@@ -38,7 +38,8 @@
   },
   "dependencies": {
     "@pipedog/asyncio": "workspace:*",
-    "@pipedog/core": "workspace:*"
+    "@pipedog/core": "workspace:*",
+    "@pipedog/openai": "workspace:*"
   },
   "pipecat": {
     "runtimes": [

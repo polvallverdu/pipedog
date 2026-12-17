@@ -85,8 +85,10 @@ export const SCAFFOLD_FLAG_NAMES = [
   "dockerfile",
   "dailyPstnMode",
   "twilioDailySipMode",
+  "sipMode",
   "deployToCloud",
   "enableKrisp",
+  "minAgents",
 ] as const;
 
 /** The values `--list-options` prints: what each flag accepts. */
@@ -193,6 +195,8 @@ const IGNORED_FILE_KEYS: Record<string, string> = {
   enable_krisp: "Krisp isn't ported to pipedog",
   daily_pstn_mode: "Daily isn't ported to pipedog",
   twilio_daily_sip_mode: "Daily isn't ported to pipedog",
+  sip_mode: "SIP isn't ported to pipedog",
+  min_agents: "Pipecat Cloud has no pipedog counterpart",
 };
 
 /**
@@ -249,7 +253,8 @@ export function resolveScaffoldConfig(options: ResolveScaffoldOptions): ProjectC
 function resolveValidated(flags: ScaffoldFlags, options: ResolveScaffoldOptions): ProjectConfig {
   const nn = <T>(value: T | undefined): T | null => (value === undefined ? null : value);
   const config = validateAndBuildConfig({
-    name: flags.name ?? options.derivedName,
+    // `name or derived_name`: an empty name falls back too.
+    name: flags.name || options.derivedName,
     botType: nn(flags.botType),
     transport: nn(flags.transport),
     mode: nn(flags.mode),
@@ -265,7 +270,7 @@ function resolveValidated(flags: ScaffoldFlags, options: ResolveScaffoldOptions)
     videoInput: flags.videoInput ?? false,
     videoOutput: flags.videoOutput ?? false,
     observability: flags.observability ?? false,
-    enableEval: flags.enableEval ?? false,
+    enableEval: flags.enableEval ?? true,
     runtime: nn(flags.runtime),
     dockerfile: flags.dockerfile ?? false,
     ...(flags.unsupported ? { unsupported: flags.unsupported } : {}),
@@ -338,6 +343,7 @@ export async function scaffoldQuickstart(options: {
     sttService: "deepgram_stt",
     llmService: "openai_responses_llm",
     ttsService: "cartesia_tts",
+    enableEval: true,
   });
 
   await generateScaffold(config, {

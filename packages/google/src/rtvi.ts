@@ -61,20 +61,24 @@ function dumpOrigin(
 }
 
 export interface RTVISearchResponseMessageDataOptions {
-  /** The search result text, if available. */
+  /** The bot's answer, grounded in the search. */
   searchResult: string | null;
-  /** The rendered content from the search, if available. */
+  /**
+   * HTML of the search suggestions the LLM provider asks to be shown with a
+   * grounded answer, if it gave any.
+   */
   renderedContent: string | null;
-  /** List of search result origins with metadata. */
+  /** The sites the answer came from. */
   origins: LLMSearchOrigin[];
 }
 
 /**
  * Data payload for search response messages in RTVI protocol.
  *
- * - `searchResult`: the search result text, if available.
- * - `renderedContent`: the rendered content from the search, if available.
- * - `origins`: list of search result origins with metadata.
+ * - `searchResult`: the bot's answer, grounded in the search.
+ * - `renderedContent`: HTML of the search suggestions the LLM provider asks to
+ *   be shown with a grounded answer, if it gave any.
+ * - `origins`: the sites the answer came from.
  */
 export class RTVISearchResponseMessageData {
   searchResult: string | null;
@@ -146,9 +150,11 @@ export class GoogleRTVIObserver extends RTVIObserver {
    * Initialize the Google RTVI observer.
    *
    * @param rtvi The RTVI processor to send messages through.
+   * @param options.params Settings to enable/disable specific messages.
+   *   Other options are passed to the observer.
    */
-  constructor(rtvi: RTVIProcessor) {
-    super(rtvi);
+  constructor(rtvi: RTVIProcessor, options: RTVIObserverOptions = {}) {
+    super(rtvi, options);
   }
 
   /**
@@ -189,11 +195,11 @@ export class GoogleRTVIProcessor extends RTVIProcessor {
   /**
    * Creates a new RTVI Observer.
    *
-   * @param _options Settings to enable/disable specific messages and
-   *   additional observer options. Ignored, as upstream does.
+   * @param options.params Settings to enable/disable specific messages.
+   *   Other options are passed to the observer.
    * @returns A new RTVI observer.
    */
-  override createRtviObserver(_options: RTVIObserverOptions = {}): RTVIObserver {
-    return new GoogleRTVIObserver(this);
+  override createRtviObserver(options: RTVIObserverOptions = {}): RTVIObserver {
+    return new GoogleRTVIObserver(this, options);
   }
 }

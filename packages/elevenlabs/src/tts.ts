@@ -52,6 +52,7 @@ import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types
 import { ElevenLabsAudioTagExpressionAdapter } from "./elevenlabs_adapter.ts";
 import {
   _endsInAudioTag,
+  _outputFormatSampleRate,
   _selectAlignment,
   _stripUtteranceLeadingSpaces,
   _wordTimestampsIncludeInterFrameSpaces,
@@ -224,7 +225,12 @@ export class ElevenLabsTTSSettings extends ElevenLabsTTSSettingsBase {
   applyTextNormalization: ElevenLabsTextNormalization | null | NotGiven = NOT_GIVEN;
 
   /** Fields in the WS URL — changing any of these requires a reconnect. */
-  static override URL_FIELDS: ReadonlySet<string> = new Set(["voice", "model", "language"]);
+  static override URL_FIELDS: ReadonlySet<string> = new Set([
+    "voice",
+    "model",
+    "language",
+    "applyTextNormalization",
+  ]);
 
   /**
    * Fields affecting voice character — changing these requires closing the
@@ -301,6 +307,13 @@ export interface ElevenLabsTTSServiceOptions extends Omit<ElevenLabsTTSBaseOptio
   autoMode?: boolean | null;
   /** Whether to parse SSML tags in text. */
   enableSsmlParsing?: boolean | null;
+  /**
+   * Whether to hold incoming frames after a turn until its audio has played.
+   * By default contexts synthesize concurrently on the one socket (e.g. two
+   * `TTSSpeakFrame` pushed at once, or back-to-back turns) and still play in
+   * order.
+   */
+  pauseFrameProcessing?: boolean;
   /**
    * Runtime-updatable settings. Its given fields override the defaults
    * (model "eleven_flash_v2_5").
@@ -391,7 +404,7 @@ export class ElevenLabsTTSService extends ElevenLabsTTSBase {
       enableLogging: options.enableLogging ?? null,
       pushTextFrames: false,
       pushStopFrames: false,
-      pauseFrameProcessing: true,
+      pauseFrameProcessing: options.pauseFrameProcessing ?? false,
       sampleRate: options.sampleRate ?? null,
       settings: defaultSettings,
     });
@@ -412,6 +425,23 @@ export class ElevenLabsTTSService extends ElevenLabsTTSBase {
 
     this._autoMode = autoMode;
     this._enableSsmlParsing = options.enableSsmlParsing ?? null;
+
+    // The text-to-speech multi-stream endpoint serves no Eleven v3 or v4
+    // model: the connection is rejected with a 400 at the handshake, which
+    // surfaces as an opaque error that leaves the processor unusable. Say
+    // so up front, with a pointer to the classes that do serve them.
+    const modelId = this._settings.model;
+    if (
+      typeof modelId === "string" &&
+      (modelId.startsWith("eleven_v3") || modelId.startsWith("eleven_v4"))
+    ) {
+      logger.warning(
+        `${this}: '${modelId}' is an Eleven v3/v4 model, which the ` +
+          "text-to-speech WebSocket endpoint does not serve. Use " +
+          "ElevenLabsDialogueTTSService for real-time synthesis, or " +
+          "ElevenLabsHttpTTSService for HTTP streaming.",
+      );
+    }
 
     this._alignmentStartedContextIds = new Set();
 
@@ -521,10 +551,10 @@ export class ElevenLabsTTSService extends ElevenLabsTTSBase {
     }
   }
 
-  protected override _resetAlignmentState(contextId: string | null): void {
+  protected override _resetAlignmentState(contextId: string): void {
     super._resetAlignmentState(contextId);
     this._alignmentStartedContextIds.delete(contextId);
-    if (contextId !== null) this._contextInitSent.delete(contextId);
+    this._contextInitSent.delete(contextId);
   }
 
   /**
@@ -569,11 +599,17 @@ export class ElevenLabsTTSService extends ElevenLabsTTSBase {
         const audio = base64ToBytes(msg.audio);
         const frame = new TTSAudioRawFrame({
           audio,
-          sampleRate: this.sampleRate,
+          sampleRate: this._outputSampleRate,
           numChannels: 1,
           contextId: receivedCtxId,
         });
         await this.appendToAudioContext(receivedCtxId as string, frame);
+      }
+
+      // An interrupted context's alignment keeps arriving after its clock
+      // was dropped; handling it would start a clock nothing removes.
+      if (!this.audioContextAvailable(receivedCtxId as string)) {
+        continue;
       }
 
       const rawAlignment = _selectAlignment(msg, {
@@ -588,14 +624,7 @@ export class ElevenLabsTTSService extends ElevenLabsTTSBase {
           !this._alignmentStartedContextIds.has(receivedCtxId),
         );
         this._alignmentStartedContextIds.add(receivedCtxId);
-        const [wordTimes, partialWord, partialWordStartTime] = calculateWordTimes(
-          alignment,
-          this._cumulativeTime,
-          this._partialWord,
-          this._partialWordStartTime,
-        );
-        this._partialWord = partialWord;
-        this._partialWordStartTime = partialWordStartTime;
+        const wordTimes = this._wordTimesFromAlignment(receivedCtxId as string, alignment);
 
         if (wordTimes.length > 0) {
           await this.addWordTimestamps(wordTimes, receivedCtxId, {
@@ -605,19 +634,6 @@ export class ElevenLabsTTSService extends ElevenLabsTTSBase {
               ? true
               : null,
           });
-        }
-
-        // Alignment times restart at zero in every message, so the clock
-        // advances by each chunk's span, including chunks that complete no
-        // word, such as trailing punctuation arriving on its own.
-        const charStartTimesMs: number[] = alignment.charStartTimesMs ?? [];
-        const charDurationsMs: number[] = alignment.charDurationsMs ?? [];
-
-        if (charStartTimesMs.length > 0 && charDurationsMs.length > 0) {
-          const chunkEndTimeMs = charStartTimesMs.at(-1)! + charDurationsMs.at(-1)!;
-          this._cumulativeTime += chunkEndTimeMs / 1000.0;
-        } else if (wordTimes.length > 0) {
-          this._cumulativeTime = wordTimes.at(-1)![1];
         }
       }
     }
@@ -751,6 +767,8 @@ export class ElevenLabsHttpTTSService extends TTSService {
   protected _fetch: typeof fetch;
   protected _enableLogging: boolean | null;
   protected _outputFormat: string;
+  /** The rate ElevenLabs synthesizes at; initialized in setup(). */
+  protected _outputSampleRate: number;
   protected _voiceSettings: Dict | null;
   /** Track cumulative time to properly sequence word timestamps across utterances. */
   protected _cumulativeTime: number;
@@ -810,6 +828,9 @@ export class ElevenLabsHttpTTSService extends TTSService {
     this._enableLogging = options.enableLogging ?? null;
 
     this._outputFormat = ""; // initialized in setup()
+    // The rate ElevenLabs synthesizes at, which differs from the pipeline's
+    // when it has no output format for that rate. Initialized in setup().
+    this._outputSampleRate = 0;
     this._voiceSettings = this._setVoiceSettings();
 
     // Track cumulative time to properly sequence word timestamps across utterances
@@ -919,6 +940,7 @@ export class ElevenLabsHttpTTSService extends TTSService {
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
     this._outputFormat = outputFormatFromSampleRate(this.sampleRate);
+    this._outputSampleRate = _outputFormatSampleRate(this._outputFormat);
     this._resetState();
   }
 
@@ -1131,7 +1153,7 @@ export class ElevenLabsHttpTTSService extends TTSService {
               const audio = base64ToBytes(data.audio_base64);
               yield new TTSAudioRawFrame({
                 audio,
-                sampleRate: this.sampleRate,
+                sampleRate: this._outputSampleRate,
                 numChannels: 1,
                 contextId,
               });

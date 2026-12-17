@@ -40,7 +40,7 @@ import {
 import { State, type WebsocketClientConnection } from "@pipedog/core/services/websocket_service";
 import { isLanguage, Language } from "@pipedog/core/transcriptions/language";
 import { logger } from "@pipedog/core/utils/logger";
-import { pyJsonLoads } from "@pipedog/core/utils/py_json";
+import { pyJsonLoads, pyNumberRepr } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
 import { installTracedStt } from "@pipedog/core/utils/tracing/service_decorators";
 import { isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
@@ -84,6 +84,9 @@ const _MAX_KEYTERM_CHARS = 1200;
 
 // Keyterms are only honored by the ink-2 and ink-preview model families.
 const _KEYTERM_MODEL_PREFIXES = ["ink-2", "ink-preview"] as const;
+
+// Silence-based finalization is only honored by ink-whisper.
+const _FINALIZATION_MODEL_PREFIX = "ink-whisper";
 
 /**
  * Normalize keyterms to the limits Cartesia accepts on a connection.
@@ -132,6 +135,17 @@ export interface CartesiaSTTSettingsOptions extends STTSettingsOptions {
    * https://docs.cartesia.ai/use-the-api/stt/keyterms.
    */
   keyterm?: string[] | null | NotGiven;
+  /**
+   * Volume threshold, between 0.0 and 1.0, below which audio counts as
+   * silence for automatic transcript finalization. Only honored by
+   * ink-whisper models.
+   */
+  minVolume?: number | null | NotGiven;
+  /**
+   * Seconds of silence after which Cartesia finalizes a transcript on its
+   * own. Only honored by ink-whisper models.
+   */
+  maxSilenceDurationSecs?: number | null | NotGiven;
 }
 
 /**
@@ -143,9 +157,16 @@ export interface CartesiaSTTSettingsOptions extends STTSettingsOptions {
  *   ignored with a warning. Cartesia binds keyterms to a connection, so
  *   updating this setting at runtime triggers a reconnect. See
  *   https://docs.cartesia.ai/use-the-api/stt/keyterms.
+ * - `minVolume`: volume threshold, between 0.0 and 1.0, below which audio
+ *   counts as silence for automatic transcript finalization. Only honored by
+ *   ink-whisper models.
+ * - `maxSilenceDurationSecs`: seconds of silence after which Cartesia
+ *   finalizes a transcript on its own. Only honored by ink-whisper models.
  */
 export class CartesiaSTTSettings extends STTSettings {
   keyterm: string[] | null | NotGiven = NOT_GIVEN;
+  minVolume: number | null | NotGiven = NOT_GIVEN;
+  maxSilenceDurationSecs: number | null | NotGiven = NOT_GIVEN;
 
   constructor(options: CartesiaSTTSettingsOptions = {}) {
     super(options);
@@ -234,6 +255,8 @@ export class CartesiaSTTService extends WebsocketSTTService {
       model: "ink-whisper",
       language: Language.EN,
       keyterm: null,
+      minVolume: null,
+      maxSilenceDurationSecs: null,
     });
 
     // 2. Apply settings delta (canonical API, always wins)
@@ -410,6 +433,28 @@ export class CartesiaSTTService extends WebsocketSTTService {
           logger.warning(
             `keyterms are only supported on ${supported} models; ` +
               `ignoring keyterms for model ${pyReprStr(this._settings.model)}`,
+          );
+        }
+      }
+      const finalization: [string, number][] = [];
+      for (const [name, value] of [
+        ["min_volume", this._settings.minVolume],
+        ["max_silence_duration_secs", this._settings.maxSilenceDurationSecs],
+      ] as const) {
+        if (isGiven(value) && value !== null) {
+          finalization.push([name, value]);
+        }
+      }
+      if (finalization.length > 0) {
+        if (String(this._settings.model).startsWith(_FINALIZATION_MODEL_PREFIX)) {
+          params.push(
+            ...finalization.map(([name, value]): [string, string] => [name, pyNumberRepr(value)]),
+          );
+        } else {
+          logger.warning(
+            `${finalization.map(([name]) => name).join(", ")} are only supported on ` +
+              `${_FINALIZATION_MODEL_PREFIX} models; ignoring them for model ` +
+              `${pyReprStr(this._settings.model)}`,
           );
         }
       }

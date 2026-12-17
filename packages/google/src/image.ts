@@ -32,7 +32,7 @@ import { base64ToBytes } from "@pipedog/core/utils/base64";
 import { logger } from "@pipedog/core/utils/logger";
 import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import { type ImageDecoder, notPortedImageDecoder } from "./image_decoder.ts";
-import { updateGoogleClientHttpOptions } from "./utils.ts";
+import { geminiApiHttpOptions, updateGoogleClientHttpOptions } from "./utils.ts";
 
 export interface GoogleImageGenSettingsOptions extends ImageGenSettingsOptions {
   /** Number of images to generate per prompt. */
@@ -127,7 +127,11 @@ export class GoogleImageGenService extends ImageGenService {
     const httpOptions = updateGoogleClientHttpOptions(options.httpOptions ?? null) as HttpOptions;
 
     this._client =
-      options.client ?? new GoogleGenAI({ apiKey: options.apiKey, httpOptions: httpOptions });
+      options.client ??
+      new GoogleGenAI({
+        apiKey: options.apiKey,
+        httpOptions: geminiApiHttpOptions(httpOptions) as HttpOptions,
+      });
     this._imageDecoder = options.imageDecoder ?? notPortedImageDecoder;
   }
 

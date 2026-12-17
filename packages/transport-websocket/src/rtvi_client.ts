@@ -18,11 +18,67 @@
  * `RTVIClientSerializer` and adding the `client-ready` / `bot-ready` handshake.
  */
 
+import type { InputTransportMessageFrame } from "@pipedog/core/frames/frames";
+import { BotCapabilities } from "@pipedog/core/pipeline/capabilities";
 import * as RTVI from "@pipedog/core/processors/frameworks/rtvi/models";
 import { pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { RTVIClientSerializer } from "@pipedog/serializer-rtvi-client/rtvi_client";
-import { WebsocketClientParams, WebsocketClientTransport } from "./client.ts";
+import {
+  WebsocketClientInputTransport,
+  WebsocketClientParams,
+  WebsocketClientTransport,
+} from "./client.ts";
 import type { WebsocketConnection, WebsocketData } from "./socket.ts";
+
+/**
+ * Input transport that hands the bot's RTVI messages to the pipeline downstream only.
+ *
+ * A `PipelineWorker` puts its own `RTVIProcessor` ahead of the pipeline, and
+ * it takes any `InputTransportMessageFrame` reaching it for a client's message
+ * to it. The bot's messages must not reach it: it would answer them with
+ * errors sent back to the bot.
+ */
+export class RTVIClientInputTransport extends WebsocketClientInputTransport {
+  /**
+   * Push the bot's message downstream, past nothing upstream of the input.
+   *
+   * @param frame The bot's message, as the serializer deserialized it.
+   */
+  protected override async _pushTransportMessage(frame: InputTransportMessageFrame): Promise<void> {
+    await this.pushFrame(frame);
+  }
+}
+
+const CAPABILITY_FIELDS = [
+  ["audio_in", "audioIn"],
+  ["audio_out", "audioOut"],
+  ["video_in", "videoIn"],
+  ["screen_in", "screenIn"],
+  ["video_out", "videoOut"],
+  ["metrics", "metrics"],
+] as const;
+
+const TRUE_STRINGS = new Set(["1", "on", "t", "true", "y", "yes"]);
+const FALSE_STRINGS = new Set(["0", "off", "f", "false", "n", "no"]);
+
+/**
+ * Pydantic's lax-mode `bool` validation: booleans, the numbers 0 and 1, and
+ * the strings pydantic reads as booleans. `null` if `value` is none of them.
+ */
+function laxBool(value: unknown): boolean | null {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") {
+    if (value === 1) return true;
+    if (value === 0) return false;
+    return null;
+  }
+  if (typeof value === "string") {
+    const s = value.toLowerCase();
+    if (TRUE_STRINGS.has(s)) return true;
+    if (FALSE_STRINGS.has(s)) return false;
+  }
+  return null;
+}
 
 /**
  * WebSocket transport that speaks RTVI as a client to a bot.
@@ -31,7 +87,11 @@ import type { WebsocketConnection, WebsocketData } from "./socket.ts";
  *
  * - on_connected: the WebSocket connection was established
  * - on_disconnected: the WebSocket connection was closed
- * - on_bot_ready: the bot answered the `client-ready` handshake with `bot-ready`
+ * - on_bot_ready: the bot answered the `client-ready` handshake with `bot-ready`.
+ *   The handler runs before any later message from the bot is dispatched, so
+ *   it acts on what the bot reported before it hears anything else from it.
+ *   It runs in the loop that reads from the bot, so it must return quickly
+ *   and must not wait for anything the bot sends next.
  *
  * @example
  * const transport = new RTVIClientTransport("ws://localhost:7860");
@@ -42,6 +102,7 @@ import type { WebsocketConnection, WebsocketData } from "./socket.ts";
  */
 export class RTVIClientTransport extends WebsocketClientTransport {
   protected _botReady = false;
+  protected _botCapabilities: BotCapabilities | null = null;
 
   /**
    * Initialize the RTVI client transport.
@@ -59,12 +120,37 @@ export class RTVIClientTransport extends WebsocketClientTransport {
     super(uri, p);
 
     this._botReady = false;
-    this._registerEventHandler("on_bot_ready");
+    this._botCapabilities = null;
+    // Run inline: the bot can send its first reports right after bot-ready,
+    // and they must not reach the pipeline before the handler has run.
+    this._registerEventHandler("on_bot_ready", true);
+  }
+
+  /**
+   * Get the input transport, which hands the bot's messages downstream only.
+   *
+   * @returns The RTVI client input transport instance.
+   */
+  override input(): WebsocketClientInputTransport {
+    if (!this._input) {
+      this._input = new RTVIClientInputTransport(this, this._session, this._params);
+    }
+    return this._input;
   }
 
   /** Whether the bot has answered the handshake with `bot-ready`. */
   get botReady(): boolean {
     return this._botReady;
+  }
+
+  /**
+   * What the bot reported it does in `bot-ready`.
+   *
+   * `null` before `bot-ready`, and when the bot reported nothing readable, as
+   * bots on Pipecat before 1.13 do.
+   */
+  get botCapabilities(): BotCapabilities | null {
+    return this._botCapabilities;
   }
 
   /** On connect, fire the user's handler and start the RTVI handshake. */
@@ -80,6 +166,7 @@ export class RTVIClientTransport extends WebsocketClientTransport {
   ): Promise<void> {
     if (!this._botReady && RTVIClientTransport._isBotReady(message)) {
       this._botReady = true;
+      this._botCapabilities = RTVIClientTransport._capabilities(message);
       await this._callEventHandler("on_bot_ready");
     }
     await super._onMessage(websocket, message);
@@ -120,5 +207,38 @@ export class RTVIClientTransport extends WebsocketClientTransport {
       (data as Record<string, unknown>).label === RTVI.MESSAGE_LABEL &&
       (data as Record<string, unknown>).type === "bot-ready"
     );
+  }
+
+  /** Return the capabilities a `bot-ready` message reports, or `null` if none. */
+  protected static _capabilities(botReady: WebsocketData): BotCapabilities | null {
+    const text = typeof botReady === "string" ? botReady : new TextDecoder().decode(botReady);
+    const data = (pyJsonLoads(text) as Record<string, unknown>).data;
+    const capabilities =
+      typeof data === "object" && data !== null && !Array.isArray(data)
+        ? (data as Record<string, unknown>).capabilities
+        : null;
+    if (capabilities === null || capabilities === undefined) {
+      return null;
+    }
+    // Pydantic validation: an object whose known fields are each a boolean
+    // (in pydantic's lax mode) or null.
+    if (typeof capabilities !== "object" || Array.isArray(capabilities)) {
+      return null;
+    }
+    const raw = capabilities as Record<string, unknown>;
+    const options: Record<string, boolean | null> = {};
+    for (const [wireKey, field] of CAPABILITY_FIELDS) {
+      const value = raw[wireKey];
+      if (value === undefined || value === null) {
+        options[field] = null;
+        continue;
+      }
+      const parsed = laxBool(value);
+      if (parsed === null) {
+        return null;
+      }
+      options[field] = parsed;
+    }
+    return new BotCapabilities(options);
   }
 }

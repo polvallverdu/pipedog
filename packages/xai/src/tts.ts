@@ -158,6 +158,8 @@ export interface XAITTSSettingsOptions extends TTSSettingsOptions {
   optimizeStreamingLatency?: number | null | NotGiven;
   /** Whether to normalize text before synthesis. */
   textNormalization?: boolean | null | NotGiven;
+  /** Map of phrases to spoken substitutions applied before synthesis. */
+  replace?: Record<string, string> | null | NotGiven;
 }
 
 /**
@@ -166,11 +168,19 @@ export interface XAITTSSettingsOptions extends TTSSettingsOptions {
  * - `speed`: speech speed multiplier from 0.7 to 1.5 (1.0 is normal).
  * - `optimizeStreamingLatency`: latency optimization level (0, 1, or 2).
  * - `textNormalization`: whether to normalize text before synthesis.
+ * - `replace`: map of phrases to spoken substitutions applied before
+ *   synthesis, e.g. `{ "Acme Mobile": "Acme Mobull" }`. Values are
+ *   respellings or IPA phonetics in forward slashes. Up to 200 entries.
+ *   Another way to guide pronunciation is to pass `replaceText`
+ *   find-and-replace rules through the `textTransforms` option. They are
+ *   applied before the text reaches the provider, so the same rules can work
+ *   across TTS services.
  */
 export class XAITTSSettings extends TTSSettings {
   speed: number | null | NotGiven = NOT_GIVEN;
   optimizeStreamingLatency: number | null | NotGiven = NOT_GIVEN;
   textNormalization: boolean | null | NotGiven = NOT_GIVEN;
+  replace: Record<string, string> | null | NotGiven = NOT_GIVEN;
 
   constructor(options: XAITTSSettingsOptions = {}) {
     super(options);
@@ -263,6 +273,7 @@ export class XAIHttpTTSService extends TTSService {
       speed: null,
       optimizeStreamingLatency: null,
       textNormalization: null,
+      replace: null,
     });
 
     if (options.settings !== undefined && options.settings !== null) {
@@ -318,6 +329,9 @@ export class XAIHttpTTSService extends TTSService {
     }
     if (assertGiven(this._settings.textNormalization) !== null) {
       payload.text_normalization = this._settings.textNormalization;
+    }
+    if (assertGiven(this._settings.replace) !== null) {
+      payload.replace = this._settings.replace;
     }
 
     const headers = {
@@ -376,12 +390,21 @@ export interface XAIWebsocketTTSSettingsOptions extends XAITTSSettingsOptions {
  * - `textNormalization`: whether to normalize text before synthesis.
  * - `withTimestamps`: whether to request character timings. When enabled,
  *   the service converts them into per-word `TTSTextFrame` objects.
+ * - `replace`: map of phrases to spoken substitutions applied before
+ *   synthesis, e.g. `{ "Acme Mobile": "Acme Mobull" }`. Values are
+ *   respellings or IPA phonetics in forward slashes. Up to 200 entries.
+ *   The map is sent once per connection and applies to every utterance on it.
+ *   Another way to guide pronunciation is to pass `replaceText`
+ *   find-and-replace rules through the `textTransforms` option. They are
+ *   applied before the text reaches the provider, so the same rules can work
+ *   across TTS services.
  */
 export class XAIWebsocketTTSSettings extends TTSSettings {
   speed: number | null | NotGiven = NOT_GIVEN;
   optimizeStreamingLatency: number | null | NotGiven = NOT_GIVEN;
   textNormalization: boolean | null | NotGiven = NOT_GIVEN;
   withTimestamps: boolean | null | NotGiven = NOT_GIVEN;
+  replace: Record<string, string> | null | NotGiven = NOT_GIVEN;
 
   constructor(options: XAIWebsocketTTSSettingsOptions = {}) {
     super(options);
@@ -461,6 +484,7 @@ export class XAITTSService extends WebsocketTTSService {
       optimizeStreamingLatency: null,
       textNormalization: null,
       withTimestamps: true,
+      replace: null,
     });
 
     if (options.settings !== undefined && options.settings !== null) {
@@ -590,6 +614,13 @@ export class XAITTSService extends WebsocketTTSService {
       const url = this._buildUrl();
       const headers = { Authorization: `Bearer ${this._apiKey}` };
       this._websocket = await this._websocketConnect(url, { additionalHeaders: headers });
+
+      // The pronunciation map lives on the session rather than the URL, so
+      // it is sent once per connection and covers every utterance on it.
+      const replace = assertGiven(this._settings.replace);
+      if (replace !== null) {
+        await this._websocket.send(pyJsonDumps({ type: "session.update", replace }));
+      }
 
       await this._callEventHandler("on_connected");
     } catch (e) {
@@ -744,6 +775,8 @@ export class XAITTSService extends WebsocketTTSService {
         await this.pushError(`xAI TTS error: ${errorDetail}`);
       } else if (msgType === "audio.clear") {
         logger.trace(`${this}: xAI acknowledged audio clear`);
+      } else if (msgType === "session.updated") {
+        logger.trace(`${this}: xAI acknowledged session update`);
       } else {
         logger.debug(`${this}: unhandled xAI message type: ${msgType}`);
       }

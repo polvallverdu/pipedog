@@ -8,8 +8,7 @@
  * Tests for AsyncAITTSService runtime settings updates.
  *
  * Porting notes:
- * - `monkeypatch.setattr(service, "_disconnect", AsyncMock(...))` assigns an instance
- *   function that records the call.
+ * - `monkeypatch.setattr("...websocket_connect", ...)` assigns the instance's `_websocketConnect`.
  * - `FakeWebsocket` parks on an asyncio `Event` so the receive task stays cancellable.
  * - `logger.add(sink, level="WARNING")` is `logger.addSink`.
  * - The tests after the ported ones are not in upstream: the WebSocket service against a
@@ -19,8 +18,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Event } from "@pipedog/asyncio";
 import { SystemClock } from "@pipedog/core/clocks/system_clock";
-import { TTSAudioRawFrame, TTSSpeakFrame } from "@pipedog/core/frames/frames";
-import { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
+import {
+  StartFrame,
+  TTSAudioRawFrame,
+  TTSSpeakFrame,
+  TTSUpdateSettingsFrame,
+} from "@pipedog/core/frames/frames";
+import { FrameDirection, FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import { State } from "@pipedog/core/services/websocket_service";
 import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
 import { TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
@@ -37,27 +41,7 @@ function frameProcessorSetup(taskManager: TaskManager): FrameProcessorSetup {
   });
 }
 
-function service(): AsyncAITTSService {
-  return new AsyncAITTSService({
-    apiKey: "test-key",
-    settings: new AsyncAITTSService.Settings({ model: "m1", voice: "v1", language: null }),
-  });
-}
-
-/** Record the reconnect sequence in place of the real websocket calls. */
-function stubReconnect(svc: AsyncAITTSService): string[] {
-  const calls: string[] = [];
-  svc._disconnect = async () => {
-    calls.push("disconnect");
-  };
-  svc._connect = async () => {
-    calls.push("connect");
-  };
-  return calls;
-}
-
-/**
- * Websocket that records what the service sends and never yields a message.
+/** Websocket that records what the service sends and never yields a message.
  *
  * The receive loop reconnects on its own whenever it sees the connection
  * drop, so the iterator parks until close instead of ending: a socket that
@@ -65,23 +49,19 @@ function stubReconnect(svc: AsyncAITTSService): string[] {
  * on top of the ones under test.
  */
 class FakeWebsocket {
+  sent: Dict[] = [];
   state: State = State.OPEN;
-  #sent: string[];
-  #closed = new Event();
-
-  constructor(sent: string[]) {
-    this.#sent = sent;
-  }
+  closed = new Event();
 
   async send(msg: string): Promise<void> {
-    this.#sent.push(msg);
+    this.sent.push(JSON.parse(msg));
   }
 
   async ping(): Promise<void> {}
 
   async close(): Promise<void> {
     this.state = State.CLOSED;
-    this.#closed.set();
+    this.closed.set();
   }
 
   [Symbol.asyncIterator]() {
@@ -89,9 +69,37 @@ class FakeWebsocket {
   }
 
   async next(): Promise<IteratorResult<string>> {
-    await this.#closed.wait();
+    await this.closed.wait();
     return { done: true, value: undefined };
   }
+}
+
+/** Set up and start the service with every websocket it opens recorded. */
+async function withRunning(
+  fn: (service: AsyncAITTSService, websockets: FakeWebsocket[]) => Promise<void>,
+): Promise<void> {
+  const websockets: FakeWebsocket[] = [];
+  const service = new AsyncAITTSService({
+    apiKey: "test-key",
+    settings: new AsyncAITTSService.Settings({ model: "m1", voice: "v1", language: null }),
+  });
+  service._websocketConnect = async () => {
+    const websocket = new FakeWebsocket();
+    websockets.push(websocket);
+    return websocket as never;
+  };
+  await service.setup(frameProcessorSetup(new TaskManager()));
+  await service.processFrame(new StartFrame(), FrameDirection.DOWNSTREAM);
+  try {
+    await fn(service, websockets);
+  } finally {
+    await service.cleanup();
+  }
+}
+
+async function update(service: AsyncAITTSService, delta: Dict): Promise<void> {
+  const frame = new TTSUpdateSettingsFrame({ delta: new AsyncAITTSService.Settings(delta) });
+  await service.processFrame(frame, FrameDirection.DOWNSTREAM);
 }
 
 const sinkCleanups: (() => void)[] = [];
@@ -99,75 +107,62 @@ afterEach(() => {
   for (const cleanup of sinkCleanups.splice(0)) cleanup();
 });
 
-const SESSION_INIT_CASES: [string, string][] = [
-  ["voice", "v2"],
-  ["model", "m2"],
-  ["language", "es"],
+const SESSION_INIT_CASES: [string, string, string][] = [
+  ["voice", "v2", "voice"],
+  ["model", "m2", "model_id"],
+  ["language", "es", "language"],
 ];
 
-for (const [field, value] of SESSION_INIT_CASES) {
-  test(`test_session_init_field_change_starts_a_new_session[${field}]`, async () => {
+for (const [field, value, key] of SESSION_INIT_CASES) {
+  test(`test_session_init_field_change_starts_a_new_session[${field}-${value}-${key}]`, async () => {
     // model, voice and language are only ever sent in the init message, so the
     // session has to be rebuilt for a change to them to reach Async at all.
-    const svc = service();
-    const calls = stubReconnect(svc);
+    await withRunning(async (service, websockets) => {
+      expect(websockets.length).toBe(1);
 
-    await svc["_updateSettings"](new AsyncAITTSService.Settings({ [field]: value }));
+      await update(service, { [field]: value });
 
-    expect(calls).toEqual(["disconnect", "connect"]);
+      // must open exactly one new session
+      expect(websockets.length).toBe(2);
+      // must close the old session
+      expect(websockets[0]!.state).toBe(State.CLOSED);
+      const init = websockets[1]!.sent[0]!;
+      if (key === "voice") {
+        expect(init.voice.id).toBe(value);
+      } else {
+        expect(init[key]).toBe(value);
+      }
+    });
   });
 }
 
 test("test_unchanged_settings_keep_the_session", async () => {
-  const svc = service();
-  const calls = stubReconnect(svc);
+  await withRunning(async (service, websockets) => {
+    await update(service, { voice: "v1" });
 
-  await svc["_updateSettings"](new AsyncAITTSService.Settings({ voice: "v1" }));
-
-  expect(calls).toEqual([]);
-});
-
-test("test_new_session_carries_the_updated_voice", async () => {
-  // The reconnect is only worth anything if the fresh init message actually
-  // carries the new value, so drive the real _connectWebsocket and read it.
-  const svc = service();
-  const sent: string[] = [];
-
-  svc._websocketConnect = async () => new FakeWebsocket(sent) as never;
-
-  await svc.setup(frameProcessorSetup(new TaskManager()));
-  try {
-    expect(JSON.parse(sent[sent.length - 1]!).voice.id).toBe("v1");
-    const before = sent.length;
-
-    await svc["_updateSettings"](new AsyncAITTSService.Settings({ voice: "v2" }));
-
-    // the settings change must open exactly one new session
-    expect(sent.length - before).toBe(1);
-    expect(JSON.parse(sent[sent.length - 1]!).voice.id).toBe("v2");
-  } finally {
-    await svc.cleanup();
-  }
+    expect(websockets.length).toBe(1);
+    expect(websockets[0]!.state).toBe(State.OPEN);
+  });
 });
 
 test("test_a_field_that_is_not_in_the_init_message_still_warns", async () => {
   // Anything outside model/voice/language genuinely cannot be applied to a
   // live session, so it must keep warning rather than look handled.
-  const svc = service();
-  stubReconnect(svc);
+  await withRunning(async (service, websockets) => {
+    const lines: string[] = [];
+    const remove = logger.addSink((record) => {
+      if (record.level === "WARNING" || record.level === "ERROR") lines.push(record.message);
+    });
+    sinkCleanups.push(remove);
+    try {
+      await update(service, { extra: { pace: 1.2 } });
+    } finally {
+      remove();
+    }
 
-  const lines: string[] = [];
-  const remove = logger.addSink((record) => {
-    if (record.level === "WARNING" || record.level === "ERROR") lines.push(record.message);
+    expect(lines.join("\n")).toContain("pace");
+    expect(websockets.length).toBe(1);
   });
-  sinkCleanups.push(remove);
-  try {
-    await svc["_updateSettings"](new AsyncAITTSService.Settings({ extra: { pace: 1.2 } }));
-  } finally {
-    remove();
-  }
-
-  expect(lines.join("\n")).toContain("pace");
 });
 
 //

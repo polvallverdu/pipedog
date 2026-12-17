@@ -21,21 +21,14 @@
  *   `_createResampler` take their place.
  */
 
-import { rethrowIfCancelled } from "@pipedog/asyncio";
 import { initRnnoise } from "@pipedog/audio-rnnoise-filter/wasm";
 import { BaseAudioFilter } from "@pipedog/core/audio/filters/base_audio_filter";
-import type { SoxrQuality } from "@pipedog/core/audio/resamplers/base_audio_resampler";
-import { SOXRStreamAudioResampler } from "@pipedog/core/audio/resamplers/soxr_stream_resampler";
+import { createStreamResampler } from "@pipedog/core/audio/utils";
 import { type FilterControlFrame, FilterEnableFrame } from "@pipedog/core/frames/frames";
 import { logger } from "@pipedog/core/utils/logger";
 import { RNNoise, type RNNoiseFactory, type RNNoiseLike } from "./rnnoise.ts";
 
 export interface RNNoiseFilterOptions {
-  /**
-   * Quality of the resampler if resampling is needed. One of "VHQ", "HQ",
-   * "MQ", "LQ", "QQ". Defaults to "QQ" (Quick) for lowest latency.
-   */
-  resamplerQuality?: SoxrQuality;
   /**
    * Creates the RNNoise denoiser (default: the bundled WebAssembly build, loaded
    * with `initRnnoise()`). Replace it to supply your own, or a fake in tests.
@@ -46,6 +39,7 @@ export interface RNNoiseFilterOptions {
 /** The minimal resampler interface the filter needs. */
 interface FilterResampler {
   resample(audio: Uint8Array, inRate: number, outRate: number): Promise<Uint8Array>;
+  reset(): Promise<void>;
 }
 
 const defaultFactory: RNNoiseFactory = async ({ sampleRate }) =>
@@ -66,52 +60,44 @@ export class RNNoiseFilter extends BaseAudioFilter {
   protected _rnnoiseReady = false;
   protected _resamplerIn: FilterResampler | null = null;
   protected _resamplerOut: FilterResampler | null = null;
-  protected _resamplerQuality: SoxrQuality;
   #factory: RNNoiseFactory;
 
-  /** @param options `resamplerQuality` (default "QQ") and an optional `rnnoise` factory. */
+  /**
+   * Initialize the RNNoise noise suppression filter.
+   *
+   * @param options An optional `rnnoise` factory. (Upstream's deprecated
+   * `resampler_quality` is not ported: it has no effect.)
+   */
   constructor(options: RNNoiseFilterOptions = {}) {
     super();
-    this._resamplerQuality = options.resamplerQuality ?? "QQ";
     this.#factory = options.rnnoise ?? defaultFactory;
   }
 
-  /** Create one of the two stream resamplers (a hook, as upstream's test patches the class). */
-  protected _createResampler(quality: SoxrQuality): FilterResampler {
-    return new SOXRStreamAudioResampler({ quality });
+  /** Create one of the two stream resamplers (a hook, as upstream's test patches the factory). */
+  protected _createResampler(): FilterResampler {
+    return createStreamResampler();
   }
 
   /**
    * Initialize the filter with the transport's sample rate.
    *
+   * If RNNoise fails to initialize, the error is thrown and {@link filter}
+   * passes audio through unchanged.
+   *
    * @param sampleRate The sample rate of the input transport in Hz.
    */
   async start(sampleRate: number): Promise<void> {
     this._sampleRate = sampleRate;
+    this._rnnoiseReady = false;
 
-    try {
-      // RNNoise always requires 48kHz.
-      this._rnnoise = await this.#factory({ sampleRate: 48000 });
-      this._rnnoiseReady = true;
-    } catch (e) {
-      rethrowIfCancelled(e);
-      logger.error(`Failed to initialize RNNoise: ${e instanceof Error ? e.message : String(e)}`);
-      this._rnnoiseReady = false;
-      return;
-    }
+    // RNNoise always requires 48kHz.
+    this._rnnoise = await this.#factory({ sampleRate: 48000 });
+    this._rnnoiseReady = true;
 
     if (this._sampleRate !== 48000) {
       logger.info(`RNNoise filter enabling resampling: ${this._sampleRate} <-> 48000`);
-      try {
-        this._resamplerIn = this._createResampler(this._resamplerQuality);
-        this._resamplerOut = this._createResampler(this._resamplerQuality);
-      } catch (e) {
-        rethrowIfCancelled(e);
-        logger.error(
-          `Could not create the resampler: ${e instanceof Error ? e.message : String(e)}`,
-        );
-        this._rnnoiseReady = false;
-      }
+      this._resamplerIn = this._createResampler();
+      this._resamplerOut = this._createResampler();
     }
   }
 
@@ -131,6 +117,9 @@ export class RNNoiseFilter extends BaseAudioFilter {
    */
   async processFrame(frame: FilterControlFrame): Promise<void> {
     if (frame instanceof FilterEnableFrame) {
+      if (frame.enable && !this._filtering) {
+        await this._resetResamplers();
+      }
       this._filtering = frame.enable;
     }
   }
@@ -200,5 +189,14 @@ export class RNNoiseFilter extends BaseAudioFilter {
 
     // No frames processed yet (buffering)
     return new Uint8Array(0);
+  }
+
+  /** Discard the audio the resamplers held when filtering was turned off. */
+  protected async _resetResamplers(): Promise<void> {
+    for (const resampler of [this._resamplerIn, this._resamplerOut]) {
+      if (resampler) {
+        await resampler.reset();
+      }
+    }
   }
 }

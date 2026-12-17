@@ -29,20 +29,18 @@
 
 import { rethrowIfCancelled } from "@pipedog/asyncio";
 import { KeypadEntry } from "@pipedog/core/audio/dtmf/types";
-import { SOXRStreamAudioResampler } from "@pipedog/core/audio/resamplers/soxr_stream_resampler";
-import { pcmToUlaw, ulawToPcm } from "@pipedog/core/audio/utils";
+import { pcmToUlaw, ulawToPcm } from "@pipedog/core/audio/g711";
 import {
-  AudioRawFrame,
   CancelFrame,
   EndFrame,
   type Frame,
   InputAudioRawFrame,
   InputDTMFFrame,
   InterruptionFrame,
+  OutputAudioRawFrame,
   OutputTransportMessageFrame,
   OutputTransportMessageUrgentFrame,
 } from "@pipedog/core/frames/frames";
-import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import {
   FrameSerializer,
   FrameSerializerInputParams,
@@ -53,14 +51,24 @@ import {
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps as jsonDumps, pyJsonLoads, pyNumberRepr } from "@pipedog/core/utils/py_json";
 
-/** AudioHook protocol message types. */
+/**
+ * AudioHook protocol message types.
+ *
+ * The server (Pipecat) sends `pause` and `resume` to ask Genesys to pause or
+ * resume the audio stream. Genesys sends `paused` and `resumed` when the
+ * stream actually pauses or resumes, whether the server asked or Genesys
+ * decided on its own.
+ */
 export const AudioHookMessageType = {
   OPEN: "open",
   OPENED: "opened",
   CLOSE: "close",
   CLOSED: "closed",
   PAUSE: "pause",
+  PAUSED: "paused",
+  RESUME: "resume",
   RESUMED: "resumed",
+  DISCARDED: "discarded",
   PING: "ping",
   PONG: "pong",
   UPDATE: "update",
@@ -95,10 +103,6 @@ export type JsonDict = Record<string, any>;
 
 export interface GenesysAudioHookSerializerInputParamsOptions
   extends FrameSerializerInputParamsOptions {
-  /** Sample rate used by Genesys (default: 8000 Hz). */
-  genesysSampleRate?: number;
-  /** Optional override for pipeline input sample rate. */
-  sampleRate?: number | null;
   /** Which audio channels to process (external, internal, both). */
   channel?: AudioHookChannel;
   /** Audio format (PCMU or L16). */
@@ -111,27 +115,31 @@ export interface GenesysAudioHookSerializerInputParamsOptions
   supportedLanguages?: string[] | null;
   /** Default language code to use. */
   selectedLanguage?: string | null;
-  /** Whether to start the session in paused state. */
+  /**
+   * Whether Genesys starts the audio stream paused. Send
+   * `createResumeRequest()` to start it.
+   */
   startPaused?: boolean;
 }
 
 /**
  * Configuration parameters for GenesysAudioHookSerializer.
  *
- * - `genesysSampleRate`: Sample rate used by Genesys (default: 8000 Hz).
- * - `sampleRate`: Optional override for pipeline input sample rate.
+ * - `audioInSampleRate`: Sample rate of the audio Genesys sends, and the rate
+ *   the session is opened with (default: 8000 Hz).
+ * - `audioOutSampleRate`: Sample rate of the audio sent to Genesys (default: 8000 Hz).
  * - `channel`: Which audio channels to process (external, internal, both).
  * - `mediaFormat`: Audio format (PCMU or L16).
  * - `processExternal`: Whether to process external (customer) audio.
  * - `processInternal`: Whether to process internal (agent) audio.
  * - `supportedLanguages`: List of language codes the bot supports (e.g., ["en-US", "es-ES"]).
  * - `selectedLanguage`: Default language code to use.
- * - `startPaused`: Whether to start the session in paused state.
+ * - `startPaused`: Whether Genesys starts the audio stream paused. Send
+ *   `createResumeRequest()` to start it.
  * - `ignoreRtviMessages`: Inherited from base FrameSerializer, defaults to true.
  */
+// Upstream's deprecated `genesys_sample_rate` and `sample_rate` are not ported.
 export class GenesysAudioHookSerializerInputParams extends FrameSerializerInputParams {
-  genesysSampleRate: number;
-  sampleRate: number | null;
   channel: AudioHookChannel;
   mediaFormat: AudioHookMediaFormat;
   processExternal: boolean;
@@ -141,9 +149,11 @@ export class GenesysAudioHookSerializerInputParams extends FrameSerializerInputP
   startPaused: boolean;
 
   constructor(options: GenesysAudioHookSerializerInputParamsOptions = {}) {
-    super(options);
-    this.genesysSampleRate = options.genesysSampleRate ?? 8000;
-    this.sampleRate = options.sampleRate ?? null;
+    super({
+      ...options,
+      audioInSampleRate: options.audioInSampleRate ?? 8000,
+      audioOutSampleRate: options.audioOutSampleRate ?? 8000,
+    });
     this.channel = options.channel ?? AudioHookChannel.EXTERNAL;
     this.mediaFormat = options.mediaFormat ?? AudioHookMediaFormat.PCMU;
     this.processExternal = options.processExternal ?? true;
@@ -298,7 +308,8 @@ const KEYPAD_VALUES: readonly string[] = Object.values(KeypadEntry);
  *     audioInEnabled: true,
  *     audioOutEnabled: true,
  *     serializer,
- *     fixedAudioPacketSize: 1600, // Important: prevents 429 rate limiting from Genesys
+ *     // Send audio in 200 ms packets; Genesys rate-limits incoming messages
+ *     audioOut10msChunks: 20,
  *   }),
  * );
  *
@@ -308,6 +319,24 @@ const KEYPAD_VALUES: readonly string[] = Object.values(KeypadEntry);
  *
  * // Set output variables to return to Architect
  * serializer.setOutputVariables({ intent: "billing", resolved: true });
+ *
+ * // Resume a session opened with startPaused: true
+ * await worker.queueFrame(
+ *   new OutputTransportMessageUrgentFrame({ message: serializer.createResumeRequest() }),
+ * );
+ *
+ * Event handlers available:
+ *
+ * - on_open: Called when Genesys opens the session. Args: (message)
+ * - on_close: Called when Genesys closes the session. Args: (message)
+ * - on_ping: Called when Genesys sends a ping. Args: (message)
+ * - on_paused: Called when Genesys pauses the audio stream. Args: (message)
+ * - on_resumed: Called when Genesys resumes the audio stream. Args: (message)
+ * - on_update: Called when Genesys sends an update. Args: (message)
+ * - on_error: Called when Genesys reports an error. Args: (message)
+ * - on_dtmf: Called when Genesys sends a DTMF digit. Args: (message)
+ *
+ * Upstream's deprecated `on_pause` event and `create_resumed_response` are not ported.
  */
 export class GenesysAudioHookSerializer extends FrameSerializer {
   /** The AudioHook protocol version (currently "2"). */
@@ -318,11 +347,7 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
 
   declare protected _params: GenesysAudioHookSerializerInputParams;
 
-  protected _genesysSampleRate: number;
-  protected _sampleRate: number;
   protected _sessionId: string;
-  protected _inputResampler: SOXRStreamAudioResampler;
-  protected _outputResampler: SOXRStreamAudioResampler;
 
   // Protocol state
   protected _clientSeq: any;
@@ -349,20 +374,11 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
    *   are passed to BaseObject.
    */
   constructor(options: GenesysAudioHookSerializerOptions = {}) {
-    const params = options.params || new GenesysAudioHookSerializerInputParams();
+    const params = options.params ?? new GenesysAudioHookSerializerInputParams();
     super({ ...options, params });
     this._params = params;
 
-    this._genesysSampleRate = this._params.genesysSampleRate;
-    this._sampleRate = 0; // Pipeline input rate, set in setup()
     this._sessionId = crypto.randomUUID();
-
-    this._inputResampler = new SOXRStreamAudioResampler({
-      clearAfterSecs: this._params.resamplerClearAfterSecs,
-    });
-    this._outputResampler = new SOXRStreamAudioResampler({
-      clearAfterSecs: this._params.resamplerClearAfterSecs,
-    });
 
     // Protocol state
     this._clientSeq = 0;
@@ -383,7 +399,8 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
     this._registerEventHandler("on_open");
     this._registerEventHandler("on_close");
     this._registerEventHandler("on_ping");
-    this._registerEventHandler("on_pause");
+    this._registerEventHandler("on_paused");
+    this._registerEventHandler("on_resumed");
     this._registerEventHandler("on_update");
     this._registerEventHandler("on_error");
     this._registerEventHandler("on_dtmf");
@@ -404,7 +421,7 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
     return this._isOpen;
   }
 
-  /** Check if audio streaming is paused. */
+  /** Whether Genesys has paused the audio stream. */
   get isPaused(): boolean {
     return this._isPaused;
   }
@@ -444,17 +461,6 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
   setOutputVariables(variables: JsonDict): void {
     this._outputVariables = variables;
     logger.debug(`Output variables set: ${pyStr(variables)}`);
-  }
-
-  /**
-   * Sets up the serializer with pipeline configuration.
-   *
-   * @param setup Configuration object containing setup parameters.
-   */
-  override async setup(setup: FrameProcessorSetup | unknown): Promise<void> {
-    // `||` on purpose: upstream uses Python `or`, so a 0 sample rate falls through.
-    this._sampleRate = this._params.sampleRate || (setup as FrameProcessorSetup).audioInSampleRate;
-    logger.debug(`GenesysAudioHookSerializer setup with sample_rate=${this._sampleRate}`);
   }
 
   /**
@@ -583,7 +589,7 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
           type: "audio",
           format: this._params.mediaFormat,
           channels,
-          rate: this._genesysSampleRate,
+          rate: this._params.audioInSampleRate,
         },
       ],
     };
@@ -602,8 +608,10 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
     );
 
     this._isOpen = true;
+    // Genesys holds the stream until a 'resume', then confirms with 'resumed'.
+    this._isPaused = startPaused;
 
-    logger.debug(`AudioHook session opened: ${this._sessionId}`);
+    logger.debug(`AudioHook session opened: ${pyStr(this._sessionId)}`);
 
     return msg;
   }
@@ -636,7 +644,7 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
     const msg = this._createMessage(AudioHookMessageType.CLOSED, parameters);
 
     this._isOpen = false;
-    logger.debug(`AudioHook session closed: ${this._sessionId}`);
+    logger.debug(`AudioHook session closed: ${pyStr(this._sessionId)}`);
 
     return msg;
   }
@@ -654,19 +662,26 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
   }
 
   /**
-   * Create a 'resumed' response message.
+   * Create a 'pause' message asking Genesys to pause the audio stream.
    *
-   * This should be sent in response to a 'pause' message when ready to resume.
+   * Genesys answers with a 'paused' message, which pauses the session.
    *
-   * @returns Dictionary of the resumed response message.
+   * @returns Dictionary of the pause message.
    */
-  createResumedResponse(): JsonDict {
-    const msg = this._createMessage(AudioHookMessageType.RESUMED);
+  createPauseRequest(): JsonDict {
+    return this._createMessage(AudioHookMessageType.PAUSE);
+  }
 
-    this._isPaused = false;
-    logger.debug(`AudioHook session resumed: ${this._sessionId}`);
-
-    return msg;
+  /**
+   * Create a 'resume' message asking Genesys to resume the audio stream.
+   *
+   * Genesys answers with a 'resumed' message, which resumes the session. Send
+   * it to start a session opened with `startPaused: true`.
+   *
+   * @returns Dictionary of the resume message.
+   */
+  createResumeRequest(): JsonDict {
+    return this._createMessage(AudioHookMessageType.RESUME);
   }
 
   /**
@@ -682,7 +697,7 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
       entities: [{ type: "barge_in", data: {} }],
     });
 
-    logger.debug("🔇 Barge-in event sent to Genesys");
+    logger.debug("Barge-in event sent to Genesys");
 
     return msg;
   }
@@ -746,71 +761,63 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
    * Serializes a Pipecat frame to Genesys AudioHook format.
    *
    * Handles conversion of various frame types to AudioHook messages:
-   * - AudioRawFrame -> Binary PCMU audio data (resampled to 8kHz)
+   * - OutputAudioRawFrame -> Binary PCMU audio data
    * - EndFrame/CancelFrame -> Disconnect message (JSON)
    * - InterruptionFrame -> Barge-in event (JSON)
    * - OutputTransportMessageFrame -> Pass-through JSON
    *
    * @param frame The Pipecat frame to serialize.
-   * @returns Serialized data as string (JSON) or bytes (audio), or null if the
-   *   frame type is not handled or session is not open.
+   * @returns JSON messages as strings or audio as bytes, or an empty list if
+   *   the frame type is not handled or the session is not open.
    */
-  async serialize(frame: Frame): Promise<SerializedData | null> {
+  async serialize(frame: Frame): Promise<SerializedData[]> {
     if (frame instanceof EndFrame || frame instanceof CancelFrame) {
-      return jsonDumps(
-        this.createDisconnectMessage({
-          outputVariables: this.outputVariables,
-          reason: "completed",
-        }),
-      );
-    } else if (frame instanceof AudioRawFrame) {
+      return [
+        jsonDumps(
+          this.createDisconnectMessage({
+            outputVariables: this.outputVariables,
+            reason: "completed",
+          }),
+        ),
+      ];
+    } else if (frame instanceof OutputAudioRawFrame) {
       if (!this._isOpen || this._isPaused) {
-        return null;
+        return [];
       }
 
-      const data = frame.audio;
-
-      // Convert PCM to μ-law at 8kHz for Genesys
-      let serializedData: Uint8Array;
-      if (this._params.mediaFormat === AudioHookMediaFormat.PCMU) {
-        serializedData = await pcmToUlaw(
-          data,
-          frame.sampleRate,
-          this._genesysSampleRate,
-          this._outputResampler,
-        );
-      } else {
-        // L16 format - just resample if needed
+      if (this._params.mediaFormat !== AudioHookMediaFormat.PCMU) {
         logger.warning("L16 format not yet fully implemented");
-        return null;
+        return [];
       }
 
-      if (serializedData == null || serializedData.length === 0) {
-        return null;
+      const data = await this._resampleAudioOut(frame);
+      if (data.length === 0) {
+        return [];
       }
 
-      return serializedData;
+      return [pcmToUlaw(data)];
     } else if (frame instanceof InterruptionFrame) {
-      return jsonDumps(this.createBargeInEvent());
+      await this._resetAudioOut();
+      return [jsonDumps(this.createBargeInEvent())];
     } else if (
       frame instanceof OutputTransportMessageFrame ||
       frame instanceof OutputTransportMessageUrgentFrame
     ) {
       // Filter out RTVI messages using base class method
       if (this.shouldIgnoreFrame(frame)) {
-        return null;
+        return [];
       }
       // Only pass through AudioHook protocol messages (those with "version" field)
       // Filter out RTVI and other non-AudioHook messages
       if (isRecord(frame.message) && "version" in frame.message) {
-        return jsonDumps(frame.message);
+        return [jsonDumps(frame.message)];
       }
       // Not an AudioHook message, ignore
-      return null;
+      return [];
     }
 
     // Ignore other frames - we don't need to process them here
-    return null;
+    return [];
   }
 
   /**
@@ -821,21 +828,23 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
    * - JSON 'open' -> OutputTransportMessageUrgentFrame with 'opened' response
    * - JSON 'close' -> OutputTransportMessageUrgentFrame with 'closed' response
    * - JSON 'ping' -> OutputTransportMessageUrgentFrame with 'pong' response
-   * - JSON 'pause' -> Sets isPaused=true, returns null
+   * - JSON 'paused' -> Sets isPaused=true, returns no frame
+   * - JSON 'resumed' -> Sets isPaused=false, returns no frame
    * - JSON 'dtmf' -> InputDTMFFrame
-   * - JSON 'update' -> Updates participant info, returns null
-   * - JSON 'error' -> Logs error, returns null
+   * - JSON 'update' -> Updates participant info, returns no frame
+   * - JSON 'error' -> Logs error, returns no frame
    *
    * Protocol responses (opened, closed, pong) are returned as urgent frames to
    * be sent immediately through the transport.
    *
    * @param data The raw WebSocket data from Genesys (binary audio or JSON text).
-   * @returns A Pipecat frame to process, or null if handled internally.
+   * @returns The Pipecat frame to process, or an empty list if handled internally.
    */
-  async deserialize(data: SerializedData): Promise<Frame | null> {
+  async deserialize(data: SerializedData): Promise<Frame[]> {
     // Binary data = audio
     if (data instanceof Uint8Array) {
-      return await this._deserializeAudio(data);
+      const frame = await this._deserializeAudio(data);
+      return frame ? [frame] : [];
     }
 
     // Text data = JSON control message
@@ -845,17 +854,18 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
     } catch (e) {
       rethrowIfCancelled(e);
       logger.error(`Failed to parse AudioHook message: ${e instanceof Error ? e.message : e}`);
-      return null;
+      return [];
     }
 
-    return await this._handleControlMessage(message as JsonDict);
+    const frame = await this._handleControlMessage(message as JsonDict);
+    return frame ? [frame] : [];
   }
 
   /**
    * Deserialize binary audio data to an InputAudioRawFrame.
    *
    * @param data Raw audio bytes (PCMU or L16).
-   * @returns InputAudioRawFrame with PCM audio at pipeline sample rate.
+   * @returns InputAudioRawFrame with PCM audio at the pipeline's input rate.
    */
   protected async _deserializeAudio(data: Uint8Array): Promise<Frame | null> {
     if (!this._isOpen || this._isPaused) {
@@ -863,7 +873,6 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
     }
 
     let audioData = data;
-    const originalLen = data.length;
 
     // If Genesys sends stereo audio (BOTH channels), extract only the external channel (left)
     // Stereo audio comes interleaved: [L0, R0, L1, R1, ...]
@@ -872,40 +881,24 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
       // Extract only bytes at even positions (left channel = external)
       audioData = new Uint8Array(Math.ceil(data.length / 2));
       for (let i = 0; i < data.length; i += 2) audioData[i / 2] = data[i] as number;
-      logger.debug(
-        `🔊 Stereo audio: ${originalLen} bytes → ${audioData.length} bytes (external channel)`,
-      );
     }
 
-    let deserializedData: Uint8Array;
-    if (this._params.mediaFormat === AudioHookMediaFormat.PCMU) {
-      // Convert μ-law at 8kHz to PCM at pipeline rate
-      deserializedData = await ulawToPcm(
-        audioData,
-        this._genesysSampleRate,
-        this._sampleRate,
-        this._inputResampler,
-      );
-    } else {
-      // L16 format
+    if (this._params.mediaFormat !== AudioHookMediaFormat.PCMU) {
       logger.warning("L16 format not yet fully implemented");
       return null;
     }
 
-    if (deserializedData == null || deserializedData.length === 0) {
+    if (audioData.length === 0) {
+      return null;
+    }
+
+    const audio = await this._resampleAudioIn(ulawToPcm(audioData));
+    if (audio.length === 0) {
       return null;
     }
 
     // Always use mono for STT - ElevenLabs expects single channel
-    const numChannels = 1;
-
-    const audioFrame = new InputAudioRawFrame({
-      audio: deserializedData,
-      numChannels,
-      sampleRate: this._sampleRate,
-    });
-
-    return audioFrame;
+    return new InputAudioRawFrame({ audio, numChannels: 1, sampleRate: this._sampleRate });
   }
 
   /**
@@ -929,8 +922,13 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
       return await this._handleClose(message);
     } else if (msgType === AudioHookMessageType.PING) {
       return await this._handlePing(message);
-    } else if (msgType === AudioHookMessageType.PAUSE) {
-      return await this._handlePause(message);
+    } else if (msgType === AudioHookMessageType.PAUSED) {
+      return await this._handlePaused(message);
+    } else if (msgType === AudioHookMessageType.RESUMED) {
+      return await this._handleResumed(message);
+    } else if (msgType === AudioHookMessageType.DISCARDED) {
+      logger.debug(`AudioHook discarded audio: ${pyStr(dictGet(message, "parameters", {}))}`);
+      return null;
     } else if (msgType === AudioHookMessageType.UPDATE) {
       return await this._handleUpdate(message);
     } else if (msgType === AudioHookMessageType.ERROR) {
@@ -983,19 +981,19 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
       const audioMedia: JsonDict = mediaList[0]; // Get first media entry
       const channels = dictGet(audioMedia, "channels", []);
       logger.debug(
-        `📡 Genesys audio config: format=${pyStr(dictGet(audioMedia, "format"))}, channels=${pyStr(channels)}, rate=${pyStr(dictGet(audioMedia, "rate"))}`,
+        `Genesys audio config: format=${pyStr(dictGet(audioMedia, "format"))}, channels=${pyStr(channels)}, rate=${pyStr(dictGet(audioMedia, "rate"))}`,
       );
       // channels is a list like ["external"] or ["external", "internal"]
       if (Array.isArray(channels)) {
         if (channels.includes("external") && channels.includes("internal")) {
           this._params.channel = AudioHookChannel.BOTH;
-          logger.debug("📡 Stereo mode: extracting external channel");
+          logger.debug("Stereo mode: extracting external channel");
         } else if (channels.includes("external")) {
           this._params.channel = AudioHookChannel.EXTERNAL;
-          logger.debug("📡 Mono mode: external channel");
+          logger.debug("Mono mode: external channel");
         } else if (channels.includes("internal")) {
           this._params.channel = AudioHookChannel.INTERNAL;
-          logger.debug("📡 Mono mode: internal channel");
+          logger.debug("Mono mode: internal channel");
         }
       }
     }
@@ -1035,11 +1033,11 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
     const params = dictGet(message, "parameters", {});
     const reason = dictGet(params, "reason", "unknown");
 
-    logger.info(`🔴 Genesys closed the connection: ${pyStr(reason)}`);
+    logger.info(`Genesys closed the connection: ${pyStr(reason)}`);
 
     this._isOpen = false;
 
-    logger.info("Sending closed response to Genesys...");
+    logger.debug("Sending closed response to Genesys");
 
     await this._callEventHandler("on_close", message);
 
@@ -1059,7 +1057,7 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
    * @returns OutputTransportMessageUrgentFrame with pong response.
    */
   protected async _handlePing(message: JsonDict): Promise<Frame | null> {
-    logger.info("Sending pong response to Genesys...");
+    logger.trace("Sending pong response to Genesys");
 
     await this._callEventHandler("on_ping", message);
 
@@ -1068,25 +1066,40 @@ export class GenesysAudioHookSerializer extends FrameSerializer {
   }
 
   /**
-   * Handle a 'pause' message from Genesys.
+   * Handle a 'paused' message: Genesys has paused the audio stream.
    *
-   * This is used when audio streaming is temporarily suspended (e.g., during
-   * hold).
-   *
-   * @param message The pause message.
-   * @returns null (response should be sent via createResumedResponse()).
+   * @param message The paused message.
+   * @returns null.
    */
-  protected async _handlePause(message: JsonDict): Promise<Frame | null> {
-    const params = dictGet(message, "parameters", {});
-    const reason = dictGet(params, "reason", "unknown");
-
-    logger.info(`AudioHook pause request: reason=${pyStr(reason)}`);
+  protected async _handlePaused(message: JsonDict): Promise<Frame | null> {
+    logger.info(`AudioHook session paused: ${pyStr(this._sessionId)}`);
 
     this._isPaused = true;
+    // Audio is dropped while paused, so what the resampler holds never plays.
+    await this._resetAudioOut();
 
-    await this._callEventHandler("on_pause", message);
+    await this._callEventHandler("on_paused", message);
+    return null;
+  }
 
-    // Note: Application should call createResumedResponse() when ready
+  /**
+   * Handle a 'resumed' message: Genesys has resumed the audio stream.
+   *
+   * @param message The resumed message. Its parameters give the stream
+   *   position where audio resumed (`start`) and how much audio Genesys
+   *   discarded while paused (`discarded`).
+   * @returns null.
+   */
+  protected async _handleResumed(message: JsonDict): Promise<Frame | null> {
+    const params = dictGet(message, "parameters", {});
+    logger.info(
+      `AudioHook session resumed: ${pyStr(this._sessionId)}, ` +
+        `start=${pyStr(dictGet(params, "start"))}, discarded=${pyStr(dictGet(params, "discarded"))}`,
+    );
+
+    this._isPaused = false;
+
+    await this._callEventHandler("on_resumed", message);
     return null;
   }
 

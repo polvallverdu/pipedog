@@ -144,9 +144,12 @@ export class SentryMetrics extends FrameProcessorMetrics {
     startTime?: number | null;
     reportOnlyInitialTtfb: boolean;
   }): Promise<void> {
+    // The base class clears this flag once the initial TTFB is measured, so
+    // read it first.
+    const shouldReportTtfb = this._shouldReportTtfb;
     await super.startTtfbMetrics(options);
 
-    if (this._shouldReportTtfb && this.#sentryAvailable) {
+    if (shouldReportTtfb && this.#sentryAvailable) {
       this.#ttfbMetricsTx = this.#sentry.startInactiveSpan({
         op: "ttfb",
         name: `TTFB for ${this._processorName()}`,
@@ -233,6 +236,9 @@ export class SentryMetrics extends FrameProcessorMetrics {
       if (tx) {
         // Upstream runs tx.finish in an executor thread; ending a span in JS
         // only records the end time and queues the event.
+        // DIVERGENCE: upstream lets an exception from finish() end this
+        // handler (the task manager logs it), so every later transaction is
+        // never ended. Here the error is logged and the loop keeps going.
         try {
           tx.end();
         } catch (e) {

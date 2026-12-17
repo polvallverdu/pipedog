@@ -26,7 +26,6 @@
  */
 
 import { abortable, currentSignal, rethrowIfCancelled } from "@pipedog/asyncio";
-import { createStreamResampler } from "@pipedog/core/audio/utils";
 import { ErrorFrame, type Frame, TTSAudioRawFrame } from "@pipedog/core/frames/frames";
 import { TTSSettings, type TTSSettingsOptions } from "@pipedog/core/services/settings";
 import { TTSService, type TTSServiceOptions } from "@pipedog/core/services/tts_service";
@@ -153,6 +152,11 @@ export interface AWSPollyTTSSettingsOptions extends TTSSettingsOptions {
  * - `rate`: Speech rate adjustment.
  * - `volume`: Voice volume adjustment.
  * - `lexiconNames`: List of pronunciation lexicons to apply.
+ *
+ *   Another way to guide pronunciation is to pass `replaceText` find-and-replace rules
+ *   through the `textTransforms` option. Pipecat applies them before the text reaches
+ *   the provider, so the same rules can work across TTS services and depend less on
+ *   what each provider supports.
  */
 export class AWSPollyTTSSettings extends TTSSettings {
   engine: string | null | NotGiven = NOT_GIVEN;
@@ -197,7 +201,6 @@ export class AWSPollyTTSService extends TTSService {
 
   protected _awsSession: AWSSession;
   protected _endpointUrl: string | null;
-  protected override _resampler = createStreamResampler();
 
   /**
    * Initializes the AWS Polly TTS service.
@@ -321,9 +324,12 @@ export class AWSPollyTTSService extends TTSService {
   override async *runTts(text: string, contextId: string): AsyncGenerator<Frame | null, void> {
     let error: unknown = null;
     let audioData: Uint8Array;
+    let sampleRate = 16000;
     try {
       // Construct the parameters dictionary
       const ssml = this._constructSsml(text);
+      // AWS only supports 8000 and 16000 for PCM.
+      sampleRate = this.sampleRate === 8000 ? 8000 : 16000;
 
       const params: Record<string, unknown> = {
         Text: ssml,
@@ -331,8 +337,7 @@ export class AWSPollyTTSService extends TTSService {
         OutputFormat: "pcm",
         VoiceId: this._settings.voice,
         Engine: this._settings.engine,
-        // AWS only supports 8000 and 16000 for PCM. We select 16000.
-        SampleRate: "16000",
+        SampleRate: String(sampleRate),
         LexiconNames: this._settings.lexiconNames,
       };
 
@@ -369,8 +374,6 @@ export class AWSPollyTTSService extends TTSService {
       return;
     }
 
-    audioData = await this._resampler.resample(audioData, 16000, this.sampleRate);
-
     await this.startTtsUsageMetrics(text);
 
     const CHUNK_SIZE = this.chunkSize;
@@ -381,7 +384,7 @@ export class AWSPollyTTSService extends TTSService {
         await this.stopTtfbMetrics();
         yield new TTSAudioRawFrame({
           audio: chunk,
-          sampleRate: this.sampleRate,
+          sampleRate,
           numChannels: 1,
           contextId,
         });

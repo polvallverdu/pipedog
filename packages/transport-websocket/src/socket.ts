@@ -68,6 +68,24 @@ export class ConnectionClosed extends Error {
   }
 }
 
+/**
+ * Raised when the peer has gone (Starlette's `WebSocketDisconnect`). A socket
+ * handed to `FastAPIWebsocketTransport` may throw it from `close()` or a send.
+ */
+export class WebSocketDisconnect extends Error {
+  override name = "WebSocketDisconnect";
+  /** The close code. */
+  code: number;
+  /** The close reason. */
+  reason: string;
+
+  constructor(code = 1000, reason = "") {
+    super(reason || String(code));
+    this.code = code;
+    this.reason = reason;
+  }
+}
+
 /** A connection that closed normally (codes 1000, 1001 or no status). */
 export class ConnectionClosedOK extends ConnectionClosed {
   override name = "ConnectionClosedOK";

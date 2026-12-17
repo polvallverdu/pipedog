@@ -105,7 +105,7 @@ async function sessions(): Promise<void> {
         const k = step.kwargs;
         const result =
           step.call === "create_resumed_response"
-            ? s.createResumedResponse()
+            ? s.createResumeRequest()
             : step.call === "create_error_message"
               ? s.createErrorMessage(k.code, k.message, k.retryable)
               : s.createDisconnectMessage({

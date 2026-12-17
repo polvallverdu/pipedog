@@ -190,7 +190,6 @@ describe("init, on Bun and on Node", () => {
     expect(result.code, result.stderr).toEqual(0);
     for (const file of [
       "AGENTS.md",
-      "CLAUDE.md",
       "README.md",
       ".gitignore",
       ".mcp.json",

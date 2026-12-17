@@ -36,6 +36,7 @@
   },
   "dependencies": {
     "@pipedog/asyncio": "workspace:*",
+    "@pipedog/aws": "workspace:*",
     "@pipedog/core": "workspace:*",
     "@pipedog/openai": "workspace:*",
     "openai": "^6.49.0"

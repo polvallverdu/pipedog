@@ -735,6 +735,12 @@ export interface GoogleSTTServiceOptions extends STTServiceOptions {
   credentialsPath?: string | null;
   /** Google Cloud location (e.g., "global", "us-central1"). */
   location?: string;
+  /**
+   * Encoding of the input audio, as named by Google's
+   * `ExplicitDecodingConfig.AudioEncoding` (e.g. `"MULAW"`, `"ALAW"`). The
+   * audio frames must already be in this encoding. Defaults to `"LINEAR16"`.
+   */
+  encoding?: "LINEAR16" | "MULAW" | "ALAW" | (string & {});
   /** Runtime-updatable settings. */
   settings?: GoogleSTTSettings | null;
   /**
@@ -793,6 +799,14 @@ export interface GoogleSpeechModule {
   v2: { SpeechClient: new (options: any) => any };
 }
 
+/** The names of Google's `ExplicitDecodingConfig.AudioEncoding` values. */
+const GOOGLE_AUDIO_ENCODINGS: readonly string[] = [
+  "ENCODING_UNSPECIFIED",
+  "LINEAR16",
+  "MULAW",
+  "ALAW",
+];
+
 /**
  * Google Cloud Speech-to-Text V2 service implementation.
  *
@@ -808,6 +822,7 @@ export interface GoogleSpeechModule {
  * @throws Error If neither credentials nor credentialsPath is provided (and
  *   no default credentials are found).
  * @throws Error If project ID is not found in credentials.
+ * @throws Error If encoding is not a Google audio encoding name.
  */
 export class GoogleSTTService extends STTService {
   static Settings = GoogleSTTSettings;
@@ -821,6 +836,9 @@ export class GoogleSTTService extends STTService {
   static readonly STREAMING_LIMIT = 240000;
 
   protected _location: string;
+  protected _encoding: string;
+  /** The language codes the current stream was opened with. */
+  protected _streamLanguageCodes: string[] = [];
   protected _stream: unknown = null;
   protected _config: Record<string, unknown> | null = null;
   protected _streamingTask: Task<unknown> | null = null;
@@ -870,6 +888,9 @@ export class GoogleSTTService extends STTService {
    * @param options.location Google Cloud location (e.g., "global",
    *   "us-central1").
    * @param options.sampleRate Audio sample rate in Hertz.
+   * @param options.encoding Encoding of the input audio, as named by Google's
+   *   `ExplicitDecodingConfig.AudioEncoding` (e.g. `"MULAW"`, `"ALAW"`). The
+   *   audio frames must already be in this encoding. Defaults to `"LINEAR16"`.
    * @param options.settings Runtime-updatable settings.
    * @param options.ttfsP99Latency P99 latency from speech end to final
    *   transcript in seconds. Override for your deployment. See
@@ -882,6 +903,7 @@ export class GoogleSTTService extends STTService {
       credentials,
       credentialsPath,
       location,
+      encoding,
       client,
       clientOptions,
       speechModule,
@@ -928,6 +950,15 @@ export class GoogleSTTService extends STTService {
         options.ttfsP99Latency !== undefined ? options.ttfsP99Latency : GOOGLE_TTFS_P99,
       settings: defaultSettings,
     });
+
+    const audioEncoding = encoding ?? "LINEAR16";
+    if (!GOOGLE_AUDIO_ENCODINGS.includes(audioEncoding)) {
+      throw new Error(`Unsupported Google STT audio encoding: '${audioEncoding}'`);
+    }
+    this._encoding = audioEncoding;
+    // DIVERGENCE: upstream sets this only when a stream opens; starting from the
+    // configured codes keeps response processing usable before then.
+    this._streamLanguageCodes = this._getLanguageCodes();
 
     this._location = location ?? "global";
     this._client = client ?? null;
@@ -1012,26 +1043,21 @@ export class GoogleSTTService extends STTService {
     return denoiserConfig;
   }
 
-  /** Reconnect the stream if it's currently active. */
-  protected async _reconnectIfNeeded(): Promise<void> {
-    if (this._streamingTask) {
-      logger.debug("Reconnecting stream due to configuration changes");
-      await this._disconnect();
-      await this._connect();
-    }
-  }
-
   /**
    * Apply settings delta and reconnect if anything changed.
    *
    * Handles `language` from base `setLanguage` by converting it to
    * `languages`. All other fields (model, boolean flags) are applied directly.
-   * Reconnects the stream on any change.
+   * Any change reconnects the stream, waiting for the end of the user's turn
+   * if one is in progress.
    *
    * @param delta A settings delta.
    * @returns Record mapping changed field names to their previous values.
    */
   protected override async _updateSettings(delta: STTSettings): Promise<Record<string, unknown>> {
+    if (!(delta instanceof GoogleSTTSettings)) {
+      delta = GoogleSTTSettings.fromMapping(delta.givenFields());
+    }
     const googleDelta = delta as GoogleSTTSettings;
 
     if (
@@ -1045,7 +1071,7 @@ export class GoogleSTTService extends STTService {
     }
 
     // If base set_language sent a Language value, convert to languages list
-    if (isGiven(delta.language)) {
+    if (isGiven(delta.language) && delta.language !== null) {
       googleDelta.languages = [delta.language as Language];
       // A language set this way replaces explicit codes.
       googleDelta.languageCodes = null;
@@ -1063,8 +1089,8 @@ export class GoogleSTTService extends STTService {
 
     const changed = await super._updateSettings(delta);
 
-    if (Object.keys(changed).length > 0) {
-      await this._reconnectIfNeeded();
+    if (Object.keys(changed).length > 0 && !this.#inDoReconnect) {
+      await this._requestReconnect();
     }
 
     return changed;
@@ -1291,13 +1317,30 @@ export class GoogleSTTService extends STTService {
     }
   }
 
+  #inDoReconnect = false;
+
   /**
-   * Called by `STTService._reconnect()`, which buffers the audio meanwhile.
-   * This service only asks for a reconnect for `setLanguageCodes()`, so it
-   * writes the codes, which reconnects the stream if they changed.
+   * Disconnect and reconnect the recognition stream.
+   *
+   * Called by `STTService._reconnect()` inside the reconnecting guard.
+   * Reconnecting a stream that is already gone would leave a streaming task
+   * running past teardown.
+   *
+   * DIVERGENCE: the codes from `setLanguageCodes()` are written first (without
+   * a nested reconnect request); the reconnect below carries them.
    */
   protected override async _doReconnect(): Promise<void> {
-    await this.#applyLanguageCodes();
+    this.#inDoReconnect = true;
+    try {
+      await this.#applyLanguageCodes();
+    } finally {
+      this.#inDoReconnect = false;
+    }
+    if (!this._streamingTask) {
+      return;
+    }
+    await this._disconnect();
+    await this._connect();
   }
 
   /** Initialize streaming recognition config and stream. */
@@ -1310,13 +1353,17 @@ export class GoogleSTTService extends STTService {
     this._streamStartTime = Math.trunc(time() * 1000);
     this._newStream = true;
 
+    // A settings change applies before the reconnect that carries it, so
+    // results still arriving from this stream are labelled with its own codes.
+    this._streamLanguageCodes = this._getLanguageCodes();
+
     const recognitionConfig: Record<string, unknown> = {
       explicitDecodingConfig: {
-        encoding: "LINEAR16",
+        encoding: this._encoding,
         sampleRateHertz: this.sampleRate,
         audioChannelCount: 1,
       },
-      languageCodes: this._getLanguageCodes(),
+      languageCodes: this._streamLanguageCodes,
       model: this._settings.model,
       features: {
         enableAutomaticPunctuation: this._settings.enableAutomaticPunctuation,
@@ -1597,12 +1644,6 @@ export class GoogleSTTService extends STTService {
         if (next.done) break;
         const response = next.value;
 
-        // Check streaming limit
-        if (Math.trunc(time() * 1000) - this._streamStartTime > this.#streamingLimit) {
-          logger.debug("Stream timeout reached in response processing");
-          break;
-        }
-
         if (!response.results || response.results.length === 0) {
           continue;
         }
@@ -1619,7 +1660,7 @@ export class GoogleSTTService extends STTService {
 
           // Google's language codes are the values Language is built from.
           // With "auto" (language detection), the code Google detected.
-          const configured = this._getLanguageCodes()[0];
+          const configured = this._streamLanguageCodes[0];
           const primaryLanguage = (
             configured === "auto" && result.languageCode ? result.languageCode : configured
           ) as Language;

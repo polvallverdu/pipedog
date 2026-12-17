@@ -1,0 +1,45 @@
+{
+  "name": "@pipedog/transport-moq",
+  "version": "0.11.0",
+  "description": "MOQ (Media over QUIC) transport for pipedog: bidirectional audio and RTVI over a MoQ relay or a direct session.",
+  "keywords": [
+    "pipecat",
+    "pipedog",
+    "voice-ai",
+    "conversational-ai",
+    "realtime",
+    "moq",
+    "quic",
+    "transport"
+  ],
+  "license": "BSD-2-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polvallverdu/pipedog.git",
+    "directory": "packages/transport-moq"
+  },
+  "homepage": "https://github.com/polvallverdu/pipedog/tree/main/packages/transport-moq#readme",
+  "bugs": {
+    "url": "https://github.com/polvallverdu/pipedog/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "dependencies": {
+    "@pipedog/asyncio": "workspace:*",
+    "@pipedog/core": "workspace:*"
+  },
+  "pipecat": {
+    "runtimes": [],
+    "upstream": [
+      "src/pipecat/transports/moq"
+    ]
+  }
+}

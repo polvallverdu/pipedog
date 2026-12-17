@@ -1,0 +1,42 @@
+{
+  "name": "@pipedog/moondream",
+  "version": "0.11.0",
+  "description": "Moondream vision service for pipedog: a port of Pipecat's MoondreamService (model inference is not ported yet).",
+  "keywords": [
+    "pipecat",
+    "pipedog",
+    "voice-ai",
+    "conversational-ai",
+    "realtime",
+    "moondream",
+    "vision"
+  ],
+  "license": "BSD-2-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polvallverdu/pipedog.git",
+    "directory": "packages/moondream"
+  },
+  "homepage": "https://github.com/polvallverdu/pipedog/tree/main/packages/moondream#readme",
+  "bugs": {
+    "url": "https://github.com/polvallverdu/pipedog/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./*": "./src/*.ts"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "dependencies": {
+    "@pipedog/core": "workspace:*"
+  },
+  "pipecat": {
+    "runtimes": [],
+    "upstream": [
+      "src/pipecat/services/moondream"
+    ]
+  }
+}

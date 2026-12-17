@@ -26,7 +26,6 @@ import {
   type EndFrame,
   type Frame,
   InterimTranscriptionFrame,
-  TranscriptionFrame,
 } from "@pipedog/core/frames/frames";
 import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import { STTSettings, type STTSettingsOptions } from "@pipedog/core/services/settings";
@@ -94,6 +93,20 @@ export interface XAISTTSettingsOptions extends STTSettingsOptions {
   channels?: number | null | NotGiven;
   /** When true, the server attaches a `speaker` field to each word. */
   diarize?: boolean | null | NotGiven;
+  /** Terms to bias recognition towards (up to 100 terms of 50 characters). */
+  keyterm?: string[] | null | NotGiven;
+  /** When true, transcripts keep disfluencies such as "uh" and "um". */
+  fillerWords?: boolean | null | NotGiven;
+  /** When true, the server applies Inverse Text Normalization. */
+  format?: boolean | null | NotGiven;
+  /** Speech probability (0.0-1.0) above which audio is transcribed. */
+  vadThreshold?: number | null | NotGiven;
+  /** Confidence threshold (0.0-1.0) for semantic end-of-turn detection. */
+  smartTurn?: number | null | NotGiven;
+  /** Milliseconds (1-5000) after which the server marks the turn final. */
+  smartTurnTimeout?: number | null | NotGiven;
+  /** Format string for diarized speaker runs. Applied locally. */
+  speakerFormat?: string | null | NotGiven;
 }
 
 /**
@@ -109,7 +122,30 @@ export interface XAISTTSettingsOptions extends STTSettingsOptions {
  * - `channels`: number of interleaved channels (2-8). Required when
  *   `multichannel` is true.
  * - `diarize`: when true, the server attaches a `speaker` field to each word
- *   identifying the detected speaker.
+ *   identifying the detected speaker. Each contiguous speaker run of a final
+ *   transcript is emitted as its own frame with that speaker as
+ *   `speaker.label`. Interim transcripts are not labelled.
+ * - `keyterm`: terms to bias recognition towards, such as product or proper
+ *   names. Up to 100 terms of 50 characters each.
+ * - `fillerWords`: when true, transcripts keep disfluencies such as "uh" and
+ *   "um" instead of dropping them.
+ * - `format`: when true, the server applies Inverse Text Normalization,
+ *   writing spoken numbers, currency and units in their written form ("one
+ *   hundred dollars" becomes "$100"). Requires `language`, and takes effect
+ *   for ar, de, en, es, fr, ja, pt, ru, sv, vi and zh.
+ * - `vadThreshold`: speech probability, 0.0-1.0, above which audio is sent
+ *   for transcription. Server default is 0.08; lower it for quiet or noisy
+ *   speech.
+ * - `smartTurn`: confidence threshold, 0.0-1.0, for the server's semantic
+ *   end-of-turn detection. When set, `speech_final` follows the detected turn
+ *   rather than the `endpointing` silence timer.
+ * - `smartTurnTimeout`: milliseconds, 1-5000, after which the server marks
+ *   the turn final even if end-of-turn detection has not fired.
+ * - `speakerFormat`: optional format string for diarized speaker runs. Use
+ *   `{speaker}` for the speaker label, `{text}` for the transcript text, and
+ *   `{speaker_number}` for the speaker's order of first appearance in the
+ *   session (`1`, `2`, ...), e.g. `"{speaker}: {text}"`. If null, transcript
+ *   text is not modified. Applied locally, so changing it does not reconnect.
  */
 export class XAISTTSettings extends STTSettings {
   interimResults: boolean | NotGiven = NOT_GIVEN;
@@ -117,6 +153,16 @@ export class XAISTTSettings extends STTSettings {
   multichannel: boolean | null | NotGiven = NOT_GIVEN;
   channels: number | null | NotGiven = NOT_GIVEN;
   diarize: boolean | null | NotGiven = NOT_GIVEN;
+  keyterm: string[] | null | NotGiven = NOT_GIVEN;
+  fillerWords: boolean | null | NotGiven = NOT_GIVEN;
+  format: boolean | null | NotGiven = NOT_GIVEN;
+  vadThreshold: number | null | NotGiven = NOT_GIVEN;
+  smartTurn: number | null | NotGiven = NOT_GIVEN;
+  smartTurnTimeout: number | null | NotGiven = NOT_GIVEN;
+  speakerFormat: string | null | NotGiven = NOT_GIVEN;
+
+  /** Fields applied locally to transcripts; changing them needs no reconnect. */
+  static readonly LOCAL_FIELDS: ReadonlySet<string> = new Set(["speakerFormat"]);
 
   constructor(options: XAISTTSettingsOptions = {}) {
     super(options);
@@ -130,7 +176,7 @@ export interface XAISTTServiceOptions extends WebsocketSTTServiceOptions {
   /** WebSocket endpoint URL. Defaults to "wss://api.x.ai/v1/stt". */
   wsUrl?: string;
   /**
-   * Audio encoding. One of "pcm" (signed 16-bit LE), "mulaw", or "alaw".
+   * Audio encoding. One of "pcm" (signed 16-bit LE), "mulaw", "alaw", or "opus".
    * Defaults to "pcm".
    */
   encoding?: string;
@@ -179,7 +225,7 @@ export class XAISTTService extends WebsocketSTTService {
    *   16000, 22050, 24000, 44100, 48000. If null, uses the input sample rate
    *   from the start frame.
    * @param options.encoding Audio encoding. One of "pcm" (signed 16-bit LE),
-   *   "mulaw", or "alaw". Defaults to "pcm".
+   *   "mulaw", "alaw", or "opus". Defaults to "pcm".
    * @param options.settings Runtime-updatable settings overriding defaults.
    * @param options.ttfsP99Latency P99 latency from speech end to final
    *   transcript in seconds. See https://github.com/pipecat-ai/stt-benchmark.
@@ -194,6 +240,13 @@ export class XAISTTService extends WebsocketSTTService {
       multichannel: null,
       channels: null,
       diarize: null,
+      keyterm: null,
+      fillerWords: null,
+      format: null,
+      vadThreshold: null,
+      smartTurn: null,
+      smartTurnTimeout: null,
+      speakerFormat: null,
     });
     if (options.settings !== undefined && options.settings !== null) {
       defaultSettings.applyUpdate(options.settings);
@@ -236,7 +289,8 @@ export class XAISTTService extends WebsocketSTTService {
    */
   protected override async _updateSettings(delta: STTSettings): Promise<Record<string, unknown>> {
     const changed = await super._updateSettings(delta);
-    if (Object.keys(changed).length === 0) {
+    const local = (this.constructor as typeof XAISTTService).Settings.LOCAL_FIELDS;
+    if (!Object.keys(changed).some((key) => !local.has(key))) {
       return changed;
     }
     await this._disconnect();
@@ -302,12 +356,26 @@ export class XAISTTService extends WebsocketSTTService {
       ["multichannel", s.multichannel],
       ["channels", s.channels],
       ["diarize", s.diarize],
+      ["keyterm", s.keyterm],
+      ["filler_words", s.fillerWords],
+      ["format", s.format],
+      ["vad_threshold", s.vadThreshold],
+      ["smart_turn", s.smartTurn],
+      ["smart_turn_timeout", s.smartTurnTimeout],
     ];
     for (const [key, val] of optionalFields) {
       if (val === null || val === NOT_GIVEN) {
         continue;
       }
-      params.append(key, typeof val === "boolean" ? String(val).toLowerCase() : String(val));
+      if (Array.isArray(val)) {
+        // `keyterm` is a repeatable parameter, so its list value expands into
+        // one query pair per term.
+        for (const item of val) {
+          params.append(key, String(item));
+        }
+      } else {
+        params.append(key, typeof val === "boolean" ? String(val).toLowerCase() : String(val));
+      }
     }
 
     return `${this._wsUrl}?${params.toString()}`;
@@ -478,19 +546,17 @@ export class XAISTTService extends WebsocketSTTService {
         ? options.language
         : this._languageForFrame();
 
+    let words: [string, unknown][] | null = null;
+    if (this._settings.diarize) {
+      words = ((message.words as Dict[] | null | undefined) ?? []).map(
+        (word): [string, unknown] => [word.text || word.word || "", word.speaker ?? null],
+      );
+    }
+    const runs = this._diarizedRuns(text, words);
     // Report usage before the transcription frame so tracing can attach it
     // to the STT span the frame closes.
     await this.emitSttUsageMetrics();
-    await this.pushFrame(
-      new TranscriptionFrame({
-        text,
-        userId: this._userId,
-        timestamp: timeNowIso8601(),
-        language,
-        result: message,
-        finalized: true,
-      }),
-    );
+    await this._pushTranscriptionRuns(runs, { language, result: message, finalized: true });
     await this._traceTranscription(text, true, language);
   }
 

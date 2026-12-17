@@ -18,6 +18,7 @@
 import type { Event as AsyncioEvent } from "@pipedog/asyncio";
 import type { FileStorage } from "@pipedog/core/utils/file_storage";
 import { logger } from "@pipedog/core/utils/logger";
+import { SIPMediaEncryption } from "@pipedog/transport-sip/media_encryption";
 import type { SmallWebRTCConnection } from "@pipedog/transport-smallwebrtc/connection";
 import type { FastAPIWebSocket } from "@pipedog/transport-websocket/fastapi";
 
@@ -43,26 +44,63 @@ interface FieldSpec {
   name: string;
   /** The wire (alias) key, when it differs from `name`. */
   alias?: string;
-  /** `str | None`, `dict`, or `str | dict | None`. */
-  kind: "str" | "dict" | "str_or_dict";
+  /**
+   * `str | None`, `dict`, `str | dict | None`, `str`, `bool`, `list[str]`,
+   * `list[dict]`, or `dict | None`.
+   */
+  kind:
+    | "str"
+    | "dict"
+    | "str_or_dict"
+    | "req_str"
+    | "bool"
+    | "str_list"
+    | "dict_list"
+    | "dict_or_null";
 }
 
+const KIND_EXPECTED: Record<FieldSpec["kind"], string> = {
+  str: "a valid string",
+  dict: "a valid dictionary",
+  str_or_dict: "a valid string or dictionary",
+  req_str: "a valid string",
+  bool: "a valid boolean",
+  str_list: "a valid list",
+  dict_list: "a valid list",
+  dict_or_null: "a valid dictionary",
+};
+
 function validateField(field: FieldSpec, value: unknown, model: string): unknown {
-  const ok =
-    field.kind === "str"
-      ? value === null || typeof value === "string"
-      : field.kind === "dict"
-        ? isRecord(value)
-        : value === null || typeof value === "string" || isRecord(value);
+  let ok: boolean;
+  switch (field.kind) {
+    case "str":
+      ok = value === null || typeof value === "string";
+      break;
+    case "req_str":
+      ok = typeof value === "string";
+      break;
+    case "dict":
+      ok = isRecord(value);
+      break;
+    case "str_or_dict":
+      ok = value === null || typeof value === "string" || isRecord(value);
+      break;
+    case "bool":
+      ok = typeof value === "boolean";
+      break;
+    case "str_list":
+      ok = Array.isArray(value) && value.every((v) => typeof v === "string");
+      break;
+    case "dict_list":
+      ok = Array.isArray(value) && value.every(isRecord);
+      break;
+    case "dict_or_null":
+      ok = value === null || isRecord(value);
+      break;
+  }
   if (!ok) {
-    const expected =
-      field.kind === "str"
-        ? "a valid string"
-        : field.kind === "dict"
-          ? "a valid dictionary"
-          : "a valid string or dictionary";
     throw new CallDataValidationError(
-      `1 validation error for ${model}\n${field.alias ?? field.name}\n  Input should be ${expected}`,
+      `1 validation error for ${model}\n${field.alias ?? field.name}\n  Input should be ${KIND_EXPECTED[field.kind]}`,
     );
   }
   return value;
@@ -156,7 +194,7 @@ export class CallData {
     const consumed = new Set<string>();
     for (const field of cls.fields) {
       for (const key of field.alias ? [field.alias, field.name] : [field.name]) {
-        if (key in data) {
+        if (Object.hasOwn(data, key)) {
           consumed.add(key);
           (model as unknown as JsonDict)[field.prop] = validateField(field, data[key], cls.name);
           break;
@@ -190,20 +228,20 @@ export class CallData {
    */
   getItem(key: string): unknown {
     const wire = this._wireDict();
-    if (!(key in wire)) throw new Error(`KeyError: '${key}'`);
+    if (!Object.hasOwn(wire, key)) throw new Error(`KeyError: '${key}'`);
     return wire[key];
   }
 
   /** `"call_id" in call_data`: true only when the provider set the value. */
   has(key: string): boolean {
     const wire = this._wireDict();
-    return key in wire && wire[key] !== null && wire[key] !== undefined;
+    return Object.hasOwn(wire, key) && wire[key] !== null && wire[key] !== undefined;
   }
 
   /** Dict-style `.get`, returning `defaultValue` when the key is missing or unset. */
   get(key: string, defaultValue: unknown = null): unknown {
     const wire = this._wireDict();
-    const value = key in wire ? wire[key] : defaultValue;
+    const value = Object.hasOwn(wire, key) ? wire[key] : defaultValue;
     return value === null || value === undefined ? defaultValue : value;
   }
 
@@ -258,6 +296,87 @@ export class ExotelCallData extends CallData {
     super(options);
     this.accountSid = options.accountSid ?? null;
     this.customParameters = options.customParameters ?? null;
+  }
+}
+
+export interface AmazonConnectCallDataOptions extends CallDataOptions {
+  /** The A2A session ID. A reconnected voice session reuses it. */
+  contextId?: string | null;
+  /** ARN of the Connect instance. */
+  instanceArn?: string | null;
+  /** ARN of the Connect contact. */
+  contactArn?: string | null;
+  /** Whether Connect negotiated audio streaming (voice) rather than text (chat). */
+  isAudio?: boolean;
+  /**
+   * `"HANDOFF"` when the agent talks to the customer, `"DELEGATE"` when it
+   * handles a request for Connect's own AI agent.
+   */
+  interactionMode?: string;
+  /** The finish types the orchestrator can route on. */
+  supportedFinishTypes?: string[];
+  /** Conversation so far, as A2A messages, oldest first. */
+  history?: JsonDict[];
+  /** Customer address, system address and channel, when Connect shares them. */
+  contactContext?: JsonDict | null;
+  /** The raw `INIT_SESSION` frame, which `createTransport` hands to the serializer. */
+  initMessage?: string;
+}
+
+/**
+ * Amazon Connect parsed handshake data, from the `INIT_SESSION` request.
+ *
+ * `callId` is the contact ARN and `streamId` the A2A session (context) ID.
+ */
+export class AmazonConnectCallData extends CallData {
+  protected static override fields: readonly FieldSpec[] = [
+    ...CallData.fields,
+    { prop: "contextId", name: "context_id", kind: "str" },
+    { prop: "instanceArn", name: "instance_arn", kind: "str" },
+    { prop: "contactArn", name: "contact_arn", kind: "str" },
+    { prop: "isAudio", name: "is_audio", kind: "bool" },
+    { prop: "interactionMode", name: "interaction_mode", kind: "req_str" },
+    { prop: "supportedFinishTypes", name: "supported_finish_types", kind: "str_list" },
+    { prop: "history", name: "history", kind: "dict_list" },
+    { prop: "contactContext", name: "contact_context", kind: "dict_or_null" },
+    { prop: "initMessage", name: "init_message", kind: "req_str" },
+  ];
+
+  /** The A2A session ID. A reconnected voice session reuses it. */
+  contextId: string | null;
+  /** ARN of the Connect instance. */
+  instanceArn: string | null;
+  /** ARN of the Connect contact. */
+  contactArn: string | null;
+  /** Whether Connect negotiated audio streaming (voice) rather than text (chat). */
+  isAudio: boolean;
+  /** `"HANDOFF"` or `"DELEGATE"`. */
+  interactionMode: string;
+  /** The finish types the orchestrator can route on. */
+  supportedFinishTypes: string[];
+  /** Conversation so far, as A2A messages, oldest first. */
+  history: JsonDict[];
+  /** Customer address, system address and channel, when Connect shares them. */
+  contactContext: JsonDict | null;
+  /** The raw `INIT_SESSION` frame. */
+  initMessage: string;
+
+  constructor(options: AmazonConnectCallDataOptions = {}) {
+    super(options);
+    this.contextId = options.contextId ?? null;
+    this.instanceArn = options.instanceArn ?? null;
+    this.contactArn = options.contactArn ?? null;
+    this.isAudio = options.isAudio ?? false;
+    this.interactionMode = options.interactionMode ?? "HANDOFF";
+    this.supportedFinishTypes = options.supportedFinishTypes ?? [];
+    this.history = options.history ?? [];
+    this.contactContext = options.contactContext ?? null;
+    this.initMessage = options.initMessage ?? "";
+  }
+
+  /** Whether the agent handles a request for Connect's own AI agent, not the customer. */
+  get isDelegated(): boolean {
+    return this.interactionMode === "DELEGATE";
   }
 }
 
@@ -555,6 +674,147 @@ export class LiveKitRunnerArguments extends RunnerArguments {
     this.roomName = options.roomName;
     this.url = options.url;
     this.token = options.token;
+  }
+}
+
+export interface SIPRunnerArgumentsOptions extends RunnerArgumentsOptions {
+  /** The user part of `sip:user@domain`. */
+  user: string;
+  /** Registration domain; may carry a port. */
+  domain: string;
+  /** Authentication password; may be empty. */
+  password?: string;
+  /** SIP transport: `"udp"`, `"tcp"`, or `"tls"`. */
+  transport?: string;
+  /** Codec preference order by stack name; `null` uses the stack default. */
+  audioCodecs?: readonly string[] | null;
+  /** Digest username when the credential store keys it differently from `user`. */
+  authUser?: string | null;
+  /** Extra baresip account parameters, each a `"key=value"` string. */
+  extraParams?: readonly string[] | null;
+  /** Seconds between registration refreshes; 0 disables registration (trunk mode). */
+  regInterval?: number;
+  /** Seconds without received audio after which a call is declared dead; 0 disables. */
+  rtpTimeout?: number;
+  /** A canonical lowercase UUID identifying this endpoint across restarts (RFC 5626). */
+  instanceId?: string | null;
+  /** Lowest severity captured from the native SIP stack's logging. */
+  nativeLogLevel?: string;
+  /** Log every SIP message sent and received, verbatim. */
+  sipTrace?: boolean;
+  /** Restrict the stack to one local interface, by name or address. */
+  netInterface?: string | null;
+  /** A fixed local SIP port, for inbound calls over UDP and TCP. */
+  sipPort?: number | null;
+  /** The receive jitter buffer: `"off"`, `"fixed"`, or `"adaptive"`. */
+  jitterBufferMode?: string | null;
+  /** `[min, max]` in milliseconds for a fixed or adaptive buffer. */
+  jitterBufferMs?: readonly [number, number] | null;
+  /** Whether call media is encrypted. */
+  mediaEncryption?: SIPMediaEncryption;
+  /** Extra lines for the SIP stack's configuration, each a `"key value"` string. */
+  extraConfig?: readonly string[] | null;
+}
+
+/**
+ * SIP transport session arguments for the runner.
+ *
+ * Used to launch a bot on a `SIPTransport`. baresip registers with the SIP
+ * server itself, so there is no HTTP signaling route; the development runner
+ * reads the account from the `SIP_USER`, `SIP_PASS`, `SIP_DOMAIN`,
+ * `SIP_TRANSPORT`, `SIP_AUDIO_CODECS`, `SIP_AUTH_USER`, `SIP_REG_INTERVAL`,
+ * `SIP_RTP_TIMEOUT`, `SIP_INSTANCE_ID`, `SIP_NET_INTERFACE`, `SIP_PORT`, and
+ * `SIP_JITTER_BUFFER` environment variables. Without `SIP_USER` and
+ * `SIP_DOMAIN`, the runner provisions a temporary SIP client on the Daily
+ * domain instead (`DAILY_API_KEY`) and deletes it when the bot exits. For
+ * debugging, `SIP_NATIVE_LOG_LEVEL` and `SIP_TRACE` control the native
+ * stack's logging. The account may also arrive in the request body as
+ * `body["sip_client"]` (a Daily SIP-trunk notification), which `configure()`
+ * (`@pipedog/runner/sip`) reads first. Building this type by hand is the
+ * advanced layer: `sipRunnerArguments()` builds it from an account and the
+ * environment, and `createTransport()` does so itself for plain
+ * `RunnerArguments` whose body or environment holds the account.
+ *
+ * Fields:
+ * - `user`: the user part of `sip:user@domain`.
+ * - `domain`: registration domain; may carry a port.
+ * - `password`: authentication password; may be empty.
+ * - `transport`: `"udp"`, `"tcp"`, or `"tls"`.
+ * - `audioCodecs`: codec preference order by stack name (e.g.
+ *   `["opus/48000/2", "PCMU/8000/1"]`); `null` uses the stack default.
+ * - `authUser`: digest username when the credential store keys it differently
+ *   from `user` (credential-list trunks).
+ * - `mediaEncryption`: whether call media is encrypted. `NONE` accepts a
+ *   received call either way; `SRTP` encrypts every call and refuses a
+ *   received one that offers none.
+ * - `extraParams`: extra baresip account parameters, each a `"key=value"`
+ *   string, appended verbatim to the SIP address-of-record, e.g.
+ *   `["medianat=stun", "stunserver=stun:HOST:PORT"]` for media-NAT traversal
+ *   behind an endpoint-independent NAT, `medianat=turn` behind a symmetric
+ *   one, and `medianat=ice` only when the peer also speaks ICE. `null` adds
+ *   nothing.
+ * - `regInterval`: seconds between registration refreshes; 0 disables
+ *   registration entirely (trunk mode).
+ * - `rtpTimeout`: seconds without received audio after which a call is
+ *   declared dead and closed; 0 disables detection. Defaults to 30.
+ * - `instanceId`: a canonical lowercase UUID identifying this endpoint across
+ *   restarts (RFC 5626 `+sip.instance`); `null` sends no instance parameter.
+ * - `nativeLogLevel`: lowest severity captured from the native SIP stack's own
+ *   logging (`"debug"`, `"info"`, `"warning"`, or `"error"`).
+ * - `sipTrace`: log every SIP message sent and received, verbatim. Contains
+ *   authentication material: keep it off in production.
+ * - `netInterface`: restrict the stack to one local interface, by name or
+ *   address; `null` lets the OS pick the source address per destination.
+ * - `sipPort`: a fixed local SIP port, for inbound calls over UDP and TCP (the
+ *   stack cannot accept TLS connections); `null` binds an ephemeral port.
+ * - `jitterBufferMode`: the receive jitter buffer: `"off"`, `"fixed"`, or
+ *   `"adaptive"`; `null` selects the transport's default, a fixed 40-60 ms
+ *   buffer.
+ * - `jitterBufferMs`: `[min, max]` in milliseconds for a fixed or adaptive
+ *   buffer; `null` with no mode selects the default.
+ * - `extraConfig`: extra lines for the SIP stack's configuration, each a
+ *   `"key value"` string in baresip's own syntax, appended verbatim.
+ */
+export class SIPRunnerArguments extends RunnerArguments {
+  user: string;
+  domain: string;
+  password: string;
+  transport: string;
+  audioCodecs: readonly string[] | null;
+  authUser: string | null;
+  extraParams: readonly string[] | null;
+  regInterval: number;
+  rtpTimeout: number;
+  instanceId: string | null;
+  nativeLogLevel: string;
+  sipTrace: boolean;
+  netInterface: string | null;
+  sipPort: number | null;
+  jitterBufferMode: string | null;
+  jitterBufferMs: readonly [number, number] | null;
+  mediaEncryption: SIPMediaEncryption;
+  extraConfig: readonly string[] | null;
+
+  constructor(options: SIPRunnerArgumentsOptions) {
+    super(options);
+    this.user = options.user;
+    this.domain = options.domain;
+    this.password = options.password ?? "";
+    this.transport = options.transport ?? "udp";
+    this.audioCodecs = options.audioCodecs ?? null;
+    this.authUser = options.authUser ?? null;
+    this.extraParams = options.extraParams ?? null;
+    this.regInterval = options.regInterval ?? 240;
+    this.rtpTimeout = options.rtpTimeout ?? 30;
+    this.instanceId = options.instanceId ?? null;
+    this.nativeLogLevel = options.nativeLogLevel ?? "warning";
+    this.sipTrace = options.sipTrace ?? false;
+    this.netInterface = options.netInterface ?? null;
+    this.sipPort = options.sipPort ?? null;
+    this.jitterBufferMode = options.jitterBufferMode ?? null;
+    this.jitterBufferMs = options.jitterBufferMs ?? null;
+    this.mediaEncryption = options.mediaEncryption ?? SIPMediaEncryption.NONE;
+    this.extraConfig = options.extraConfig ?? null;
   }
 }
 

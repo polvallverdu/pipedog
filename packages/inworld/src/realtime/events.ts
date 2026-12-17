@@ -272,23 +272,44 @@ export interface TurnDetectionOptions {
   eagerness?: string | null;
   createResponse?: boolean | null;
   interruptResponse?: boolean | null;
+  threshold?: number | null;
+  prefixPaddingMs?: number | null;
+  silenceDurationMs?: number | null;
+  idleTimeoutMs?: number | null;
 }
 
 /**
  * Server-side voice activity detection configuration.
  *
- * - `type`: detection type. "server_vad" for standard VAD, "semantic_vad"
- *   for semantic-based detection.
+ * Inworld has retired "server_vad": it still accepts the type but runs
+ * "semantic_vad" with "medium" eagerness instead, and ignores the four
+ * tuning fields that belonged to it.
+ *
+ * - `type`: detection type, "semantic_vad". "server_vad" is retired and
+ *   Inworld runs it as "semantic_vad" with "medium" eagerness.
  * - `eagerness`: how eagerly to detect end of turn. Options: "low",
  *   "medium", "high".
  * - `createResponse`: whether to automatically create a response on turn end.
  * - `interruptResponse`: whether user speech interrupts the current response.
+ * - `threshold`: speech detection cutoff (0.0-1.0). Belonged to "server_vad";
+ *   Inworld ignores it.
+ * - `prefixPaddingMs`: pre-speech audio retained before an utterance, in
+ *   milliseconds. Belonged to "server_vad"; Inworld ignores it.
+ * - `silenceDurationMs`: trailing silence required to finalize a turn, in
+ *   milliseconds. Belonged to "server_vad"; Inworld ignores it.
+ * - `idleTimeoutMs`: milliseconds without detected speech after which the
+ *   server emits an idle timeout. Belonged to "server_vad"; Inworld ignores
+ *   it and never sends the timeout.
  */
 export class TurnDetection extends BaseModel {
   type: "server_vad" | "semantic_vad" | null;
   eagerness: string | null;
   createResponse: boolean | null;
   interruptResponse: boolean | null;
+  threshold: number | null;
+  prefixPaddingMs: number | null;
+  silenceDurationMs: number | null;
+  idleTimeoutMs: number | null;
 
   constructor(options: TurnDetectionOptions = {}) {
     super();
@@ -296,24 +317,38 @@ export class TurnDetection extends BaseModel {
     this.eagerness = options.eagerness ?? null;
     this.createResponse = options.createResponse ?? null;
     this.interruptResponse = options.interruptResponse ?? null;
+    this.threshold = options.threshold ?? null;
+    this.prefixPaddingMs = options.prefixPaddingMs ?? null;
+    this.silenceDurationMs = options.silenceDurationMs ?? null;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? null;
   }
 }
 
 export interface InputTranscriptionOptions {
   model?: string | null;
+  language?: string | null;
+  prompts?: string[] | null;
 }
 
 /**
  * Configuration for input audio transcription.
  *
  * - `model`: the STT model to use for transcription.
+ * - `language`: BCP-47 language code (e.g. "en", "es"). The model
+ *   auto-detects the language when omitted.
+ * - `prompts`: expected words or phrases, such as names or domain
+ *   vocabulary, to help the STT model recognize them.
  */
 export class InputTranscription extends BaseModel {
   model: string | null;
+  language: string | null;
+  prompts: string[] | null;
 
   constructor(options: InputTranscriptionOptions = {}) {
     super();
     this.model = options.model ?? null;
+    this.language = options.language ?? null;
+    this.prompts = options.prompts ?? null;
   }
 }
 
@@ -321,10 +356,30 @@ export class InputTranscription extends BaseModel {
 // Audio configuration
 //
 
+export interface NoiseReductionOptions {
+  type: "near_field" | "far_field";
+}
+
+/**
+ * Noise reduction applied to input audio.
+ *
+ * - `type`: microphone profile to tune the filter for: "near_field" for
+ *   headsets and handsets, "far_field" for speakerphones and rooms.
+ */
+export class NoiseReduction extends BaseModel {
+  type: "near_field" | "far_field";
+
+  constructor(options: NoiseReductionOptions) {
+    super();
+    this.type = required(options, "type", "NoiseReduction");
+  }
+}
+
 export interface AudioInputOptions {
   format?: PCMAudioFormat | PCMUAudioFormat | PCMAAudioFormat | null;
   transcription?: InputTranscription | null;
   turnDetection?: TurnDetection | null;
+  noiseReduction?: NoiseReduction | null;
 }
 
 /**
@@ -333,23 +388,28 @@ export interface AudioInputOptions {
  * - `format`: the format configuration for input audio.
  * - `transcription`: configuration for input audio transcription.
  * - `turnDetection`: configuration for turn detection.
+ * - `noiseReduction`: noise reduction applied to input audio. Disabled
+ *   when omitted.
  */
 export class AudioInput extends BaseModel {
   static override _nested: Record<string, Resolver> = {
     format: audioFormat,
     transcription: model(InputTranscription),
     turnDetection: model(TurnDetection),
+    noiseReduction: model(NoiseReduction),
   };
 
   format: PCMAudioFormat | PCMUAudioFormat | PCMAAudioFormat | null;
   transcription: InputTranscription | null;
   turnDetection: TurnDetection | null;
+  noiseReduction: NoiseReduction | null;
 
   constructor(options: AudioInputOptions = {}) {
     super();
     this.format = options.format ?? null;
     this.transcription = options.transcription ?? null;
     this.turnDetection = options.turnDetection ?? null;
+    this.noiseReduction = options.noiseReduction ?? null;
   }
 }
 
@@ -357,6 +417,7 @@ export interface AudioOutputOptions {
   format?: PCMAudioFormat | PCMUAudioFormat | PCMAAudioFormat | null;
   model?: string | null;
   voice?: string | null;
+  speed?: number | null;
 }
 
 /**
@@ -365,6 +426,7 @@ export interface AudioOutputOptions {
  * - `format`: the format configuration for output audio.
  * - `model`: the TTS model to use (e.g. "inworld-tts-2").
  * - `voice`: the voice ID to use (e.g. "Sarah", "Clive").
+ * - `speed`: speaking rate, from 0.25 to 1.5.
  */
 export class AudioOutput extends BaseModel {
   static override _nested: Record<string, Resolver> = { format: audioFormat };
@@ -372,12 +434,14 @@ export class AudioOutput extends BaseModel {
   format: PCMAudioFormat | PCMUAudioFormat | PCMAAudioFormat | null;
   model: string | null;
   voice: string | null;
+  speed: number | null;
 
   constructor(options: AudioOutputOptions = {}) {
     super();
     this.format = options.format ?? null;
     this.model = options.model ?? null;
     this.voice = options.voice ?? null;
+    this.speed = options.speed ?? null;
   }
 }
 
@@ -452,6 +516,110 @@ export type InworldTool = FunctionTool | Record<string, unknown>;
 /** The tools a session can carry. */
 export type SessionTools = ToolsSchema | (FunctionSchema | DirectFunction)[] | InworldTool[];
 
+export interface ReasoningConfigOptions {
+  effort?: "NONE" | "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | null;
+  maxTokens?: number | null;
+  exclude?: boolean | null;
+}
+
+/**
+ * Reasoning controls for models that support them.
+ *
+ * - `effort`: how much reasoning the model does, from "NONE" to "XHIGH".
+ *   Inworld applies "MEDIUM" when a reasoning object is present without an
+ *   effort.
+ * - `maxTokens`: ceiling on reasoning tokens, sent as `maxTokens`.
+ * - `exclude`: whether reasoning tokens are generated but left out of the
+ *   response text.
+ */
+export class ReasoningConfig extends BaseModel {
+  static override _aliases: Record<string, string> = { maxTokens: "maxTokens" };
+
+  effort: "NONE" | "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | null;
+  maxTokens: number | null;
+  exclude: boolean | null;
+
+  constructor(options: ReasoningConfigOptions = {}) {
+    super();
+    const opts = options as ReasoningConfigOptions & { max_tokens?: number | null };
+    this.effort = options.effort ?? null;
+    // populate_by_name: both the field name and the alias are accepted.
+    this.maxTokens = options.maxTokens ?? opts.max_tokens ?? null;
+    this.exclude = options.exclude ?? null;
+  }
+}
+
+export interface TextGenerationConfigOptions {
+  reasoning?: ReasoningConfig | null;
+  temperature?: number | null;
+  topP?: number | null;
+  maxNewTokens?: number | null;
+  frequencyPenalty?: number | null;
+  presencePenalty?: number | null;
+  repetitionPenalty?: number | null;
+  stopSequences?: string[] | null;
+  seed?: number | null;
+}
+
+/**
+ * LLM generation parameters for a session.
+ *
+ * - `reasoning`: reasoning controls.
+ * - `temperature`: sampling temperature.
+ * - `topP`: nucleus sampling probability, sent as `topP`.
+ * - `maxNewTokens`: maximum tokens the model generates per response, sent
+ *   as `maxNewTokens`.
+ * - `frequencyPenalty`: frequency penalty, sent as `frequencyPenalty`.
+ * - `presencePenalty`: presence penalty, sent as `presencePenalty`.
+ * - `repetitionPenalty`: repetition penalty, sent as `repetitionPenalty`.
+ * - `stopSequences`: strings that end generation when the model produces
+ *   them, sent as `stopSequences`.
+ * - `seed`: seed for sampling, for runs that should repeat.
+ */
+export class TextGenerationConfig extends BaseModel {
+  static override _nested: Record<string, Resolver> = { reasoning: model(ReasoningConfig) };
+  static override _aliases: Record<string, string> = {
+    topP: "topP",
+    maxNewTokens: "maxNewTokens",
+    frequencyPenalty: "frequencyPenalty",
+    presencePenalty: "presencePenalty",
+    repetitionPenalty: "repetitionPenalty",
+    stopSequences: "stopSequences",
+  };
+
+  reasoning: ReasoningConfig | null;
+  temperature: number | null;
+  topP: number | null;
+  maxNewTokens: number | null;
+  frequencyPenalty: number | null;
+  presencePenalty: number | null;
+  repetitionPenalty: number | null;
+  stopSequences: string[] | null;
+  seed: number | null;
+
+  constructor(options: TextGenerationConfigOptions = {}) {
+    super();
+    const opts = options as TextGenerationConfigOptions & {
+      top_p?: number | null;
+      max_new_tokens?: number | null;
+      frequency_penalty?: number | null;
+      presence_penalty?: number | null;
+      repetition_penalty?: number | null;
+      stop_sequences?: string[] | null;
+    };
+    this.reasoning = options.reasoning ?? null;
+    this.temperature = options.temperature ?? null;
+    // populate_by_name: both the field names and the aliases are accepted.
+    this.topP = options.topP ?? opts.top_p ?? null;
+    this.maxNewTokens = options.maxNewTokens ?? opts.max_new_tokens ?? null;
+    this.frequencyPenalty = options.frequencyPenalty ?? opts.frequency_penalty ?? null;
+    this.presencePenalty = options.presencePenalty ?? opts.presence_penalty ?? null;
+    this.repetitionPenalty = options.repetitionPenalty ?? opts.repetition_penalty ?? null;
+    this.stopSequences = options.stopSequences ?? opts.stop_sequences ?? null;
+    this.seed = options.seed ?? null;
+  }
+}
+
 export interface SessionPropertiesOptions {
   type?: string | null;
   model?: string | null;
@@ -459,6 +627,10 @@ export interface SessionPropertiesOptions {
   temperature?: number | null;
   outputModalities?: Modality[] | null;
   audio?: AudioConfiguration | null;
+  maxOutputTokens?: number | "inf" | null;
+  toolChoice?: "none" | "auto" | "required" | Record<string, unknown> | null;
+  truncation?: "auto" | "disabled" | Record<string, unknown> | null;
+  textGenerationConfig?: TextGenerationConfig | null;
   tools?: SessionTools | null;
   providerData?: Record<string, unknown> | null;
 }
@@ -473,11 +645,22 @@ export interface SessionPropertiesOptions {
  * - `outputModalities`: output modalities (e.g. ["audio", "text"]).
  * - `audio`: audio configuration including input (transcription, turn
  *   detection) and output (TTS model, voice).
+ * - `maxOutputTokens`: ceiling on the tokens a response may contain, from 1
+ *   to 4096, or "inf" for the model's own limit.
+ * - `toolChoice`: how the model picks a tool: "none", "auto", "required", or
+ *   an object naming a specific function or MCP server.
+ * - `truncation`: how the conversation is trimmed to fit the context window:
+ *   "auto", "disabled", or an object pinning a retention ratio.
+ * - `textGenerationConfig`: LLM generation parameters, including reasoning
+ *   controls.
  * - `tools`: available tools for the assistant.
  * - `providerData`: provider-specific data, sent as `providerData`.
  */
 export class SessionProperties extends BaseModel {
-  static override _nested: Record<string, Resolver> = { audio: model(AudioConfiguration) };
+  static override _nested: Record<string, Resolver> = {
+    audio: model(AudioConfiguration),
+    textGenerationConfig: model(TextGenerationConfig),
+  };
   static override _aliases: Record<string, string> = { providerData: "providerData" };
 
   /** The model's fields (pydantic's `model_fields`): camelCase field name to wire key. */
@@ -488,6 +671,10 @@ export class SessionProperties extends BaseModel {
     temperature: "temperature",
     outputModalities: "output_modalities",
     audio: "audio",
+    maxOutputTokens: "max_output_tokens",
+    toolChoice: "tool_choice",
+    truncation: "truncation",
+    textGenerationConfig: "text_generation_config",
     tools: "tools",
     providerData: "provider_data",
   };
@@ -498,6 +685,10 @@ export class SessionProperties extends BaseModel {
   temperature: number | null;
   outputModalities: Modality[] | null;
   audio: AudioConfiguration | null;
+  maxOutputTokens: number | "inf" | null;
+  toolChoice: "none" | "auto" | "required" | Record<string, unknown> | null;
+  truncation: "auto" | "disabled" | Record<string, unknown> | null;
+  textGenerationConfig: TextGenerationConfig | null;
   // Tools provided by the user may be a ToolsSchema or a plain list of standard
   // tools (normalized to a ToolsSchema on construction); a list of
   // provider-native InworldTool objects passes through.
@@ -513,6 +704,10 @@ export class SessionProperties extends BaseModel {
     this.temperature = options.temperature ?? null;
     this.outputModalities = options.outputModalities ?? null;
     this.audio = options.audio ?? null;
+    this.maxOutputTokens = options.maxOutputTokens ?? null;
+    this.toolChoice = options.toolChoice ?? null;
+    this.truncation = options.truncation ?? null;
+    this.textGenerationConfig = options.textGenerationConfig ?? null;
     this.tools = SessionProperties._normalizeTools(options.tools ?? null);
     // populate_by_name: both the field name and the alias are accepted.
     this.providerData = options.providerData ?? opts.provider_data ?? null;
@@ -1086,8 +1281,6 @@ export interface InputAudioBufferSpeechStartedOptions extends ServerEventOptions
 /**
  * Event indicating speech has started in the input audio buffer.
  *
- * Only sent when turn_detection is "server_vad".
- *
  * - `type`: event type, always "input_audio_buffer.speech_started".
  * - `itemId`: ID of the associated conversation item.
  */
@@ -1110,8 +1303,6 @@ export interface InputAudioBufferSpeechStoppedOptions extends ServerEventOptions
 
 /**
  * Event indicating speech has stopped in the input audio buffer.
- *
- * Only sent when turn_detection is "server_vad".
  *
  * - `type`: event type, always "input_audio_buffer.speech_stopped".
  * - `itemId`: ID of the associated conversation item.

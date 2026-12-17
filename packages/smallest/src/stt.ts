@@ -28,7 +28,6 @@ import {
   ErrorFrame,
   type Frame,
   InterimTranscriptionFrame,
-  TranscriptionFrame,
   VADUserStoppedSpeakingFrame,
 } from "@pipedog/core/frames/frames";
 import type { FrameDirection, FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
@@ -129,12 +128,14 @@ export interface SmallestSTTSettingsOptions extends STTSettingsOptions {
   numerals?: string | NotGiven;
   diarize?: boolean | NotGiven;
   endpointing?: boolean | NotGiven;
+  eouTimeoutMs?: number | null | NotGiven;
   keywords?: string | NotGiven;
   format?: boolean | NotGiven;
   emotionDetection?: boolean | NotGiven;
   genderDetection?: boolean | NotGiven;
   itnNormalize?: boolean | NotGiven;
   noFormatDelay?: boolean | NotGiven;
+  speakerFormat?: string | null | NotGiven;
 }
 
 /**
@@ -146,8 +147,18 @@ export interface SmallestSTTSettingsOptions extends STTSettingsOptions {
  * - `redactPii`: Redact personally identifiable information.
  * - `redactPci`: Redact payment card information.
  * - `numerals`: Convert spoken numerals to digits.
- * - `diarize`: Enable speaker diarization.
+ * - `diarize`: Enable speaker diarization. Each contiguous speaker run of a
+ *   final transcript is emitted as its own frame with Smallest's speaker
+ *   number as `speaker.label`. Requests word timestamps, which carry the
+ *   speakers. Interim transcripts are not labelled.
  * - `endpointing`: Finalize promptly on trailing silence.
+ * - `eouTimeoutMs`: Trailing-silence duration, in milliseconds, before Pulse
+ *   finalizes the transcript on its own. Ranges 100-10000; defaults to 600
+ *   when `endpointing` is `true` and 800 when `false`. Governs mid-utterance
+ *   segmentation (e.g. a natural pause) since the VAD-triggered `finalize`
+ *   this service sends on `VADUserStoppedSpeakingFrame` already finalizes the
+ *   turn's last segment immediately, ahead of this timer. No effect on
+ *   `model="pulse-2"`, which uses its own built-in end-of-turn detection.
  * - `keywords`: Comma-separated `KEYWORD:INTENSIFIER` pairs to boost
  *   recognition of domain-specific words/phrases (e.g. `"NVIDIA:2"`).
  * - `format`: Apply punctuation and capitalization to transcripts.
@@ -163,6 +174,11 @@ export interface SmallestSTTSettingsOptions extends STTSettingsOptions {
  *   normalizes whole. Set to `true` to emit every final as soon as it is ready
  *   instead. No effect unless `itnNormalize` is `true`; text is never dropped
  *   either way.
+ * - `speakerFormat`: Optional format string for diarized speaker runs. Use
+ *   `{speaker}` for the speaker label, `{text}` for the transcript text, and
+ *   `{speaker_number}` for the speaker's order of first appearance in the
+ *   session (`1`, `2`, ...), e.g. `"{speaker}: {text}"`. If `null`, transcript
+ *   text is not modified. Applied locally, so changing it does not reconnect.
  */
 export class SmallestSTTSettings extends STTSettings {
   wordTimestamps: boolean | NotGiven = NOT_GIVEN;
@@ -173,12 +189,17 @@ export class SmallestSTTSettings extends STTSettings {
   numerals: string | NotGiven = NOT_GIVEN;
   diarize: boolean | NotGiven = NOT_GIVEN;
   endpointing: boolean | NotGiven = NOT_GIVEN;
+  eouTimeoutMs: number | null | NotGiven = NOT_GIVEN;
   keywords: string | NotGiven = NOT_GIVEN;
   format: boolean | NotGiven = NOT_GIVEN;
   emotionDetection: boolean | NotGiven = NOT_GIVEN;
   genderDetection: boolean | NotGiven = NOT_GIVEN;
   itnNormalize: boolean | NotGiven = NOT_GIVEN;
   noFormatDelay: boolean | NotGiven = NOT_GIVEN;
+  speakerFormat: string | null | NotGiven = NOT_GIVEN;
+
+  /** Fields applied locally to transcripts: changing them needs no reconnect. */
+  static readonly LOCAL_FIELDS: ReadonlySet<string> = new Set(["speakerFormat"]);
 
   constructor(options: SmallestSTTSettingsOptions = {}) {
     super(options);
@@ -267,12 +288,14 @@ export class SmallestSTTService extends WebsocketSTTService {
       numerals: "auto",
       diarize: false,
       endpointing: true,
+      eouTimeoutMs: null,
       keywords: "",
       format: true,
       emotionDetection: true,
       genderDetection: true,
       itnNormalize: false,
       noFormatDelay: false,
+      speakerFormat: null,
     });
 
     if (options.settings !== undefined && options.settings !== null) {
@@ -372,7 +395,7 @@ export class SmallestSTTService extends WebsocketSTTService {
     yield null;
   }
 
-  /** Apply a settings delta and reconnect if anything changed. */
+  /** Apply a settings delta and reconnect if anything but local fields changed. */
   protected override async _updateSettings(delta: STTSettings): Promise<Record<string, unknown>> {
     const prospectiveModel = isGiven(delta.model) ? delta.model : this._settings.model;
     const prospectiveLanguage = isGiven(delta.language) ? delta.language : this._settings.language;
@@ -380,7 +403,8 @@ export class SmallestSTTService extends WebsocketSTTService {
 
     const changed = await super._updateSettings(delta);
 
-    if (Object.keys(changed).length > 0) {
+    const cls = this.constructor as typeof SmallestSTTService;
+    if (Object.keys(changed).some((k) => !cls.Settings.LOCAL_FIELDS.has(k))) {
       await this._disconnect();
       await this._connect();
     }
@@ -421,7 +445,8 @@ export class SmallestSTTService extends WebsocketSTTService {
       language: String(s.language),
       encoding: this._encoding,
       sample_rate: String(this.sampleRate),
-      word_timestamps: bool(s.wordTimestamps),
+      // Speakers are reported on the words, so diarization needs them.
+      word_timestamps: bool(Boolean(s.wordTimestamps || s.diarize)),
       full_transcript: bool(s.fullTranscript),
       sentence_timestamps: bool(s.sentenceTimestamps),
       redact_pii: bool(s.redactPii),
@@ -440,6 +465,12 @@ export class SmallestSTTService extends WebsocketSTTService {
     // the parameter entirely when no keywords are configured.
     if (s.keywords) {
       queryParams.keywords = String(s.keywords);
+    }
+
+    // Omitted unless set, so the server's endpointing-dependent default
+    // (600ms/800ms) applies.
+    if (s.eouTimeoutMs !== null) {
+      queryParams.eou_timeout_ms = String(s.eouTimeoutMs);
     }
 
     return `${this._baseUrl}/waves/v1/stt/live?${new URLSearchParams(queryParams).toString()}`;
@@ -546,19 +577,18 @@ export class SmallestSTTService extends WebsocketSTTService {
 
     if (isFinal) {
       logger.debug(`Smallest final transcript: [${text}]`);
-      await this._handleTranscription(text, true, data.language);
+      await this._handleTranscription(text, true, data.language ?? null);
+      let words: [string, unknown][] | null = null;
+      if (this._settings.diarize) {
+        words = ((data.words as Dict[] | null | undefined) ?? []).map(
+          (word) => [word.word ?? "", word.speaker] as [string, unknown],
+        );
+      }
+      const runs = this._diarizedRuns(text, words);
       // Report usage before the transcription frame so tracing can attach it
       // to the STT span the frame closes.
       await this.emitSttUsageMetrics();
-      await this.pushFrame(
-        new TranscriptionFrame({
-          text,
-          userId: this._userId,
-          timestamp: timeNowIso8601(),
-          language: data.language ?? null,
-          result: data,
-        }),
-      );
+      await this._pushTranscriptionRuns(runs, { language: data.language ?? null, result: data });
     } else {
       logger.trace(`Smallest interim transcript: [${text}]`);
       await this.pushFrame(

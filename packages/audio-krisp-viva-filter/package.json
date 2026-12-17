@@ -1,0 +1,33 @@
+{
+  "name": "@pipedog/audio-krisp-viva-filter",
+  "version": "0.11.0",
+  "description": "Krisp VIVA noise reduction for pipedog: a port of Pipecat's KrispVivaFilter. The Krisp SDK binding must be supplied by the caller.",
+  "license": "BSD-2-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polvallverdu/pipedog.git",
+    "directory": "packages/audio-krisp-viva-filter"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./*": "./src/*.ts"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "dependencies": {
+    "@pipedog/asyncio": "workspace:*",
+    "@pipedog/core": "workspace:*"
+  },
+  "pipecat": {
+    "runtimes": [
+      "bun",
+      "node"
+    ],
+    "upstream": [
+      "src/pipecat/audio/filters/krisp_viva_filter.py"
+    ]
+  }
+}

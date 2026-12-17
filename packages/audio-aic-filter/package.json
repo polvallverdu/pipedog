@@ -1,0 +1,43 @@
+{
+  "name": "@pipedog/audio-aic-filter",
+  "version": "0.11.0",
+  "description": "ai-coustics AIC SDK audio enhancement filter for pipedog: a port of Pipecat's AICFilter.",
+  "keywords": [
+    "pipecat",
+    "pipedog",
+    "voice-ai",
+    "conversational-ai",
+    "realtime",
+    "ai-coustics",
+    "audio-filter"
+  ],
+  "license": "BSD-2-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polvallverdu/pipedog.git",
+    "directory": "packages/audio-aic-filter"
+  },
+  "homepage": "https://github.com/polvallverdu/pipedog/tree/main/packages/audio-aic-filter#readme",
+  "bugs": {
+    "url": "https://github.com/polvallverdu/pipedog/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./*": "./src/*.ts"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "dependencies": {
+    "@pipedog/asyncio": "workspace:*",
+    "@pipedog/core": "workspace:*"
+  },
+  "pipecat": {
+    "runtimes": [],
+    "upstream": [
+      "src/pipecat/audio/filters/aic_filter.py"
+    ]
+  }
+}

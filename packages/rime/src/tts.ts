@@ -70,6 +70,7 @@ const LANGUAGE_MAP: Partial<Record<Language, string>> = {
   [Language.HI]: "hin",
   [Language.IT]: "ita",
   [Language.JA]: "jpn",
+  [Language.NL]: "nld",
   [Language.PT]: "por",
 };
 
@@ -132,8 +133,8 @@ export interface RimeTTSSettingsOptions extends TTSSettingsOptions {
  * - `repetitionPenalty`: token repetition penalty for Coda requests (1.0-2.0).
  * - `temperature`: sampling temperature for Coda requests (0.0-1.0).
  * - `topP`: cumulative probability threshold for Coda requests (0.0-1.0).
- * - `timeScaleFactor`: audio playback speed factor for Coda requests. Values
- *   above 1.0 slow down the audio; values below 1.0 speed it up.
+ * - `timeScaleFactor`: audio playback speed factor, accepted by Coda and Mist v3.
+ *   Values above 1.0 slow down the audio; values below 1.0 speed it up.
  */
 export class RimeTTSSettings extends TTSSettings {
   segment: string | null | NotGiven = NOT_GIVEN;
@@ -246,6 +247,7 @@ export class RimeTTSService extends WebsocketTTSService {
     this._textAggregator = new SkipTagsAggregator({
       tags: [["spell(", ")"]],
       aggregationType: this._textAggregationMode,
+      language: this._textAggregator.language,
     });
 
     // Store service configuration
@@ -302,6 +304,10 @@ export class RimeTTSService extends WebsocketTTSService {
       params.speedAlpha = s.speedAlpha;
     }
 
+    if (s.timeScaleFactor !== null) {
+      params.timeScaleFactor = s.timeScaleFactor;
+    }
+
     if (s.model === "coda") {
       if (s.repetitionPenalty !== null) {
         params.repetition_penalty = s.repetitionPenalty;
@@ -311,9 +317,6 @@ export class RimeTTSService extends WebsocketTTSService {
       }
       if (s.topP !== null) {
         params.top_p = s.topP;
-      }
-      if (s.timeScaleFactor !== null) {
-        params.timeScaleFactor = s.timeScaleFactor;
       }
     } else {
       // mistv2/mist
@@ -825,6 +828,10 @@ export class RimeHttpTTSService extends TTSService {
       payload.inlineSpeedAlpha = s.inlineSpeedAlpha;
     }
 
+    if (s.timeScaleFactor !== null) {
+      payload.timeScaleFactor = s.timeScaleFactor;
+    }
+
     if (s.model === "coda") {
       if (s.repetitionPenalty !== null) {
         payload.repetition_penalty = s.repetitionPenalty;
@@ -834,9 +841,6 @@ export class RimeHttpTTSService extends TTSService {
       }
       if (s.topP !== null) {
         payload.top_p = s.topP;
-      }
-      if (s.timeScaleFactor !== null) {
-        payload.timeScaleFactor = s.timeScaleFactor;
       }
     } else {
       // mistv2/mist

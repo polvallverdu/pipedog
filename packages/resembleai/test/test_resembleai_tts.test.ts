@@ -137,6 +137,7 @@ test("test_resembleai_streams_jitter_buffered_audio_and_word_times", async () =>
           sample_rate: 22050,
           precision: "PCM_16",
           no_audio_header: true,
+          apply_custom_pronunciations: false,
           project_uuid: "proj-1",
         },
       ]);

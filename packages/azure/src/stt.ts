@@ -95,6 +95,7 @@ export type ProfanityOption = (typeof ProfanityOption)[keyof typeof ProfanityOpt
 export const PropertyId = {
   Speech_SegmentationSilenceTimeoutMs: "Speech_SegmentationSilenceTimeoutMs",
   SpeechServiceResponse_ProfanityOption: "SpeechServiceResponse_ProfanityOption",
+  SpeechServiceResponse_PostProcessingOption: "SpeechServiceResponse_PostProcessingOption",
 } as const;
 export type PropertyId = (typeof PropertyId)[keyof typeof PropertyId];
 
@@ -125,7 +126,17 @@ const _PROFANITY_OPTIONS: Record<AzureProfanity, ProfanityOption> = {
 const _PROPERTY_QUERY_PARAMETERS: Record<string, string> = {
   [PropertyId.Speech_SegmentationSilenceTimeoutMs]: "segmentationSilenceTimeoutMs",
   [PropertyId.SpeechServiceResponse_ProfanityOption]: "profanity",
+  [PropertyId.SpeechServiceResponse_PostProcessingOption]: "postprocessing",
 };
+
+/**
+ * Post-processing Azure applies to recognition results before returning them.
+ *
+ * - `"TrueText"`: display formatting (punctuation, capitalization).
+ * - `"PostRefinement"`: post-stream refinement: a more accurate final result
+ *   built from broader audio context, leaving interim results untouched.
+ */
+export type AzurePostProcessing = "TrueText" | "PostRefinement";
 
 export interface AzureSpeechConfigOptions {
   /** Azure Cognitive Services subscription key. */
@@ -209,6 +220,8 @@ export interface AzureSTTSettingsOptions extends STTSettingsOptions {
   profanity?: AzureProfanity | null | NotGiven;
   /** Silence, in ms, inside a phrase before Azure finalizes it. */
   segmentationSilenceTimeoutMs?: number | null | NotGiven;
+  /** Post-processing Azure applies before returning results. */
+  postProcessingOption?: AzurePostProcessing | null | NotGiven;
 }
 
 /**
@@ -229,10 +242,18 @@ export interface AzureSTTSettingsOptions extends STTSettingsOptions {
  *   sooner, at the cost of splitting phrases that contain pauses; higher
  *   values keep slow or hesitant speech in one transcript. See
  *   https://learn.microsoft.com/en-us/azure/ai-services/speech-service/how-to-recognize-speech#change-how-silence-is-handled
+ * - `postProcessingOption`: post-processing Azure applies before returning
+ *   results, either "TrueText" or "PostRefinement" (see `AzurePostProcessing`);
+ *   only one applies at a time. Store-mode default is null (keep Azure's
+ *   default). "PostRefinement" replaces each segment's final result with a more
+ *   accurate one built from broader audio context, leaving interim results
+ *   untouched; Azure notes very short phrases often come back unchanged. See
+ *   https://learn.microsoft.com/en-us/azure/ai-services/speech-service/how-to-post-processing
  */
 export class AzureSTTSettings extends STTSettings {
   profanity: AzureProfanity | null | NotGiven = NOT_GIVEN;
   segmentationSilenceTimeoutMs: number | null | NotGiven = NOT_GIVEN;
+  postProcessingOption: AzurePostProcessing | null | NotGiven = NOT_GIVEN;
 
   constructor(options: AzureSTTSettingsOptions = {}) {
     super(options);
@@ -334,6 +355,7 @@ export class AzureSTTService extends STTService {
       language: Language.EN_US,
       profanity: null,
       segmentationSilenceTimeoutMs: null,
+      postProcessingOption: null,
     });
 
     // 4. Apply settings delta (canonical API, always wins)
@@ -382,6 +404,7 @@ export class AzureSTTService extends STTService {
 
     this._applyProfanity();
     this._applySegmentationSilenceTimeout();
+    this._applyPostProcessingOption();
 
     this._webSocketFactory = options.webSocketFactory ?? null;
   }
@@ -440,6 +463,18 @@ export class AzureSTTService extends STTService {
     }
   }
 
+  /**
+   * Apply the current `postProcessingOption` setting.
+   *
+   * A no-op when the setting is null (keeps Azure's default).
+   */
+  protected _applyPostProcessingOption(): void {
+    const option = assertGiven(this._settings.postProcessingOption);
+    if (option !== null) {
+      this._speechConfig.setProperty(PropertyId.SpeechServiceResponse_PostProcessingOption, option);
+    }
+  }
+
   /** Apply a settings delta and reconnect if a recognizer setting changed. */
   protected override async _updateSettings(delta: STTSettings): Promise<Record<string, unknown>> {
     const changed = await super._updateSettings(delta);
@@ -458,10 +493,16 @@ export class AzureSTTService extends STTService {
       this._applySegmentationSilenceTimeout();
     }
 
+    if ("postProcessingOption" in changed) {
+      this._applyPostProcessingOption();
+    }
+
     // These settings are baked into the recognizer at connect time, so a
     // live change only takes effect after a reconnect.
     if (
-      ["language", "profanity", "segmentationSilenceTimeoutMs"].some((k) => k in changed) &&
+      ["language", "profanity", "segmentationSilenceTimeoutMs", "postProcessingOption"].some(
+        (k) => k in changed,
+      ) &&
       this._websocket
     ) {
       await this._disconnect();

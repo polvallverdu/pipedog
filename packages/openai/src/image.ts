@@ -73,6 +73,12 @@ export type OpenAIImageQuality =
  */
 export type OpenAIImageModeration = "low" | "auto";
 
+/**
+ * Hint set for the `complexity` argument to `images.generate`, redeclared and
+ * used the same way as `OpenAIImageSize` above.
+ */
+export type OpenAIImageComplexity = "low" | "medium" | "high";
+
 export interface OpenAIImageGenSettingsOptions extends ImageGenSettingsOptions {
   /** Target size for generated images. */
   imageSize?: OpenAIImageSize | (string & {}) | null | NotGiven;
@@ -88,6 +94,13 @@ export interface OpenAIImageGenSettingsOptions extends ImageGenSettingsOptions {
    * place.
    */
   moderation?: OpenAIImageModeration | (string & {}) | null | NotGiven;
+  /**
+   * How much the model plans before rendering, `"low"`, `"medium"` or
+   * `"high"`. Higher levels help with dense text and complex layouts at the
+   * cost of latency. Only the GPT Image 2.6 models accept it; earlier models
+   * reject the request. `null` leaves the model's default in place.
+   */
+  complexity?: OpenAIImageComplexity | (string & {}) | null | NotGiven;
 }
 
 /**
@@ -101,11 +114,17 @@ export interface OpenAIImageGenSettingsOptions extends ImageGenSettingsOptions {
  * - `moderation`: content-moderation level applied to generated images,
  *   either `"low"` for less restrictive filtering or `"auto"`. `null` leaves
  *   OpenAI's default in place.
+ * - `complexity`: how much the model plans before rendering, `"low"`,
+ *   `"medium"` or `"high"`. Higher levels help with dense text and complex
+ *   layouts at the cost of latency. Only the GPT Image 2.6 models accept it;
+ *   earlier models reject the request. `null` leaves the model's default in
+ *   place.
  */
 export class OpenAIImageGenSettings extends ImageGenSettings {
   imageSize: OpenAIImageSize | (string & {}) | null | NotGiven = NOT_GIVEN;
   quality: OpenAIImageQuality | (string & {}) | null | NotGiven = NOT_GIVEN;
   moderation: OpenAIImageModeration | (string & {}) | null | NotGiven = NOT_GIVEN;
+  complexity: OpenAIImageComplexity | (string & {}) | null | NotGiven = NOT_GIVEN;
 
   constructor(options: OpenAIImageGenSettingsOptions = {}) {
     super(options);
@@ -220,6 +239,7 @@ export class OpenAIImageGenService extends ImageGenService {
       imageSize: null,
       quality: null,
       moderation: null,
+      complexity: null,
     });
 
     // 2. Apply settings delta (canonical API, always wins)
@@ -248,6 +268,11 @@ export class OpenAIImageGenService extends ImageGenService {
     const size = assertGiven(this._settings.imageSize);
     const quality = assertGiven(this._settings.quality);
     const moderation = assertGiven(this._settings.moderation);
+    const complexity = assertGiven(this._settings.complexity);
+    // `complexity` is not a named argument of every `images.generate` the SDK
+    // versions we support ship, so it travels as an extra body field and
+    // reaches the API the same way on every SDK we support.
+    const extraBody = complexity !== null ? { complexity } : {};
     const image = await abortable(
       this._client.images.generate(
         {
@@ -257,7 +282,8 @@ export class OpenAIImageGenService extends ImageGenService {
           size: size as OpenAI.Images.ImageGenerateParams["size"],
           quality: quality as OpenAI.Images.ImageGenerateParams["quality"],
           moderation: moderation as OpenAI.Images.ImageGenerateParams["moderation"],
-        },
+          ...extraBody,
+        } as OpenAI.Images.ImageGenerateParamsNonStreaming,
         { signal: currentSignal() },
       ),
     );

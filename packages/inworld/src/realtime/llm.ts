@@ -33,7 +33,6 @@ import {
   LLMContextFrame,
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
-  LLMMessagesAppendFrame,
   LLMServiceMetadataFrame,
   LLMSetToolsFrame,
   LLMTextFrame,
@@ -75,6 +74,7 @@ import { base64ToBytes, bytesToBase64 } from "@pipedog/core/utils/base64";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
+import { tracedRealtimeLlm } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import { InworldRealtimeLLMAdapter } from "../inworld_realtime_adapter.ts";
 import * as events from "./events.ts";
@@ -398,6 +398,11 @@ export class InworldRealtimeLLMService extends LLMService<RealtimeAdapter> {
 
   static override adapterClass: LLMAdapterClass | null =
     InworldRealtimeLLMAdapter as unknown as LLMAdapterClass;
+
+  // Tracing: upstream's @traced_realtime_llm class decorator.
+  static {
+    tracedRealtimeLlm(InworldRealtimeLLMService);
+  }
 
   // Target ~60ms audio chunks when sending to Inworld (16-bit mono).
   static _AUDIO_CHUNK_TARGET_MS = 60;
@@ -794,8 +799,6 @@ export class InworldRealtimeLLMService extends LLMService<RealtimeAdapter> {
       await this._handleUserStoppedSpeaking(frame);
     } else if (frame instanceof BotStoppedSpeakingFrame) {
       await this._handleBotStoppedSpeaking();
-    } else if (frame instanceof LLMMessagesAppendFrame) {
-      await this._handleMessagesAppend(frame);
     } else if (frame instanceof LLMSetToolsFrame) {
       // Continuous session: no fresh context frame per turn, so sync the
       // registered tool handlers to the new tool set here (the base service
@@ -843,9 +846,10 @@ export class InworldRealtimeLLMService extends LLMService<RealtimeAdapter> {
    * answer, in which case it goes in as a message too.
    */
   protected async _handleFunctionCallResult(frame: FunctionCallResultFrame): Promise<void> {
-    const result = pyTruthy(frame.result)
-      ? pyJsonDumps(frame.result, { ensureAscii: false })
-      : "COMPLETED";
+    const result =
+      frame.result !== null && frame.result !== undefined
+        ? pyJsonDumps(frame.result, { ensureAscii: false })
+        : "COMPLETED";
     const isFinal = frame.properties ? frame.properties.isFinal : true;
 
     if (!isFinal) {
@@ -961,11 +965,6 @@ export class InworldRealtimeLLMService extends LLMService<RealtimeAdapter> {
         }
       }
     }
-  }
-
-  /** Handle appending messages to the context (not yet supported). */
-  protected async _handleMessagesAppend(_frame: LLMMessagesAppendFrame): Promise<void> {
-    logger.warning(`${this}: LLMMessagesAppendFrame is not yet supported by Inworld Realtime`);
   }
 
   //

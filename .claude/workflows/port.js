@@ -122,12 +122,15 @@ and return its stdout verbatim in the json field. Do nothing else.`,
   }
 }
 
+// Chunked: one agent asked to run ~200 commands with long notes gives up partway.
 async function record(commands, label) {
-  if (!commands.length) return
-  await agent(
-    `Run these shell commands one by one from the repo root, exactly as written, and report any that fail:\n${commands.join('\n')}`,
-    { label, phase: 'Record', effort: 'low', model: models.record },
-  )
+  const CHUNK = 20
+  for (let i = 0; i < commands.length; i += CHUNK) {
+    await agent(
+      `Run these shell commands one by one from the repo root, exactly as written (notes verbatim, never shortened), and report any that fail:\n${commands.slice(i, i + CHUNK).join('\n')}`,
+      { label: `${label}:${i / CHUNK + 1}`, phase: 'Record', effort: 'low', model: models.record },
+    )
+  }
 }
 let portResults = []
 

@@ -10,7 +10,7 @@ import {
   BaseClassifier,
   ChoiceResult,
   ClassifierError,
-  type ClassifierImage,
+  type ClassifierInput,
   type ClassifierQuestion,
   type ClassifierResult,
   type ClassifierValue,
@@ -66,7 +66,7 @@ class FakeClassifier extends BaseClassifier {
   protected async _ask(
     state: ClassifierValue,
     questions: Readonly<Record<string, ClassifierQuestion>>,
-    _images?: readonly ClassifierImage[],
+    _inputs?: readonly ClassifierInput[],
   ): Promise<[Record<string, ClassifierResult>, LLMTokenUsage | null]> {
     this.asked.push(state);
     const answer = this.answers.shift() as Answer;

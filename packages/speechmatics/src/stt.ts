@@ -33,6 +33,7 @@ import {
   rethrowIfCancelled,
   sleep,
   type Task,
+  TimeoutError,
 } from "@pipedog/asyncio";
 import { version as pipecatVersion } from "@pipedog/core";
 import {
@@ -108,11 +109,9 @@ const AUTH_REJECTION_STATUSES: readonly number[] = [401, 403];
 // Server `Error` types that reject the request or the account, so a fresh session with
 // the same configuration would fail the same way. Every other type (idle/session timeouts,
 // buffer, data, and internal errors) ends the session, but a new one can succeed.
-// `invalid_language` and `start_recognition_timeout` come from the Agent STT API reference.
 const PERMANENT_SERVER_ERROR_TYPES: ReadonlySet<string> = new Set([
   "invalid_message",
   "invalid_model",
-  "invalid_language",
   "invalid_config",
   "invalid_audio_type",
   "invalid_output_format",
@@ -171,8 +170,14 @@ export interface SpeechmaticsSTTSettingsOptions extends STTSettingsOptions {
   domain?: string | null | NotGiven;
   /** Endpoint handling mode. */
   turnDetectionMode?: TurnDetectionMode | NotGiven;
-  /** Formatter for speaker ID. */
-  speakerActiveFormat?: string | NotGiven;
+  /**
+   * Optional format string for diarized transcripts. Use `{speaker}` for the speaker
+   * label, `{text}` for the transcript text, and `{speaker_number}` for the speaker's
+   * order of first appearance in the session (`1`, `2`, ...), e.g. `"{speaker}: {text}"`.
+   * If null, transcript text is not modified. Applied locally, so changing it does not
+   * reconnect.
+   */
+  speakerFormat?: string | null | NotGiven;
   /** List of known speaker labels and identifiers. */
   knownSpeakers?: SpeakerIdentifier[] | NotGiven;
   /** List of additional vocabulary entries. */
@@ -188,7 +193,10 @@ export interface SpeechmaticsSTTSettingsOptions extends STTSettingsOptions {
   punctuationOverrides?: Dict | null | NotGiven;
   /** Post-processing applied to the transcript. */
   transcriptFilteringConfig?: Dict | null | NotGiven;
-  /** Enable speaker diarization. */
+  /**
+   * Enable speaker diarization. Transcripts carry the Speechmatics speaker label (e.g.
+   * `"S1"`, or the label you assigned in `knownSpeakers`) as `speaker.label`.
+   */
   enableDiarization?: boolean | null | NotGiven;
   /** Diarization sensitivity. */
   speakerSensitivity?: number | null | NotGiven;
@@ -205,11 +213,11 @@ export interface SpeechmaticsSTTSettingsOptions extends STTSettingsOptions {
  */
 export class SpeechmaticsSTTSettings extends STTSettings {
   /** Fields that are purely local (formatting templates): no reconnect and no API call needed. */
-  static readonly LOCAL_FIELDS: ReadonlySet<string> = new Set(["speakerActiveFormat"]);
+  static readonly LOCAL_FIELDS: ReadonlySet<string> = new Set(["speakerFormat"]);
 
   domain: string | null | NotGiven = NOT_GIVEN;
   turnDetectionMode: TurnDetectionMode | NotGiven = NOT_GIVEN;
-  speakerActiveFormat: string | NotGiven = NOT_GIVEN;
+  speakerFormat: string | null | NotGiven = NOT_GIVEN;
   knownSpeakers: SpeakerIdentifier[] | NotGiven = NOT_GIVEN;
   additionalVocab: AdditionalVocabEntry[] | NotGiven = NOT_GIVEN;
   enablePartials: boolean | null | NotGiven = NOT_GIVEN;
@@ -236,7 +244,7 @@ export class SpeechmaticsSTTSettings extends STTSettings {
 export function _buildDiarizationConfig(
   s: SpeechmaticsSTTSettings,
 ): SpeakerDiarizationConfig | null {
-  if (!s.enableDiarization) return null;
+  if (!isGiven(s.enableDiarization) || !s.enableDiarization) return null;
 
   const fields: Dict = {};
   if (s.maxSpeakers !== null) fields.maxSpeakers = s.maxSpeakers;
@@ -245,22 +253,6 @@ export function _buildDiarizationConfig(
   if (isGiven(s.knownSpeakers) && s.knownSpeakers.length > 0) fields.speakers = s.knownSpeakers;
 
   return Object.keys(fields).length > 0 ? new SpeakerDiarizationConfig(fields) : null;
-}
-
-/** Python `str(float)` for a number that upstream holds as a float. */
-function floatStr(n: number): string {
-  return Number.isInteger(n) ? `${n}.0` : String(n);
-}
-
-/** Python `str.format` for a template with named fields (`{name}`, `{{`, `}}`). */
-function formatTemplate(template: string, values: Record<string, string>): string {
-  return template.replace(/\{\{|\}\}|\{([^{}]*)\}/g, (match, name?: string) => {
-    if (match === "{{") return "{";
-    if (match === "}}") return "}";
-    const key = name as string;
-    if (!(key in values)) throw new Error(`KeyError: '${key}'`);
-    return values[key] as string;
-  });
 }
 
 export interface SpeechmaticsSTTServiceOptions extends STTServiceOptions {
@@ -293,7 +285,8 @@ export interface SpeechmaticsSTTServiceOptions extends STTServiceOptions {
  *
  * This service provides real-time speech-to-text transcription using the Speechmatics API.
  * It supports partial and final transcriptions, multiple languages, various audio formats,
- * and speaker diarization.
+ * and speaker diarization. With diarization enabled, each transcript carries its speaker
+ * as `speaker.label`; `speakerFormat` optionally labels the text.
  *
  * Event handlers available (in addition to STTService events):
  *
@@ -381,7 +374,7 @@ export class SpeechmaticsSTTService extends STTService {
       language: Language.EN,
       domain: null,
       turnDetectionMode: _DEFAULT_TURN_DETECTION_MODE,
-      speakerActiveFormat: "{text}",
+      speakerFormat: null,
       knownSpeakers: [],
       additionalVocab: [],
       enablePartials: null,
@@ -627,7 +620,7 @@ export class SpeechmaticsSTTService extends STTService {
     }
 
     // Speaker diarization results.
-    if (this._settings.enableDiarization) {
+    if (isGiven(this._settings.enableDiarization) && this._settings.enableDiarization) {
       on(ServerMessageType.SPEAKERS_RESULT);
     }
 
@@ -760,6 +753,10 @@ export class SpeechmaticsSTTService extends STTService {
         await this._client.disconnect();
       }
     } catch (e) {
+      if (e instanceof TimeoutError) {
+        logger.warning(`${this} timeout while closing Speechmatics client connection`);
+        return;
+      }
       rethrowIfCancelled(e);
       await this.pushError(`Error closing Speechmatics client: ${errorMessage(e)}`, {
         exception: e,
@@ -810,12 +807,12 @@ export class SpeechmaticsSTTService extends STTService {
     return new TranscriptionConfig({
       language: smLanguage,
       model: assertGiven(s.model) as string,
-      diarization: s.enableDiarization ? "speaker" : null,
+      diarization: isGiven(s.enableDiarization) && s.enableDiarization ? "speaker" : null,
       speakerDiarizationConfig: _buildDiarizationConfig(s),
       additionalVocab:
         isGiven(s.additionalVocab) && s.additionalVocab.length > 0 ? [...s.additionalVocab] : null,
       outputLocale: this._localeToSpeechmaticsLocale(smLanguage, language),
-      domain: assertGiven(s.domain) || null,
+      domain: (isGiven(s.domain) && s.domain) || null,
       enablePartials: assertGiven(s.enablePartials),
       emitSentences: assertGiven(s.emitSentences),
       punctuationOverrides: assertGiven(s.punctuationOverrides),
@@ -1015,20 +1012,16 @@ export class SpeechmaticsSTTService extends STTService {
     // The stored language may be a plain code rather than a Language; the frame
     // carries it as-is.
     const language = assertGiven(this._settings.language) as Language;
-    const activeFormat = assertGiven(this._settings.speakerActiveFormat);
-    const text = formatTemplate(activeFormat, {
-      speaker_id: segment.speaker || "UU",
-      text: segment.transcript,
-      ts: floatStr(segment.startTime),
-      lang: String(language),
-    });
+    const speaker = this._speaker(segment.speaker || null);
+    const text = this._applySpeakerFormat(segment.transcript, speaker);
 
     const FrameCls = options.finalized ? TranscriptionFrame : InterimTranscriptionFrame;
     return new FrameCls({
       text,
-      userId: segment.speaker || "",
+      userId: this._userId,
       timestamp: timeNowIso8601(),
       language,
+      speaker,
     });
   }
 

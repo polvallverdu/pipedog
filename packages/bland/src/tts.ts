@@ -130,9 +130,8 @@ function defaultSettings(
  * Pick the rate Bland will synthesize at.
  *
  * Bland renders a fixed set of rates. A pipeline running at any other rate is
- * served at 48 kHz and resampled by the output transport, which costs a
- * resample rather than fidelity: the audio frames carry the rate Bland
- * actually produced, not the pipeline's.
+ * served at 48 kHz and its audio is resampled to the pipeline's rate, which
+ * costs a resample rather than fidelity.
  *
  * @param sampleRate The pipeline's output rate.
  * @returns The rate Bland will synthesize at.
@@ -245,8 +244,8 @@ export class BlandTTSService extends WebsocketTTSService {
    * @param options.url WebSocket URL for the Bland realtime TTS API. Defaults to
    *   `wss://api.bland.ai/v2/tts/ws`.
    * @param options.sampleRate Output sample rate in Hz. If null, uses the pipeline
-   *   default. A rate Bland does not render is replaced with 48000 and
-   *   resampled by the output transport.
+   *   default. A rate Bland does not render is replaced with 48000, and
+   *   the audio is resampled to this rate.
    * @param options.textAggregationMode How to aggregate incoming text before sending.
    *   Defaults to `TextAggregationMode.TOKEN`, streaming LLM tokens
    *   straight to Bland for the lowest latency.
@@ -785,7 +784,8 @@ async function _errorMessage(response: Response): Promise<string> {
     if (contentType !== "application/json" && !/^application\/.+\+json$/.test(contentType)) {
       throw new SyntaxError("not JSON");
     }
-    payload = pyJsonLoads(body);
+    // aiohttp's `response.json()` returns None for an empty (whitespace-only) body.
+    payload = body.trim() === "" ? null : pyJsonLoads(body);
   } catch (e) {
     rethrowIfCancelled(e);
     return `Error getting audio (status: ${response.status}, error: ${body})`;
@@ -804,5 +804,7 @@ async function _errorMessage(response: Response): Promise<string> {
       return `Error getting audio (status: ${response.status}, error: ${detail})`;
     }
   }
-  return `Error getting audio (status: ${response.status}, error: ${pyJsonDumps(payload)})`;
+  return `Error getting audio (status: ${response.status}, error: ${
+    payload === null ? "None" : pyJsonDumps(payload)
+  })`;
 }

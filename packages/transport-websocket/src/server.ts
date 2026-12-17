@@ -38,8 +38,6 @@ import {
   InputTransportMessageFrame,
   InterruptionFrame,
   OutputAudioRawFrame,
-  type OutputTransportMessageFrame,
-  type OutputTransportMessageUrgentFrame,
   type StartFrame,
 } from "@pipedog/core/frames/frames";
 import type {
@@ -365,18 +363,14 @@ export class SingleClientWebsocketServerInputTransport extends BaseInputTranspor
           continue;
         }
 
-        const frame = await this._params.serializer.deserialize(message);
-
-        if (!frame) {
-          continue;
-        }
-
-        if (frame instanceof InputAudioRawFrame) {
-          await this.pushAudioFrame(frame);
-        } else if (frame instanceof InputTransportMessageFrame) {
-          await this.broadcastFrame(InputTransportMessageFrame, { message: frame.message });
-        } else {
-          await this.pushFrame(frame);
+        for (const frame of await this._params.serializer.deserialize(message)) {
+          if (frame instanceof InputAudioRawFrame) {
+            await this.pushAudioFrame(frame);
+          } else if (frame instanceof InputTransportMessageFrame) {
+            await this.broadcastFrame(InputTransportMessageFrame, { message: frame.message });
+          } else {
+            await this.pushFrame(frame);
+          }
         }
       }
     } catch (e) {
@@ -435,7 +429,7 @@ export class SingleClientWebsocketServerOutputTransport extends BaseOutputTransp
 
   protected _websocket: WebsocketConnection | null = null;
 
-  // write_audio_frame() is called quickly, as soon as we get audio
+  // writeFrame() is called quickly, as soon as we get audio
   // (e.g. from the TTS), and since this is just a network connection we
   // would be sending it to quickly. Instead, we want to block to emulate
   // an audio device, this is what the send interval is. It will be
@@ -484,7 +478,8 @@ export class SingleClientWebsocketServerOutputTransport extends BaseOutputTransp
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
 
-    this._sendInterval = this.audioChunkSize / this.sampleRate / 2;
+    const bytesPerSecond = this.sampleRate * this._params.audioOutChannels * 2;
+    this._sendInterval = this.audioChunkSize / bytesPerSecond;
 
     if (this._params.serializer) {
       await this._params.serializer.setup(setup);
@@ -513,7 +508,7 @@ export class SingleClientWebsocketServerOutputTransport extends BaseOutputTransp
    */
   override async stop(frame: EndFrame): Promise<void> {
     await super.stop(frame);
-    await this._writeFrame(frame);
+    await this._sendFrame(frame);
     // All pending output has been written; release our hold on the shared
     // server. Since the input released its hold as soon as the EndFrame
     // passed it, this last release drives the graceful drain — the client
@@ -528,7 +523,7 @@ export class SingleClientWebsocketServerOutputTransport extends BaseOutputTransp
    */
   override async cancel(frame: CancelFrame): Promise<void> {
     await super.cancel(frame);
-    await this._writeFrame(frame);
+    await this._sendFrame(frame);
   }
 
   /** Cleanup resources and parent transport. */
@@ -547,20 +542,28 @@ export class SingleClientWebsocketServerOutputTransport extends BaseOutputTransp
     await super.processFrame(frame, direction);
 
     if (frame instanceof InterruptionFrame) {
-      await this._writeFrame(frame);
+      await this._sendFrame(frame);
       this._nextSendTime = 0;
     }
   }
 
   /**
-   * Send a transport message frame to the client.
+   * Write a frame to the WebSocket client through the serializer.
    *
-   * @param frame The transport message frame to send.
+   * Audio is paced as if played by an audio device; any other frame is
+   * handed to the serializer as it arrives.
+   *
+   * @param frame The frame to write.
+   * @returns Whether the transport took the frame.
    */
-  override async sendMessage(
-    frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame,
-  ): Promise<void> {
-    await this._writeFrame(frame);
+  override async writeFrame(frame: Frame): Promise<boolean> {
+    let written: boolean;
+    if (frame instanceof OutputAudioRawFrame) {
+      written = await this._writeAudioFrame(frame);
+    } else {
+      written = await this._sendFrame(frame);
+    }
+    return written;
   }
 
   /**
@@ -569,7 +572,7 @@ export class SingleClientWebsocketServerOutputTransport extends BaseOutputTransp
    * @param frame The output audio frame to write.
    * @returns True if the audio frame was written successfully, false otherwise.
    */
-  override async writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
+  protected async _writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
     if (!this._websocket) {
       return false;
     }
@@ -588,7 +591,7 @@ export class SingleClientWebsocketServerOutputTransport extends BaseOutputTransp
       });
     }
 
-    if (!(await this._writeFrame(out))) {
+    if (!(await this._sendFrame(out))) {
       return false;
     }
 
@@ -604,16 +607,17 @@ export class SingleClientWebsocketServerOutputTransport extends BaseOutputTransp
    * @returns Whether the transport took the frame. A serializer that emits no
    *   payload has still taken it; see `FrameSerializer.serialize`.
    */
-  protected async _writeFrame(frame: Frame): Promise<boolean> {
+  protected async _sendFrame(frame: Frame): Promise<boolean> {
     if (!this._params.serializer) {
       return false;
     }
 
     let success = true;
     try {
-      const payload = await this._params.serializer.serialize(frame);
-      if (payload !== null && payload.length > 0 && this._websocket) {
-        await this._websocket.send(payload);
+      for (const payload of await this._params.serializer.serialize(frame)) {
+        if (this._websocket) {
+          await this._websocket.send(payload);
+        }
       }
     } catch (e) {
       rethrowIfCancelled(e);
@@ -632,6 +636,9 @@ export class SingleClientWebsocketServerOutputTransport extends BaseOutputTransp
 
   /** Simulate audio device timing by sleeping between audio chunks. */
   protected async _writeAudioSleep(): Promise<void> {
+    if (this._params.audioOutSkipPacing) {
+      return;
+    }
     // Simulate a clock.
     const currentTime = monotonic();
     const sleepDuration = Math.max(0, this._nextSendTime - currentTime);

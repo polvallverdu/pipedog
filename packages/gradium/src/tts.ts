@@ -45,6 +45,7 @@ import { base64ToBytes } from "@pipedog/core/utils/base64";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
+import { type GradiumLogLevel, logServerMessage } from "./utils.ts";
 
 type Dict = Record<string, any>;
 
@@ -72,6 +73,13 @@ export interface GradiumTTSServiceOptions
   url?: string;
   /** Optional JSON configuration string for additional model settings. */
   jsonConfig?: string | null;
+  /**
+   * Opt in to the server's log messages, such as a warning about an unknown
+   * or deprecated `jsonConfig` key: the lowest level to receive ("debug",
+   * "info", "warning" or "error"). They are logged at their own level. Off
+   * by default.
+   */
+  logLevel?: GradiumLogLevel | null;
   /** Runtime-updatable settings. */
   settings?: GradiumTTSSettings | null;
 }
@@ -88,6 +96,7 @@ export class GradiumTTSService extends WebsocketTTSService {
   protected _apiKey: string;
   protected _url: string;
   protected _jsonConfig: string | null;
+  protected _logLevel: GradiumLogLevel | null;
 
   // State tracking
   protected _receiveTask: Task<unknown> | null = null;
@@ -100,6 +109,9 @@ export class GradiumTTSService extends WebsocketTTSService {
    * @param options.url Gradium websocket API endpoint.
    * @param options.jsonConfig Optional JSON configuration string for
    *   additional model settings.
+   * @param options.logLevel Opt in to the server's log messages: the lowest
+   *   level to receive ("debug", "info", "warning" or "error"). Off by
+   *   default.
    * @param options.settings Runtime-updatable settings.
    *   Other options are passed to the parent WebsocketTTSService.
    */
@@ -130,6 +142,7 @@ export class GradiumTTSService extends WebsocketTTSService {
     this._apiKey = options.apiKey;
     this._url = options.url ?? "wss://api.gradium.ai/api/speech/tts";
     this._jsonConfig = options.jsonConfig ?? null;
+    this._logLevel = options.logLevel ?? null;
   }
 
   /**
@@ -144,6 +157,8 @@ export class GradiumTTSService extends WebsocketTTSService {
   /**
    * Apply a settings delta and reconnect if voice changed.
    *
+   * A model change applies to the next context, whose setup message names it.
+   *
    * @param delta A TTSSettings (or `GradiumTTSService.Settings`) delta.
    * @returns Record mapping changed field names to their previous values.
    */
@@ -153,7 +168,7 @@ export class GradiumTTSService extends WebsocketTTSService {
       await this._disconnect();
       await this._connect();
     } else {
-      this._warnUnhandledUpdatedSettings(changed);
+      this._warnUnhandledUpdatedSettings(Object.keys(changed).filter((k) => k !== "model"));
     }
     return changed;
   }
@@ -166,6 +181,7 @@ export class GradiumTTSService extends WebsocketTTSService {
   protected _buildSetupMsg(contextId: string): Dict {
     const setupMsg: Dict = {
       type: "setup",
+      model_name: this._settings.model,
       output_format: "pcm",
       voice_id: this._settings.voice,
       close_ws_on_eos: false,
@@ -173,6 +189,9 @@ export class GradiumTTSService extends WebsocketTTSService {
     };
     if (this._jsonConfig !== null) {
       setupMsg.json_config = this._jsonConfig;
+    }
+    if (this._logLevel !== null) {
+      setupMsg.log_level = this._logLevel;
     }
     return setupMsg;
   }
@@ -366,10 +385,14 @@ export class GradiumTTSService extends WebsocketTTSService {
           this._setupContextIds.delete(ctxId);
         }
         await this.stopAllMetrics();
+      } else if (msg.type === "log") {
+        logServerMessage(msg);
       } else if (msg.type === "error") {
         await this.pushFrame(new TTSStoppedFrame({ contextId: ctxId }));
         await this.stopAllMetrics();
-        await this.pushError(`Error: ${msg.message ?? pyJsonDumps(msg)}`);
+        await this.pushError(
+          `Error: ${Object.hasOwn(msg, "message") ? msg.message : pyJsonDumps(msg)}`,
+        );
       }
     }
   }

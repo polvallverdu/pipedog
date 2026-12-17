@@ -316,7 +316,7 @@ export const compatibleLlm: CompatibleLlmPage[] = [
     settings: "NovitaLLMSettings",
     about: "Novita AI serves open models through an OpenAI-compatible API.",
     baseUrl: "https://api.novita.ai/openai",
-    model: "moonshotai/kimi-k2.5",
+    model: "deepseek/deepseek-v4.1-flash",
     models: ["openai/gpt-oss-120b"],
     env: "NOVITA_API_KEY",
     account: "A Novita AI account and an API key from [Novita AI](https://novita.ai).",
@@ -437,7 +437,7 @@ export const compatibleLlm: CompatibleLlmPage[] = [
     settings: "SambaNovaLLMSettings",
     about: "SambaNova Cloud serves open models with fast inference on its own hardware.",
     baseUrl: "https://api.sambanova.ai/v1",
-    model: "Meta-Llama-3.3-70B-Instruct",
+    model: "gemma-4-31B-it",
     models: [],
     env: "SAMBANOVA_API_KEY",
     account:

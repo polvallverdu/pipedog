@@ -129,7 +129,8 @@ export function extractOpenaiGpt4oProbability(frame: TranscriptionFrame): number
 /**
  * Extract probability from Deepgram TranscriptionFrame result.
  *
- * @param frame TranscriptionFrame with result from DeepgramSTTService.
+ * @param frame TranscriptionFrame from a Deepgram STT service, whose result is
+ *   Deepgram's JSON response as an object.
  * @returns Probability (0-1) if available, null otherwise. Returns
  *   alternative-level confidence if available, otherwise calculates average
  *   confidence from word-level confidences.

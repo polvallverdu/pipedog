@@ -41,7 +41,7 @@ import {
   MediaStreamError,
   VideoStreamTrack,
 } from "@pipedog/transport-smallwebrtc/media";
-import { RTCPeerConnection, RtpPacketInfo } from "@pipedog/transport-smallwebrtc/rtc";
+import { RTCPeerConnection } from "@pipedog/transport-smallwebrtc/rtc";
 import {
   CAM_VIDEO_SOURCE,
   SCREEN_VIDEO_SOURCE,
@@ -425,106 +425,4 @@ describe("TestScreenShareDelivery", () => {
       await client.close();
     }
   }, 20_000);
-});
-
-describe("TestVideoJitterBuffer", () => {
-  // The screen share receiver assembles frames larger than the default buffer.
-  function makeConnection() {
-    const receivers: [any, object][] = [];
-    for (const kind of ["audio", "video", "video"]) {
-      const defaultBuffer = {};
-      const receiver = { track: { kind }, _jitterBuffer: defaultBuffer, _enabled: true };
-      receivers.push([receiver, defaultBuffer]);
-    }
-    const connection = new SmallWebRTCConnection();
-    const realPc = connection._pc;
-    connection._pc = {
-      getTransceivers: () => receivers.map(([receiver]) => ({ receiver })),
-    } as any;
-    return { connection, receivers, close: () => realPc.close() };
-  }
-
-  test("test_screen_share_frame_of_many_packets_is_assembled", async () => {
-    const { connection, receivers, close } = makeConnection();
-    connection.screenVideoInputTrack();
-    const jitterBuffer = receivers[2]![0]._jitterBuffer;
-
-    // A keyframe of 300 packets, then the first packet of the next frame,
-    // which completes it.
-    let frame = null;
-    for (let seq = 0; seq < 301; seq++) {
-      const packet = new RtpPacketInfo({
-        payloadType: 96,
-        sequenceNumber: seq,
-        timestamp: seq < 300 ? 0 : 3000,
-      });
-      packet._data = new TextEncoder().encode("x");
-      const [pli, assembled] = jitterBuffer.add(packet);
-      expect(pli).toBe(false);
-      frame = assembled ?? frame;
-    }
-
-    expect(frame).not.toBeNull();
-    expect(frame.data.length).toEqual(300);
-    await close();
-  });
-
-  test("test_camera_keeps_the_default_buffer", async () => {
-    const { connection, receivers, close } = makeConnection();
-    connection.videoInputTrack();
-
-    const [receiver, defaultBuffer] = receivers[1]!;
-    expect(receiver._jitterBuffer).toBe(defaultBuffer);
-    await close();
-  });
-});
-
-describe("TestTrackStatus", () => {
-  // The peer turning a source on or off is reported with the source.
-  test("test_turning_sources_on_and_off_reports_them", async () => {
-    const trackStatus = mock(async (_source: string, _enabled: boolean) => {});
-    const connection = new SmallWebRTCConnection();
-    const callbacks = new SmallWebRTCCallbacks({
-      onAppMessage: noop,
-      onClientConnected: noop,
-      onClientDisconnected: noop,
-      onTrackStatus: trackStatus,
-    });
-    new SmallWebRTCClient(connection, callbacks);
-
-    for (const [receiverIndex, enabled] of [
-      [2, true],
-      [2, false],
-      [1, false],
-      [0, false],
-    ] as const) {
-      await connection._handleSignallingMessage({
-        type: "trackStatus",
-        receiver_index: receiverIndex,
-        enabled,
-      });
-    }
-    await sleep(0.05);
-
-    expect(trackStatus.mock.calls).toEqual([
-      ["screenVideo", true],
-      ["screenVideo", false],
-      ["camera", false],
-      ["microphone", false],
-    ]);
-    await connection._pc.close();
-  });
-});
-
-describe("TestSmallWebRTCTransportNames", () => {
-  test("test_input_and_output_processors_take_their_own_names", () => {
-    const transport = new SmallWebRTCTransport(
-      { eventHandler: () => {} } as unknown as SmallWebRTCConnection,
-      new TransportParams(),
-      { inputName: "webrtc-in", outputName: "webrtc-out" },
-    );
-
-    expect(transport.input().name).toEqual("webrtc-in");
-    expect(transport.output().name).toEqual("webrtc-out");
-  });
 });

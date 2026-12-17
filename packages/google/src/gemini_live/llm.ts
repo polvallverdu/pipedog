@@ -33,8 +33,6 @@
  *   warning never fires. It is kept for parity (and for subclasses).
  * - `thinkingLevel` exists in every supported JS SDK version, so upstream's
  *   `"thinking_level" in ThinkingConfig.model_fields` check is always true.
- * - `historyConfig` is set on the connect config as upstream does, but
- *   `@google/genai` 2.27 does not forward it in the setup message.
  * - Video frames are encoded with `encodeImage` (`utils/image.ts`): raw pixels
  *   become a JPEG as with Pillow; an image whose format is already a MIME
  *   type is sent as is (upstream's Pillow call would fail on it).
@@ -50,7 +48,6 @@ import {
   type FunctionResponseScheduling,
   GoogleGenAI,
   type GroundingMetadata,
-  type HistoryConfig,
   type HttpOptions,
   type LiveConnectConfig,
   type LiveServerContent,
@@ -64,6 +61,7 @@ import {
   type Session,
   type StartSensitivity,
   type ThinkingConfig,
+  ThinkingLevel,
   type TurnCoverage,
 } from "@google/genai";
 import {
@@ -131,12 +129,19 @@ import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps } from "@pipedog/core/utils/py_json";
 import { matchEndofsentence } from "@pipedog/core/utils/string";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
-import { installTracedStt, tracedGeminiLive } from "@pipedog/core/utils/tracing/service_decorators";
+import {
+  tracedGeminiLive,
+  tracedRealtimeLlm,
+} from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import { LLMSearchOrigin, LLMSearchResponseFrame, LLMSearchResult } from "../frames.ts";
 import type { GeminiLLMInvocationParams } from "../gemini_adapter.ts";
 import { GeminiLiveLLMAdapter } from "../gemini_live_adapter.ts";
-import { type GoogleClientHttpOptions, updateGoogleClientHttpOptions } from "../utils.ts";
+import {
+  type GoogleClientHttpOptions,
+  geminiApiHttpOptions,
+  updateGoogleClientHttpOptions,
+} from "../utils.ts";
 import { GeminiFileAPI } from "./file_api.ts";
 
 // Connection management constants
@@ -428,9 +433,17 @@ export interface GeminiLiveLLMSettingsOptions extends LLMSettingsOptions {
    * when none is set, the service applies the lowest level the model accepts.
    */
   thinking?: ThinkingConfig | NotGiven;
-  /** Whether to enable affective dialog. */
+  /**
+   * Whether to enable affective dialog. Only the 2.5 Flash Live models
+   * support it; the 3.8 Live, Gemini 4 Live and Gemini Live 1 models reject a
+   * setup that enables it.
+   */
   enableAffectiveDialog?: boolean | NotGiven;
-  /** Proactivity configuration. */
+  /**
+   * Proactivity configuration. The 3.8 Live, Gemini 4 Live and Gemini Live 1
+   * models have proactive audio on at all times and reject a setup that sets
+   * `proactiveAudio` to false.
+   */
   proactivity?: ProactivityConfig | NotGiven;
 }
 
@@ -450,8 +463,12 @@ export interface GeminiLiveLLMSettingsOptions extends LLMSettingsOptions {
  * - `thinking`: Thinking configuration. Live thinking models require a
  *   `thinkingLevel`; when none is set, the service applies the lowest level
  *   the model accepts.
- * - `enableAffectiveDialog`: Whether to enable affective dialog.
- * - `proactivity`: Proactivity configuration.
+ * - `enableAffectiveDialog`: Whether to enable affective dialog. Only the
+ *   2.5 Flash Live models support it; the 3.8 Live, Gemini 4 Live and Gemini
+ *   Live 1 models reject a setup that enables it.
+ * - `proactivity`: Proactivity configuration. The 3.8 Live, Gemini 4 Live and
+ *   Gemini Live 1 models have proactive audio on at all times and reject a
+ *   setup that sets `proactiveAudio` to false.
  */
 export class GeminiLiveLLMSettings extends LLMSettings {
   voice: string | NotGiven = NOT_GIVEN;
@@ -547,7 +564,7 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
   // Lowest thinking_level the Live thinking models accept (they reject
   // MINIMAL), applied when no level is configured. Lowest keeps reply
   // latency down, matching the thinking defaults of GoogleLLMService.
-  static _DEFAULT_THINKING_LEVEL = "LOW";
+  static _DEFAULT_THINKING_LEVEL = ThinkingLevel.LOW;
 
   // Timeout (in seconds) for the EndFrame deferral. If turn_complete is not
   // received within this time, the EndFrame is released anyway to prevent the
@@ -562,10 +579,10 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
   static _DEFERRED_TURN_COMPLETE_TIMEOUT_SECS = 30.0;
 
   protected _lastSentTime = 0;
-  protected _systemInstructionFromInit: string | null | NotGiven;
   protected _toolsFromInit: ToolsSchema | unknown[] | null;
   protected _inferenceOnContextInitialization: boolean;
   protected _needsInitialTurnCompleteMessage = false;
+  protected _sentSystemInstruction: string | null = null;
 
   protected _audioInputPaused: boolean;
   protected _videoInputPaused: boolean;
@@ -592,7 +609,6 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
   protected _lastTranscriptionSent = "";
   protected _botAudioBuffer: Uint8Array = new Uint8Array(0);
   protected _botTextBuffer = "";
-  protected _llmOutputBuffer = "";
   protected _transcriptionTimeoutTask: Task<unknown> | null = null;
 
   protected _sampleRate = 24000;
@@ -672,7 +688,7 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
 
     // 1. Initialize defaultSettings with hardcoded defaults
     const defaultSettings = new GeminiLiveLLMSettings({
-      model: "models/gemini-3.8-live",
+      model: "models/gemini-live-1",
       systemInstruction,
       voice: "Charon",
       frequencyPenalty: null,
@@ -717,7 +733,8 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
     const { systemInstruction: _systemInstruction, ...parentOptions } = options;
     super({ ...parentOptions, settings: defaultSettings });
 
-    this._systemInstructionFromInit = this._settings.systemInstruction;
+    // The system instruction the current session was configured with.
+    this._sentSystemInstruction = null;
     // Accept a plain list of standard tools as a convenience; normalize it to a
     // ToolsSchema so the rest of the service has a single form to handle.
     // Provider-native tool lists (dicts) pass through unchanged.
@@ -775,25 +792,38 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
     return new LLMServiceMetadataFrame({ serviceName: this.name, isRealtimeService: true });
   }
 
-  /** Check if the current model is a Gemini 3.x model. */
-  protected get _isGemini3(): boolean {
+  /**
+   * Whether the current model speaks the Gemini 3.x-and-newer Live protocol.
+   *
+   * Gemini 3.0 changed how a seeded context is turned into a reply, and
+   * every later model kept that behavior. Only Gemini 2.x models use the
+   * older protocol, so a model id without a Gemini version, such as Gemini
+   * Live 1's, is taken to be current.
+   */
+  protected get _usesGemini3Protocol(): boolean {
     const version = this._geminiVersion;
-    return version !== null && version[0] === 3;
+    return version === null || version[0] >= 3;
   }
 
-  /**
-   * Major/minor version parsed from the model id, or null if absent.
-   *
-   * Handles ids that carry the version with or without a minor part
-   * (`gemini-3.8-live`, `gemini-2.0-flash-live-001`).
-   */
+  // A Gemini version right after "gemini-" at the start of the id or after a
+  // "/" (gemini-4-live, models/gemini-3.8-live, gemini-2.0-flash-live-001), or
+  // dotted after "gemini-live-", as Vertex AI names its 2.5 Live models
+  // (gemini-live-2.5-flash-native-audio). Gemini Live 1 and its successors
+  // (gemini-live-1) are numbered apart from Gemini versions and carry none.
+  static _VERSION_PATTERN = /(?:^|\/)gemini-(?:(\d+)(?:\.(\d+))?|live-(\d+)\.(\d+))(?=-|$)/;
+
+  /** Major/minor Gemini version parsed from the model id, or null if it carries none. */
   protected get _geminiVersion(): [number, number] | null {
     const model = assertGiven(this._settings.model) || "";
-    const match = /gemini(?:-[a-z]+)*-(\d+)(?:\.(\d+))?/.exec(model);
+    const match = GeminiLiveLLMService._VERSION_PATTERN.exec(model);
     if (!match) {
       return null;
     }
-    return [Number.parseInt(match[1] as string, 10), Number.parseInt(match[2] ?? "0", 10)];
+    const [, major, minor, liveMajor, liveMinor] = match;
+    if (major !== undefined) {
+      return [Number.parseInt(major, 10), Number.parseInt(minor ?? "0", 10)];
+    }
+    return [Number.parseInt(liveMajor as string, 10), Number.parseInt(liveMinor as string, 10)];
   }
 
   /**
@@ -852,8 +882,7 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
     if (this._expectsInteractionStatus && !thinking?.thinkingLevel) {
       thinking = {
         ...(thinking ?? {}),
-        thinkingLevel:
-          GeminiLiveLLMService._DEFAULT_THINKING_LEVEL as ThinkingConfig["thinkingLevel"],
+        thinkingLevel: GeminiLiveLLMService._DEFAULT_THINKING_LEVEL,
       };
       logger.debug(
         `${this}: defaulting thinking_level to ${GeminiLiveLLMService._DEFAULT_THINKING_LEVEL} ` +
@@ -950,7 +979,7 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
   createClient(): void {
     this._client = new GoogleGenAI({
       apiKey: this._apiKey,
-      httpOptions: this._httpOptions as HttpOptions,
+      httpOptions: geminiApiHttpOptions(this._httpOptions) as HttpOptions,
     });
   }
 
@@ -1122,6 +1151,19 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
     }
   }
 
+  /**
+   * Clear the Gemini 2.5 initial turn-complete workaround and report if it was pending.
+   *
+   * Any input that completes the turn (text, or `turnComplete: true`
+   * content) satisfies the workaround; a later explicit turn-complete
+   * would race with realtime audio.
+   */
+  protected _consumeInitialTurnComplete(): boolean {
+    const pending = this._needsInitialTurnCompleteMessage;
+    this._needsInitialTurnCompleteMessage = false;
+    return pending;
+  }
+
   protected async _handleUserStoppedSpeaking(_frame: UserStoppedSpeakingFrame): Promise<void> {
     this._userIsSpeaking = false;
     this._userAudioPrerollBuffer = new Uint8Array(0);
@@ -1139,8 +1181,7 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
         await this._handleSendError(e);
       }
     }
-    if (this._needsInitialTurnCompleteMessage) {
-      this._needsInitialTurnCompleteMessage = false;
+    if (this._consumeInitialTurnComplete()) {
       // NOTE: without this, the model ignores the context it's been
       // seeded with before the user started speaking
       this._session.sendClientContent({ turnComplete: true });
@@ -1187,9 +1228,10 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
       runLlm = frame.runLlm !== null ? frame.runLlm : true;
     }
     const toolName = this._toolCallIdToName.get(frame.toolCallId) ?? "tool_call_result";
-    const result = truthy(frame.result)
-      ? pyJsonDumps(frame.result, { ensureAscii: false })
-      : "COMPLETED";
+    const result =
+      frame.result !== null && frame.result !== undefined
+        ? pyJsonDumps(frame.result, { ensureAscii: false })
+        : "COMPLETED";
     await this._toolResult(
       frame.toolCallId,
       toolName,
@@ -1276,16 +1318,17 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
    * model reads them without answering. Whether it answers is the
    * aggregator's call: an append that asks to run comes back to this
    * service as the context frame the assistant aggregator pushes upstream,
-   * which completes the turn (see `_handleContext`). Without a
-   * context aggregator, the append starts a conversation on its own, which
-   * is how a pipeline with no aggregators kicks one off.
+   * which completes the turn (see `_handleContext`).
+   *
+   * If the session hasn't received its first context yet, the messages
+   * aren't sent. The assistant aggregator adds them to the context, and the
+   * session starts from that context, so the model gets them then.
+   *
+   * The messages are taken from this frame, not read from the context.
+   * `LLMUserAggregator._realtimeHandleMessagesAppend` explains why.
    */
   protected async _handleMessagesAppend(frame: LLMMessagesAppendFrame): Promise<void> {
-    if (this._context === null) {
-      await this._createSingleResponse(frame.messages);
-      return;
-    }
-    if (this._disconnecting || !this._session) {
+    if (this._context === null || this._disconnecting || !this._session) {
       return;
     }
     const turns: Content[] = [];
@@ -1317,9 +1360,9 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
     logger.debug(`${this}: completing the turn for appended content`);
     try {
       this._session.sendClientContent({ turnComplete: true });
-      // Gemini 3.x wants turn_complete=True, but also won't run inference
-      // without a realtime input.
-      if (this._isGemini3) {
+      // Gemini 3.x and newer want turn_complete=True, but also won't
+      // run inference without a realtime input.
+      if (this._usesGemini3Protocol) {
         this._session.sendRealtimeInput({ text: " " });
       }
     } catch (e) {
@@ -1344,16 +1387,15 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
       // We got our initial context
       this._context = context;
 
-      // Reconnect if context changes the effective system instruction
-      // or tools compared to the initial connection (which used the
-      // init-provided values). Note that the determination of "effective"
-      // system instruction is delegated to the adapter, which still
-      // chooses the init-provided value if there is one.
+      // Reconnect if the effective system instruction differs from the
+      // one the session was configured with, or the context brings tools
+      // of its own. The adapter determines the effective instruction,
+      // preferring the service's own over a context system message.
       const params = await this._invocationParams(this._context, {
-        systemInstruction: assertGiven(this._systemInstructionFromInit),
+        systemInstruction: assertGiven(this._settings.systemInstruction),
       });
       const systemInstruction = params.system_instruction;
-      const systemInstructionChanged = systemInstruction !== this._systemInstructionFromInit;
+      const systemInstructionChanged = systemInstruction !== this._sentSystemInstruction;
       // The context bringing tools of its own warrants a reconnect, without
       // diffing them against the init-provided ones.
       const contextHasTools = isGiven(this._context.tools);
@@ -1372,19 +1414,18 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
 
       // Create initial response if needed, based on conversation history
       // in context.
-      // (If the context has no messages but we do have a system
-      // instruction — meaning it was provided at init time — doctor our
-      // context now so that we'll have something to send to the service
-      // to trigger a response).
+      // (If the context has no messages but the user gave the service a
+      // system instruction, doctor our context now so that we'll have
+      // something to send to the service to trigger a response).
       const messages = params.messages;
       if ((!messages || messages.length === 0) && this._inferenceOnContextInitialization) {
-        if (this._systemInstructionFromInit) {
+        if (this._baseSystemInstruction) {
           logger.debug(
             "No messages found in initial context; seeding with system instruction to trigger bot response.",
           );
           this._context.addMessage({
             role: "developer",
-            content: assertGiven(this._systemInstructionFromInit) as string,
+            content: this._baseSystemInstruction,
           } as LLMStandardMessage);
         } else {
           logger.warning(
@@ -1562,16 +1603,6 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
     this._endFrameDeferralTimeoutTask = null;
   }
 
-  /**
-   * Return the history config for the Live API connection.
-   *
-   * Subclasses can override this to disable history config (e.g. Vertex AI
-   * does not support it).
-   */
-  protected _getHistoryConfig(): HistoryConfig | null {
-    return { initialHistoryInClientContent: true };
-  }
-
   /** Establish client connection to Gemini Live API. */
   protected async _connect(sessionResumptionHandle: string | null = null): Promise<void> {
     if (this._session) {
@@ -1619,12 +1650,6 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
         outputAudioTranscription: {},
         sessionResumption: compact({ handle: sessionResumptionHandle ?? undefined }),
       };
-
-      // Add history config, if supported (not supported by Vertex)
-      const historyConfig = this._getHistoryConfig();
-      if (historyConfig) {
-        (config as Record<string, unknown>).historyConfig = historyConfig;
-      }
 
       // Add context window compression to configuration, if enabled.
       // The setting may arrive as a ContextWindowCompressionParams or as a
@@ -1729,7 +1754,7 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
       let tools: unknown[] | NotGiven | null;
       if (this._context) {
         const params = await this._invocationParams(this._context, {
-          systemInstruction: assertGiven(this._systemInstructionFromInit),
+          systemInstruction: assertGiven(this._settings.systemInstruction),
           serviceTools: this._toolsFromInit,
         });
         systemInstruction = params.system_instruction;
@@ -1738,10 +1763,11 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
         // either way.
         tools = params.tools;
       } else {
-        systemInstruction = assertGiven(this._systemInstructionFromInit);
+        systemInstruction = assertGiven(this._settings.systemInstruction);
         // No context yet: the init-provided tools; built-in tools ride along.
         tools = adapter.fromStandardTools(this._toolsFromInit);
       }
+      this._sentSystemInstruction = systemInstruction;
       if (systemInstruction) {
         logger.debug(`Setting system instruction: ${systemInstruction}`);
         config.systemInstruction = systemInstruction;
@@ -1848,47 +1874,101 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
     if (model === null) {
       throw new Error("Gemini Live model must be specified");
     }
-    const [session, messages] = await this._openLiveSession(model, config);
     try {
-      logger.info("Connected to Gemini service");
+      const [session, messages] = await this._openLiveSession(model, config);
+      try {
+        logger.info("Connected to Gemini service");
 
-      // Mark connection start time
-      this._connectionStartTime = time();
+        // Mark connection start time
+        this._connectionStartTime = time();
 
-      await this._handleSessionReady(session);
+        await this._handleSessionReady(session);
 
-      while (true) {
-        try {
-          while (true) {
-            const event = await messages.get();
-            if (event.kind === "error") {
-              throw event.error instanceof Error ? event.error : new Error(String(event.error));
+        while (true) {
+          try {
+            while (true) {
+              const event = await messages.get();
+              if (event.kind === "error") {
+                throw event.error instanceof Error ? event.error : new Error(String(event.error));
+              }
+              if (event.kind === "close") {
+                throw new Error(
+                  `Gemini Live connection closed (code ${event.code ?? "unknown"}): ${event.reason ?? ""}`,
+                );
+              }
+              // Reset failure counter if connection has been stable
+              this._checkAndResetFailureCounter();
+
+              await this._handleServerMessage(event.message);
             }
-            if (event.kind === "close") {
-              throw new Error(
-                `Gemini Live connection closed (code ${event.code ?? "unknown"}): ${event.reason ?? ""}`,
-              );
+          } catch (e) {
+            rethrowIfCancelled(e);
+            if (!this._disconnecting) {
+              await this._handleConnectionLost(e);
             }
-            // Reset failure counter if connection has been stable
-            this._checkAndResetFailureCounter();
-
-            await this._handleServerMessage(event.message);
+            // Exit this connection handler; a reconnect starts a new one.
+            return;
           }
-        } catch (e) {
-          rethrowIfCancelled(e);
-          if (!this._disconnecting) {
-            const shouldReconnect = await this._handleConnectionError(e);
-            if (shouldReconnect) {
-              await this._reconnect();
-              return; // Exit this connection handler, _reconnect will start a new one
-            }
-          }
-          break;
         }
+      } finally {
+        session.close();
       }
-    } finally {
-      session.close();
+    } catch (e) {
+      rethrowIfCancelled(e);
+      // The session failed to open (for example the server rejected the
+      // setup) or failed outside the receive loop above. Report it the same
+      // way as a dropped connection instead of only logging it from the
+      // task manager.
+      if (!this._disconnecting) {
+        await this._handleConnectionLost(e);
+      }
     }
+  }
+
+  /**
+   * Handle a session that failed to open or dropped.
+   *
+   * Ends any bot reply the failure cut off, then reconnects or gives up.
+   *
+   * @param error The error that ended the session.
+   */
+  protected async _handleConnectionLost(error: unknown): Promise<void> {
+    if (await this._endCutOffBotTurn()) {
+      // The reply was holding back an EndFrame, which is now released:
+      // the pipeline is ending, so there's no point reconnecting.
+      logger.info(
+        `Connection lost while the pipeline is ending, not reconnecting: ${errorMessage(error)}`,
+      );
+      return;
+    }
+    if (await this._handleConnectionError(error)) {
+      await this._reconnect();
+    }
+  }
+
+  /**
+   * End a bot reply that a lost connection cut off.
+   *
+   * The server will never send turnComplete for that reply, so close it
+   * here the way turnComplete would. Otherwise `_botIsResponding`
+   * stays set, downstream processors never see the reply end, and an
+   * EndFrame is deferred until the deferral timeout runs out.
+   *
+   * @returns True if a deferred EndFrame was released.
+   */
+  protected async _endCutOffBotTurn(): Promise<boolean> {
+    if (!this._botIsResponding) {
+      return false;
+    }
+
+    const endFrameDeferred = this._endFramePendingBotTurnFinished !== null;
+    if (this._settings.modalities === GeminiModalities.AUDIO) {
+      await this.pushFrame(new TTSStoppedFrame());
+    }
+    await this.pushFrame(new LLMFullResponseEndFrame());
+    // Last, so a deferred EndFrame it releases follows the frames above.
+    await this._setBotIsResponding(false);
+    return endFrameDeferred;
   }
 
   /** Dispatch a single message from the Live API receive stream. */
@@ -1935,6 +2015,11 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
       if (!message.usageMetadata) {
         logger.warning("Received turn_complete without usage_metadata");
       }
+      // Usage goes first, so the reply it belongs to is still open when
+      // it is reported.
+      if (message.usageMetadata) {
+        await this._handleMsgUsageMetadata(message);
+      }
       if (interactionIdle === false) {
         // The server is still reasoning in the background, so this
         // turnComplete only closes an output chunk. Hold the turn
@@ -1945,9 +2030,6 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
         // earlier one still being held.
         this._discardDeferredTurn();
         await this._handleMsgTurnComplete(message);
-      }
-      if (message.usageMetadata) {
-        await this._handleMsgUsageMetadata(message);
       }
     }
     if (message.toolCall) {
@@ -2096,7 +2178,7 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
       const errorMsg =
         `Max consecutive failures (${MAX_CONSECUTIVE_FAILURES}) reached, ` +
         "treating as fatal error";
-      await this.pushError(errorMsg, { exception: error });
+      await this.pushError(errorMsg, { exception: error, forceTreatAsPermanent: true });
       return false;
     }
     logger.info(
@@ -2264,6 +2346,7 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
 
     try {
       this._session.sendRealtimeInput({ text });
+      this._consumeInitialTurnComplete();
     } catch (e) {
       rethrowIfCancelled(e);
       await this._handleSendError(e);
@@ -2373,11 +2456,11 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
 
     // On reconnect, Gemini 2.5 needs us to force an inference so the user
     // doesn't momentarily experience a "forgotten" assistant (see
-    // docstring). Gemini 3.x doesn't have that limitation. In the
+    // docstring). Gemini 3.x and newer don't have that limitation. In the
     // non-reconnect case we honor the configured setting.
     let triggerInference: boolean;
     if (forReconnect) {
-      triggerInference = !this._isGemini3;
+      triggerInference = !this._usesGemini3Protocol;
     } else {
       triggerInference = this._inferenceOnContextInitialization;
     }
@@ -2386,7 +2469,7 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
 
     // Enforce Gemini 2.5's "seed must end with user turn" requirement.
     let seedMessages = messages;
-    if (!this._isGemini3) {
+    if (!this._usesGemini3Protocol) {
       const lastRole = (messages[messages.length - 1] as { role?: string } | undefined)?.role;
       if (lastRole !== "user") {
         seedMessages = [...messages, { role: "user", parts: [{ text: " " }] }];
@@ -2397,8 +2480,8 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
 
     try {
       this._session.sendClientContent({ turns: seedMessages, turnComplete: triggerInference });
-      // Gemini 3.x wants turn_complete=True, but also won't run inference without a realtime input
-      if (this._isGemini3 && triggerInference) {
+      // Gemini 3.x and newer want turn_complete=True, but also won't run inference without a realtime input
+      if (this._usesGemini3Protocol && triggerInference) {
         this._session.sendRealtimeInput({ text: " " });
       }
     } catch (e) {
@@ -2409,48 +2492,11 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
     // Gemini 2.5-only workaround: when we've seeded without triggering
     // inference, flag that the next user_stopped_speaking should send
     // turnComplete: true so 2.5 picks up the seeded history.
-    if (!triggerInference && !this._isGemini3) {
+    if (!triggerInference && !this._usesGemini3Protocol) {
       this._needsInitialTurnCompleteMessage = true;
     }
 
     this._readyForRealtimeInput = true;
-  }
-
-  /**
-   * Create a single response from a list of messages.
-   *
-   * This is only here to support the very specific 'legacy' scenario of
-   * kicking off a conversation using LLMMessagesAppendFrame when there's no
-   * context aggregators in the pipeline (see processFrame for more details).
-   */
-  protected async _createSingleResponse(messagesList: unknown[]): Promise<void> {
-    if (this._disconnecting || !this._session) {
-      return;
-    }
-
-    // Create a throwaway context just for the purpose of getting messages
-    // in the right format
-    const context = new LLMContext({ messages: messagesList as LLMContextMessage[] });
-    const messages = (await this._invocationParams(context)).messages ?? [];
-
-    if (messages.length === 0) {
-      return;
-    }
-
-    logger.debug(`Creating response: ${pyJsonDumps(messages)}`);
-
-    await this.startTtfbMetrics();
-
-    try {
-      this._session.sendClientContent({ turns: messages, turnComplete: true });
-      // Gemini 3.x wants turn_complete=True, but also won't run inference without a realtime input
-      if (this._isGemini3) {
-        this._session.sendRealtimeInput({ text: " " });
-      }
-    } catch (e) {
-      rethrowIfCancelled(e);
-      await this._handleSendError(e);
-    }
   }
 
   /**
@@ -2673,11 +2719,7 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
   protected async _handleMsgTurnComplete(_message: LiveServerMessage): Promise<void> {
     const text = this._botTextBuffer;
 
-    // Trace the complete LLM response (this will be handled by the decorator)
-    // The decorator will extract the output text and usage metadata from the message
-
     this._botTextBuffer = "";
-    this._llmOutputBuffer = "";
 
     // Process grounding metadata if we have accumulated any
     if (this._accumulatedGroundingMetadata) {
@@ -2704,13 +2746,6 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
     }
   }
 
-  /** Handle a transcription result with tracing. */
-  protected async _handleUserTranscription(
-    _transcript: string,
-    _isFinal: boolean,
-    _language: Language | string | null = null,
-  ): Promise<void> {}
-
   /**
    * Push a user transcription frame upstream.
    *
@@ -2724,8 +2759,6 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
     text: string,
     result: LiveServerMessage | null = null,
   ): Promise<void> {
-    const language = this._settings.language;
-    await this._handleUserTranscription(text, true, isGiven(language) ? language : null);
     await this.pushFrame(
       new TranscriptionFrame({
         text,
@@ -2858,8 +2891,6 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
     if (message.serverContent.groundingMetadata) {
       this._accumulatedGroundingMetadata = message.serverContent.groundingMetadata;
     }
-    // Collect text for tracing
-    this._llmOutputBuffer += text;
 
     // NOTE: Shoot. When using Vertex AI, output transcription messages
     // arrive *before* the modelTurn messages with audio, so we need to
@@ -3023,17 +3054,18 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
     // state management, and that exponential backoff for retries can have
     // cost/stability implications for a service cluster, let's just treat a
     // send-side error as fatal.
-    await this.pushError(`Send error: ${errorMessage(error)}`);
+    await this.pushError(`Send error: ${errorMessage(error)}`, {
+      exception: error,
+      forceTreatAsPermanent: true,
+    });
   }
 
-  // Tracing, as upstream's decorators on these methods.
+  // Tracing: upstream's @traced_realtime_llm class decorator, plus
+  // @traced_gemini_live on _handle_session_ready.
   static {
     const proto = GeminiLiveLLMService.prototype;
-    proto._toolResult = tracedGeminiLive("llm_tool_result")(proto._toolResult);
     proto._handleSessionReady = tracedGeminiLive("llm_setup")(proto._handleSessionReady);
-    proto._handleMsgToolCall = tracedGeminiLive("llm_tool_call")(proto._handleMsgToolCall);
-    proto._handleMsgTurnComplete = tracedGeminiLive("llm_response")(proto._handleMsgTurnComplete);
-    installTracedStt(proto, "_handleUserTranscription");
+    tracedRealtimeLlm(GeminiLiveLLMService);
   }
 }
 

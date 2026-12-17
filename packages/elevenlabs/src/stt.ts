@@ -187,6 +187,7 @@ export function languageToElevenlabsLanguage(language: Language): string {
 export const CommitStrategy = {
   MANUAL: "manual",
   VAD: "vad",
+  TURN_PREDICTION: "turn_prediction",
 } as const;
 export type CommitStrategy = (typeof CommitStrategy)[keyof typeof CommitStrategy];
 
@@ -200,9 +201,14 @@ export interface ElevenLabsSTTSettingsOptions extends STTSettingsOptions {
   keyterms?: string[] | null | NotGiven;
   /**
    * Whether to drop filler words, false starts and non-speech sounds from the
-   * transcript. Supported by `scribe_v2` only.
+   * transcript. Supported by `scribe_v2`, `scribe_v2_medical` and
+   * `scribe_v3`.
    */
   noVerbatim?: boolean | null | NotGiven;
+  /** Whether to annotate which speaker is talking. */
+  diarize?: boolean | null | NotGiven;
+  /** Optional format string for diarized speaker runs. */
+  speakerFormat?: string | null | NotGiven;
 }
 
 /**
@@ -212,12 +218,23 @@ export interface ElevenLabsSTTSettingsOptions extends STTSettingsOptions {
  *   (coughing) in the transcription.
  * - `keyterms`: list of key terms or phrases to bias transcription towards.
  * - `noVerbatim`: whether to drop filler words, false starts and non-speech
- *   sounds from the transcript. Supported by `scribe_v2` only.
+ *   sounds from the transcript. Supported by `scribe_v2`,
+ *   `scribe_v2_medical` and `scribe_v3`.
+ * - `diarize`: whether to annotate which speaker is talking. Each contiguous
+ *   speaker run of a segment is emitted as its own frame with ElevenLabs'
+ *   speaker id (e.g. `"speaker_0"`) as `speaker.label`.
+ * - `speakerFormat`: optional format string for diarized speaker runs. Use
+ *   `{speaker}` for the speaker label, `{text}` for the transcript text, and
+ *   `{speaker_number}` for the speaker's order of first appearance in the
+ *   session (`1`, `2`, ...), e.g. `"{speaker}: {text}"`. If null, transcript
+ *   text is not modified.
  */
 export class ElevenLabsSTTSettings extends STTSettings {
   tagAudioEvents: boolean | null | NotGiven = NOT_GIVEN;
   keyterms: string[] | null | NotGiven = NOT_GIVEN;
   noVerbatim: boolean | null | NotGiven = NOT_GIVEN;
+  diarize: boolean | null | NotGiven = NOT_GIVEN;
+  speakerFormat: string | null | NotGiven = NOT_GIVEN;
 
   constructor(options: ElevenLabsSTTSettingsOptions = {}) {
     super(options);
@@ -233,14 +250,21 @@ export interface ElevenLabsRealtimeSTTSettingsOptions extends STTSettingsOptions
    * transcript.
    */
   noVerbatim?: boolean | null | NotGiven;
-  /** Seconds of silence before VAD commits (0.3-3.0). */
+  /** Seconds of silence before VAD commits (0.192-3.0). */
   vadSilenceThresholdSecs?: number | null | NotGiven;
+  /**
+   * End-of-turn confidence required to commit (0.7-0.95). Only used with
+   * `CommitStrategy.TURN_PREDICTION`.
+   */
+  endOfTurnThreshold?: number | null | NotGiven;
   /** VAD sensitivity (0.1-0.9, lower is more sensitive). */
   vadThreshold?: number | null | NotGiven;
   /** Minimum speech duration for VAD (50-2000ms). */
   minSpeechDurationMs?: number | null | NotGiven;
   /** Minimum silence duration for VAD (50-2000ms). */
   minSilenceDurationMs?: number | null | NotGiven;
+  /** ISO-639-1 or ISO-639-3 language codes to consider. */
+  secondaryLanguages?: string[] | null | NotGiven;
   /** Whether ElevenLabs filters out background audio before transcription. */
   filterBackgroundAudio?: boolean | null | NotGiven;
 }
@@ -252,14 +276,15 @@ export interface ElevenLabsRealtimeSTTSettingsOptions extends STTSettingsOptions
  * - `noVerbatim`: whether to drop filler words, false starts and non-speech
  *   sounds from the transcript.
  * - `vadSilenceThresholdSecs`: seconds of silence before VAD commits
- *   (0.3-3.0). Only used with `CommitStrategy.VAD`; null uses the ElevenLabs
- *   default.
- * - `vadThreshold`: VAD sensitivity (0.1-0.9, lower is more sensitive). Only
- *   used with `CommitStrategy.VAD`.
- * - `minSpeechDurationMs`: minimum speech duration for VAD (50-2000ms). Only
- *   used with `CommitStrategy.VAD`.
- * - `minSilenceDurationMs`: minimum silence duration for VAD (50-2000ms). Only
- *   used with `CommitStrategy.VAD`.
+ *   (0.192-3.0).
+ * - `endOfTurnThreshold`: end-of-turn confidence required to commit
+ *   (0.7-0.95). Only used with `CommitStrategy.TURN_PREDICTION`. Null uses the
+ *   ElevenLabs default of 0.9. The silence threshold remains a separate
+ *   fallback.
+ * - `vadThreshold`: VAD sensitivity (0.1-0.9, lower is more sensitive).
+ * - `minSpeechDurationMs`: minimum speech duration for VAD (50-2000ms).
+ * - `minSilenceDurationMs`: minimum silence duration for VAD (50-2000ms).
+ * - `secondaryLanguages`: ISO-639-1 or ISO-639-3 language codes to consider.
  * - `filterBackgroundAudio`: whether ElevenLabs filters out background audio
  *   before transcription.
  */
@@ -267,9 +292,11 @@ export class ElevenLabsRealtimeSTTSettings extends STTSettings {
   keyterms: string[] | null | NotGiven = NOT_GIVEN;
   noVerbatim: boolean | null | NotGiven = NOT_GIVEN;
   vadSilenceThresholdSecs: number | null | NotGiven = NOT_GIVEN;
+  endOfTurnThreshold: number | null | NotGiven = NOT_GIVEN;
   vadThreshold: number | null | NotGiven = NOT_GIVEN;
   minSpeechDurationMs: number | null | NotGiven = NOT_GIVEN;
   minSilenceDurationMs: number | null | NotGiven = NOT_GIVEN;
+  secondaryLanguages: string[] | null | NotGiven = NOT_GIVEN;
   filterBackgroundAudio: boolean | null | NotGiven = NOT_GIVEN;
 
   constructor(options: ElevenLabsRealtimeSTTSettingsOptions = {}) {
@@ -339,6 +366,8 @@ export class ElevenLabsSTTService extends SegmentedSTTService {
       tagAudioEvents: null,
       keyterms: null,
       noVerbatim: null,
+      diarize: null,
+      speakerFormat: null,
     });
 
     // 2. Apply settings delta (canonical API, always wins)
@@ -415,6 +444,10 @@ export class ElevenLabsSTTService extends SegmentedSTTService {
     if (isGiven(noVerbatim) && noVerbatim !== null) {
       data.append("no_verbatim", String(noVerbatim).toLowerCase());
     }
+    const diarize = this._settings.diarize;
+    if (isGiven(diarize) && diarize !== null) {
+      data.append("diarize", String(diarize).toLowerCase());
+    }
 
     const response = await abortable(
       this._fetch(url, { method: "POST", body: data, headers, signal: currentSignal() }),
@@ -466,13 +499,24 @@ export class ElevenLabsSTTService extends SegmentedSTTService {
         await this._handleTranscription(text, true, detectedLanguage);
         logger.debug(`Transcription: [${text}]`);
 
-        yield new TranscriptionFrame({
-          text,
-          userId: this._userId,
-          timestamp: timeNowIso8601(),
-          language: detectedLanguage as Language | null,
-          result,
-        });
+        let words: [string, unknown][] | null = null;
+        if (this._settings.diarize) {
+          // Spacing and audio events carry no speaker of their own.
+          words = ((result.words as any[] | null | undefined) || [])
+            .filter((word) => word.type === "word")
+            .map((word): [string, unknown] => [word.text ?? "", word.speaker_id ?? null]);
+        }
+        const timestamp = timeNowIso8601();
+        for (const [speaker, runText] of this._diarizedRuns(text, words)) {
+          yield new TranscriptionFrame({
+            text: runText,
+            userId: this._userId,
+            timestamp,
+            language: detectedLanguage as Language | null,
+            result,
+            speaker,
+          });
+        }
       }
     } catch (e) {
       rethrowIfCancelled(e);
@@ -481,6 +525,9 @@ export class ElevenLabsSTTService extends SegmentedSTTService {
   }
 }
 
+/** PCM sample rates the Realtime API takes. */
+const _PCM_SAMPLE_RATES: readonly number[] = [8000, 16000, 22050, 24000, 44100, 48000];
+
 /**
  * Get the appropriate audio format string for a given sample rate.
  *
@@ -488,19 +535,8 @@ export class ElevenLabsSTTService extends SegmentedSTTService {
  * @returns The ElevenLabs audio format string.
  */
 export function audioFormatFromSampleRate(sampleRate: number): string {
-  switch (sampleRate) {
-    case 8000:
-      return "pcm_8000";
-    case 16000:
-      return "pcm_16000";
-    case 22050:
-      return "pcm_22050";
-    case 24000:
-      return "pcm_24000";
-    case 44100:
-      return "pcm_44100";
-    case 48000:
-      return "pcm_48000";
+  if (_PCM_SAMPLE_RATES.includes(sampleRate)) {
+    return `pcm_${sampleRate}`;
   }
   logger.warning(
     `ElevenLabsRealtimeSTTService: No audio format available for ${sampleRate} sample rate, using pcm_16000`,
@@ -514,8 +550,12 @@ export interface ElevenLabsRealtimeSTTServiceOptions extends WebsocketSTTService
   /** Base URL for ElevenLabs WebSocket API. Defaults to "api.elevenlabs.io". */
   baseUrl?: string;
   /**
-   * How to segment speech — `CommitStrategy.MANUAL` (Pipecat VAD) or
-   * `CommitStrategy.VAD` (ElevenLabs VAD). Defaults to `CommitStrategy.MANUAL`.
+   * Transcript segmentation strategy. `CommitStrategy.MANUAL` commits on
+   * Pipecat VAD stop and is the default. `CommitStrategy.VAD` uses ElevenLabs
+   * silence detection. `CommitStrategy.TURN_PREDICTION` adds model-predicted
+   * commits to server silence detection; use it with
+   * `model: "scribe_v3_live"` in `settings`. Pipecat's user turn and
+   * interruption strategies continue to run independently.
    */
   commitStrategy?: CommitStrategy;
   /** Whether to include word-level timestamps in transcripts. */
@@ -526,7 +566,7 @@ export interface ElevenLabsRealtimeSTTServiceOptions extends WebsocketSTTService
   includeLanguageDetection?: boolean;
   /**
    * Runtime-updatable settings. Its given fields override the defaults
-   * (model "scribe_v2_realtime", language auto-detected).
+   * (model "scribe_v3_live", language auto-detected).
    */
   settings?: ElevenLabsRealtimeSTTSettings | null;
 }
@@ -565,9 +605,13 @@ export class ElevenLabsRealtimeSTTService extends WebsocketSTTService {
    *
    * @param options.apiKey ElevenLabs API key for authentication.
    * @param options.baseUrl Base URL for ElevenLabs WebSocket API.
-   * @param options.commitStrategy How to segment speech —
-   *   `CommitStrategy.MANUAL` (Pipecat VAD) or `CommitStrategy.VAD`
-   *   (ElevenLabs VAD). Defaults to `CommitStrategy.MANUAL`.
+   * @param options.commitStrategy Transcript segmentation strategy.
+   *   `CommitStrategy.MANUAL` commits on Pipecat VAD stop and is the default.
+   *   `CommitStrategy.VAD` uses ElevenLabs silence detection.
+   *   `CommitStrategy.TURN_PREDICTION` adds model-predicted commits to server
+   *   silence detection. Use it with `model: "scribe_v3_live"` in `settings`.
+   *   Pipecat's user turn and interruption strategies continue to run
+   *   independently.
    * @param options.sampleRate Audio sample rate in Hz. If not provided, uses
    *   the pipeline's rate.
    * @param options.includeTimestamps Whether to include word-level timestamps
@@ -585,14 +629,16 @@ export class ElevenLabsRealtimeSTTService extends WebsocketSTTService {
   constructor(options: ElevenLabsRealtimeSTTServiceOptions) {
     // 1. Initialize default_settings with hardcoded defaults
     const defaultSettings = new (new.target as typeof ElevenLabsRealtimeSTTService).Settings({
-      model: "scribe_v2_realtime",
+      model: "scribe_v3_live",
       language: null,
       vadSilenceThresholdSecs: null,
+      endOfTurnThreshold: null,
       vadThreshold: null,
       minSpeechDurationMs: null,
       minSilenceDurationMs: null,
       keyterms: null,
       noVerbatim: null,
+      secondaryLanguages: null,
       filterBackgroundAudio: null,
     });
 
@@ -646,6 +692,19 @@ export class ElevenLabsRealtimeSTTService extends WebsocketSTTService {
   }
 
   /**
+   * The rate audio is sent at: the input rate, or 16 kHz if ElevenLabs doesn't
+   * take it.
+   *
+   * @returns The sample rate in Hz.
+   */
+  override get sendSampleRate(): number {
+    if (_PCM_SAMPLE_RATES.includes(this.sampleRate)) {
+      return this.sampleRate;
+    }
+    return 16000;
+  }
+
+  /**
    * Apply a settings delta and reconnect if anything changed.
    *
    * @param delta An STTSettings (or `ElevenLabsRealtimeSTTService.Settings`)
@@ -674,7 +733,7 @@ export class ElevenLabsRealtimeSTTService extends WebsocketSTTService {
    */
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
-    this._audioFormat = audioFormatFromSampleRate(this.sampleRate);
+    this._audioFormat = audioFormatFromSampleRate(this.sendSampleRate);
     await this._connect();
   }
 
@@ -696,7 +755,7 @@ export class ElevenLabsRealtimeSTTService extends WebsocketSTTService {
               message_type: "input_audio_chunk",
               audio_base_64: "",
               commit: true,
-              sample_rate: this.sampleRate,
+              sample_rate: this.sendSampleRate,
             };
             await this._websocket.send(pyJsonDumps(commitMessage));
             logger.trace("Sent manual commit to ElevenLabs");
@@ -729,7 +788,7 @@ export class ElevenLabsRealtimeSTTService extends WebsocketSTTService {
           message_type: "input_audio_chunk",
           audio_base_64: audioBase64,
           commit: false,
-          sample_rate: this.sampleRate,
+          sample_rate: this.sendSampleRate,
         };
         await this._websocket.send(pyJsonDumps(message));
       } catch (e) {
@@ -786,7 +845,7 @@ export class ElevenLabsRealtimeSTTService extends WebsocketSTTService {
       message_type: "input_audio_chunk",
       audio_base_64: audioBase64,
       commit: false,
-      sample_rate: this.sampleRate,
+      sample_rate: this.sendSampleRate,
     };
     await this._websocket.send(pyJsonDumps(message));
   }
@@ -805,6 +864,13 @@ export class ElevenLabsRealtimeSTTService extends WebsocketSTTService {
 
       if (this._settings.language) {
         params.push(`language_code=${this._settings.language}`);
+      }
+
+      const secondaryLanguages = this._settings.secondaryLanguages;
+      if (isGiven(secondaryLanguages) && secondaryLanguages !== null) {
+        for (const language of secondaryLanguages) {
+          params.push(`secondary_languages=${quotePlus(language)}`);
+        }
       }
 
       params.push(`audio_format=${this._audioFormat}`);
@@ -837,8 +903,18 @@ export class ElevenLabsRealtimeSTTService extends WebsocketSTTService {
         );
       }
 
-      // Add VAD parameters if using VAD commit strategy and values are specified
-      if (this._commitStrategy === CommitStrategy.VAD) {
+      if (this._commitStrategy === CommitStrategy.TURN_PREDICTION) {
+        const threshold = this._settings.endOfTurnThreshold;
+        if (isGiven(threshold) && threshold !== null) {
+          params.push(`end_of_turn_threshold=${threshold}`);
+        }
+      }
+
+      // Add VAD parameters if using a server commit strategy and values are specified
+      if (
+        this._commitStrategy === CommitStrategy.VAD ||
+        this._commitStrategy === CommitStrategy.TURN_PREDICTION
+      ) {
         if (this._settings.vadSilenceThresholdSecs !== null) {
           params.push(`vad_silence_threshold_secs=${this._settings.vadSilenceThresholdSecs}`);
         }

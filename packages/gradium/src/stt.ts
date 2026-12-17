@@ -30,8 +30,6 @@
  */
 
 import { rethrowIfCancelled, sleep, type Task } from "@pipedog/asyncio";
-import type { BaseAudioResampler } from "@pipedog/core/audio/resamplers/base_audio_resampler";
-import { createStreamResampler } from "@pipedog/core/audio/utils";
 import {
   type CancelFrame,
   type EndFrame,
@@ -59,6 +57,7 @@ import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
 import { installTracedStt } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
+import { type GradiumLogLevel, logServerMessage } from "./utils.ts";
 
 type Dict = Record<string, any>;
 
@@ -231,6 +230,13 @@ export interface GradiumSTTServiceOptions extends WebsocketSTTServiceOptions {
    * and end, instead of the pipeline's VAD. Off by default.
    */
   enableTurnDetection?: boolean;
+  /**
+   * Opt in to the server's log messages, such as a warning about an unknown
+   * or deprecated setting: the lowest level to receive ("debug", "info",
+   * "warning" or "error"). They are logged at their own level. Off by
+   * default.
+   */
+  logLevel?: GradiumLogLevel | null;
   /** Runtime-updatable settings. */
   settings?: GradiumSTTSettings | null;
 }
@@ -305,8 +311,7 @@ export class GradiumSTTService extends WebsocketSTTService {
   protected _receiveTask: Task<unknown> | null = null;
 
   protected _inputFormat = "";
-  protected _sendSampleRate = 0;
-  protected _resampler: BaseAudioResampler;
+  protected _logLevel: GradiumLogLevel | null;
 
   protected _audioBuffer: Uint8Array = new Uint8Array(0);
   protected _chunkSizeMs = 80;
@@ -338,6 +343,9 @@ export class GradiumSTTService extends WebsocketSTTService {
    * @param options.enableTurnDetection Whether the server's end-pointing
    *   signal decides when user turns start and end, instead of the pipeline's
    *   VAD. Off by default.
+   * @param options.logLevel Opt in to the server's log messages: the lowest
+   *   level to receive ("debug", "info", "warning" or "error"). Off by
+   *   default.
    * @param options.settings Runtime-updatable settings.
    * @param options.ttfsP99Latency P99 latency from speech end to final
    *   transcript in seconds. Override for your deployment. See
@@ -376,7 +384,7 @@ export class GradiumSTTService extends WebsocketSTTService {
     this._enableTurnDetection = enableTurnDetection;
     this._websocket = null;
 
-    this._resampler = createStreamResampler();
+    this._logLevel = options.logLevel ?? null;
 
     this._registerEventHandler("on_turn_start");
     this._registerEventHandler("on_turn_end");
@@ -399,6 +407,18 @@ export class GradiumSTTService extends WebsocketSTTService {
    */
   override get supportsTtfs(): boolean {
     return !this._enableTurnDetection;
+  }
+
+  /**
+   * Get the rate audio is sent at, one Gradium takes for PCM encoding.
+   *
+   * @returns The sample rate in Hz.
+   */
+  override get sendSampleRate(): number {
+    if (this._encoding === "pcm") {
+      return _gradiumPcmSampleRate(this.sampleRate);
+    }
+    return this.sampleRate;
   }
 
   /**
@@ -448,10 +468,8 @@ export class GradiumSTTService extends WebsocketSTTService {
    */
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
-    this._sendSampleRate =
-      this._encoding === "pcm" ? _gradiumPcmSampleRate(this.sampleRate) : this.sampleRate;
-    this._inputFormat = _inputFormatFromEncoding(this._encoding, this._sendSampleRate);
-    this._chunkSizeBytes = Math.trunc((this._chunkSizeMs * this._sendSampleRate * 2) / 1000);
+    this._inputFormat = _inputFormatFromEncoding(this._encoding, this.sendSampleRate);
+    this._chunkSizeBytes = Math.trunc((this._chunkSizeMs * this.sendSampleRate * 2) / 1000);
     await this._connect();
   }
 
@@ -480,7 +498,10 @@ export class GradiumSTTService extends WebsocketSTTService {
     await super.processFrame(frame, direction);
 
     if (frame instanceof VADUserStoppedSpeakingFrame && !this._enableTurnDetection) {
-      await this._sendFlush();
+      // The "flushed" acknowledgment confirms the transcript is complete.
+      if (await this._sendFlush()) {
+        this.requestFinalize();
+      }
     }
   }
 
@@ -519,10 +540,9 @@ export class GradiumSTTService extends WebsocketSTTService {
    * @returns Nothing (processing handled via WebSocket messages).
    */
   override async *runStt(audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
-    const resampled = await this._resampler.resample(audio, this.sampleRate, this._sendSampleRate);
-    const joined = new Uint8Array(this._audioBuffer.length + resampled.length);
+    const joined = new Uint8Array(this._audioBuffer.length + audio.length);
     joined.set(this._audioBuffer, 0);
-    joined.set(resampled, this._audioBuffer.length);
+    joined.set(audio, this._audioBuffer.length);
     this._audioBuffer = joined;
 
     while (this._audioBuffer.length >= this._chunkSizeBytes) {
@@ -603,11 +623,20 @@ export class GradiumSTTService extends WebsocketSTTService {
       if (Object.keys(jsonConfig).length > 0) {
         setupMsg.json_config = jsonConfig;
       }
+      if (this._logLevel !== null) {
+        setupMsg.log_level = this._logLevel;
+      }
       await websocket.send(pyJsonDumps(setupMsg));
-      const raw = await websocket.recv();
-      const readyMsg = pyJsonLoads(
-        typeof raw === "string" ? raw : new TextDecoder().decode(raw),
-      ) as Dict;
+      const recvJson = async (): Promise<Dict> => {
+        const raw = await websocket.recv();
+        return pyJsonLoads(typeof raw === "string" ? raw : new TextDecoder().decode(raw)) as Dict;
+      };
+      let readyMsg = await recvJson();
+      // A server log can come before `ready`.
+      while (readyMsg.type === "log") {
+        logServerMessage(readyMsg);
+        readyMsg = await recvJson();
+      }
       if (readyMsg.type === "error") {
         throw new Error(`received error ${readyMsg.message}`);
       }
@@ -722,11 +751,17 @@ export class GradiumSTTService extends WebsocketSTTService {
         if (this._enableTurnDetection) {
           const cooldown = assertGiven(this._settings.postFlushCooldownFrames);
           this._flushCooldown = cooldown || 0;
+        }
+        // An acknowledgment of an earlier flush says nothing about the
+        // audio sent since. The server returns the id as a number.
+        if (String(msg.flush_id) === String(this._flushCounter)) {
           this.confirmFinalize();
         }
         await this._handleFlushed();
       } else if (type === "end_of_stream") {
         logger.debug("Received end_of_stream message from server");
+      } else if (type === "log") {
+        logServerMessage(msg);
       } else if (type === "error") {
         await this.pushError(`Error: ${pyJsonDumps(msg)}`);
       }

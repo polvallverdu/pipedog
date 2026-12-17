@@ -6,7 +6,6 @@
 
 /**
  * Novita AI LLM service implementation using OpenAI-compatible interface.
-
  */
 
 import { logger } from "@pipedog/core/utils/logger";
@@ -42,14 +41,14 @@ export class NovitaLLMService extends OpenAILLMService {
    * @param options.apiKey The API key for accessing Novita AI's API.
    * @param options.baseUrl The base URL for Novita AI API. Defaults to "https://api.novita.ai/openai".
    * @param options.settings Runtime-updatable settings. Its given fields
-   *   override the defaults (model "moonshotai/kimi-k2.5").
+   *   override the defaults (model "deepseek/deepseek-v4.1-flash").
    *   Other options are passed to OpenAILLMService.
    */
   constructor(options: NovitaLLMServiceOptions) {
     const cls = new.target as typeof NovitaLLMService;
 
     // Initialize default_settings with hardcoded defaults.
-    const defaultSettings = new cls.Settings({ model: "moonshotai/kimi-k2.5" });
+    const defaultSettings = new cls.Settings({ model: "deepseek/deepseek-v4.1-flash" });
 
     // Apply settings delta (canonical API, always wins)
     if (options.settings !== undefined && options.settings !== null) {

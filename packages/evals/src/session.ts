@@ -81,6 +81,23 @@ export interface EvalSessionParamsOptions {
   cacheDir?: string | null;
   /** When false, ignore cached user audio and force fresh synthesis, with no cache reads or writes. */
   useCache?: boolean;
+  /**
+   * Whether an audio run checks that the bot's transport carries the audio it
+   * uses, as the bot reports in `bot-ready`. With `when_advertised`, a bot that
+   * reports a direction the run uses as off is refused before the conversation
+   * (failure kind `audio_unsupported`); a bot that reports nothing, such as one
+   * on Pipecat before 1.13, runs unchecked. Defaults to `off`.
+   */
+  audioSupportCheck?: "off" | "when_advertised";
+  /**
+   * Scripted scenarios only: the level the bot reports function calls at,
+   * `name` or `full`, or what the scenario's expectations need if that is more.
+   * `name` records call names in `events_seen`; `full` adds their arguments (the
+   * bot also sends results, which `events_seen` leaves out). Defaults to `null`,
+   * asking only for what the expectations need. The level applies to all of the
+   * bot's functions, replacing the levels the bot set.
+   */
+  functionCallReportLevel?: "name" | "full" | null;
 }
 
 /**
@@ -96,6 +113,8 @@ export class EvalSessionParams {
   recordPath: string | null;
   cacheDir: string | null;
   useCache: boolean;
+  audioSupportCheck: "off" | "when_advertised";
+  functionCallReportLevel: "name" | "full" | null;
 
   constructor(options: EvalSessionParamsOptions = {}) {
     this.connectTimeoutS = options.connectTimeoutS ?? 5.0;
@@ -104,6 +123,8 @@ export class EvalSessionParams {
     this.recordPath = options.recordPath ?? null;
     this.cacheDir = options.cacheDir ?? null;
     this.useCache = options.useCache ?? true;
+    this.audioSupportCheck = options.audioSupportCheck ?? "off";
+    this.functionCallReportLevel = options.functionCallReportLevel ?? null;
   }
 }
 
@@ -233,7 +254,8 @@ export abstract class EvalSession<R> extends BaseObject {
    * @param options See {@link EvalSessionFromScenarioOptions}.
    * @returns A configured session of the scenario's kind, ready for `run`.
    * @throws Error (Python `ValueError`) If `personaLlm` is given for a scripted
-   *   scenario, which has no persona.
+   *   scenario, which has no persona, or if the bot's STT, `botStt` or the one
+   *   built from `judge.transcription`, is not a `SegmentedSTTService`.
    * @throws TypeError If `scenario` is neither kind.
    */
   // NOTE: one signature, not upstream's typing overloads per kind: the
@@ -327,8 +349,9 @@ export abstract class EvalSession<R> extends BaseObject {
    */
   protected async _drive(): Promise<EvalAssertionFailure[]> {
     await this._client.start();
+    let failures: EvalAssertionFailure[];
     try {
-      return await this._converse();
+      failures = await this._converse();
     } catch (e) {
       rethrowIfCancelled(e);
       return [this._errorFailure(e)];
@@ -338,6 +361,17 @@ export abstract class EvalSession<R> extends BaseObject {
       // delivered before the caller has the result in hand.
       await this.cleanup();
     }
+    // A harness service can fail once nothing is waiting on it, such as the
+    // caller's voice on a last turn that expects nothing. Stopping the client
+    // lets the failure surface; a run that otherwise passed is then no evidence.
+    const error = this._stream.harnessError;
+    if (error !== null && failures.length === 0) {
+      this._trace.log(`FAIL: harness: ${error}`);
+      const failure = this._failure("<harness>", error, "error");
+      this._driver.recordFailure(failure);
+      failures = [failure];
+    }
+    return failures;
   }
 
   /** Run the handshake, then the driver; a bot that never says ready is a failure. */
@@ -352,7 +386,12 @@ export abstract class EvalSession<R> extends BaseObject {
     } catch (e) {
       if (e instanceof EvalBotUnavailableError) {
         this._trace.log(`handshake: failed (${e.message})`);
-        const where = e.kind === "connect_failed" ? "<connect>" : "<bot-ready>";
+        const where =
+          e.kind === "connect_failed"
+            ? "<connect>"
+            : e.kind === "error"
+              ? "<harness>"
+              : "<bot-ready>";
         return [this._failure(where, e.message, e.kind)];
       }
       if (e instanceof TimeoutError) {

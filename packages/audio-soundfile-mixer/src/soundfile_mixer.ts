@@ -268,6 +268,12 @@ export class SoundfileMixer extends BaseAudioMixer {
     this._soundPos = endPos;
 
     const soundNp = sound.subarray(startPos, endPos);
+    if (soundNp.length !== chunkSize) {
+      // Upstream: numpy cannot broadcast a sound shorter than the chunk and raises.
+      throw new Error(
+        `operands could not be broadcast together with shapes (${chunkSize},) (${soundNp.length},)`,
+      );
+    }
 
     const mixed = new Int16Array(chunkSize);
     for (let i = 0; i < chunkSize; i++) {

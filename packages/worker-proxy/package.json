@@ -1,0 +1,51 @@
+{
+  "name": "@pipedog/worker-proxy",
+  "version": "0.11.0",
+  "description": "WebSocket proxy workers for pipedog: receive bus messages from a remote client over a server-side WebSocket.",
+  "keywords": [
+    "pipecat",
+    "pipedog",
+    "voice-ai",
+    "websocket",
+    "proxy",
+    "bus"
+  ],
+  "license": "BSD-2-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polvallverdu/pipedog.git",
+    "directory": "packages/worker-proxy"
+  },
+  "homepage": "https://github.com/polvallverdu/pipedog/tree/main/packages/worker-proxy#readme",
+  "bugs": {
+    "url": "https://github.com/polvallverdu/pipedog/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./*": "./src/*.ts"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@pipedog/asyncio": "workspace:*",
+    "@pipedog/core": "workspace:*",
+    "@pipedog/transport-websocket": "workspace:*"
+  },
+  "pipecat": {
+    "runtimes": [
+      "bun",
+      "node",
+      "deno",
+      "workerd"
+    ],
+    "upstream": [
+      "src/pipecat/workers/proxy/websocket/server.py"
+    ]
+  }
+}

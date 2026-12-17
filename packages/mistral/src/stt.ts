@@ -306,28 +306,6 @@ export class MistralSTTService extends STTService {
       if (model === null) {
         throw new Error("Mistral STT model must be specified");
       }
-      const headers: Record<string, string> = {};
-      if (this._apiKey) headers.Authorization = `Bearer ${this._apiKey}`;
-      const connection = await websocketConnect(this._realtimeUrl(model), {
-        additionalHeaders: headers,
-      });
-      // Like the SDK's `connect()`: wait for `session.created`, keeping the
-      // events received until then for the receive task, then send the
-      // session settings.
-      const initialEvents: Record<string, any>[] = [];
-      while (true) {
-        const message = await connection.recv();
-        if (typeof message !== "string") continue;
-        const event = pyJsonLoads(message) as Record<string, any>;
-        initialEvents.push(event);
-        if (event.type === "error") {
-          await connection.close();
-          throw new Error(`Realtime transcription error during handshake: ${errorText(event)}`);
-        }
-        if (event.type === "session.created") break;
-      }
-      this._connection = connection;
-      this._initialEvents = initialEvents;
       const session: Record<string, unknown> = {
         audio_format: { encoding: "pcm_s16le", sample_rate: this.sampleRate },
       };
@@ -360,6 +338,29 @@ export class MistralSTTService extends STTService {
           session.context_bias = [...contextBias];
         }
       }
+      const headers: Record<string, string> = {};
+      if (this._apiKey) headers.Authorization = `Bearer ${this._apiKey}`;
+      const connection = await websocketConnect(this._realtimeUrl(model), {
+        additionalHeaders: headers,
+      });
+      // Like the SDK's `connect()`: wait for `session.created`, keeping the
+      // events received until then for the receive task, then send the
+      // session settings (built above, before connecting, as upstream builds
+      // its connect kwargs).
+      const initialEvents: Record<string, any>[] = [];
+      while (true) {
+        const message = await connection.recv();
+        if (typeof message !== "string") continue;
+        const event = pyJsonLoads(message) as Record<string, any>;
+        initialEvents.push(event);
+        if (event.type === "error") {
+          await connection.close();
+          throw new Error(`Realtime transcription error during handshake: ${errorText(event)}`);
+        }
+        if (event.type === "session.created") break;
+      }
+      this._connection = connection;
+      this._initialEvents = initialEvents;
       await this._send({ type: "session.update", session });
 
       this._receiveTask = this.createTask(() => this._receiveEvents(), "mistral_stt_receive");

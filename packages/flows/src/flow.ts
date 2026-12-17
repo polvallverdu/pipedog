@@ -17,8 +17,13 @@
  * action names a callable. Tool return values are checked at call time against
  * the configured-flow contract: a tool returns `[result, TRANSITION_IN_YAML]`
  * and the config decides the next node. `{{ key }}` placeholders in prompts are
- * left in place; `FlowManager` fills them from its state when it enters the
- * node.
+ * left in place and each node is built with `renderPlaceholders` set, so
+ * `FlowManager` fills them from its state when it enters the node.
+ *
+ * A config's subflows are flattened before anything is built: a subflow's
+ * nodes are copied in once for each node that runs it, under the name
+ * `<node>.<subflow node>`, with every transition pointing at the node it
+ * leads to.
  *
  * Porting notes: DIVERGENCE: upstream logs a warning when a tool's return
  * annotation names `NodeConfig`. JavaScript has no runtime annotations, so
@@ -36,6 +41,7 @@ import {
   FlowConfigBranch,
   type FlowConfigFunction,
   type FlowConfigNode,
+  RETURN,
 } from "./config.ts";
 import { FlowError, FlowProblem, FlowReferenceError } from "./exceptions.ts";
 import type { FlowManager } from "./manager.ts";
@@ -89,6 +95,7 @@ export class Flow {
   protected _problems: FlowProblem[] = [];
   protected _nodes: Record<string, NodeConfig>;
   protected _globalFunctions: FlowsFunctionSchema[];
+  protected _entries: Record<string, string>;
 
   /**
    * Join a config to the handlers it refers to.
@@ -105,12 +112,17 @@ export class Flow {
       ? [...(options.handlers as readonly FlowHandlers[])]
       : [options.handlers as FlowHandlers];
 
+    const [nodes, globalFunctions, entries, parents] = flatten(config);
+    this._entries = entries;
     this._nodes = {};
-    for (const [name, node] of Object.entries(config.nodes)) {
+    for (const [name, node] of Object.entries(nodes)) {
       this._nodes[name] = this._buildNode(name, node);
     }
+    for (const [name, parent] of Object.entries(parents)) {
+      (this._nodes[name] as NodeConfig).parent = parent;
+    }
     this._globalFunctions = [];
-    for (const ref of config.globalFunctions) {
+    for (const ref of globalFunctions) {
       const schema = this._buildFunction(ref, "global_functions", null);
       if (schema) this._globalFunctions.push(schema);
     }
@@ -128,7 +140,7 @@ export class Flow {
 
   /** The node config the flow starts in. */
   get initialNode(): NodeConfig {
-    return this._nodes[this._config.initialNode] as NodeConfig;
+    return this._nodes[this._entries[this._config.initialNode] as string] as NodeConfig;
   }
 
   /**
@@ -143,14 +155,17 @@ export class Flow {
   /**
    * The node config for `name`.
    *
-   * @param name A node name from the config.
+   * @param name A node name from the config, or `<node>.<subflow node>` for a
+   *   node of a subflow. For a node that runs a subflow, this is the subflow's
+   *   first node.
    * @throws FlowError If the config has no such node.
    */
   node(name: string): NodeConfig {
-    if (!Object.hasOwn(this._nodes, name)) {
+    const built = Object.hasOwn(this._entries, name) ? (this._entries[name] as string) : name;
+    if (!Object.hasOwn(this._nodes, built)) {
       throw new FlowError(`flow has no node '${name}'`);
     }
-    return this._nodes[name] as NodeConfig;
+    return this._nodes[built] as NodeConfig;
   }
 
   // Building
@@ -161,6 +176,7 @@ export class Flow {
       name,
       taskMessages: node.taskMessages.map((m) => ({ role: m.role, content: m.content })),
       respondImmediately: node.respondImmediately,
+      renderPlaceholders: true,
     };
     if (node.roleMessage !== null) {
       config.roleMessage = node.roleMessage;
@@ -186,6 +202,9 @@ export class Flow {
     if (strategy !== null) {
       config.contextStrategy = new ContextStrategyConfig({ strategy });
     }
+    if (node.metadata !== null) {
+      config.metadata = node.metadata;
+    }
     return config;
   }
 
@@ -202,6 +221,7 @@ export class Flow {
         properties: {},
         required: [],
         handler: this._makeTransitionHandler(ref),
+        metadata: ref.metadata,
       });
     }
     const fn = this._lookup(ref.name, "tool", where, node);
@@ -233,6 +253,7 @@ export class Flow {
       handler: this._makeHandler(ref, wrapper, where),
       cancelOnInterruption: wrapper.cancelOnInterruption,
       timeoutSecs: wrapper.timeoutSecs,
+      metadata: ref.metadata,
     });
   }
 
@@ -364,6 +385,88 @@ export class Flow {
     }
     return this._nodes[nodeName] as NodeConfig;
   }
+}
+
+/**
+ * Copy each subflow in under the node that runs it.
+ *
+ * @returns The nodes to build, keyed by the name each is built under; the
+ *   global functions; for every node name in the config, the name of the built
+ *   node it leads to; and, for every node copied from a subflow, the name of
+ *   the node that runs the subflow. Every transition in the nodes and
+ *   functions returned names a built node.
+ */
+function flatten(
+  config: FlowConfig,
+): [
+  Record<string, FlowConfigNode>,
+  FlowConfigFunction[],
+  Record<string, string>,
+  Record<string, string>,
+] {
+  const entry = (name: string): string => {
+    const flow = (config.nodes[name] as FlowConfigNode).flow;
+    return flow === null
+      ? name
+      : `${name}.${(config.flows[flow] as { initialNode: string }).initialNode}`;
+  };
+
+  const nodes: Record<string, FlowConfigNode> = {};
+  const parents: Record<string, string> = {};
+  for (const [name, node] of Object.entries(config.nodes)) {
+    if (node.flow === null) {
+      nodes[name] = retargetNode(node, entry);
+      continue;
+    }
+    const returnTo = node.returnTo;
+    const inside = (target: string): string => {
+      if (target === RETURN) {
+        return entry(returnTo as string);
+      }
+      return `${name}.${target}`;
+    };
+    for (const [innerName, inner] of Object.entries(
+      (config.flows[node.flow] as { nodes: Record<string, FlowConfigNode> }).nodes,
+    )) {
+      nodes[`${name}.${innerName}`] = retargetNode(inner, inside);
+      parents[`${name}.${innerName}`] = name;
+    }
+  }
+
+  const globalFunctions = config.globalFunctions.map((func) => retarget(func, entry));
+  const entries: Record<string, string> = {};
+  for (const name of Object.keys(config.nodes)) {
+    entries[name] = entry(name);
+  }
+  return [nodes, globalFunctions, entries, parents];
+}
+
+/** Copy an object, replacing some fields (pydantic's `model_copy(update=...)`). */
+function modelCopy<T extends object>(value: T, update: Partial<T>): T {
+  const copy = Object.create(Object.getPrototypeOf(value)) as T;
+  return Object.assign(copy, value, update);
+}
+
+/** A copy of `node` with each function's transition targets passed through `resolve`. */
+function retargetNode(node: FlowConfigNode, resolve: (name: string) => string): FlowConfigNode {
+  const functions = node.functions.map((func) => retarget(func, resolve));
+  return modelCopy(node, { functions });
+}
+
+function retarget(func: FlowConfigFunction, resolve: (name: string) => string): FlowConfigFunction {
+  const target = func.transitionTo;
+  if (target === null) {
+    return func;
+  }
+  if (typeof target === "string") {
+    return modelCopy(func, { transitionTo: resolve(target) });
+  }
+  const branch = new FlowConfigBranch({
+    field: target.field,
+    cases: Object.fromEntries(Object.entries(target.cases).map(([k, v]) => [k, resolve(v)])),
+    default: target.default ? resolve(target.default) : null,
+  });
+  return modelCopy(func, { transitionTo: branch });
 }
 
 /** Look up `name` in one handlers namespace. */

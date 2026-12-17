@@ -11,6 +11,7 @@
  * `settings`).
  */
 
+import type { OpenAILLMInvocationParams } from "@pipedog/core/adapters/llm/services/open_ai_adapter";
 import { logger } from "@pipedog/core/utils/logger";
 import { type OpenAIClientOptions, OpenAILLMSettings } from "@pipedog/openai/base_llm";
 import { OpenAILLMService, type OpenAILLMServiceOptions } from "@pipedog/openai/llm";
@@ -87,5 +88,24 @@ export class OLLamaLLMService extends OpenAILLMService {
   ): ReturnType<OpenAILLMService["createClient"]> {
     logger.debug(`Creating Ollama client with api ${options.baseUrl}`);
     return super.createClient(options);
+  }
+
+  /**
+   * Build parameters for an Ollama chat completion request.
+   *
+   * Ollama caps a reply only with `max_tokens` and ignores
+   * `max_completion_tokens`, so the request leaves the latter out and
+   * `runInference({ maxTokens })` sets `max_tokens`.
+   *
+   * @param paramsFromContext Parameters, derived from the LLM context, to use
+   *   for the chat completion. Contains messages, tools, and tool choice.
+   * @returns Dictionary of parameters for the chat completion request.
+   */
+  override buildChatCompletionParams(
+    paramsFromContext: OpenAILLMInvocationParams,
+  ): Record<string, any> {
+    const params = super.buildChatCompletionParams(paramsFromContext);
+    delete params.max_completion_tokens;
+    return params;
   }
 }
