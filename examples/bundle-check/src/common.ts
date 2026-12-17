@@ -6,7 +6,7 @@
 // a self-test: it starts its own mock provider and server, makes one call and
 // prints `BUNDLE_CHECK_OK` (or fails with a non-zero exit code).
 
-import { SOXRAudioResampler } from "@pipedog/core/audio/resamplers/soxr_resampler";
+import { createFileResampler } from "@pipedog/core/audio/utils";
 import { InputAudioRawFrame, OutputAudioRawFrame } from "@pipedog/core/frames/frames";
 import { ProtobufFrameSerializer } from "@pipedog/serializer-protobuf/protobuf";
 import { WebsocketConnection } from "@pipedog/transport-websocket/socket";
@@ -72,7 +72,7 @@ export function serveProtobuf(onConnection: (connection: WebsocketConnection) =>
 }
 
 /**
- * Play the question to the bot at `url` (16 kHz, resampled with core's SOXR
+ * Play the question to the bot at `url` (16 kHz, resampled with core's file
  * resampler) and resolve once the bot has sent `minAudioBytes` of speech after
  * the question ended.
  */
@@ -83,7 +83,7 @@ export async function askQuestion(
   timeoutSecs = 15,
 ): Promise<{ audioBytes: number }> {
   const serializer = new ProtobufFrameSerializer();
-  const pcm16k = await new SOXRAudioResampler().resample(questionPcm24k(wav), 24000, 16000);
+  const pcm16k = await createFileResampler().resample(questionPcm24k(wav), 24000, 16000);
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
   await new Promise<void>((resolve, reject) => {
@@ -109,14 +109,14 @@ export async function askQuestion(
   for (let i = 0; i < pcm16k.length; i += chunk) {
     if (i >= speechStart && questionSentAt === Number.POSITIVE_INFINITY)
       questionSentAt = Date.now();
-    const data = await serializer.serialize(
+    const payloads = await serializer.serialize(
       new OutputAudioRawFrame({
         audio: pcm16k.subarray(i, i + chunk),
         sampleRate: 16000,
         numChannels: 1,
       }),
     );
-    ws.send(data as Uint8Array<ArrayBuffer>);
+    for (const data of payloads) ws.send(data as Uint8Array<ArrayBuffer>);
     await new Promise((r) => setTimeout(r, 20));
   }
 
