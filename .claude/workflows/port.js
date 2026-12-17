@@ -1,7 +1,7 @@
 export const meta = {
   name: 'port',
   description: 'Port pending upstream Pipecat modules to TypeScript, review them, integrate, and port their tests',
-  whenToUse: 'Porting the next batch of pipecat modules or tests. args: {select: "--mvp" | "--package @pipedog/x" | "--modules a,b", maxLines, review, tests, testLimit, testsOnly, previousPin}',
+  whenToUse: 'Porting the next batch of pipecat modules or tests. args: {select: "--mvp" | "--package @pipedog/x" | "--modules a,b", maxLines, review, tests, testLimit, testsOnly, previousPin, models}',
   phases: [
     { title: 'Plan', detail: 'pack pending modules into work units (tools/port/next.ts)' },
     { title: 'Port', detail: 'one porter per unit, Python -> TS per docs/CONVENTIONS.md' },
@@ -18,6 +18,10 @@ const opts = Object.assign(
   { select: '--mvp', maxLines: 4000, review: true, tests: true, testLimit: 1000, testsOnly: false, previousPin: null },
   args || {},
 )
+// Per-stage model overrides ('sonnet', 'opus', ...); a stage left out inherits the session model.
+// Targeted stages (porting a diff, porting one test file, bookkeeping) can run on a cheaper model;
+// keep review and integrate on the session model.
+const models = Object.assign({ plan: 'sonnet', port: undefined, review: undefined, integrate: undefined, tests: undefined, record: 'sonnet' }, opts.models || {})
 
 const CONTEXT = `You are porting Pipecat (Python, pinned checkout in .upstream/pipecat) to pipedog, a Bun
 monorepo (repo root = current directory). Before writing code, read docs/CONVENTIONS.md in full,
@@ -107,7 +111,7 @@ async function record(commands, label) {
   if (!commands.length) return
   await agent(
     `Run these shell commands one by one from the repo root, exactly as written, and report any that fail:\n${commands.join('\n')}`,
-    { label, phase: 'Record', effort: 'low' },
+    { label, phase: 'Record', effort: 'low', model: models.record },
   )
 }
 let portResults = []
@@ -117,7 +121,7 @@ if (!opts.testsOnly) {
   const plan = await agent(
     `Run exactly: bun tools/port/next.ts modules ${opts.select} --max-lines ${opts.maxLines}
 and return its stdout verbatim in the json field. Do nothing else.`,
-    { label: 'plan', schema: UNITS_SCHEMA, effort: 'low' },
+    { label: 'plan', schema: UNITS_SCHEMA, effort: 'low', model: models.plan },
   )
   const units = JSON.parse(plan.json)
   log(`${units.length} units, ${units.reduce((a, u) => a + u.lines, 0)} Python lines`)
@@ -152,7 +156,7 @@ Then run \`bunx tsc --noEmit -p ${unit.package === '@pipedog/core' ? 'packages/c
 and fix errors in YOUR files that are not caused by modules other agents have not written yet.
 ${REPORT}
 Return one entry per module.`,
-        { label: `port:${unit.id}`, phase: 'Port', schema: PORT_SCHEMA },
+        { label: `port:${unit.id}`, phase: 'Port', schema: PORT_SCHEMA, model: models.port },
       )
     },
     (ported, unit) => {
@@ -174,7 +178,7 @@ dict iteration order and \`in\` checks on dicts vs arrays; isinstance on mixins;
 of logs; anything deprecated that was ported anyway (remove it); conventions violations (naming,
 header, options objects, no TS enums).
 Fix every real divergence in place. Do not restyle code that is already correct.`,
-        { label: `review:${unit.id}`, phase: 'Review', schema: REVIEW_SCHEMA },
+        { label: `review:${unit.id}`, phase: 'Review', schema: REVIEW_SCHEMA, model: models.review },
       ).then((review) => ({ ...ported, review }))
     },
   )
@@ -195,7 +199,7 @@ it is clean. When two modules disagree, the Python upstream decides which side i
 errors with \`any\`, \`@ts-ignore\` or \`as unknown as\` unless the Python is genuinely dynamic, and say so in
 a comment. Then run \`bunx biome check --write ${dir}\` and \`bun tools/port/check-headers.ts\` and fix what they report.
 This is round ${round}; if you run low on context, stop and report the remaining error count honestly.`,
-        { label: `integrate:${pkg}:${round}`, phase: 'Integrate', schema: INTEGRATE_SCHEMA },
+        { label: `integrate:${pkg}:${round}`, phase: 'Integrate', schema: INTEGRATE_SCHEMA, model: models.integrate },
       )
       remaining = r ? r.typeErrorsRemaining : remaining
       log(`${pkg} integrate round ${round}: ${remaining} type errors remaining`)
@@ -223,7 +227,7 @@ if (opts.tests) {
   const ready = await agent(
     `Run exactly: bun tools/port/next.ts tests ${pkgFlag} --limit ${opts.testLimit}
 and return its stdout verbatim in the json field. Do nothing else.`,
-    { label: 'plan-tests', phase: 'Tests', schema: UNITS_SCHEMA, effort: 'low' },
+    { label: 'plan-tests', phase: 'Tests', schema: UNITS_SCHEMA, effort: 'low', model: models.plan },
   )
   const tests = JSON.parse(ready.json)
   log(`${tests.length} upstream test files ready to port`)
@@ -242,7 +246,7 @@ Python. Fix the source only where it diverges from upstream behavior; other agen
 files concurrently, so re-read a file right before editing it and keep source edits minimal.
 Never weaken an assertion. A test that cannot pass because of an unported module -> test.todo naming it.
 Report counts from the final run.`,
-        { label: `test:${t.file.replace('tests/', '')}`, phase: 'Tests', schema: TEST_SCHEMA },
+        { label: `test:${t.file.replace('tests/', '')}`, phase: 'Tests', schema: TEST_SCHEMA, model: models.tests },
       ),
     )
   ).filter(Boolean)
