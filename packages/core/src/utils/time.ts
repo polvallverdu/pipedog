@@ -14,9 +14,16 @@ export function timeNowIso8601(): string {
   return new Date().toISOString().replace("Z", "+00:00");
 }
 
+/** Python's `round(x)`: nearest integer, ties to even. */
+function pyRound(x: number): number {
+  const r = Math.round(x);
+  return Math.abs(x % 1) === 0.5 && r % 2 !== 0 ? r - 1 : r;
+}
+
 /** Convert seconds to (integer) nanoseconds. */
 export function secondsToNanoseconds(seconds: number): number {
-  return Math.trunc(seconds * 1_000_000_000);
+  // Round: the float product can land just below the exact count (1.001 * 1e9).
+  return pyRound(seconds * 1_000_000_000);
 }
 
 /** Convert nanoseconds to seconds. */

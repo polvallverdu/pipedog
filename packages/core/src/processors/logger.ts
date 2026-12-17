@@ -99,8 +99,10 @@ export class FrameLogger extends FrameProcessor {
     await super.processFrame(frame, direction);
 
     if (
-      this._ignoredFrameTypes.length > 0 &&
-      !this._ignoredFrameTypes.some((t) => frame instanceof t)
+      !(
+        this._ignoredFrameTypes.length > 0 &&
+        this._ignoredFrameTypes.some((t) => frame instanceof t)
+      )
     ) {
       const dir = direction === FrameDirection.UPSTREAM ? "<" : ">";
       let msg = `${dir} ${this._prefix}: ${frame}`;

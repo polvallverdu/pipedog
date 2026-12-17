@@ -14,7 +14,10 @@
 import type { PerceptionSignal } from "../expressive/perception.ts";
 
 export interface UserTurnSpeculationOptions {
-  /** The user turn text the inference was run against. */
+  /**
+   * The text the service predicted, covering the speech since it last
+   * committed a transcript.
+   */
   text: string;
   /**
    * How the user said it, as read at the eager end of turn, or null. Part of
@@ -30,7 +33,8 @@ export interface UserTurnSpeculationOptions {
  * inference runs against a provisional context and its response is held back
  * until the turn is confirmed.
  *
- * - `text`: The user turn text the inference was run against.
+ * - `text`: The text the service predicted, covering the speech since it
+ *   last committed a transcript.
  * - `perception`: How the user said it, as read at the eager end of turn,
  *   or null. Part of expressive conversation (alpha).
  */

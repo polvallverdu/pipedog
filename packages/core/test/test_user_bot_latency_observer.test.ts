@@ -50,7 +50,7 @@ import {
   USER_TURN_COMPLETE_MARKER,
   USER_TURN_INCOMPLETE_SHORT_MARKER,
   UserTurnCompletionLLMServiceMixin,
-} from "../src/turns/user_turn_completion_mixin.ts";
+} from "../src/turns/user_turn_completion.ts";
 import { type BaseTaskManager, TaskManager } from "../src/utils/asyncio/task_manager.ts";
 
 // Python tests read protected attributes and replace methods on instances.

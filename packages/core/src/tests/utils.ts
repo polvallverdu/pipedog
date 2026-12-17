@@ -6,7 +6,15 @@
 
 /** Testing utilities for Pipecat pipeline components. */
 
-import { Event, gather, Queue, sleep, waitFor } from "@pipedog/asyncio";
+import {
+  Event,
+  gatherSettled,
+  Queue,
+  rethrowIfCancelled,
+  sleep,
+  timeout,
+  waitFor,
+} from "@pipedog/asyncio";
 import { EndFrame, type Frame, HeartbeatFrame, StartFrame, SystemFrame } from "../frames/frames.ts";
 import {
   BaseObserver,
@@ -47,6 +55,34 @@ export class SleepFrame extends SystemFrame {
   constructor(options: SleepFrameOptions = {}) {
     super(options);
     this.sleep = options.sleep ?? 0.2;
+  }
+}
+
+export interface WaitUntilFrameOptions {
+  /** Called until it returns a true value. */
+  condition: () => unknown;
+  /** Seconds to wait before failing the test. */
+  timeout?: number;
+}
+
+/**
+ * A system frame that holds the test pipeline until a condition holds.
+ *
+ * Like `SleepFrame`, but the next frame is sent as soon as the condition is
+ * true instead of after a fixed delay, so a test waiting for an asynchronous
+ * result doesn't depend on how fast the machine is.
+ *
+ * - `condition`: called until it returns a true value.
+ * - `timeout`: seconds to wait before failing the test.
+ */
+export class WaitUntilFrame extends SystemFrame {
+  condition: () => unknown;
+  timeout: number;
+
+  constructor(options: WaitUntilFrameOptions) {
+    super(options);
+    this.condition = options.condition;
+    this.timeout = options.timeout ?? 5.0;
   }
 }
 
@@ -148,7 +184,10 @@ export interface RunTestOptions {
   expectedDownFrames?: readonly FrameType[] | null;
   /** Expected frame types flowing upstream (optional). */
   expectedUpFrames?: readonly FrameType[] | null;
-  /** Sequence of frames to send through the processor. */
+  /**
+   * Sequence of frames to send through the processor. A `SleepFrame` or
+   * `WaitUntilFrame` among them holds back the frames after it.
+   */
   framesToSend: readonly Frame[];
   /**
    * Direction to send `framesToSend`. Downstream frames are pushed from the
@@ -160,11 +199,14 @@ export interface RunTestOptions {
   ignoreStart?: boolean;
   /** Optional list of observers to attach to the pipeline. */
   observers?: BaseObserver[] | null;
-  /** Optional pipeline parameters. */
+  /** Optional pipeline parameters. Defaults to metrics and usage metrics off. */
   pipelineParams?: PipelineParams | null;
   /** Whether to send an EndFrame at the end of the test. */
   sendEndFrame?: boolean;
-  /** How long to wait, in seconds, for the pipeline to start before giving up (default 10). */
+  /**
+   * How long to wait, in seconds, for the pipeline to start before giving up.
+   * Defaults to 10 s, enough for a slow start on a busy machine.
+   */
   startTimeout?: number;
 }
 
@@ -178,7 +220,8 @@ export interface RunTestOptions {
  * @param processor The frame processor to test.
  * @returns Tuple containing [downstreamFrames, upstreamFrames] that were received.
  * @throws AssertionError if the received frames don't match the expected frame types.
- * @throws TimeoutError if the pipeline doesn't start within `startTimeout`.
+ * @throws TimeoutError if the pipeline doesn't start within `startTimeout`,
+ *   or a `WaitUntilFrame`'s condition doesn't hold within its timeout.
  */
 export async function runTest(
   processor: FrameProcessor,
@@ -191,11 +234,14 @@ export async function runTest(
   const framesToSendDirection = options.framesToSendDirection ?? FrameDirection.DOWNSTREAM;
   const ignoreStart = options.ignoreStart ?? true;
   const observers = options.observers ?? [];
-  const pipelineParams = options.pipelineParams ?? new PipelineParams();
+  // Metrics frames would land among the frames a test checks.
+  const pipelineParams =
+    options.pipelineParams ??
+    new PipelineParams({ enableMetrics: false, enableUsageMetrics: false });
   const sendEndFrame = options.sendEndFrame ?? true;
-  // DIVERGENCE: upstream waits 1 s for the pipeline to start. Test files here run in parallel
+  // DIVERGENCE: upstream waits 5 s for the pipeline to start. Test files here run in parallel
   // worker processes (CI shards), where a busy machine can take longer than that, so wait 10 s.
-  // It only matters when startup hangs: the test then fails after 10 s instead of 1 s.
+  // It only matters when startup hangs: the test then fails after 10 s instead of 5 s.
   const startTimeout = options.startTimeout ?? 10.0;
 
   const receivedUp = new Queue<Frame>();
@@ -227,28 +273,49 @@ export async function runTest(
   });
 
   const pushFrames = async (): Promise<void> => {
-    // Processors drop frames that arrive before StartFrame, and upstream
-    // frames enter at the sink, which StartFrame reaches last.
-    await waitFor(() => pipelineStarted.wait(), startTimeout);
-    for (const frame of framesToSend) {
-      if (frame instanceof SleepFrame) {
-        await sleep(frame.sleep);
-      } else {
-        await worker.queueFrame(frame, framesToSendDirection);
+    try {
+      // Processors drop frames that arrive before StartFrame, and upstream
+      // frames enter at the sink, which StartFrame reaches last.
+      await waitFor(() => pipelineStarted.wait(), startTimeout);
+      for (const frame of framesToSend) {
+        if (frame instanceof SleepFrame) {
+          await sleep(frame.sleep);
+        } else if (frame instanceof WaitUntilFrame) {
+          await timeout(frame.timeout, async () => {
+            while (!frame.condition()) {
+              await sleep(0.01);
+            }
+          });
+        } else {
+          await worker.queueFrame(frame, framesToSendDirection);
+        }
       }
-    }
 
-    if (sendEndFrame) {
-      await worker.queueFrame(new EndFrame());
+      if (sendEndFrame) {
+        await worker.queueFrame(new EndFrame());
+      }
+    } catch (e) {
+      rethrowIfCancelled(e);
+      // A runner still going when the test fails is cancelled along with
+      // every other task when the event loop closes, and a worker
+      // cancelled that way never finishes.
+      await runner.cancel();
+      throw e;
     }
   };
 
   const runner = new WorkerRunner();
   await runner.addWorkers(worker);
-  await gather(
-    () => runner.run(),
+  // Both finish before an error is raised, so the runner never outlives the test.
+  // Both return nothing, so any result is an exception (`return_exceptions=True`).
+  for (const result of await gatherSettled(
     () => pushFrames(),
-  );
+    () => runner.run(),
+  )) {
+    if (result !== undefined) {
+      throw result;
+    }
+  }
 
   //
   // Down frames

@@ -12,6 +12,8 @@ import type { TextType } from "../../../frames/frames.ts";
 // +1 800 555 1234, etc.
 const PHONE_RE = new RegExp(
   "(?<!\\p{Nd})" + // not preceded by a digit (no partial match inside a longer number)
+    "(?<!\\p{Nd}\\.)" + // not the fraction of a decimal ("3.1415926535")
+    "(?<![$€£¥₹])" + // not a currency amount ("$2500000000")
     "(\\+?1[\\s.\\-]?)?" + // optional country code
     "(\\(?\\p{Nd}{3}\\)?[\\s.\\-]?)" + // area code
     "(\\p{Nd}{3}[\\s.\\-]?)" + // exchange

@@ -23,6 +23,7 @@ import {
 } from "../observers/base_observer.ts";
 import type { BaseTaskManager } from "../utils/asyncio/task_manager.ts";
 import { logger } from "../utils/logger.ts";
+import { WeakValueMap } from "../utils/weak_value_map.ts";
 
 /**
  * Proxy data for managing observer tasks and queues.
@@ -47,46 +48,11 @@ export class Proxy {
   }
 }
 
+/** Internal sentinel queued first to an observer added after setup. */
+class _PipelineSetupSignal {}
+
 /** Internal sentinel queued to observers when the pipeline has started. */
 class _PipelineStartedSignal {}
-
-/**
- * Frames held weakly by id, like Python's `weakref.WeakValueDictionary`: an
- * entry goes away with its frame.
- */
-class WeakFrameMap {
-  readonly #refs = new Map<number, WeakRef<Frame>>();
-  readonly #registry = new FinalizationRegistry<number>((id) => {
-    const ref = this.#refs.get(id);
-    if (ref && ref.deref() === undefined) this.#refs.delete(id);
-  });
-
-  has(id: number): boolean {
-    return this.#refs.get(id)?.deref() !== undefined;
-  }
-
-  set(id: number, frame: Frame): void {
-    this.#refs.set(id, new WeakRef(frame));
-    this.#registry.register(frame, id);
-  }
-
-  /** Number of frames still alive, like `len()` of a `WeakValueDictionary`. */
-  get size(): number {
-    let n = 0;
-    for (const ref of this.#refs.values()) {
-      if (ref.deref() !== undefined) n++;
-    }
-    return n;
-  }
-
-  /** The frames still alive, like `WeakValueDictionary.values()`. */
-  *values(): IterableIterator<Frame> {
-    for (const ref of this.#refs.values()) {
-      const frame = ref.deref();
-      if (frame !== undefined) yield frame;
-    }
-  }
-}
 
 export interface WorkerObserverOptions extends BaseObserverOptions {
   /** List of observers to manage. Defaults to an empty list. */
@@ -117,25 +83,33 @@ export class WorkerObserver extends BaseObserver {
   protected _proxies: Map<BaseObserver, Proxy> | null = null;
   // Frames pushed so far, held weakly: an entry goes away with its frame, so
   // this tracks the frames in flight, not every frame ever pushed.
-  protected _framesPushed = new WeakFrameMap();
+  protected _framesPushed = new WeakValueMap<number, Frame>();
 
   constructor(options: WorkerObserverOptions = {}) {
     super(options);
-    this._observers = options.observers ?? [];
+    this._observers = [...new Set(options.observers ?? [])];
   }
 
   /**
    * Add a new observer to the managed list.
    *
+   * Adding an observer that is already managed has no effect. An observer
+   * added after setup() is set up on its own proxy task before it gets any
+   * event, so a slow setup doesn't hold the pipeline or the other observers.
+   *
    * @param observer The observer to add.
    */
   addObserver(observer: BaseObserver): void {
-    // Add the observer to the list.
+    if (this._observers.includes(observer)) {
+      return;
+    }
+
     this._observers.push(observer);
 
     // After setup(), create the proxy immediately; setup() handles earlier additions.
     if (this._proxies !== null) {
       const proxy = this._createProxy(observer);
+      proxy.queue.putNowait(new _PipelineSetupSignal());
       this._proxies.set(observer, proxy);
     }
   }
@@ -146,6 +120,13 @@ export class WorkerObserver extends BaseObserver {
    * @param observer The observer to remove.
    */
   async removeObserver(observer: BaseObserver): Promise<void> {
+    // Leave the list before any await, so adding the observer back while
+    // it is cleaned up below takes effect.
+    const index = this._observers.indexOf(observer);
+    if (index >= 0) {
+      this._observers.splice(index, 1);
+    }
+
     // If the observer has a proxy, remove it.
     if (this._proxies && this._proxies.size > 0 && this._proxies.has(observer)) {
       const proxy = this._proxies.get(observer) as Proxy;
@@ -159,12 +140,6 @@ export class WorkerObserver extends BaseObserver {
       }
       // Shutdown only cleans up the observers in _proxies.
       await observer.cleanup();
-    }
-
-    // Remove the observer from the list.
-    const index = this._observers.indexOf(observer);
-    if (index >= 0) {
-      this._observers.splice(index, 1);
     }
   }
 
@@ -306,14 +281,19 @@ export class WorkerObserver extends BaseObserver {
     while (true) {
       const data = await queue.get();
 
-      if (data instanceof _PipelineStartedSignal) {
-        await observer.onPipelineStarted();
-      } else if (data instanceof FramePushed) {
-        await observer.onPushFrame(data);
-      } else if (data instanceof FrameProcessed) {
-        await observer.onProcessFrame(data);
-      } else if (data instanceof ProcessorSetUp) {
-        await observer.onProcessorSetup(data);
+      // A failing observer must not end this task, or it would get
+      // nothing more while its queue keeps growing.
+      try {
+        await this._notifyObserver(observer, data);
+      } catch (e) {
+        rethrowIfCancelled(e);
+        // Cancellation still ends the task, even when the observer turns it into an error.
+        if (currentTask()?.cancelling()) {
+          throw e;
+        }
+        logger.error(
+          `${this}: uncaught exception in observer ${observer} (${raiseLocation(e)}): ${e instanceof Error ? e.message : e}`,
+        );
       }
 
       queue.taskDone();
@@ -325,4 +305,35 @@ export class WorkerObserver extends BaseObserver {
       }
     }
   }
+
+  /** Call the observer callback that matches the queued data. */
+  protected async _notifyObserver(observer: BaseObserver, data: unknown): Promise<void> {
+    if (data instanceof _PipelineSetupSignal) {
+      await observer.setup(this.taskManager);
+    } else if (data instanceof _PipelineStartedSignal) {
+      await observer.onPipelineStarted();
+    } else if (data instanceof FramePushed) {
+      await observer.onPushFrame(data);
+    } else if (data instanceof FrameProcessed) {
+      await observer.onProcessFrame(data);
+    } else if (data instanceof ProcessorSetUp) {
+      await observer.onProcessorSetup(data);
+    }
+  }
+}
+
+/**
+ * Where an error was raised, as `file:line`, like the last entry of Python's
+ * `traceback.extract_tb()`. Read from the innermost frame of the JS stack;
+ * `<unknown>` when the engine gives none.
+ */
+function raiseLocation(e: unknown): string {
+  const stack = e instanceof Error ? e.stack : undefined;
+  if (stack) {
+    for (const line of stack.split("\n")) {
+      const m = /^\s*at (?:.*\()?(.+?):(\d+):\d+\)?\s*$/.exec(line);
+      if (m) return `${m[1]}:${m[2]}`;
+    }
+  }
+  return "<unknown>";
 }

@@ -712,7 +712,10 @@ export class GeminiLiveLLMService extends LLMService<GeminiLiveLLMAdapter & Base
       );
     }
 
-    super({ ...options, settings: defaultSettings });
+    // `systemInstruction` is consumed here, so it doesn't reach AIService as a
+    // misplaced setting.
+    const { systemInstruction: _systemInstruction, ...parentOptions } = options;
+    super({ ...parentOptions, settings: defaultSettings });
 
     this._systemInstructionFromInit = this._settings.systemInstruction;
     // Accept a plain list of standard tools as a convenience; normalize it to a

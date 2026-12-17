@@ -27,15 +27,27 @@
  *   like pydantic does and throws `ValidationError`.
  * - Dropped (deprecated upstream): `LLMFunctionCallMessageData` and
  *   `LLMFunctionCallMessage` (only the deprecated
- *   `RTVIProcessor.handle_function_call` sends them).
+ *   `RTVIProcessor.handle_function_call` sends them), and `AudioMessageData`
+ *   and `BotTTSAudioMessage` (deprecated since 1.17.0, never sent).
  * - Kept although deprecated upstream, because the observer still sends them
  *   by default and clients read them: `BotLLMTextMessage`,
- *   `BotTTSTextMessage`, `UserTranscriptionMessage(Data)` and the
- *   `text_type` / `aggregated_by` wire fields of `BotOutputMessageData`.
+ *   `BotTTSTextMessage`, `BotTranscriptionMessage`,
+ *   `UserTranscriptionMessage(Data)` and the `text_type` / `aggregated_by`
+ *   wire fields of `BotOutputMessageData`.
  */
 
 import type { KeypadEntry } from "../../../audio/dtmf/types.ts";
 import { KeypadEntry as KeypadEntryValues } from "../../../audio/dtmf/types.ts";
+import { TranscriptionSpeaker } from "../../../frames/frames.ts";
+import {
+  LLMTokenUsage,
+  ProcessingMetricsData,
+  STTUsageMetricsData,
+  TTFAMetricsData,
+  TTFATMetricsData,
+  TTFBMetricsData,
+  TTSUsageMetricsData,
+} from "../../../metrics/metrics.ts";
 import { BotCapabilities, type BotCapabilitiesOptions } from "../../../pipeline/capabilities.ts";
 import type { TextType } from "../../../utils/text/base_text_aggregator.ts";
 
@@ -49,7 +61,7 @@ import type { TextType } from "../../../utils/text/base_text_aggregator.ts";
 export type RTVIFileSourceType = "bytes" | "url";
 
 // -- Constants --
-export const PROTOCOL_VERSION = "2.3.0";
+export const PROTOCOL_VERSION = "2.4.0";
 
 // -- Version compatibility --
 // Any 1.x client is deprecated but still supported with the old bot-output format.
@@ -422,7 +434,12 @@ export interface RawClientMessageDataOptions {
   d?: unknown;
 }
 
-/** Data structure expected from client messages sent to the RTVI server. */
+/**
+ * Data structure expected from client messages sent to the RTVI server.
+ *
+ * - `t`: the message's type, one of the application's own.
+ * - `d`: the message's data, of the application's own.
+ */
 export class RawClientMessageData extends BaseModel {
   declare t: string;
   declare d: unknown;
@@ -465,7 +482,12 @@ export interface RawServerResponseDataOptions {
   d?: unknown;
 }
 
-/** Data structure for server responses to client messages. */
+/**
+ * Data structure for server responses to client messages.
+ *
+ * - `t`: the `t` of the client message this answers.
+ * - `d`: the answer's data, of the application's own.
+ */
 export class RawServerResponseData extends BaseModel {
   declare t: string;
   declare d: unknown;
@@ -523,6 +545,13 @@ export interface AboutClientDataOptions {
  *
  * Contains information about the client, including which RTVI library it is
  * using, what platform it is on and any additional details, if available.
+ *
+ * - `library`: the RTVI library the client uses, such as
+ *   `@pipecat-ai/client-js`.
+ * - `libraryVersion`: the version of that library.
+ * - `platform`: the platform the client runs on, such as a browser or `iOS`.
+ * - `platformVersion`: the platform's version.
+ * - `platformDetails`: anything else the client says about its platform.
  */
 export class AboutClientData extends BaseModel {
   declare library: string;
@@ -553,6 +582,11 @@ export interface ClientReadyDataOptions {
  * Data format of client ready messages.
  *
  * Contains the RTVI protocol version and client information.
+ *
+ * - `version`: the RTVI protocol version the client speaks, such as `2.3.0`.
+ * - `about`: information about the client. A server receiving a
+ *   `client-ready` without it, or with an invalid one, still starts the
+ *   session, as a client of an unknown library.
  */
 export class ClientReadyData extends BaseModel {
   declare version: string;
@@ -578,6 +612,8 @@ export interface ErrorResponseDataOptions {
  * Data for an RTVI error response.
  *
  * Contains the error message to send back to the client.
+ *
+ * - `error`: what went wrong.
  */
 export class ErrorResponseData extends BaseModel {
   declare error: string;
@@ -623,7 +659,6 @@ export class ErrorResponse extends BaseModel {
 
 export interface ErrorDataOptions {
   error: string;
-  /** Indicates the pipeline has stopped due to this error. */
   fatal: boolean;
 }
 
@@ -631,10 +666,12 @@ export interface ErrorDataOptions {
  * Data for an RTVI error event.
  *
  * Contains error information including whether it's fatal.
+ *
+ * - `error`: what went wrong.
+ * - `fatal`: whether the bot stopped because of the error.
  */
 export class ErrorData extends BaseModel {
   declare error: string;
-  /** Indicates the pipeline has stopped due to this error. */
   declare fatal: boolean;
 
   static override readonly fields: FieldSpecs = {
@@ -769,6 +806,12 @@ export interface SendTextOptionsOptions {
  * Options for sending text input to the LLM.
  *
  * Contains options for how the pipeline should process the text input.
+ *
+ * - `runImmediately`: whether the bot responds to the text right away,
+ *   interrupting itself if it is speaking. When false, the text waits in the
+ *   conversation for the bot's next response.
+ * - `audioResponse`: whether the bot speaks its response. When false, the
+ *   response is text only.
  */
 export class SendTextOptions extends BaseModel {
   declare runImmediately: boolean;
@@ -794,6 +837,9 @@ export interface SendTextDataOptions {
  *
  * Contains the text content to send and any options for how the pipeline
  * should process it.
+ *
+ * - `content`: the text.
+ * - `options`: how the bot handles the text.
  */
 export class SendTextData extends BaseModel {
   declare content: string;
@@ -830,15 +876,20 @@ export class FileSource extends BaseModel {
 
 export interface FileBytesOptions {
   type?: RTVIFileSourceType;
-  /** Base64-encoded string. */
   bytes: string;
   width?: number | null;
   height?: number | null;
 }
 
-/** File source as base64-encoded bytes. */
+/**
+ * File source as base64-encoded bytes.
+ *
+ * - `type`: always `"bytes"`.
+ * - `bytes`: the file's content, base64-encoded.
+ * - `width`: for an image, its width in pixels.
+ * - `height`: for an image, its height in pixels.
+ */
 export class FileBytes extends FileSource {
-  /** Base64-encoded string. */
   declare bytes: string;
   declare width: number | null;
   declare height: number | null;
@@ -863,6 +914,7 @@ export interface FileUrlOptions {
 /**
  * File source as a URL.
  *
+ * - `type`: always `"url"`.
  * - `url`: the file's URL: whatever the `POST /files` upload endpoint
  *   returned (`pipecat:<id>` with the default local storage, or a URL minted
  *   by a custom storage backend), a cloud-storage URI (`s3://`, `gs://`), or a
@@ -885,15 +937,19 @@ export class FileUrl extends FileSource {
 }
 
 export interface FileOptions {
-  /** Mime format of the file, e.g. 'application/pdf'. */
   format: string;
   name?: string | null;
   source: FileBytes | FileUrl | FileBytesOptions | FileUrlOptions;
 }
 
-/** File data structure for RTVI file sending. */
+/**
+ * File data structure for RTVI file sending.
+ *
+ * - `format`: the file's MIME type, such as `application/pdf` or `image/png`.
+ * - `name`: the file's name.
+ * - `source`: where the file's content is: its bytes, or a URL.
+ */
 export class File extends BaseModel {
-  /** Mime format of the file, e.g. 'application/pdf'. */
   declare format: string;
   declare name: string | null;
   declare source: FileBytes | FileUrl;
@@ -917,15 +973,23 @@ export class File extends BaseModel {
 export interface SendFileOptionsOptions {
   runImmediately?: boolean;
   audioResponse?: boolean;
-  /** E.g. 'detail' in OpenAI or 'citations' in Bedrock. */
   customOptions?: Record<string, unknown> | null;
 }
 
-/** Options for sending a file to the LLM. */
+/**
+ * Options for sending a file to the LLM.
+ *
+ * - `runImmediately`: whether the bot responds to the file right away,
+ *   interrupting itself if it is speaking. When false, the file waits in the
+ *   conversation for the bot's next response.
+ * - `audioResponse`: whether the bot speaks its response. When false, the
+ *   response is text only.
+ * - `customOptions`: options for the LLM provider, such as OpenAI's `detail`
+ *   or Bedrock's `citations`.
+ */
 export class SendFileOptions extends BaseModel {
   declare runImmediately: boolean;
   declare audioResponse: boolean;
-  /** E.g. 'detail' in OpenAI or 'citations' in Bedrock. */
   declare customOptions: Record<string, unknown> | null;
 
   static override readonly fields: FieldSpecs = {
@@ -940,7 +1004,6 @@ export class SendFileOptions extends BaseModel {
 }
 
 export interface SendFileDataOptions {
-  /** Text to accompany the file. */
   content: string;
   file: File | FileOptions;
   options?: SendFileOptions | SendFileOptionsOptions | null;
@@ -951,9 +1014,12 @@ export interface SendFileDataOptions {
  *
  * Contains the information of the file to send and any options for how the
  * pipeline should process it.
+ *
+ * - `content`: text that goes with the file, such as a question about it.
+ * - `file`: the file.
+ * - `options`: how the bot handles the file.
  */
 export class SendFileData extends BaseModel {
-  /** Text to accompany the file. */
   declare content: string;
   declare file: File;
   declare options: SendFileOptions | null;
@@ -981,6 +1047,8 @@ export interface DTMFInputDataOptions {
  * telephony transport would deliver rapid keypresses.
  *
  * Protocol 2.1.0 replaced the single `button` field with `buttons`.
+ *
+ * - `buttons`: the keys pressed, in order: `0`-`9`, `*` or `#`.
  */
 export class DTMFInputData extends BaseModel {
   declare buttons: KeypadEntry[];
@@ -992,6 +1060,67 @@ export class DTMFInputData extends BaseModel {
   };
 
   constructor(options: DTMFInputDataOptions) {
+    super(options);
+  }
+}
+
+export interface RawAudioDataOptions {
+  base64Audio: string;
+  sampleRate: number;
+  numChannels: number;
+}
+
+/**
+ * Data format for a `raw-audio` message: one chunk of the user's audio.
+ *
+ * - `base64Audio`: 16-bit PCM audio, base64-encoded.
+ * - `sampleRate`: the audio's sample rate, in Hz.
+ * - `numChannels`: the audio's number of channels.
+ */
+export class RawAudioData extends BaseModel {
+  declare base64Audio: string;
+  declare sampleRate: number;
+  declare numChannels: number;
+
+  // The wire keys are camelCase upstream too.
+  static override readonly fields: FieldSpecs = {
+    base64Audio: field(P.str(), undefined, "base64Audio"),
+    sampleRate: field(P.int(), undefined, "sampleRate"),
+    numChannels: field(P.int(), undefined, "numChannels"),
+  };
+
+  constructor(options: RawAudioDataOptions) {
+    super(options);
+  }
+}
+
+export interface RawAudioBatchDataOptions {
+  base64AudioBatch: string[];
+  sampleRate: number;
+  numChannels: number;
+}
+
+/**
+ * Data format for a `raw-audio-batch` message: several chunks of the user's audio.
+ *
+ * - `base64AudioBatch`: chunks of 16-bit PCM audio, each base64-encoded, in
+ *   order.
+ * - `sampleRate`: the audio's sample rate, in Hz.
+ * - `numChannels`: the audio's number of channels.
+ */
+export class RawAudioBatchData extends BaseModel {
+  declare base64AudioBatch: string[];
+  declare sampleRate: number;
+  declare numChannels: number;
+
+  // The wire keys are camelCase upstream too.
+  static override readonly fields: FieldSpecs = {
+    base64AudioBatch: field(P.list(P.str()), undefined, "base64AudioBatch"),
+    sampleRate: field(P.int(), undefined, "sampleRate"),
+    numChannels: field(P.int(), undefined, "numChannels"),
+  };
+
+  constructor(options: RawAudioBatchDataOptions) {
     super(options);
   }
 }
@@ -1058,6 +1187,11 @@ export interface LLMFunctionCallResultDataOptions {
  * Data for LLM function call result.
  *
  * Contains function call details and result.
+ *
+ * - `functionName`: name of the function called.
+ * - `toolCallId`: unique identifier of the call, as the server reported it.
+ * - `arguments`: arguments the function was called with.
+ * - `result`: what the function returned.
  */
 export class LLMFunctionCallResultData extends BaseModel {
   declare functionName: string;
@@ -1274,7 +1408,7 @@ export interface TextMessageDataOptions {
 /**
  * Data for text-based RTVI messages.
  *
- * Contains text content.
+ * - `text`: the text.
  */
 export class TextMessageData extends BaseModel {
   declare text: string;
@@ -1369,6 +1503,7 @@ export interface BotOutputMessageDataOptions extends TextMessageDataOptions {
  * version; `sendRtviMessage` serialises with `excludeNone: true` so each
  * client only sees the fields relevant to its version.
  *
+ * - `text`: the text.
  * - `outputType`: what form the text is in (e.g., sentence, code, etc.).
  * - `textType`: what form the text is in, always the same as `outputType`.
  *   Deprecated upstream since 1.14.0 (use `outputType`); kept because it is
@@ -1376,7 +1511,8 @@ export interface BotOutputMessageDataOptions extends TextMessageDataOptions {
  * - `aggregatedBy`: what form the text is in, always the same as
  *   `outputType`. Deprecated upstream since 1.13.0 (use `outputType`); kept
  *   because it is still on the wire.
- * - `segmentId`: ID of the source AggregatedTextFrame.
+ * - `segmentId`: identifies the segment the text belongs to; every message
+ *   about one segment, such as its spoken progress, carries the same id.
  * - `spoken`: **(v1 only)** whether the text has been spoken by TTS.
  * - `willBeSpoken`: **(v2+)** whether the text will be spoken by TTS.
  * - `spokenStatus`: **(v2+)** lifecycle status of the segment: `"new"` on its
@@ -1482,6 +1618,9 @@ export interface TextMessageOptions<T extends string> {
  * Message containing bot transcription text.
  *
  * Sent when the bot's speech is transcribed.
+ *
+ * Deprecated upstream since 1.17.0 (use `BotOutputMessage`); kept because the
+ * observer still sends it while `botLlmEnabled` is on.
  */
 export class BotTranscriptionMessage extends BaseModel {
   declare label: MessageLiteral;
@@ -1535,9 +1674,10 @@ export interface BotLLMMarkerMessageDataOptions {
  *
  * - `text`: the marker as the LLM produced it; empty when the response
  *   carried none.
- * - `kind`: what the marker means, in the emitter's vocabulary (the
- *   turn-completion mixin's `complete`, `short` or `long`), or `null` when the
- *   emitter gave none.
+ * - `kind`: what the marker means, such as `complete`, `short` or `long` for
+ *   the markers that say whether the user's turn was complete, `silent` for a
+ *   reply dropped as the wait-reassurance silent mark, or `null` when it means
+ *   nothing the server knows.
  * - `raw`: the response's text as the LLM produced it, markers included.
  * - `markers`: every marker the emitter recognizes.
  */
@@ -1613,60 +1753,6 @@ export class BotTTSTextMessage extends BaseModel {
   }
 }
 
-export interface AudioMessageDataOptions {
-  audio: string;
-  sampleRate: number;
-  numChannels: number;
-}
-
-/**
- * Data for audio-based RTVI messages.
- *
- * Contains audio data and metadata.
- */
-export class AudioMessageData extends BaseModel {
-  declare audio: string;
-  declare sampleRate: number;
-  declare numChannels: number;
-
-  static override readonly fields: FieldSpecs = {
-    audio: field(P.str()),
-    sampleRate: field(P.int()),
-    numChannels: field(P.int()),
-  };
-
-  constructor(options: AudioMessageDataOptions) {
-    super(options);
-  }
-}
-
-export interface BotTTSAudioMessageOptions {
-  label?: MessageLiteral;
-  type?: "bot-tts-audio";
-  data: AudioMessageData | AudioMessageDataOptions;
-}
-
-/**
- * Message containing bot TTS audio output.
- *
- * Sent when the bot's TTS generates audio.
- */
-export class BotTTSAudioMessage extends BaseModel {
-  declare label: MessageLiteral;
-  declare type: "bot-tts-audio";
-  declare data: AudioMessageData;
-
-  static override readonly fields: FieldSpecs = {
-    label: LABEL_FIELD,
-    type: typeField("bot-tts-audio"),
-    data: field(P.model(() => AudioMessageData)),
-  };
-
-  constructor(options: BotTTSAudioMessageOptions) {
-    super(options);
-  }
-}
-
 export interface UserTranscriptionMessageDataOptions {
   text: string;
   userId: string;
@@ -1678,6 +1764,11 @@ export interface UserTranscriptionMessageDataOptions {
  * Data for user transcription messages.
  *
  * Contains transcription text and metadata.
+ *
+ * - `text`: the transcribed text.
+ * - `userId`: identifier for the user who spoke.
+ * - `timestamp`: when the user said it.
+ * - `final`: whether the transcription is final, as opposed to interim.
  *
  * Deprecated upstream since 1.13.0 (use `STTRawTextMessageData`); kept
  * because the observer still sends `user-transcription` messages.
@@ -1730,6 +1821,27 @@ export class UserTranscriptionMessage extends BaseModel {
     super(options);
   }
 }
+
+/**
+ * Validates a `TranscriptionSpeaker` (a dataclass upstream): an instance, or
+ * a mapping with its `label` and `number`, as pydantic accepts.
+ */
+const speakerParser: Parser<TranscriptionSpeaker> = (v) => {
+  if (v instanceof TranscriptionSpeaker) return v;
+  if (!isPlainObject(v))
+    fail("Input should be a dictionary or an instance of TranscriptionSpeaker");
+  const details: ValidationErrorDetail[] = [];
+  if (!("label" in v)) details.push({ loc: ["label"], msg: "Field required" });
+  else if (typeof v.label !== "string") {
+    details.push({ loc: ["label"], msg: "Input should be a valid string" });
+  }
+  if (!("number" in v)) details.push({ loc: ["number"], msg: "Field required" });
+  else if (typeof v.number !== "number" || !Number.isInteger(v.number)) {
+    details.push({ loc: ["number"], msg: "Input should be a valid integer" });
+  }
+  if (details.length > 0) throw new FieldError(details);
+  return new TranscriptionSpeaker({ label: v.label as string, number: v.number as number });
+};
 
 export type UserInputType = "transcription" | "chat" | "backchannel";
 
@@ -1796,6 +1908,7 @@ export interface UserInputMessageDataOptions {
   userId?: string | null;
   msgId?: string | null;
   perception?: (UserPerceptionSignal | UserPerceptionSignalOptions)[] | null;
+  speaker?: TranscriptionSpeaker | null;
 }
 
 /**
@@ -1814,6 +1927,8 @@ export interface UserInputMessageDataOptions {
  * - `perception`: for a transcription, how the user said it, when the STT
  *   service reports a reading with it. Part of expressive conversation
  *   (alpha).
+ * - `speaker`: for a transcription, who said it, when the STT service's
+ *   diarization tells speakers apart.
  */
 export class UserInputMessageData extends BaseModel {
   declare text: string;
@@ -1823,6 +1938,7 @@ export class UserInputMessageData extends BaseModel {
   declare userId: string | null;
   declare msgId: string | null;
   declare perception: UserPerceptionSignal[] | null;
+  declare speaker: TranscriptionSpeaker | null;
 
   static override readonly fields: FieldSpecs = {
     text: field(P.str()),
@@ -1832,6 +1948,7 @@ export class UserInputMessageData extends BaseModel {
     userId: field(P.optional(P.str()), () => null),
     msgId: field(P.optional(P.str()), () => null),
     perception: field(P.optional(P.list(P.model(() => UserPerceptionSignal))), () => null),
+    speaker: field(P.optional(speakerParser), () => null),
   };
 
   constructor(options: UserInputMessageDataOptions) {
@@ -1893,6 +2010,7 @@ export interface STTRawTextMessageDataOptions {
   userId: string;
   timestamp: string;
   final: boolean;
+  speaker?: TranscriptionSpeaker | null;
 }
 
 /**
@@ -1902,18 +2020,22 @@ export interface STTRawTextMessageDataOptions {
  * - `userId`: identifier for the user who spoke.
  * - `timestamp`: when the user said it.
  * - `final`: whether the transcription is final, as opposed to interim.
+ * - `speaker`: who said it, when the STT service's diarization tells speakers
+ *   apart.
  */
 export class STTRawTextMessageData extends BaseModel {
   declare text: string;
   declare userId: string;
   declare timestamp: string;
   declare final: boolean;
+  declare speaker: TranscriptionSpeaker | null;
 
   static override readonly fields: FieldSpecs = {
     text: field(P.str()),
     userId: field(P.str()),
     timestamp: field(P.str()),
     final: field(P.bool()),
+    speaker: field(P.optional(speakerParser), () => null),
   };
 
   constructor(options: STTRawTextMessageDataOptions) {
@@ -2129,6 +2251,105 @@ export class BotInterruptedMessage extends BaseModel {
   }
 }
 
+/** A wire mapping with its snake_case keys turned into the metrics classes' camelCase options. */
+function camelKeys(data: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(data).map(([k, v]) => [
+      k.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()),
+      v,
+    ]),
+  );
+}
+
+/** The wire form of a metrics object: its fields under snake_case keys. */
+function dumpMetricsObject(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(dumpMetricsObject);
+  if (isPlainObject(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [
+        k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`),
+        dumpMetricsObject(v),
+      ]),
+    );
+  }
+  return value;
+}
+
+/**
+ * Validates one of the metrics classes (plain classes here, pydantic models
+ * upstream): an instance, or a wire mapping it is built from.
+ */
+function metricsParser<T>(cls: new (options: any) => T): Parser<T> {
+  return (v) => {
+    if (v instanceof cls) return v;
+    if (!isPlainObject(v)) fail(`Input should be a valid dictionary or instance of ${cls.name}`);
+    return new cls(camelKeys(v));
+  };
+}
+
+export interface MetricsMessageDataOptions {
+  processing?: ProcessingMetricsData[] | null;
+  ttfb?: TTFBMetricsData[] | null;
+  ttfa?: TTFAMetricsData[] | null;
+  ttfat?: TTFATMetricsData[] | null;
+  tokens?: LLMTokenUsage[] | null;
+  sttUsage?: STTUsageMetricsData[] | null;
+  characters?: TTSUsageMetricsData[] | null;
+}
+
+/**
+ * Data for a metrics message: the metrics the bot's services reported.
+ *
+ * Each kind of metric is a list with one entry per report, and a kind no
+ * service reported is left out. `MetricsMessage` carries it as a plain
+ * mapping; this model describes its shape for the RTVI specification.
+ *
+ * - `processing`: how long each service took to process, in seconds.
+ * - `ttfb`: each service's time to first byte, in seconds.
+ * - `ttfa`: each TTS service's time to first audio: its time to first byte
+ *   plus any silence before the first audible sample.
+ * - `ttfat`: each LLM service's time to first answer token: its time to first
+ *   byte plus any reasoning it streamed first.
+ * - `tokens`: the tokens each LLM call used.
+ * - `sttUsage`: how much audio each STT service received.
+ * - `characters`: how many characters each TTS service spoke.
+ */
+export class MetricsMessageData extends BaseModel {
+  declare processing: ProcessingMetricsData[] | null;
+  declare ttfb: TTFBMetricsData[] | null;
+  declare ttfa: TTFAMetricsData[] | null;
+  declare ttfat: TTFATMetricsData[] | null;
+  declare tokens: LLMTokenUsage[] | null;
+  declare sttUsage: STTUsageMetricsData[] | null;
+  declare characters: TTSUsageMetricsData[] | null;
+
+  static override readonly fields: FieldSpecs = {
+    processing: field(P.optional(P.list(metricsParser(ProcessingMetricsData))), () => null),
+    ttfb: field(P.optional(P.list(metricsParser(TTFBMetricsData))), () => null),
+    ttfa: field(P.optional(P.list(metricsParser(TTFAMetricsData))), () => null),
+    ttfat: field(P.optional(P.list(metricsParser(TTFATMetricsData))), () => null),
+    tokens: field(P.optional(P.list(metricsParser(LLMTokenUsage))), () => null),
+    sttUsage: field(P.optional(P.list(metricsParser(STTUsageMetricsData))), () => null),
+    characters: field(P.optional(P.list(metricsParser(TTSUsageMetricsData))), () => null),
+  };
+
+  constructor(options: MetricsMessageDataOptions = {}) {
+    super(options);
+  }
+
+  /** The metrics classes are not models here, so their fields are dumped under wire keys. */
+  override modelDump(options: ModelDumpOptions = {}): Record<string, unknown> {
+    const dump: Record<string, unknown> = {};
+    const self = this as unknown as Record<string, unknown>;
+    for (const [name, spec] of Object.entries(MetricsMessageData.fields)) {
+      const value = self[name];
+      if (options.excludeNone && (value === null || value === undefined)) continue;
+      dump[wireKey(name, spec)] = dumpMetricsObject(value);
+    }
+    return dump;
+  }
+}
+
 export interface MetricsMessageOptions {
   label?: MessageLiteral;
   type?: "metrics";
@@ -2166,6 +2387,9 @@ export interface ServerMessageOptions {
  * Generic server message.
  *
  * Used for custom server-to-client messages.
+ *
+ * - `data`: the application's own data, any JSON value, as the bot's
+ *   application sent it.
  */
 export class ServerMessage extends BaseModel {
   declare label: MessageLiteral;
@@ -2184,11 +2408,85 @@ export class ServerMessage extends BaseModel {
   }
 }
 
+export interface FlowNodeEnteredMessageDataOptions {
+  node: string;
+  previousNode?: string | null;
+  function?: string | null;
+  metadata?: Record<string, unknown> | null;
+  functionMetadata?: Record<string, unknown> | null;
+  parent?: string | null;
+}
+
+/**
+ * Data format for a conversation flow entering a node.
+ *
+ * - `node`: the name of the node the flow entered. A node of a subflow is
+ *   named `<parent>.<node>`.
+ * - `previousNode`: the name of the node the flow left. Absent for the flow's
+ *   first node.
+ * - `function`: the name of the function whose call moved the flow to this
+ *   node. Absent when the bot set the node itself.
+ * - `metadata`: the entered node's metadata, a JSON object of the
+ *   application's own. Absent when the node has none.
+ * - `functionMetadata`: the metadata of `function`, a JSON object of the
+ *   application's own. Absent when the function has none.
+ * - `parent`: when the node belongs to a subflow, the name of the node that
+ *   runs the subflow. Absent otherwise.
+ */
+export class FlowNodeEnteredMessageData extends BaseModel {
+  declare node: string;
+  declare previousNode: string | null;
+  declare function: string | null;
+  declare metadata: Record<string, unknown> | null;
+  declare functionMetadata: Record<string, unknown> | null;
+  declare parent: string | null;
+
+  static override readonly fields: FieldSpecs = {
+    node: field(P.str()),
+    previousNode: field(P.optional(P.str()), () => null),
+    function: field(P.optional(P.str()), () => null),
+    metadata: field(P.optional(P.dict()), () => null),
+    functionMetadata: field(P.optional(P.dict()), () => null),
+    parent: field(P.optional(P.str()), () => null),
+  };
+
+  constructor(options: FlowNodeEnteredMessageDataOptions) {
+    super(options);
+  }
+}
+
+export interface FlowNodeEnteredMessageOptions {
+  label?: MessageLiteral;
+  type?: "flow-node-entered";
+  data: FlowNodeEnteredMessageData | FlowNodeEnteredMessageDataOptions;
+}
+
+/** Message indicating that the bot's conversation flow entered a node. */
+export class FlowNodeEnteredMessage extends BaseModel {
+  declare label: MessageLiteral;
+  declare type: "flow-node-entered";
+  declare data: FlowNodeEnteredMessageData;
+
+  static override readonly fields: FieldSpecs = {
+    label: LABEL_FIELD,
+    type: typeField("flow-node-entered"),
+    data: field(P.model(() => FlowNodeEnteredMessageData)),
+  };
+
+  constructor(options: FlowNodeEnteredMessageOptions) {
+    super(options);
+  }
+}
+
 export interface AudioLevelMessageDataOptions {
   value: number;
 }
 
-/** Data format for sending audio levels. */
+/**
+ * Data format for sending audio levels.
+ *
+ * - `value`: how loud the audio is, from 0 (quiet) to 1 (loud).
+ */
 export class AudioLevelMessageData extends BaseModel {
   declare value: number;
 
@@ -2327,9 +2625,7 @@ export interface UICommandDataOptions {
  * Inner `data` for a `ui-command` message.
  *
  * - `command`: app-defined command.
- * - `payload`: app-defined payload (already a plain object by the time it
- *   lands on the wire). The standard command payload models below produce the
- *   right shape via `modelDump()`.
+ * - `payload`: app-defined payload, a JSON object.
  */
 export class UICommandData extends BaseModel {
   declare command: string;
@@ -3120,3 +3416,19 @@ export class SelectText extends BaseModel {
     super(options);
   }
 }
+
+/**
+ * The standard `ui-command` commands, by name, and the payload each carries.
+ *
+ * `@pipecat-ai/client-react` has a default handler for each of them.
+ */
+export const STANDARD_UI_COMMANDS: Record<string, ModelClass<BaseModel>> = {
+  toast: Toast,
+  navigate: Navigate,
+  scroll_to: ScrollTo,
+  highlight: Highlight,
+  focus: Focus,
+  click: Click,
+  set_input_value: SetInputValue,
+  select_text: SelectText,
+};

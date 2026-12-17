@@ -48,7 +48,7 @@ import {
   LLMTurnCompletionUserTurnStopStrategy,
   SpeechTimeoutUserTurnStopStrategy,
 } from "../src/turns/user_stop/index.ts";
-import { UserTurnCompletionConfig } from "../src/turns/user_turn_completion_mixin.ts";
+import { UserTurnCompletionConfig } from "../src/turns/user_turn_completion.ts";
 import {
   EagerUserTurnStrategies,
   FilterIncompleteUserTurnStrategies,

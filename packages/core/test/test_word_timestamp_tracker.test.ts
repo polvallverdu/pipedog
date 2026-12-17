@@ -80,3 +80,25 @@ test("test_reply_last_pts_counts_only_the_replys_own_words", () => {
   tracker.startReply();
   expect(tracker.replyLastPts).toBeNull();
 });
+
+test("test_timing_starts_where_the_words_before_end", () => {
+  // The next context's words start after the last word's end, not its start.
+  const tracker = new WordTimestampTracker();
+  tracker.start(10 * SECOND);
+  tracker.lastPts = tracker.pts(1.0);
+  tracker.endWord(1.5);
+  tracker.reset();
+  tracker.start(10 * SECOND + Math.floor(SECOND / 5));
+
+  expect(tracker.pts(0)).toBe(11 * SECOND + Math.floor(SECOND / 2));
+});
+
+test("test_timing_starts_now_once_the_words_before_have_ended", () => {
+  // A context that starts after the words before it ended is timed from now.
+  const tracker = new WordTimestampTracker();
+  tracker.start(10 * SECOND);
+  tracker.endWord(1.5);
+  tracker.reset();
+
+  expect(tracker.baseline(20 * SECOND)).toBe(20 * SECOND);
+});

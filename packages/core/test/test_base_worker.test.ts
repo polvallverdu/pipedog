@@ -505,7 +505,7 @@ describe("TestForeignFlushProbes", () => {
 
     const drive = async () => {
       await gather(...running.map((event) => () => event.wait()));
-      flushed = await origin.flushPipeline(1.0);
+      flushed = await origin.flushPipeline({ timeout: 1.0 });
       bystanderProbes = new Map(internals(bystander)._foreignProbes);
       for (const worker of workers) {
         await worker.queueFrame(new EndFrame());
@@ -568,7 +568,7 @@ describe("TestForeignFlushProbes", () => {
 
     const drive = async () => {
       await gather(...running.map((event) => () => event.wait()));
-      flushed = await origin.flushPipeline(1.0);
+      flushed = await origin.flushPipeline({ timeout: 1.0 });
       holderProbes = new Map(internals(holder)._foreignProbes);
       for (const worker of workers) {
         await worker.queueFrame(new EndFrame());

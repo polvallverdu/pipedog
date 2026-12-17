@@ -12,6 +12,7 @@ import {
   InterimTranscriptionFrame,
   ProposedUserStartedSpeakingFrame,
   ProposedUserStoppedSpeakingFrame,
+  TranscriptionFinalizedFrame,
   TranscriptionFrame,
   UserStartedSpeakingFrame,
   UserStoppedSpeakingFrame,
@@ -28,7 +29,8 @@ export interface ExternalUserTurnStopStrategyOptions extends BaseUserTurnStopStr
   /**
    * How long (seconds) to wait after a final transcription for more of them,
    * so a turn whose transcription arrives late or in pieces is decided once
-   * the text has settled.
+   * the text has settled. There's no wait after a finalized transcription,
+   * which is the last of them.
    */
   timeout?: number;
   /**
@@ -154,6 +156,8 @@ export class ExternalUserTurnStopStrategy extends BaseUserTurnStopStrategy {
       await this._handleInterimTranscription(frame);
     } else if (frame instanceof TranscriptionFrame) {
       await this._handleTranscription(frame);
+    } else if (frame instanceof TranscriptionFinalizedFrame) {
+      await this._handleTranscriptionFinalized();
     }
   }
 
@@ -187,10 +191,27 @@ export class ExternalUserTurnStopStrategy extends BaseUserTurnStopStrategy {
     // The new text is worth a decision of its own, once no more arrives.
     this._decided = false;
     await this._cancelTranscriptTimer();
-    this._transcriptTask = this.createTask(
-      () => this._transcriptTimerHandler(),
-      `${this}::_transcript_timer_handler`,
-    );
+    if (frame.finalized) {
+      // No more text is coming for this speech.
+      await this._maybeReportUserTurnStopped();
+    } else {
+      this._transcriptTask = this.createTask(
+        () => this._transcriptTimerHandler(),
+        `${this}::_transcript_timer_handler`,
+      );
+    }
+  }
+
+  /**
+   * Handle a finalization confirmed after its text had already arrived.
+   *
+   * No more text is coming for this speech, so there is nothing left to wait
+   * for. It brings no new text, so a turn already decided stays so.
+   */
+  protected async _handleTranscriptionFinalized(): Promise<void> {
+    this._seenInterimResults = false;
+    await this._cancelTranscriptTimer();
+    await this._maybeReportUserTurnStopped();
   }
 
   /** Decide once no more transcriptions arrive for a while. */

@@ -35,7 +35,7 @@ import { Language, resolveLanguage } from "@pipedog/core/transcriptions/language
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
-import { NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
+import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import { MiniMaxExpressionAdapter } from "./minimax_adapter.ts";
 
 // Untyped JSON payloads (Python `dict` built from/parsed into arbitrary MiniMax API JSON).
@@ -120,6 +120,14 @@ export interface MiniMaxTTSSettingsOptions extends TTSSettingsOptions {
   latexRead?: boolean | null | NotGiven;
   /** Language boost string for multilingual support. */
   languageBoost?: string | null | NotGiven;
+  /**
+   * Pronunciation replacements, each an `"original/replacement"` string. The
+   * replacement is plain text (`"omg/oh my god"`), IPA in parentheses
+   * (`"Pipecat/(ˈpaɪpkæt)"`), pinyin with tone numbers in parentheses
+   * (`"处理/(chu3)(li3)"`), or Japanese kana. Sent as the request's
+   * `pronunciation_dict.tone` list.
+   */
+  pronunciationDict?: string[] | null | NotGiven;
 }
 
 /**
@@ -134,6 +142,8 @@ export interface MiniMaxTTSSettingsOptions extends TTSSettingsOptions {
  * - `textNormalization`: enable text normalization (Chinese/English).
  * - `latexRead`: enable LaTeX formula reading.
  * - `languageBoost`: language boost string for multilingual support.
+ * - `pronunciationDict`: pronunciation replacements, each an `"original/replacement"`
+ *   string, sent as the request's `pronunciation_dict.tone` list.
  */
 export class MiniMaxTTSSettings extends TTSSettings {
   speed: number | null | NotGiven = NOT_GIVEN;
@@ -143,6 +153,7 @@ export class MiniMaxTTSSettings extends TTSSettings {
   textNormalization: boolean | null | NotGiven = NOT_GIVEN;
   latexRead: boolean | null | NotGiven = NOT_GIVEN;
   languageBoost: string | null | NotGiven = NOT_GIVEN;
+  pronunciationDict: string[] | null | NotGiven = NOT_GIVEN;
 
   constructor(options: MiniMaxTTSSettingsOptions = {}) {
     super(options);
@@ -321,6 +332,7 @@ export class MiniMaxHttpTTSService extends TTSService {
       emotion: null,
       textNormalization: null,
       latexRead: null,
+      pronunciationDict: null,
     });
 
     if (options.settings !== undefined && options.settings !== null) {
@@ -432,6 +444,10 @@ export class MiniMaxHttpTTSService extends TTSService {
     };
     if (this._settings.languageBoost !== null) {
       payload.language_boost = this._settings.languageBoost;
+    }
+    const pronunciationDict = assertGiven(this._settings.pronunciationDict);
+    if (pronunciationDict !== null) {
+      payload.pronunciation_dict = { tone: pronunciationDict };
     }
 
     try {

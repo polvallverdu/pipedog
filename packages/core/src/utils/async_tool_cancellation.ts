@@ -18,6 +18,7 @@
  */
 
 import { FunctionSchema } from "../adapters/llm/schemas/function_schema.ts";
+import type { FunctionCallHandler } from "../services/llm_service.ts";
 
 export const ASYNC_TOOL_CANCELLATION_INSTRUCTIONS = `ASYNC TOOL CANCELLATION:
 Some of your tools keep running in the background after you have replied, and some of \
@@ -59,9 +60,13 @@ export function cancelToolName(functionName: string): string {
  * refuses with the ids when it is needed and missing.
  *
  * @param functionName The tool whose calls this one cancels.
+ * @param handler The handler that runs when the model calls it.
  * @returns The schema to advertise alongside `functionName`.
  */
-export function buildCancelToolSchema(functionName: string): FunctionSchema {
+export function buildCancelToolSchema(
+  functionName: string,
+  handler: FunctionCallHandler | null = null,
+): FunctionSchema {
   return new FunctionSchema({
     name: cancelToolName(functionName),
     description:
@@ -81,5 +86,6 @@ export function buildCancelToolSchema(functionName: string): FunctionSchema {
       },
     },
     required: [],
+    handler,
   });
 }

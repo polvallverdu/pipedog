@@ -5,7 +5,15 @@
 // Ported from pipecat: tests/test_file_storage.py
 
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -118,6 +126,26 @@ describe("TestLocalFileStorage", () => {
 
       await expect(storage.load(first)).rejects.toThrow(FileNotFoundError);
       expect(readdirSync(tmp).length).toEqual(2);
+    });
+  });
+
+  test("test_trim_ignores_files_it_did_not_save", async () => {
+    await withTemporaryDirectory(async (tmp) => {
+      const other = join(tmp, "notes.txt");
+      writeFileSync(other, "keep me");
+      utimesSync(other, 0, 0);
+      const storage = new LocalFileStorage({ folder: tmp, maxFiles: 2, fs: steadyClockFs() });
+      const first = await storage.save("a.txt", new TextEncoder().encode("1"));
+      const second = await storage.save("b.txt", new TextEncoder().encode("2"));
+
+      expect(existsSync(other)).toBe(true);
+      expect(await storage.load(first)).toEqual(new TextEncoder().encode("1"));
+      expect(await storage.load(second)).toEqual(new TextEncoder().encode("2"));
+
+      await storage.save("c.txt", new TextEncoder().encode("3"));
+
+      expect(existsSync(other)).toBe(true);
+      await expect(storage.load(first)).rejects.toThrow(FileNotFoundError);
     });
   });
 

@@ -24,6 +24,9 @@ import {
   stripTrailingPunctuation,
 } from "../text/alnum_utils.ts";
 import {
+  hasMarkup,
+  LLM_MARKUP_MASK,
+  markupEnd,
   rawOffsetAfterCleanChars,
   splitMarkupRuns,
   stripCompleteMarkup,
@@ -423,8 +426,9 @@ export class TextSegmentMap {
     this._ttsText = ttsText;
     this._originalText = originalText;
     this._llmText = llmText !== null && llmText !== undefined ? llmText : originalText;
-    // The LLM text as its cursor reads it: the extra tags blanked to `<...>`
-    // of the same length, so positions in it are positions in the LLM text.
+    // The LLM text as its cursor reads it: the extra tags masked out with
+    // LLM_MARKUP_MASK, which the cursor crosses as markup, at the same length,
+    // so positions in it are positions in the LLM text.
     // A tag takes the space after it, as the service's markup for it does, so
     // the cursor never counts a space the spoken words didn't cross.
     const llmMarkup = options.llmMarkup ?? null;
@@ -434,7 +438,7 @@ export class TextSegmentMap {
             `(?:${llmMarkup.source})[ \\t]*`,
             llmMarkup.flags.includes("g") ? llmMarkup.flags : `${llmMarkup.flags}g`,
           ),
-          (m) => `<${" ".repeat(Math.max(0, m.length - 2))}>`,
+          (m) => LLM_MARKUP_MASK.repeat(m.length),
         )
       : this._llmText;
     this._segments = TextSegmentMap._buildSegments(ttsText, originalText);
@@ -456,6 +460,14 @@ export class TextSegmentMap {
    */
   protected static _buildSegments(ttsText: string, originalText: string): TextSegment[] {
     const tokenize = (text: string): string[] => text.split(/(\s+)/);
+
+    const matchKey = (token: string): string => {
+      // A word the TTS was sent in other capitals, such as "BACK" for
+      // stress, still lines up with the original. Only where lowercasing
+      // keeps its length, so one position still cuts both sides.
+      const lowered = token.toLowerCase();
+      return lowered.length === token.length ? lowered : token;
+    };
 
     const origTokens = tokenize(originalText);
     const ttsTokens = tokenize(ttsText);
@@ -502,7 +514,10 @@ export class TextSegmentMap {
     const segments: TextSegment[] = [];
     let origPos = 0;
 
-    for (const [tag, i1, i2, j1, j2] of getOpcodes(origTokens, ttsTokens)) {
+    for (const [tag, i1, i2, j1, j2] of getOpcodes(
+      origTokens.map(matchKey),
+      ttsTokens.map(matchKey),
+    )) {
       const origChunk = origTokens.slice(i1, i2).join("");
       const ttsChunk = ttsTokens.slice(j1, j2).join("");
 
@@ -517,11 +532,12 @@ export class TextSegmentMap {
       //     "<spell>1234</spell>."   all-or-nothing, lands as one
       //
       // Only equal pieces can be split this way. Both sides hold the same
-      // text there, so a single position cuts both. Where the sides differ
-      // there is no position that means the same thing on each.
+      // text there, but for capitals, so a single position cuts both. Where
+      // the sides differ there is no position that means the same thing on
+      // each.
       const parts: [string, string][] =
         tag === "equal"
-          ? splitMarkupRuns(origChunk).map((part) => [part, part])
+          ? _splitAlike(splitMarkupRuns(origChunk), ttsChunk)
           : [[origChunk, ttsChunk]];
 
       for (const [origPart, ttsPart] of parts) {
@@ -636,8 +652,8 @@ export class TextSegmentMap {
    *
    * For `", I can"` this returns 2 -- the comma and the space.
    *
-   * With `stopAtMarkup`, counting also stops at a `'<'`, so the count never
-   * reaches inside a tag. Without it, `"<break/>hello"` would count past the
+   * With `stopAtMarkup`, counting also stops where a tag starts, so the count
+   * never reaches inside one. Without it, `"<break/>hello"` would count past the
    * `'<'`, and a provider that reports the tag's name `"break"` as a word
    * would look like it had spoken it.
    */
@@ -648,7 +664,7 @@ export class TextSegmentMap {
       if (isAlnum(ch)) {
         break;
       }
-      if (stopAtMarkup && ch === "<") {
+      if (stopAtMarkup && markupEnd(text, i, { fragment: true }) !== null) {
         break;
       }
       i += ch.length;
@@ -761,7 +777,7 @@ export class TextSegmentMap {
    * the match from anchoring inside a rewritten span whose words carry tags.
    */
   protected static _lookaheadHop(segmentRemaining: string, remainingWord: string): _Hop | null {
-    if (segmentRemaining.includes("<")) {
+    if (hasMarkup(segmentRemaining)) {
       return null;
     }
 
@@ -1310,4 +1326,20 @@ export class TextSegmentMap {
   reset(): void {
     this._resetState();
   }
+}
+
+/**
+ * Pair each run of an equal piece with the TTS text at the same offsets.
+ *
+ * The two sides of an equal piece differ at most in capitals, so the runs the
+ * original is cut into cut the TTS text at the same places.
+ */
+function _splitAlike(origParts: readonly string[], ttsChunk: string): [string, string][] {
+  const pairs: [string, string][] = [];
+  let pos = 0;
+  for (const part of origParts) {
+    pairs.push([part, ttsChunk.slice(pos, pos + part.length)]);
+    pos += part.length;
+  }
+  return pairs;
 }

@@ -29,12 +29,11 @@
  * @example
  * const stt = new DeepgramSTTService({ apiKey: "...", ttfsP99Latency: 0.45 });
  *
- * Turn-based STT services (e.g. `CartesiaTurnsSTTService`,
- * `DeepgramFluxSTTService`) have no meaningful TTFS metric — the server
- * defines the turn boundary directly, so there is no separate "speech end →
- * final transcript" interval to measure. Those services override the
- * `STTService.supportsTtfs` property to return false rather than supplying a
- * constant here.
+ * Turn-based STT services (e.g. `CartesiaTurnsSTTService`) have no meaningful
+ * TTFS metric — the server defines the turn boundary directly, so there is no
+ * separate "speech end → final transcript" interval to measure. Those services
+ * override the `STTService.supportsTtfs` property to return false rather than
+ * supplying a constant here.
  */
 
 // Conservative fallback for services without measured values
@@ -61,14 +60,21 @@ export const MISTRAL_TTFS_P99: number = 1.89;
 export const OPENAI_TTFS_P99: number = 2.01;
 export const OPENAI_REALTIME_TTFS_P99: number = 1.66;
 export const SARVAM_TTFS_P99: number = 1.17;
-// Provisional until benchmarked against the realtime endpoint.
-export const SARVAM_REALTIME_TTFS_P99: number = 1.0;
 export const SMALLEST_TTFS_P99: number = 1.59;
 export const SONIOX_TTFS_P99: number = 0.35;
 export const SPEECHMATICS_TTFS_P99: number = 0.74;
 export const XAI_TTFS_P99: number = 2.14;
 export const TOGETHER_TTFS_P99: number = 1.0;
+// Pipecat turn detection mode (vad_force_turn_endpoint=True), default model.
+export const ZOOM_AI_TTFS_P99: number = 0.53;
 
 // These services run locally and should be replaced with measured values
+export const DEEPGRAM_FLUX_TTFS_P99: number = 1.0;
 export const NVIDIA_TTFS_P99: number = DEFAULT_TTFS_P99;
+export const SARVAM_HTTP_TTFS_P99: number = DEFAULT_TTFS_P99;
+export const SARVAM_REALTIME_TTFS_P99: number = DEFAULT_TTFS_P99;
 export const WHISPER_TTFS_P99: number = DEFAULT_TTFS_P99;
+
+// Not yet measured
+export const DEEPGRAM_SEGMENTED_TTFS_P99: number = DEFAULT_TTFS_P99;
+export const RIME_TTFS_P99: number = DEFAULT_TTFS_P99;

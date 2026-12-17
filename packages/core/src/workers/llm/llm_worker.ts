@@ -34,7 +34,11 @@ import { DirectFunctionWrapper } from "../../adapters/llm/schemas/direct_functio
 import { ToolsSchema } from "../../adapters/llm/schemas/tools_schema.ts";
 import { type Frame, LLMMessagesAppendFrame, LLMSetToolsFrame } from "../../frames/frames.ts";
 import { Pipeline } from "../../pipeline/pipeline.ts";
-import { PipelineParams, PipelineWorker } from "../../pipeline/worker.ts";
+import {
+  PipelineParams,
+  PipelineWorker,
+  type PipelineWorkerOptions,
+} from "../../pipeline/worker.ts";
 import type { LLMContextMessage } from "../../processors/aggregators/llm_context.ts";
 import { FrameDirection } from "../../processors/frame_processor.ts";
 import type { FunctionCallParams, LLMService } from "../../services/llm_service.ts";
@@ -136,7 +140,13 @@ class _BoundDirectFunctionWrapper extends DirectFunctionWrapper {
   }
 }
 
-export interface LLMWorkerOptions {
+/**
+ * Options for `LLMWorker`. Any other `PipelineWorker` option (such as
+ * `enableTracing`, `conversationId` or `observers`) is forwarded to
+ * `PipelineWorker`. `params` defaults to metrics and usage metrics enabled,
+ * and `idleTimeoutSecs` to null.
+ */
+export interface LLMWorkerOptions extends PipelineWorkerOptions {
   /**
    * Unique name for this worker on the bus. Auto-generated when omitted; give
    * one when other workers address this one by name, as they must when it
@@ -196,21 +206,27 @@ export class LLMWorker extends PipelineWorker {
 
   /** Initialize the LLMWorker. */
   constructor(options: LLMWorkerOptions) {
-    const pipeline = options.pipeline ?? new Pipeline([options.llm]);
+    const { llm, pipeline: pipelineOption, deferToolFrames, ...kwargs } = options;
+    const pipeline = pipelineOption ?? new Pipeline([llm]);
 
     super(pipeline, {
+      ...kwargs,
       name: options.name ?? null,
       bridged: options.bridged ?? null,
-      idleTimeoutSecs: null,
-      params: new PipelineParams({
-        enableMetrics: true,
-        enableUsageMetrics: true,
-      }),
+      // Defaults (Python's kwargs.setdefault): an explicit value is kept.
+      idleTimeoutSecs: options.idleTimeoutSecs !== undefined ? options.idleTimeoutSecs : null,
+      params:
+        options.params !== undefined
+          ? options.params
+          : new PipelineParams({
+              enableMetrics: true,
+              enableUsageMetrics: true,
+            }),
       active: options.active ?? false,
     });
 
-    this._deferToolFrames = options.deferToolFrames ?? true;
-    this._llm = options.llm;
+    this._deferToolFrames = deferToolFrames ?? true;
+    this._llm = llm;
     this._registerTools(this._llm);
   }
 
@@ -375,7 +391,7 @@ export class LLMWorker extends PipelineWorker {
 
   protected _trackToolCall(method: LLMTool): (params: FunctionCallParams) => Promise<void> {
     const wrapper = new _BoundDirectFunctionWrapper(method, this);
-    return async (params: FunctionCallParams): Promise<void> => {
+    const tracked = async (params: FunctionCallParams): Promise<void> => {
       this._toolCallInflight += 1;
       const token = setInToolCall(this);
       try {
@@ -395,6 +411,10 @@ export class LLMWorker extends PipelineWorker {
         }
       }
     };
+    // functools.wraps: carry the method's attributes (`toolOptions()` call
+    // options such as `_pipecatCancellableByLlm`, `_pipecatCleanup`) over to
+    // the wrapper the LLM registers.
+    return Object.assign(tracked, method);
   }
 
   protected async _flushDeferredFrames(): Promise<void> {

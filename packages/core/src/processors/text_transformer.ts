@@ -17,7 +17,8 @@ export type TextTransformFn = (text: string) => string | Promise<string>;
  *
  * This processor intercepts TextFrame objects and applies a user-provided
  * transformation function to the text content. The function can be either
- * synchronous or asynchronous.
+ * synchronous or asynchronous. The frame keeps its type, its
+ * other fields and its direction; only its text changes.
  */
 export class StatelessTextTransformer extends FrameProcessor {
   protected _transformFn: TextTransformFn;
@@ -47,7 +48,8 @@ export class StatelessTextTransformer extends FrameProcessor {
       if (result instanceof Promise) {
         result = await result;
       }
-      await this.pushFrame(new TextFrame({ text: result }));
+      frame.text = result;
+      await this.pushFrame(frame, direction);
     } else {
       await this.pushFrame(frame, direction);
     }

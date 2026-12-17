@@ -21,7 +21,8 @@ import {
   ChoiceQuestion,
   ChoiceResult,
   ClassifierError,
-  type ClassifierImage,
+  ClassifierImage,
+  type ClassifierInput,
   type ClassifierQuestion,
   type ClassifierResult,
   type ClassifierValue,
@@ -138,8 +139,9 @@ export class JevClassifier extends BaseClassifier {
   protected async _ask(
     state: ClassifierValue,
     questions: Readonly<Record<string, ClassifierQuestion>>,
-    images: readonly ClassifierImage[] = [],
+    inputs: readonly ClassifierInput[] = [],
   ): Promise<[Record<string, ClassifierResult>, LLMTokenUsage]> {
+    const images = inputs.filter((item) => item instanceof ClassifierImage);
     const assets: Record<string, Record<string, unknown>> = {};
     for (const image of images) {
       assets[crypto.randomUUID()] = this._asset(image);

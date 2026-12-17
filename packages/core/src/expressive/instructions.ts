@@ -7,11 +7,13 @@
 /**
  * The instruction that teaches an LLM to take part in expressive conversation.
  *
- * Part of expressive conversation (alpha). The instruction has three parts: how
- * to read what was perceived of how the user spoke, built from a perception
- * producer's `PerceptionCapabilities`; the tags the active TTS service can
- * perform, by their universal names, built from its `ExpressionCapabilities`;
- * and the developer's guidance on how to answer, from an `ExpressionPolicy`.
+ * Part of expressive conversation (alpha). The readings and tags it teaches are
+ * written in RCS, the Real-time Context Standard. The instruction has three
+ * parts: how to read what was perceived of how the user spoke, built from a
+ * perception producer's `PerceptionCapabilities`; the tags the active TTS
+ * service can perform, by their universal names, built from its
+ * `ExpressionCapabilities`; and the developer's guidance on how to answer,
+ * from an `ExpressionPolicy`.
  *
  * **Alpha.** The tag syntax and these types are likely to change between releases.
  */
@@ -24,13 +26,11 @@ import {
   NEUTRAL_DELIVERY,
   SLOW_DELIVERY,
 } from "./expression.ts";
-import {
-  formatPerception,
-  type PerceptionCapabilities,
-  PerceptionSignal,
-  type PerceptionTerm,
-} from "./perception.ts";
+import type { PerceptionCapabilities, PerceptionTerm } from "./perception.ts";
 import { ExpressionGuidance, ExpressionPolicy } from "./policy.ts";
+
+const RCS_OPENING =
+  "This conversation uses RCS, the Real-time Context Standard, for context beyond plain text.";
 
 export interface ExpressionInstructionsOptions {
   /** The signals perceived of how the user spoke, or null when nothing is perceived. */
@@ -66,7 +66,34 @@ export function expressionInstructions(
   if (guidance.length > 0) {
     parts.push(guidance.map((line) => String(line)).join("\n"));
   }
-  return parts.join("\n\n");
+  return [RCS_OPENING, ...parts].join("\n\n");
+}
+
+/**
+ * Tell an LLM that decides when the user's turn is complete that a reading doesn't decide it.
+ *
+ * It goes after the turn completion instructions. Without it, a reading can
+ * change the marker: a hesitant user's cut-off words get the long wait, and
+ * words that haven't answered the LLM get an answer.
+ *
+ * @param complete The marker for a complete turn.
+ * @param short The marker for a turn cut off mid-sentence.
+ * @param long The marker for a user who needs time to think.
+ * @returns The instruction.
+ */
+export function perceptionTurnCompletionInstructions(
+  complete: string,
+  short: string,
+  long: string,
+): string {
+  return (
+    "When you choose the turn completion marker, decide it from the user's words alone. " +
+    "The RCS reading in parentheses at the start of their message says how they sounded, " +
+    `not whether they finished: a user who sounds hesitant or unsure still gets ${short} ` +
+    "when their words are cut off. A reading never changes the marker the words would get " +
+    `on their own: it doesn't make a hesitant user's cut-off words ${long}, and it doesn't ` +
+    `make words that haven't answered you ${complete}.`
+  );
 }
 
 /**
@@ -104,21 +131,18 @@ function perceptionSection(perception: PerceptionCapabilities | null): string | 
   if (!perception || perception.signals.length === 0) {
     return null;
   }
-  let suchAs = "";
-  const example = perception.signals.find((term) => term.labels.length >= 2);
-  if (example) {
-    const labels: [string, number][] = [
-      [example.labels[0] as string, 0.86],
-      [example.labels[1] as string, 0.1],
-    ];
-    suchAs = ` such as ${formatPerception([new PerceptionSignal({ name: example.name, labels })])},`;
-  }
   const signals = perception.signals.map((term) => signalLine(term)).join("\n");
+  // No example reading: an LLM shown one, even with placeholders, learns to
+  // write readings of its own.
   return (
-    `A user message may start with how the user sounded, in parentheses,${suchAs} each ` +
-    "signal with its likeliest labels and how sure the reading is, from 0 to 1, or with a " +
-    "measure. The reading can be wrong, so weigh it against their words. A reading below " +
-    `0.5 is a guess: don't act on it. Never write it yourself. The signals are:\n${signals}`
+    "RCS readings (the user's input, never your output):\n" +
+    "A user message may start with an RCS reading of how the user sounded, in parentheses, " +
+    "each signal in square brackets with its likeliest labels and how sure the reading is, " +
+    "from 0 to 1, or with a measure. Readings appear ONLY in the user's messages, added by a " +
+    "separate system, never by you: a reading is part of the user's input and never part of " +
+    "your output. It is context about their words, not words they said. It can be wrong, so " +
+    "weigh it against their words. A reading below 0.5 is a guess: don't act on it. The " +
+    `signals are:\n${signals}`
   );
 }
 
@@ -186,7 +210,7 @@ function tagsSection(
   if (tags.length === 0) {
     return null;
   }
-  return `You can direct how your words are spoken with tags:\n${tags.join("\n")}`;
+  return `RCS tags (output only):\nYou can direct how your words are spoken with tags:\n${tags.join("\n")}`;
 }
 
 /** The policy's tags the service can't perform, each as it would be written. */

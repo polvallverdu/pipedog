@@ -21,7 +21,7 @@ import {
 } from "../src/services/llm_service.ts";
 import { LLMSettings } from "../src/services/settings.ts";
 import { runTest } from "../src/tests/utils.ts";
-import { UserTurnCompletionConfig } from "../src/turns/user_turn_completion_mixin.ts";
+import { UserTurnCompletionConfig } from "../src/turns/user_turn_completion.ts";
 
 /** Minimal LLM service for testing direct-function registration. */
 class _MockLLMService extends LLMService {

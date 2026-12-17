@@ -16,6 +16,12 @@
  * `reportUserTurnStarted()` called. This prevents the bot from being
  * interrupted by brief acknowledgements or filler words.
  *
+ * With `krisp_audio` 1.14.0 or newer, whose IP `process()` accepts a
+ * bot-speaking flag, the strategy is bot-aware: while the bot is not speaking
+ * there is nothing to filter, so a user turn starts as soon as VAD detects
+ * speech. Earlier builds take only a VAD flag, and the strategy classifies
+ * every speech start with the model.
+ *
  * PARTIAL PORT: the Krisp SDK (`krisp_audio`) is a native Python module with no
  * runtime-agnostic JS equivalent. The strategy logic is ported; creating the IP
  * session (`_createIpSession`) is a stub that throws "not ported yet".
@@ -27,8 +33,10 @@ import {
   intToKrispFrameDuration,
   intToKrispSampleRate,
   KrispVivaSDKManager,
+  krispSdkIpAcceptsBotSpeaking,
 } from "../../audio/krisp_instance.ts";
 import {
+  BotStartedSpeakingFrame,
   BotStoppedSpeakingFrame,
   type Frame,
   InputAudioRawFrame,
@@ -49,9 +57,11 @@ export interface KrispIpSession {
    *
    * @param frame Exactly `samplesPerFrame` samples.
    * @param speechActive The per-frame VAD input.
+   * @param botSpeaking The per-frame bot-speaking input. Only passed with a
+   *   bot-aware SDK (`krisp_audio` 1.14.0 or newer).
    * @returns The probability that the speech is a genuine interruption.
    */
-  process(frame: Float32Array, speechActive: boolean): number;
+  process(frame: Float32Array, speechActive: boolean, botSpeaking?: boolean): number;
 }
 
 export interface KrispVivaIPUserTurnStartStrategyOptions extends BaseUserTurnStartStrategyOptions {
@@ -83,10 +93,12 @@ export interface KrispVivaIPUserTurnStartStrategyOptions extends BaseUserTurnSta
  * When VAD detects user speech, this strategy feeds audio frames into
  * the Krisp VIVA IP model. The model outputs a probability indicating
  * whether the speech is a genuine interruption (as opposed to a
- * backchannel). A user turn is triggered only when this probability
- * exceeds the configured threshold.
+ * backchannel). A user turn is triggered only when this probability exceeds
+ * the configured threshold. With `krisp_audio` 1.14.0 or newer the strategy
+ * also tracks whether the bot is speaking, and while it is not, a user turn is
+ * triggered as soon as VAD detects speech.
  *
- * This strategy is designed to work alongside other start strategies
+ * This strategy can work alongside other start strategies
  * (e.g. `TranscriptionUserTurnStartStrategy` as a fallback) via the
  * strategy list in `UserTurnStrategies`.
  *
@@ -114,6 +126,11 @@ export class KrispVivaIPUserTurnStartStrategy extends BaseUserTurnStartStrategy 
 
   // State tracking
   protected _speechActive = false;
+  // Tracked from bot speaking frames, so a strategy added mid-utterance
+  // (e.g. via `updateStrategies`) treats the bot as silent until its next
+  // `BotStartedSpeakingFrame`.
+  protected _botSpeaking = false;
+  protected _botAware: boolean;
   protected _audioBuffer: Uint8Array = new Uint8Array(0);
   protected _decisionMade = false;
 
@@ -138,6 +155,8 @@ export class KrispVivaIPUserTurnStartStrategy extends BaseUserTurnStartStrategy 
     // access, so that check is left to the Krisp runtime that loads it.
     this._modelPath = modelPath;
 
+    this._botAware = krispSdkIpAcceptsBotSpeaking();
+
     // Acquire SDK
     try {
       KrispVivaSDKManager.acquire(this._apiKey);
@@ -149,6 +168,11 @@ export class KrispVivaIPUserTurnStartStrategy extends BaseUserTurnStartStrategy 
         { cause: e },
       );
     }
+  }
+
+  /** This strategy decides from VAD frames, so it needs VAD. */
+  override get requiresVad(): boolean {
+    return true;
   }
 
   /** Release Krisp SDK resources. */
@@ -219,8 +243,11 @@ export class KrispVivaIPUserTurnStartStrategy extends BaseUserTurnStartStrategy 
    * On `InputAudioRawFrame`, feeds audio through the IP model and
    * triggers a user turn if the interruption probability exceeds the
    * threshold.
-   * On `VADUserStoppedSpeakingFrame` or `BotStoppedSpeakingFrame`,
-   * resets the candidate state.
+   * On `BotStartedSpeakingFrame`, marks the bot as speaking.
+   * On `BotStoppedSpeakingFrame`, clears it; if the user is still speaking
+   * with no decision made yet, starts the user turn, otherwise resets the
+   * candidate state.
+   * On `VADUserStoppedSpeakingFrame`, resets the candidate state.
    *
    * @param frame The incoming frame.
    */
@@ -229,10 +256,11 @@ export class KrispVivaIPUserTurnStartStrategy extends BaseUserTurnStartStrategy 
       await this._handleVadStarted(frame);
     } else if (frame instanceof InputAudioRawFrame) {
       await this._handleAudio(frame);
-    } else if (
-      frame instanceof VADUserStoppedSpeakingFrame ||
-      frame instanceof BotStoppedSpeakingFrame
-    ) {
+    } else if (frame instanceof BotStartedSpeakingFrame) {
+      this._botSpeaking = true;
+    } else if (frame instanceof BotStoppedSpeakingFrame) {
+      await this._handleBotStopped(frame);
+    } else if (frame instanceof VADUserStoppedSpeakingFrame) {
       await this._handleReset(frame);
     }
   }
@@ -240,11 +268,18 @@ export class KrispVivaIPUserTurnStartStrategy extends BaseUserTurnStartStrategy 
   /**
    * Begin collecting audio for interruption classification.
    *
-   * The decision waits until enough audio is processed.
+   * When the bot is not speaking there is no interruption to classify, so
+   * the user turn starts immediately.
    */
   protected async _handleVadStarted(_frame: VADUserStartedSpeakingFrame): Promise<void> {
-    logger.trace("Krisp VIVA IP: VAD speech started, collecting audio for classification");
     this._speechActive = true;
+    if (this._botAware && !this._botSpeaking) {
+      this._decisionMade = true;
+      await this.reportUserTurnStarted();
+      return;
+    }
+
+    logger.trace("Krisp VIVA IP: VAD speech started, collecting audio for classification");
     this._decisionMade = false;
   }
 
@@ -253,9 +288,10 @@ export class KrispVivaIPUserTurnStartStrategy extends BaseUserTurnStartStrategy 
    *
    * Every frame is passed to the IP model regardless of speech state so
    * that the model maintains continuous internal state (matching the
-   * standalone Krisp SDK behaviour). `_speechActive` is forwarded as
-   * the per-frame VAD input to the model and also gates the threshold
-   * evaluation.
+   * standalone Krisp SDK behaviour). `_speechActive` and `_botSpeaking`
+   * are forwarded as the per-frame VAD and bot-speaking inputs to the model;
+   * the model only predicts while the bot is speaking. `_speechActive` also
+   * gates the threshold evaluation.
    *
    * @param frame Raw audio input frame.
    */
@@ -297,7 +333,12 @@ export class KrispVivaIPUserTurnStartStrategy extends BaseUserTurnStartStrategy 
         f * this._samplesPerFrame,
         (f + 1) * this._samplesPerFrame,
       );
-      const ipProb = this._ipSession.process(ipFrame, this._speechActive);
+      let ipProb: number;
+      if (this._botAware) {
+        ipProb = this._ipSession.process(ipFrame, this._speechActive, this._botSpeaking);
+      } else {
+        ipProb = this._ipSession.process(ipFrame, this._speechActive);
+      }
 
       if (this._speechActive && !this._decisionMade && ipProb >= this._threshold) {
         logger.debug(
@@ -309,6 +350,26 @@ export class KrispVivaIPUserTurnStartStrategy extends BaseUserTurnStartStrategy 
         return;
       }
     }
+  }
+
+  /**
+   * Handle the bot finishing its speech.
+   *
+   * VAD does not fire again for speech already in progress, so with a
+   * bot-aware SDK a user who is still speaking when the bot stops, with no
+   * decision made yet, starts a turn here: with the bot silent there is
+   * nothing left to classify. Otherwise the candidate state is reset.
+   *
+   * @param frame The bot-stopped frame.
+   */
+  protected async _handleBotStopped(frame: BotStoppedSpeakingFrame): Promise<void> {
+    this._botSpeaking = false;
+    if (this._botAware && this._speechActive && !this._decisionMade) {
+      this._decisionMade = true;
+      await this.reportUserTurnStarted();
+      return;
+    }
+    await this._handleReset(frame);
   }
 
   /** Reset state when the candidate interruption window ends. */

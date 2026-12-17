@@ -16,8 +16,10 @@
  * - Deprecated upstream APIs are not ported: `FunctionCallParams.tool_resources`,
  *   `register_direct_function()`, `unregister_direct_function()`, the
  *   `enable_async_tool_cancellation` option, the warnings for application-set
- *   turn-completion settings, and the legacy `LLMUpdateSettingsFrame(settings={...})`
- *   dict path.
+ *   turn-completion settings, the `filter_incomplete_user_turns` and
+ *   `user_turn_completion_config` settings (a user turn strategy attaches an
+ *   `LLMTurnCompletionLLMExtension` instead), and the legacy
+ *   `LLMUpdateSettingsFrame(settings={...})` dict path.
  */
 
 import {
@@ -39,6 +41,8 @@ import { expressionInstructions, expressionPolicyWarning } from "../expressive/i
 import type { PerceptionCapabilities } from "../expressive/perception.ts";
 import type { ExpressionPolicy } from "../expressive/policy.ts";
 import {
+  BackgroundWorkFinishedFrame,
+  BackgroundWorkStartedFrame,
   type CancelFrame,
   type EndFrame,
   type ErrorFrame,
@@ -48,7 +52,7 @@ import {
   FunctionCallFromLLM,
   FunctionCallInProgressFrame,
   FunctionCallResultFrame,
-  FunctionCallResultProperties,
+  type FunctionCallResultProperties,
   FunctionCallsStartedFrame,
   InterruptionFrame,
   LLMConfigureOutputFrame,
@@ -61,22 +65,15 @@ import {
   LLMTextFrame,
   LLMUpdateSettingsFrame,
   PerceptionMetadataFrame,
+  ServiceMetadataFrame,
   type StartFrame,
   TTSMetadataFrame,
   UserTurnResponseCancelFrame,
 } from "../frames/frames.ts";
 import type { PipelineWorker } from "../pipeline/worker.ts";
-import { ASYNC_TOOL_INSTRUCTIONS } from "../processors/aggregators/async_tool_messages.ts";
 import { LLMContext, type LLMSpecificMessage } from "../processors/aggregators/llm_context.ts";
 import { FrameDirection, type FrameProcessorSetup } from "../processors/frame_processor.ts";
 import { SpeculationGate } from "../turns/speculation_gate.ts";
-import { UserTurnCompletionLLMServiceMixin } from "../turns/user_turn_completion_mixin.ts";
-import {
-  ASYNC_TOOL_CANCELLATION_INSTRUCTIONS,
-  buildCancelToolSchema,
-  CANCEL_TOOL_PREFIX,
-  cancelToolName,
-} from "../utils/async_tool_cancellation.ts";
 import {
   DEFAULT_SUMMARIZATION_TIMEOUT,
   LLMContextSummarizationUtil,
@@ -89,6 +86,8 @@ import { pyJsonDumps, pyJsonLoads, pyNumberRepr } from "../utils/py_json.ts";
 import { assertGiven, isGiven, NOT_GIVEN } from "../utils/types.ts";
 import type { WorkerRunner } from "../workers/runner.ts";
 import { AIService, type AIServiceOptions } from "./ai_service.ts";
+import { AsyncToolLLMExtension } from "./async_tool_llm_extension.ts";
+import { BaseLLMExtension, type LLMExtensionTool } from "./base_llm_extension.ts";
 import { LLMSettings } from "./settings.ts";
 import {
   ConnectionClosed,
@@ -113,41 +112,6 @@ export type FunctionCallHandler = (params: FunctionCallParams) => Promise<void>;
  * frontend, or the LLM inside the backend worker.
  */
 export type LLMWithBackendRole = "frontend" | "backend";
-
-/**
- * Decides whether the service's output goes out: each frame it pushes, and
- * its function calls.
- *
- * It lets output through or drops it; it never changes it. It sees each frame
- * the service processes, to keep track of what the service is doing. Used by
- * predictive delegation (see
- * `pipeline/llm_with_backend/predictive_delegation`) to drop what a
- * frontend's inference outputs once its turn is delegated early.
- */
-export interface _OutputGate {
-  /**
-   * Called with each frame the service processes.
-   *
-   * @param service The service.
-   * @param frame The frame it is processing.
-   */
-  processFrame(service: LLMService<any>, frame: Frame): Promise<void>;
-
-  /**
-   * Whether the service may push a frame.
-   *
-   * @param frame The frame the service is about to push.
-   * @returns Whether the service may push it.
-   */
-  allowPush(frame: Frame): boolean;
-
-  /**
-   * Whether the service may run its inference's function calls.
-   *
-   * @returns Whether the service may run them.
-   */
-  allowFunctionCalls(): boolean;
-}
 
 /**
  * Function call result callback.
@@ -290,6 +254,8 @@ export interface FunctionCallRunnerItemOptions {
   runLlm?: boolean | null;
   groupId?: string | null;
   settled?: boolean;
+  inProgressSent?: boolean;
+  resultDelivered?: boolean;
 }
 
 /**
@@ -309,6 +275,12 @@ export interface FunctionCallRunnerItemOptions {
  * - `settled`: whether the call has already reached a terminal state — a final
  *   result, a timeout, or a cancellation. Results reported after that are
  *   rejected, since the rest of the pipeline has stopped tracking the call.
+ * - `inProgressSent`: whether the call's in-progress frame has been
+ *   broadcast. A call cancelled before then has it broadcast ahead of the
+ *   cancel, so the aggregator always has a call to settle.
+ * - `resultDelivered`: whether the handler has reported its final result.
+ *   Such a call is over for the pipeline and is no longer cancelled, even
+ *   while its handler is still running.
  */
 export class FunctionCallRunnerItem {
   registryItem: FunctionCallRegistryItem;
@@ -319,6 +291,8 @@ export class FunctionCallRunnerItem {
   runLlm: boolean | null;
   groupId: string | null;
   settled: boolean;
+  inProgressSent: boolean;
+  resultDelivered: boolean;
 
   constructor(options: FunctionCallRunnerItemOptions) {
     this.registryItem = options.registryItem;
@@ -329,6 +303,8 @@ export class FunctionCallRunnerItem {
     this.runLlm = options.runLlm ?? null;
     this.groupId = options.groupId ?? null;
     this.settled = options.settled ?? false;
+    this.inProgressSent = options.inProgressSent ?? false;
+    this.resultDelivered = options.resultDelivered ?? false;
   }
 }
 
@@ -364,6 +340,17 @@ function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/**
+ * Give an event handler `__self__`, the service, as a Python bound method
+ * carries it. `BaseLLMExtension.attachedService` reads it.
+ */
+function boundToService<F extends (...args: any[]) => unknown>(
+  service: LLMService<any>,
+  handler: F,
+): F {
+  return Object.assign(handler, { __self__: service });
+}
+
 /** A string attribute set on a handler function, if any. */
 function handlerAttr(handler: unknown, attr: string): unknown {
   if (handler === null || handler === undefined) return null;
@@ -371,12 +358,17 @@ function handlerAttr(handler: unknown, attr: string): unknown {
 }
 
 export interface LLMServiceOptions extends AIServiceOptions {
-  /** Whether to run function calls in parallel or sequentially. Defaults to true. */
+  /**
+   * Whether the function calls of one LLM response run at the same time
+   * (true) or one after another (false). Defaults to true.
+   */
   runInParallel?: boolean;
   /**
-   * Whether to group parallel function calls so the LLM is triggered exactly
-   * once after all calls in the batch complete. When false, each function
-   * call result triggers the LLM independently as it arrives. Defaults to true.
+   * Whether the function calls of one LLM response are grouped, so inference
+   * runs once, after every call in the group has completed. This applies
+   * whether the calls run at the same time or one after another (see
+   * `runInParallel`). When false, each function call result runs inference as
+   * it arrives. Defaults to true.
    */
   groupParallelTools?: boolean;
   /**
@@ -410,6 +402,13 @@ export type LLMAdapterClass = new () => BaseLLMAdapter<object>;
  * parallel and sequential execution modes. Provides event handlers for
  * completion timeouts and function call lifecycle events.
  *
+ * LLM extensions (`BaseLLMExtension`) are pluggable features or behaviors of
+ * the service. An application attaches its own with `extensions`, a
+ * component that has the service in hand with `addExtension()`, and a
+ * settings update with `extensions` in its delta. Each can add to the system
+ * instruction, watch the frames the service processes, filter what the
+ * service pushes, and push frames of its own.
+ *
  * The service supports the following event handlers:
  *
  * - on_completion_timeout: called when an LLM completion timeout occurs
@@ -433,9 +432,7 @@ export type LLMAdapterClass = new () => BaseLLMAdapter<object>;
  * @throws InvalidEnvVarValueError (from the constructor) if
  *   `PIPECAT_LOG_LLM_CONTEXT` is set to an unknown mode.
  */
-export class LLMService<
-  TAdapter extends BaseLLMAdapter = BaseLLMAdapter,
-> extends UserTurnCompletionLLMServiceMixin(AIService) {
+export class LLMService<TAdapter extends BaseLLMAdapter = BaseLLMAdapter> extends AIService {
   declare protected _settings: LLMSettings;
   protected _adapter: TAdapter;
 
@@ -481,13 +478,10 @@ export class LLMService<
   // Holds a speculative response until its turn is confirmed. Frames are
   // routed through it on the way out, in `pushFrame`.
   protected _speculationGate: SpeculationGate;
-  // Can drop what this service pushes or the function calls it runs.
-  // See `_OutputGate`.
-  _outputGate: _OutputGate | null = null;
-  // The per-tool cancel tools currently advertised, by name.
-  protected _cancelToolNames = new Set<string>();
-  // Cancel-tool names that collide with a user's own tool, warned about once.
-  protected _warnedCancelCollisions = new Set<string>();
+  // The extensions' built-in tools currently advertised, by name.
+  protected _extensionToolNames = new Set<string>();
+  // Those of them whose calls are announced when they start.
+  protected _announcedExtensionToolNames = new Set<string>();
   // The user's base system instruction, without composed addons. Captured
   // here and refreshed when the user changes `systemInstruction` at runtime;
   // `_composeSystemInstruction` always rebuilds the effective instruction
@@ -531,6 +525,14 @@ export class LLMService<
   protected _sequentialRunnerQueue: Queue<FunctionCallRunnerItem> = new Queue();
   protected _skipTts: boolean | null = null;
   protected _summaryTask: Task<unknown> | null = null;
+  // The settings hold the extensions; this is them in order, from the one
+  // "closest" to the service to the one "farthest" from it.
+  protected _extensions: BaseLLMExtension[] = [];
+  // The latest metadata frame of each kind the service has processed, handed
+  // to an extension attached later: a system frame such as a
+  // PerceptionMetadataFrame can pass before the settings update that
+  // attaches the extension that reads it.
+  protected _metadataFrames = new Map<Function, ServiceMetadataFrame>();
   // Whether the one-time realtime-service "no turn frames" warning has fired
   // (see _warnIfRealtimeServiceEmitsNoTurnFrames).
   protected _warnedRealtimeServiceNoTurnFrames = false;
@@ -541,7 +543,34 @@ export class LLMService<
     this._functionCallTaskFinished(task);
   readonly #missingFunctionCallHandler: FunctionCallHandler = (params) =>
     this._missingFunctionCallHandler(params);
-  readonly #cancelToolHandler: FunctionCallHandler = (params) => this._cancelToolHandler(params);
+  // The handlers the service adds to each extension's events. Each carries
+  // `__self__`, the service, as a Python bound method does: an extension finds
+  // the service it is attached to through it (`attachedService`).
+  readonly #onExtensionPushFrame = boundToService(
+    this,
+    (extension: BaseLLMExtension, frame: Frame, direction?: FrameDirection) =>
+      this._onExtensionPushFrame(extension, frame, direction),
+  );
+  readonly #onExtensionBroadcastFrame = boundToService(
+    this,
+    (extension: BaseLLMExtension, frameCls: new (options: any) => Frame, options?: unknown) =>
+      this._onExtensionBroadcastFrame(extension, frameCls, options),
+  );
+  readonly #onExtensionRunFunctionCalls = boundToService(
+    this,
+    (extension: BaseLLMExtension, functionCalls: readonly FunctionCallFromLLM[]) =>
+      this._onExtensionRunFunctionCalls(extension, functionCalls),
+  );
+  readonly #onExtensionQueueFrame = boundToService(
+    this,
+    (extension: BaseLLMExtension, frame: Frame, direction?: FrameDirection) =>
+      this._onExtensionQueueFrame(extension, frame, direction),
+  );
+  readonly #onExtensionCancelInferenceInProgress = boundToService(
+    this,
+    (extension: BaseLLMExtension, contextFrame: LLMContextFrame) =>
+      this._onExtensionCancelInferenceInProgress(extension, contextFrame),
+  );
 
   constructor(options: LLMServiceOptions = {}) {
     super({
@@ -570,6 +599,20 @@ export class LLMService<
     // The adapter reads the resolver's caches during every conversion —
     // invocation params and logging alike.
     this._adapter.fileResolver = this._fileResolver;
+    // Filled in here rather than in every service's default settings.
+    if (!isGiven(this._settings.extensions)) {
+      this._settings.extensions = [];
+    }
+    // The settings' initial entries take the path a delta's do: a callable
+    // builds an extension, and each attaches in turn.
+    const initial = assertGiven(this._settings.extensions);
+    this._settings.extensions = [];
+    this._sortExtensions();
+    // Every service has one: it contributes nothing until an async tool is registered.
+    this._attachExtension(new AsyncToolLLMExtension());
+    for (const entry of initial) {
+      this._attachExtension(entry instanceof BaseLLMExtension ? entry : entry());
+    }
 
     this._registerEventHandler("on_function_calls_started");
     this._registerEventHandler("on_function_calls_cancelled");
@@ -804,8 +847,8 @@ export class LLMService<
         .map(([field, value]) => `${field}=${repr(value)}`)
         .join(", ");
       logger.info(
-        `${this}: sending ${setting} to ${model}, its lowest thinking setting, for the ` +
-          "fastest responses. If your bot needs multistep reasoning, set " +
+        `${this}: sending ${setting} to ${model}, Pipecat's low-latency thinking ` +
+          "default for it. If your bot needs multistep reasoning, set " +
           `${settingsFields} in ${settingsClass}.`,
       );
     } else if (canThink) {
@@ -920,6 +963,9 @@ export class LLMService<
     await this._cancelSummaryTask();
     await this._cancelAllFunctionCallTasks();
     await this._runToolCleanups();
+    for (const extension of this._extensions) {
+      await this._unwireExtension(extension);
+    }
   }
 
   /**
@@ -931,6 +977,201 @@ export class LLMService<
     await super.setup(setup);
     this._expressive = setup.enableExpressiveConversation;
     this._expressionPolicy = setup.expressionPolicy;
+    for (const extension of this._extensions) {
+      await this._wireExtension(extension);
+    }
+    // The extensions' tools are advertised, and the instruction composed
+    // with them, from the start: a service that connects at setup sends the
+    // model everything known at construction.
+    this._syncExtensionTools();
+    this._composeSystemInstruction();
+  }
+
+  /**
+   * Attach an LLM extension to the service, before the service is set up.
+   *
+   * For a component that has the service in hand after construction, such as
+   * a worker that owns it; an application attaches its extensions in the
+   * service's settings (`settings: new ...Settings({ extensions: [...] })`). A
+   * running service takes an extension over an `LLMUpdateSettingsFrame` with
+   * it in the delta.
+   *
+   * @param extension The extension to attach.
+   * @throws Error If the service is already set up.
+   */
+  addExtension(extension: BaseLLMExtension): void {
+    if (this._setup) {
+      throw new Error(
+        `${this} is set up; a running service takes an extension over an ` +
+          "LLMUpdateSettingsFrame",
+      );
+    }
+    this._attachExtension(extension);
+  }
+
+  /**
+   * Get the attached extension of a class.
+   *
+   * @param extensionType The extension's class, exactly: a subclass is an
+   *   extension of its own.
+   * @returns The extension, or null if none of that class is attached.
+   */
+  getExtension<TExtension extends BaseLLMExtension>(
+    extensionType: abstract new (...args: any[]) => TExtension,
+  ): TExtension | null {
+    return (
+      (this._extensions.find((e) => e.constructor === extensionType) as TExtension | undefined) ??
+      null
+    );
+  }
+
+  /**
+   * Add an extension to the settings, in its place by order, and its
+   * instruction to the composition.
+   *
+   * @throws Error (Python's `ValueError`) If an extension of the same class is
+   *   attached already.
+   */
+  protected _attachExtension(extension: BaseLLMExtension): void {
+    const extensions = assertGiven(this._settings.extensions) as BaseLLMExtension[];
+    if (extensions.includes(extension)) {
+      return;
+    }
+    if (this.getExtension(extension.constructor as new (...args: any[]) => BaseLLMExtension)) {
+      throw new Error(
+        `${this} already has a ${extension.constructor.name}, and holds one extension of ` +
+          "each class. If you need a parameterized extension twice, make a subclass for it.",
+      );
+    }
+    extensions.push(extension);
+    this._sortExtensions();
+    this._composeSystemInstruction();
+  }
+
+  /** Remove an extension from the settings, and from the running service. */
+  protected async _detachExtension(extension: BaseLLMExtension): Promise<void> {
+    const extensions = assertGiven(this._settings.extensions) as BaseLLMExtension[];
+    const index = extensions.indexOf(extension);
+    if (index < 0) {
+      // Python's `list.remove` raises ValueError.
+      throw new Error("list.remove(x): x not in list");
+    }
+    extensions.splice(index, 1);
+    this._sortExtensions();
+    if (this._setup) {
+      await this._unwireExtension(extension);
+    }
+    this._composeSystemInstruction();
+  }
+
+  protected _sortExtensions(): void {
+    const extensions = assertGiven(this._settings.extensions) as BaseLLMExtension[];
+    // A stable sort, as Python's `sorted`: among equal orders, the one
+    // attached earlier sits "closer".
+    this._extensions = [...extensions].sort((a, b) => a.order - b.order);
+  }
+
+  /**
+   * Set an extension up and take its frames, as the user turn controller does
+   * its strategies.
+   *
+   * @throws Error (Python's `ValueError`) If another service already holds
+   *   the extension.
+   */
+  protected async _wireExtension(extension: BaseLLMExtension): Promise<void> {
+    const setup = this._setup;
+    if (setup === null) {
+      throw new Error("AssertionError: the service is not set up");
+    }
+    const other = extension.attachedService;
+    if (other !== null && other !== this) {
+      throw new Error(
+        `${extension} belongs to ${other} already, and an extension belongs to one ` +
+          "service. A settings update that reaches several services should carry a callable " +
+          "that builds an extension for each.",
+      );
+    }
+    await extension.setup(setup);
+    extension.addEventHandler("on_push_frame", this.#onExtensionPushFrame);
+    extension.addEventHandler("on_broadcast_frame", this.#onExtensionBroadcastFrame);
+    extension.addEventHandler("on_run_function_calls", this.#onExtensionRunFunctionCalls);
+    extension.addEventHandler("on_queue_frame", this.#onExtensionQueueFrame);
+    extension.addEventHandler(
+      "on_cancel_inference_in_progress",
+      this.#onExtensionCancelInferenceInProgress,
+    );
+    for (const metadata of [...this._metadataFrames.values()]) {
+      await extension.processFrame(metadata, FrameDirection.DOWNSTREAM);
+    }
+  }
+
+  protected async _unwireExtension(extension: BaseLLMExtension): Promise<void> {
+    extension.removeEventHandler("on_push_frame", this.#onExtensionPushFrame);
+    extension.removeEventHandler("on_broadcast_frame", this.#onExtensionBroadcastFrame);
+    extension.removeEventHandler("on_run_function_calls", this.#onExtensionRunFunctionCalls);
+    extension.removeEventHandler("on_queue_frame", this.#onExtensionQueueFrame);
+    extension.removeEventHandler(
+      "on_cancel_inference_in_progress",
+      this.#onExtensionCancelInferenceInProgress,
+    );
+    await extension.cleanup();
+  }
+
+  /** The extensions "farther" from the service than the given one, "closest" first. */
+  protected _extensionsOutside(extension: BaseLLMExtension): BaseLLMExtension[] {
+    const index = this._extensions.indexOf(extension);
+    if (index < 0) {
+      // Python's `list.index` raises ValueError.
+      throw new Error(`${extension} is not in list`);
+    }
+    return this._extensions.slice(index + 1);
+  }
+
+  protected async _onExtensionPushFrame(
+    extension: BaseLLMExtension,
+    frame: Frame,
+    direction: FrameDirection = FrameDirection.DOWNSTREAM,
+  ): Promise<void> {
+    await this._pushThroughExtensions(frame, direction, this._extensionsOutside(extension));
+  }
+
+  protected async _onExtensionBroadcastFrame(
+    extension: BaseLLMExtension,
+    frameCls: new (options: any) => Frame,
+    options?: unknown,
+  ): Promise<void> {
+    const downstreamFrame = new frameCls(options);
+    const upstreamFrame = new frameCls(options);
+    downstreamFrame.broadcastSiblingId = upstreamFrame.id;
+    upstreamFrame.broadcastSiblingId = downstreamFrame.id;
+    const outside = this._extensionsOutside(extension);
+    await this._pushThroughExtensions(downstreamFrame, FrameDirection.DOWNSTREAM, outside);
+    await this._pushThroughExtensions(upstreamFrame, FrameDirection.UPSTREAM, outside);
+  }
+
+  protected async _onExtensionRunFunctionCalls(
+    extension: BaseLLMExtension,
+    functionCalls: readonly FunctionCallFromLLM[],
+  ): Promise<void> {
+    await this._runFunctionCallsThroughExtensions(
+      functionCalls,
+      this._extensionsOutside(extension),
+    );
+  }
+
+  protected async _onExtensionQueueFrame(
+    _extension: BaseLLMExtension,
+    frame: Frame,
+    direction: FrameDirection = FrameDirection.DOWNSTREAM,
+  ): Promise<void> {
+    await this.queueFrame(frame, direction);
+  }
+
+  protected async _onExtensionCancelInferenceInProgress(
+    _extension: BaseLLMExtension,
+    contextFrame: LLMContextFrame,
+  ): Promise<void> {
+    await this._cancelFrameInProgress(contextFrame);
   }
 
   /** Teach the expression the TTS service performs, replacing any before it. */
@@ -978,31 +1219,16 @@ export class LLMService<
   }
 
   /**
-   * Whether any registered tool runs asynchronously.
-   *
-   * @returns True when a tool is registered with `cancelOnInterruption: false`,
-   *   which is what makes the async-tool guidance worth composing in. The
-   *   built-in cancellation tool is registered as a synchronous one, so it
-   *   never counts on its own.
-   */
-  protected _hasAsyncTools(): boolean {
-    for (const item of this._functions.values()) {
-      if (!item.cancelOnInterruption) return true;
-    }
-    return false;
-  }
-
-  /**
    * Rebuild `systemInstruction` from the base prompt and all active addons.
    *
    * Joins the user's base system instruction (the single source of truth,
    * captured at construction and refreshed on runtime `systemInstruction`
    * updates) with any appended instructions (e.g. the `UIWorker` prompt
    * guide), how to read perception and the expression tags the TTS service
-   * performs (with expressive conversation on), turn completion instructions
-   * (when enabled), and async tool cancellation instructions (when enabled). Safe to call repeatedly — it
-   * always rebuilds from the base, so it never compounds, and it logs the
-   * result only when it differs from the previous composition.
+   * performs (with expressive conversation on), and what each LLM extension
+   * contributes, in extension order. Safe to call repeatedly — it always
+   * rebuilds from the base, so it never compounds, and it logs the result
+   * only when it differs from the previous composition.
    */
   protected _composeSystemInstruction(): void {
     const base = this._baseSystemInstruction;
@@ -1016,14 +1242,11 @@ export class LLMService<
     if (expression) {
       parts.push(expression);
     }
-    if (this._filterIncompleteUserTurns) {
-      parts.push(this._userTurnCompletionConfig.completionInstructions);
-    }
-    if (this._cancelToolNames.size > 0) {
-      parts.push(ASYNC_TOOL_CANCELLATION_INSTRUCTIONS);
-    }
-    if (this._hasAsyncTools()) {
-      parts.push(ASYNC_TOOL_INSTRUCTIONS);
+    for (const extension of this._extensions) {
+      const instruction = extension.systemInstruction;
+      if (instruction) {
+        parts.push(instruction);
+      }
     }
     const composed = parts.filter((p) => p).join("\n\n") || null;
     this._settings.systemInstruction = composed;
@@ -1034,7 +1257,7 @@ export class LLMService<
   }
 
   /**
-   * Apply a settings delta, handling turn-completion fields.
+   * Apply a settings delta, attaching the extensions it adds.
    *
    * @param delta An LLM settings delta.
    * @returns Dict mapping changed field names to their previous values.
@@ -1042,32 +1265,36 @@ export class LLMService<
   protected override async _updateSettings(delta: LLMSettings): Promise<Record<string, unknown>> {
     const changed = await super._updateSettings(delta);
 
-    if ("filterIncompleteUserTurns" in changed) {
-      const value = this._settings.filterIncompleteUserTurns;
-      this._filterIncompleteUserTurns = isGiven(value) && Boolean(value);
-      logger.info(
-        `${this}: Incomplete turn filtering ` +
-          `${this._filterIncompleteUserTurns ? "enabled" : "disabled"}`,
-      );
-    }
-
     if ("systemInstruction" in changed) {
-      // The user replaced the base prompt; re-snapshot it so composition
-      // rebuilds the effective instruction from the new value.
+      // The user replaced the base prompt; re-snapshot it before anything
+      // composes, so composition rebuilds the effective instruction from the
+      // new value.
       const baseSi = this._settings.systemInstruction;
       this._baseSystemInstruction = typeof baseSi === "string" ? baseSi : null;
     }
 
-    if ("userTurnCompletionConfig" in changed && this._filterIncompleteUserTurns) {
-      this.setUserTurnCompletionConfig(assertGiven(this._settings.userTurnCompletionConfig));
+    if ("extensions" in changed) {
+      // The extensions the delta built are attached one by one, as the
+      // constructor's and addExtension()'s are.
+      const held = changed.extensions as BaseLLMExtension[];
+      const store = assertGiven(this._settings.extensions) as BaseLLMExtension[];
+      const built = store.filter((e) => !held.includes(e));
+      this._settings.extensions = [...held];
+      for (const extension of built) {
+        this._attachExtension(extension);
+        if (this._setup) {
+          await this._wireExtension(extension);
+        }
+      }
     }
 
+    // DIVERGENCE: upstream also handles the deprecated
+    // `filter_incomplete_user_turns` and `user_turn_completion_config` here
+    // (attaching or detaching an LLMTurnCompletionLLMExtension); deprecated
+    // APIs are not ported.
+
     // Any of these fields changes the composed instruction; rebuild it.
-    if (
-      "filterIncompleteUserTurns" in changed ||
-      "systemInstruction" in changed ||
-      "userTurnCompletionConfig" in changed
-    ) {
+    if ("extensions" in changed || "systemInstruction" in changed) {
       this._composeSystemInstruction();
     }
 
@@ -1083,8 +1310,15 @@ export class LLMService<
   override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
     await super.processFrame(frame, direction);
 
-    if (this._outputGate !== null) {
-      await this._outputGate.processFrame(this, frame);
+    if (frame instanceof ServiceMetadataFrame) {
+      this._metadataFrames.set(frame.constructor, frame);
+    }
+    // The extensions are layers around the service, and an incoming frame
+    // goes through them from the outside in: the one "farthest" from the
+    // service processes it first. Each one has then seen the frame before it
+    // filters anything produced in reaction to it.
+    for (const extension of [...this._extensions].reverse()) {
+      await extension.processFrame(frame, direction);
     }
 
     if (frame instanceof InterruptionFrame) {
@@ -1130,7 +1364,13 @@ export class LLMService<
   }
 
   /**
-   * Pushes a frame.
+   * Pushes a frame, through the service's extensions.
+   *
+   * Each extension filters the frame in turn, from the one "closest" to the
+   * service to the one "farthest" from it; what one returns goes on through
+   * the extensions "farther" from the service than it. Frames go out in the
+   * order the extensions produce them: each frame an extension returns goes
+   * through the rest of the chain and out before the next one.
    *
    * @param frame The frame to push.
    * @param direction The direction of frame pushing.
@@ -1139,10 +1379,37 @@ export class LLMService<
     frame: Frame,
     direction: FrameDirection = FrameDirection.DOWNSTREAM,
   ): Promise<void> {
-    if (this._outputGate !== null && !this._outputGate.allowPush(frame)) {
+    await this._pushThroughExtensions(frame, direction, this._extensions);
+  }
+
+  /**
+   * Run a frame through the given extensions and push what comes out.
+   *
+   * The extensions filter it in the order given: the one "closest" to the
+   * service first.
+   */
+  protected async _pushThroughExtensions(
+    frame: Frame,
+    direction: FrameDirection,
+    extensions: readonly BaseLLMExtension[],
+  ): Promise<void> {
+    if (extensions.length === 0) {
+      await this._pushPastExtensions(frame, direction);
       return;
     }
+    const [first, ...rest] = extensions as [BaseLLMExtension, ...BaseLLMExtension[]];
+    for (const filtered of await first.filterPushFrame(frame, direction)) {
+      await this._pushThroughExtensions(filtered, direction, rest);
+    }
+  }
 
+  /**
+   * Push a frame out of the service: the last step of every push.
+   *
+   * No extension filters the frame from here. It has already gone through
+   * any and all extensions that need to filter it.
+   */
+  protected async _pushPastExtensions(frame: Frame, direction: FrameDirection): Promise<void> {
     if (
       frame instanceof LLMTextFrame ||
       frame instanceof LLMFullResponseStartFrame ||
@@ -1152,8 +1419,6 @@ export class LLMService<
         frame.skipTts = this._skipTts;
       }
     }
-
-    await this._trackPushedFrame(frame);
 
     // The speculation gate decides synchronously, so its verdict can't be
     // torn by another task pushing at the same time. Everything it hands
@@ -1166,26 +1431,19 @@ export class LLMService<
   }
 
   /**
-   * Push LLM text, using turn completion detection if enabled.
-   *
-   * This helper method simplifies text pushing in LLM implementations by
-   * handling the conditional logic for turn completion internally.
+   * Push text the LLM produced, recording the time to its first token.
    *
    * @param text The text content from the LLM to push.
    */
   protected async _pushLlmText(text: string): Promise<void> {
-    // Measured before turn-completion filtering, which can hold text back or
-    // drop it entirely — neither says anything about how fast the model
+    // Measured before the extensions filter the text, which can hold it back
+    // or drop it entirely — neither says anything about how fast the model
     // answered.
     if (this.reportsTtfat) {
       await this.stopTtfatMetrics();
     }
 
-    if (this._filterIncompleteUserTurns) {
-      await this._pushTurnText(text);
-    } else {
-      await this.pushFrame(new LLMTextFrame({ text }));
-    }
+    await this.pushFrame(new LLMTextFrame({ text }));
   }
 
   protected async _handleInterruptions(_frame: InterruptionFrame): Promise<void> {
@@ -1387,7 +1645,7 @@ export class LLMService<
       cancellableByLlm?: boolean | null;
     } = {},
   ): void {
-    if (functionName !== null && this._cancelToolNames.has(functionName)) {
+    if (functionName !== null && this._extensionToolNames.has(functionName)) {
       throw new Error(
         `'${functionName}' is a reserved built-in tool name and cannot be ` +
           "registered by user code.",
@@ -1489,7 +1747,7 @@ export class LLMService<
     } = {},
   ): void {
     const wrapper = new DirectFunctionWrapper(handler);
-    if (this._cancelToolNames.has(wrapper.name)) {
+    if (this._extensionToolNames.has(wrapper.name)) {
       throw new Error(
         `'${wrapper.name}' is a reserved built-in tool name and cannot be ` +
           "registered by user code.",
@@ -1854,12 +2112,11 @@ export class LLMService<
       if (!advertised.has(name)) this._explicitlyUnregisteredFunctionNames.delete(name);
     }
 
-    // What the registry holds decides both whether the async-tool guidance
-    // belongs in the system instruction and whether the cancellation tools
-    // do, and it is settled only here: tools advertised on a context frame
-    // register during this sync, a manual registration never goes through
-    // that path at all, and a context can advertise nothing.
-    this._syncCancelTools();
+    // What the registry holds decides what the extensions add, tools and
+    // instructions both, and it is settled only here: tools advertised on a
+    // context frame register during this sync, a manual registration never
+    // goes through that path at all, and a context can advertise nothing.
+    this._syncExtensionTools();
     this._composeSystemInstruction();
   }
 
@@ -1952,15 +2209,45 @@ export class LLMService<
    *
    * Triggers the on_function_calls_started event and executes functions
    * either in parallel or sequentially based on the runInParallel setting.
+   * The service's extensions filter the calls first.
    *
    * @param functionCalls The function calls to execute.
    */
   async runFunctionCalls(functionCalls: readonly FunctionCallFromLLM[]): Promise<void> {
-    if (functionCalls.length === 0) {
-      return;
-    }
+    await this._runFunctionCallsThroughExtensions(functionCalls, this._extensions);
+  }
 
-    if (this._outputGate !== null && !this._outputGate.allowFunctionCalls()) {
+  /**
+   * Run function calls through the given extensions and run the ones that
+   * come out.
+   *
+   * The extensions filter them in the order given, as they do an outgoing
+   * frame: the one "closest" to the service first.
+   */
+  protected async _runFunctionCallsThroughExtensions(
+    functionCalls: readonly FunctionCallFromLLM[],
+    extensions: readonly BaseLLMExtension[],
+  ): Promise<void> {
+    let calls = functionCalls;
+    for (const extension of extensions) {
+      if (calls.length === 0) {
+        return;
+      }
+      calls = await extension.filterFunctionCalls(calls);
+    }
+    await this._runFunctionCallsPastExtensions(calls);
+  }
+
+  /**
+   * Run function calls: the last step for every call the service runs.
+   *
+   * No extension filters the calls from here. They have already gone through
+   * any and all extensions that need to filter them.
+   */
+  protected async _runFunctionCallsPastExtensions(
+    functionCalls: readonly FunctionCallFromLLM[],
+  ): Promise<void> {
+    if (functionCalls.length === 0) {
       return;
     }
 
@@ -1975,21 +2262,31 @@ export class LLMService<
       return;
     }
 
-    // Exclude the built-in cancel tool — it's an internal mechanism and
-    // should not be surfaced to user-facing event handlers or frames.
-    const userVisibleCalls = functionCalls.filter(
-      (fc) => !this._cancelToolNames.has(fc.functionName),
+    // Exclude the built-in tools that are internal mechanism — they should
+    // not be surfaced to user-facing event handlers or frames. An
+    // extension's tool is one unless it asks for its calls to be announced.
+    const internal = new Set(
+      [...this._extensionToolNames].filter((n) => !this._announcedExtensionToolNames.has(n)),
     );
-    if (userVisibleCalls.length > 0) {
-      await this._callEventHandler("on_function_calls_started", userVisibleCalls);
-      await this.broadcastFrame(FunctionCallsStartedFrame, { functionCalls: userVisibleCalls });
-    }
+    const userVisibleCalls = functionCalls.filter((fc) => !internal.has(fc.functionName));
 
     // When groupParallelTools is true all calls share a groupId so the
     // aggregator triggers the LLM exactly once after the last one completes.
     // When false, groupId is null and each result triggers inference
     // independently.
     const groupId = this._groupParallelTools ? crypto.randomUUID() : null;
+
+    // The frame tells the aggregator each call's group ahead of its
+    // in-progress frame. Internal calls are left out of it, so the aggregator
+    // doesn't hold a group's inference for an internal call that hasn't
+    // started yet; one LLM response rarely mixes an internal call with others.
+    if (userVisibleCalls.length > 0) {
+      await this._callEventHandler("on_function_calls_started", userVisibleCalls);
+      await this.broadcastFrame(FunctionCallsStartedFrame, {
+        functionCalls: userVisibleCalls,
+        groupId,
+      });
+    }
 
     const runnerItems: FunctionCallRunnerItem[] = [];
     for (const functionCall of functionCalls) {
@@ -2104,6 +2401,33 @@ export class LLMService<
     }
   }
 
+  /**
+   * Tell the pipeline a function call is running.
+   *
+   * The in-progress frame lets the assistant aggregator add the call to the
+   * context. An async call is also background work: the pipeline is told
+   * when it starts and when it settles.
+   *
+   * @param runnerItem The function call that is running.
+   * @param item The registry item the call runs with.
+   */
+  protected async _broadcastFunctionCallInProgress(
+    runnerItem: FunctionCallRunnerItem,
+    item: FunctionCallRegistryItem,
+  ): Promise<void> {
+    runnerItem.inProgressSent = true;
+    await this.broadcastFrame(FunctionCallInProgressFrame, {
+      functionName: runnerItem.functionName,
+      toolCallId: runnerItem.toolCallId,
+      arguments: runnerItem.arguments,
+      cancelOnInterruption: item.cancelOnInterruption,
+      groupId: runnerItem.groupId,
+    });
+    if (!item.cancelOnInterruption) {
+      await this.broadcastFrame(BackgroundWorkStartedFrame, { workId: runnerItem.toolCallId });
+    }
+  }
+
   protected async _runFunctionCall(runnerItem: FunctionCallRunnerItem): Promise<void> {
     // Re-resolve the registry item at execution time. The function may have
     // been unregistered between queuing and execution, in which case we fall
@@ -2133,17 +2457,8 @@ export class LLMService<
       `${this} Calling function [${runnerItem.functionName}:${runnerItem.toolCallId}] with arguments ${repr(runnerItem.arguments)}`,
     );
 
-    // Broadcast function call in-progress. This frame will let our assistant
-    // context aggregator know that we are in the middle of a function call.
-    // Some contexts/aggregators may not need this. But some definitely do
-    // (Anthropic, for example).
-    await this.broadcastFrame(FunctionCallInProgressFrame, {
-      functionName: runnerItem.functionName,
-      toolCallId: runnerItem.toolCallId,
-      arguments: runnerItem.arguments,
-      cancelOnInterruption: item.cancelOnInterruption,
-      groupId: runnerItem.groupId,
-    });
+    await this._broadcastFunctionCallInProgress(runnerItem, item);
+    const asyncCall = !item.cancelOnInterruption;
 
     let timeoutTask: Task<unknown> | null = null;
     // Set when the handler raises, so the result settling the call on its
@@ -2179,6 +2494,7 @@ export class LLMService<
 
       if (isFinal) {
         runnerItem.settled = true;
+        runnerItem.resultDelivered = true;
         // Only a final result settles the call, so only a final result clears
         // the deadline. An intermediate update must leave it armed —
         // otherwise a progress report permanently unbounds a hanging async
@@ -2197,6 +2513,9 @@ export class LLMService<
         properties,
         error: callError,
       });
+      if (isFinal && asyncCall) {
+        await this.broadcastFrame(BackgroundWorkFinishedFrame, { workId: runnerItem.toolCallId });
+      }
     };
 
     // Python `or`: a 0 per-tool timeout falls back to the global one.
@@ -2334,146 +2653,51 @@ export class LLMService<
   }
 
   /**
-   * Whether the LLM may cancel calls of a registered tool.
+   * Match the built-in tools to what the extensions add, given the registered
+   * tools.
    *
-   * The one place that decides it, so what gets advertised and what a cancel
-   * tool will actually stop can't drift apart.
-   *
-   * @param item The registered tool to judge.
-   * @returns True if the tool opted in with `cancellableByLlm`.
+   * Reconciled from a single reading of the registry: a tool an extension no
+   * longer returns is withdrawn, one it newly returns is registered and
+   * advertised, and a name a user's own tool already has is left to it.
    */
-  protected _isCancellable(item: FunctionCallRegistryItem): boolean {
-    return item.cancellableByLlm;
-  }
-
-  /**
-   * Names of the registered tools the LLM may cancel.
-   *
-   * @returns The tools that opted in with `cancellableByLlm: true`.
-   */
-  protected _cancellableToolNames(): Set<string> {
-    const names = new Set<string>();
-    for (const [name, item] of this._functions) {
-      if (name && this._isCancellable(item)) names.add(name);
-    }
-    return names;
-  }
-
-  /**
-   * Match the advertised cancel tools to the tools currently registered.
-   *
-   * One cancel tool per cancellable tool, named for it, reconciled from a
-   * single reading of the registry so the advertised set can never drift from
-   * what is actually cancellable. A tool that never opted in has no cancel
-   * tool at all, so there is nothing for the LLM to call against it.
-   */
-  protected _syncCancelTools(): void {
-    const wanted = new Map<string, string>();
-    for (const name of this._cancellableToolNames()) {
-      wanted.set(cancelToolName(name), name);
+  protected _syncExtensionTools(): void {
+    const wanted = new Map<string, LLMExtensionTool>();
+    for (const extension of this._extensions) {
+      for (const tool of extension.builtinTools(this._functions)) {
+        wanted.set(tool.schema.name, tool);
+      }
     }
 
-    for (const stale of [...this._cancelToolNames]) {
+    for (const stale of [...this._extensionToolNames]) {
       if (wanted.has(stale)) continue;
       delete this._adapter.builtinTools[stale];
       this._functions.delete(stale);
-      this._cancelToolNames.delete(stale);
+      this._extensionToolNames.delete(stale);
+      this._announcedExtensionToolNames.delete(stale);
     }
 
-    for (const [name, target] of wanted) {
-      if (this._cancelToolNames.has(name)) {
+    for (const [name, tool] of wanted) {
+      if (this._extensionToolNames.has(name) || this._functions.has(name)) {
         continue;
       }
-      if (this._functions.has(name)) {
-        // Once per name: this runs on every context frame, and the collision
-        // persists for as long as both tools are registered.
-        if (!this._warnedCancelCollisions.has(name)) {
-          this._warnedCancelCollisions.add(name);
-          logger.warning(
-            `${this}: '${target}' is cancellable but its cancel tool can't be ` +
-              `advertised — '${name}' is already registered as a tool of its own. ` +
-              `Rename one of them, or the LLM has no way to stop ${target}.`,
-          );
-        }
-        continue;
+      const handler = tool.schema.handler;
+      if (handler === null || handler === undefined) {
+        throw new Error(`AssertionError: ${name} carries no handler`);
       }
-      this._adapter.builtinTools[name] = buildCancelToolSchema(target);
+      this._adapter.builtinTools[name] = tool.schema;
       this._functions.set(
         name,
         new FunctionCallRegistryItem({
           functionName: name,
-          handler: this.#cancelToolHandler,
-          cancelOnInterruption: true,
+          handler,
+          cancelOnInterruption: tool.cancelOnInterruption,
         }),
       );
-      this._cancelToolNames.add(name);
-    }
-  }
-
-  /**
-   * Handle a `cancel_<tool>` invocation from the LLM.
-   *
-   * Which work to stop comes from the tool the model called, so the common
-   * case takes no arguments at all. `tool_call_id` only has to be given to
-   * choose between several running calls of the same tool.
-   *
-   * @param params Function call parameters, optionally carrying `tool_call_id`.
-   */
-  protected async _cancelToolHandler(params: FunctionCallParams): Promise<void> {
-    const target = (params.functionName || "").slice(CANCEL_TOOL_PREFIX.length);
-    const toolCallId = (params.arguments.tool_call_id as string | null | undefined) ?? null;
-
-    const refuse = async (reason: string, extra: Record<string, unknown> = {}): Promise<void> => {
-      logger.debug(`${this}: declining to cancel ${target} — ${reason}`);
-      await params.resultCallback(
-        { cancelled: null, reason, ...extra },
-        { properties: new FunctionCallResultProperties({ runLlm: true }) },
-      );
-    };
-
-    const candidates = [...this._functionCallTasks.values()].filter(
-      (item) => item.functionName === target && this._isCancellable(item.registryItem),
-    );
-    if (candidates.length === 0) {
-      await refuse(`no ${target} call is running`);
-      return;
-    }
-    let match: FunctionCallRunnerItem;
-    if (toolCallId) {
-      const found = candidates.find((i) => i.toolCallId === toolCallId);
-      if (found === undefined) {
-        await refuse(`no running ${target} call has that tool_call_id`);
-        return;
+      this._extensionToolNames.add(name);
+      if (tool.announceCallStart) {
+        this._announcedExtensionToolNames.add(name);
       }
-      match = found;
-    } else if (candidates.length > 1) {
-      // Several calls of the one tool: the model has to say which, so the
-      // refusal carries the ids to say it with.
-      // Spell the choices out in the reason itself: a model reading a refusal
-      // acts on what it says far more readily than on a field beside it.
-      const choices = candidates
-        .map(
-          (i) => `${i.toolCallId} (called with ${pyJsonDumps(i.arguments, { default: String })})`,
-        )
-        .join("; ");
-      await refuse(
-        `${candidates.length} ${target} calls are running: ${choices}. Call ` +
-          `${params.functionName} again with tool_call_id set to the one to stop.`,
-        {
-          running: candidates.map((i) => ({ tool_call_id: i.toolCallId, arguments: i.arguments })),
-        },
-      );
-      return;
-    } else {
-      match = candidates[0] as FunctionCallRunnerItem;
     }
-
-    logger.debug(`${this}: cancelling [${match.functionName}:${match.toolCallId}]`);
-    await this._cancelFunctionCallsByToolCallId(match.toolCallId);
-    await params.resultCallback(
-      { cancelled: match.toolCallId, function_name: match.functionName },
-      { properties: new FunctionCallResultProperties({ runLlm: true }) },
-    );
   }
 
   /**
@@ -2501,7 +2725,9 @@ export class LLMService<
     // Snapshot first: cancelTask awaits, during which done callbacks may
     // mutate _functionCallTasks.
     for (const [task, runnerItem] of [...this._functionCallTasks.entries()]) {
-      if (!predicate(runnerItem)) {
+      // A call that reported its final result is over for the pipeline,
+      // though its handler may still be running (e.g. cleaning up).
+      if (runnerItem.resultDelivered || !predicate(runnerItem)) {
         continue;
       }
 
@@ -2554,11 +2780,20 @@ export class LLMService<
     runnerItem: FunctionCallRunnerItem,
     options: { runLlm?: boolean } = {},
   ): Promise<FunctionCallFromLLM> {
+    // A call cancelled before it started still announces itself, so the
+    // aggregator, which settles a cancel against the call's in-progress
+    // frame, isn't left waiting for one that never comes.
+    if (!runnerItem.inProgressSent) {
+      await this._broadcastFunctionCallInProgress(runnerItem, runnerItem.registryItem);
+    }
     await this.broadcastFrame(FunctionCallCancelFrame, {
       functionName: runnerItem.functionName,
       toolCallId: runnerItem.toolCallId,
       runLlm: options.runLlm ?? false,
     });
+    if (!runnerItem.registryItem.cancelOnInterruption) {
+      await this.broadcastFrame(BackgroundWorkFinishedFrame, { workId: runnerItem.toolCallId });
+    }
     return new FunctionCallFromLLM({
       functionName: runnerItem.functionName,
       toolCallId: runnerItem.toolCallId,
@@ -2613,13 +2848,30 @@ export class LLMService<
   }
 
   /**
-   * Cancel in-progress function call tasks by their toolCallId.
+   * The function calls in flight.
    *
-   * @param toolCallId toolCallId to cancel.
+   * For a tool handler that acts on calls in progress, such as an
+   * extension's cancel tool.
+   *
+   * @returns Each call's runner item: its name, `toolCallId`, arguments and
+   *   registry item.
    */
-  protected async _cancelFunctionCallsByToolCallId(toolCallId: string): Promise<void> {
+  runningFunctionCalls(): FunctionCallRunnerItem[] {
+    return [...this._functionCallTasks.values()];
+  }
+
+  /**
+   * Cancel the function call in flight with the given `toolCallId`.
+   *
+   * Its handler is cancelled (it gets a `CancelledError`), the call is
+   * settled downstream as cancelled, and `on_function_calls_cancelled` fires.
+   *
+   * @param toolCallId The call to cancel.
+   * @param options.reason What triggered the cancellation, for the logs.
+   */
+  async cancelFunctionCall(toolCallId: string, options: { reason?: string } = {}): Promise<void> {
     await this._cancelFunctionCallTasks((item) => item.toolCallId === toolCallId, {
-      reason: "User request",
+      reason: options.reason ?? "cancelled",
     });
   }
 

@@ -15,13 +15,15 @@
 import { rethrowIfCancelled, TimeoutError, waitFor } from "@pipedog/asyncio";
 import { LLMContext, type LLMContextMessage } from "../../processors/aggregators/llm_context.ts";
 import { type LLMService, NotImplementedError } from "../../services/llm_service.ts";
+import { pyJsonDumps, pyJsonLoads } from "../../utils/py_json.ts";
 import {
   BaseClassifier,
   type BaseClassifierOptions,
   ChoiceQuestion,
   ChoiceResult,
   ClassifierError,
-  type ClassifierImage,
+  ClassifierImage,
+  type ClassifierInput,
   type ClassifierQuestion,
   type ClassifierResult,
   type ClassifierValue,
@@ -78,7 +80,7 @@ function strRepr(value: string): string {
  * so they need an LLM that can see them.
  *
  * @example
- * const classifier = new LLMClassifier({ llm: new OpenAILLMService({ model: "gpt-4o-mini" }) });
+ * const classifier = new LLMClassifier({ llm: new OpenAILLMService({ model: "gpt-6-luna" }) });
  * const results = await classifier.yesNo("Hi, you've reached Dana. Leave a message.", {
  *   voicemail: new YesNoQuestion({ instructions: "is this a voicemail greeting?" }),
  * });
@@ -118,8 +120,9 @@ export class LLMClassifier extends BaseClassifier {
   protected async _ask(
     state: ClassifierValue,
     questions: Readonly<Record<string, ClassifierQuestion>>,
-    images: readonly ClassifierImage[] = [],
+    inputs: readonly ClassifierInput[] = [],
   ): Promise<[Record<string, ClassifierResult>, null]> {
+    const images = inputs.filter((item) => item instanceof ClassifierImage);
     const context = new LLMContext({ messages: [this._message(state, questions, images)] });
     let reply: string | null;
     try {
@@ -285,7 +288,7 @@ export class LLMClassifier extends BaseClassifier {
     }
     let data: unknown;
     try {
-      data = JSON.parse(text.slice(start, end + 1));
+      data = pyJsonLoads(text.slice(start, end + 1));
     } catch (e) {
       rethrowIfCancelled(e);
       throw new ClassifierError(`the LLM's answer is not valid JSON: ${(e as Error).message}`, {
@@ -347,7 +350,7 @@ export class LLMClassifier extends BaseClassifier {
 
   /** Text for the LLM: a string as is, structured data as JSON. */
   protected _text(value: unknown): string {
-    return typeof value === "string" ? value : JSON.stringify(value, null, 2);
+    return typeof value === "string" ? value : pyJsonDumps(value, { indent: 2 });
   }
 
   /** The number the LLM wrote under `key`, or a ClassifierError if it did not. */

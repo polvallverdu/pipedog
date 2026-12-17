@@ -12,7 +12,7 @@
  * text processing scenarios.
  */
 
-import { matchEndofsentence, SENTENCE_ENDING_PUNCTUATION } from "../string.ts";
+import { matchEndofsentence, openEmphasisRuns, SENTENCE_ENDING_PUNCTUATION } from "../string.ts";
 import { isAlnum, isSpace } from "./alnum_utils.ts";
 import {
   Aggregation,
@@ -193,8 +193,9 @@ export class SimpleTextAggregator extends BaseTextAggregator {
   /**
    * Advance the pending candidate and decide whether to check its boundary.
    *
-   * Check once at the first non-whitespace character, then once more when
-   * the following word ends. Opening quotes or symbols do not start a word.
+   * Check once at the first non-whitespace character after any closing
+   * Markdown marker, then once more when the following word ends. Opening
+   * quotes or symbols do not start a word.
    *
    * If the first tokenizer check finds no boundary:
    *
@@ -217,6 +218,14 @@ export class SimpleTextAggregator extends BaseTextAggregator {
 
       case _LookaheadState.AWAITING_CHARACTER:
         if (isSpace(char) || isPunctuation) {
+          return false;
+        }
+        // Wait for the rest of a closing marker ("**Hi!**") while a span is open.
+        if (
+          (char === "*" || char === "_") &&
+          !isSpace(this._text.slice(-2, -1)) &&
+          openEmphasisRuns(this._text.slice(0, -1)).length > 0
+        ) {
           return false;
         }
         this._lookaheadState = isAlnum(char)

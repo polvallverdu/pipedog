@@ -13,8 +13,14 @@
  */
 
 import { monotonic } from "@pipedog/asyncio";
+import type { BaseRecordingStorage } from "../../audio/recording/base_recording_storage.ts";
 import type { BaseAudioResampler } from "../../audio/resamplers/base_audio_resampler.ts";
-import { createStreamResampler, interleaveStereoAudio, mixAudio } from "../../audio/utils.ts";
+import {
+  createStreamResampler,
+  interleaveStereoAudio,
+  mixAudio,
+  mixChannels,
+} from "../../audio/utils.ts";
 import {
   AudioBufferStartRecordingFrame,
   AudioBufferStopRecordingFrame,
@@ -26,9 +32,11 @@ import {
   InputAudioRawFrame,
   OutputAudioRawFrame,
   StartFrame,
+  UserMuteStoppedFrame,
   UserStartedSpeakingFrame,
   UserStoppedSpeakingFrame,
 } from "../../frames/frames.ts";
+import { ErrorCategory } from "../../utils/errors.ts";
 import { logger } from "../../utils/logger.ts";
 import {
   type FrameDirection,
@@ -36,6 +44,9 @@ import {
   type FrameProcessorOptions,
   type FrameProcessorSetup,
 } from "../frame_processor.ts";
+
+// How often audio is handed to storage when no bufferSize is given.
+const _STORAGE_BUFFER_SECS = 30;
 
 /**
  * A growable byte buffer, standing in for Python's `bytearray`: appends are
@@ -128,7 +139,10 @@ export interface AudioBufferProcessorOptions extends FrameProcessorOptions {
   sampleRate?: number | null;
   /** Number of channels (1 for mono, 2 for stereo). Defaults to 1. */
   numChannels?: number;
-  /** Size of buffer before triggering events. 0 for no buffering. */
+  /**
+   * Size of buffer before triggering events. 0 for no buffering, or 30
+   * seconds of audio when `storage` is set.
+   */
   bufferSize?: number;
   /** Whether turn audio event handlers should be triggered. */
   enableTurnAudio?: boolean;
@@ -138,6 +152,8 @@ export interface AudioBufferProcessorOptions extends FrameProcessorOptions {
    * `AudioBufferStartRecordingFrame`.
    */
   autoStartRecording?: boolean;
+  /** Where to store each recording while the call runs. */
+  storage?: BaseRecordingStorage | null;
 }
 
 /**
@@ -162,6 +178,21 @@ export interface AudioBufferProcessorOptions extends FrameProcessorOptions {
  *   to active)
  * - on_recording_stopped: triggered after recording stops and the final audio
  *   has been emitted
+ * - on_recording_stored: triggered once a recording is stored, with where it
+ *   was stored. Only with `storage`
+ *
+ * Storage:
+ *
+ * Given a `storage`, such as `S3RecordingStorage`, the processor stores each
+ * recording while the call runs: from when recording starts until it stops,
+ * including when the pipeline ends or is cancelled. Audio is handed to the
+ * storage every `bufferSize` bytes, or every 30 seconds when `bufferSize` is
+ * 0, which is also when `on_audio_data` and `on_track_audio_data` fire.
+ * Uploads run in the background, so stopping doesn't wait for them, and
+ * `on_recording_stored` fires once each recording is stored. Cleanup waits up
+ * to the storage's `cleanupTimeoutSecs` (60 by default) for the last one,
+ * then aborts it. If the storage fails, the recording is discarded and a
+ * non-fatal error is pushed upstream.
  *
  * Audio handling:
  *
@@ -179,6 +210,7 @@ export class AudioBufferProcessor extends FrameProcessor {
   protected _bufferSize: number;
   protected _enableTurnAudio: boolean;
   protected _autoStartRecording: boolean;
+  protected _storage: BaseRecordingStorage | null;
 
   protected _userAudioBuffer = new ByteBuffer();
   protected _botAudioBuffer = new ByteBuffer();
@@ -209,13 +241,14 @@ export class AudioBufferProcessor extends FrameProcessor {
    * @param options.numChannels Number of channels (1 for mono, 2 for stereo).
    *   Defaults to 1.
    * @param options.bufferSize Size of buffer before triggering events. 0 for
-   *   no buffering.
+   *   no buffering, or 30 seconds of audio when `storage` is set.
    * @param options.enableTurnAudio Whether turn audio event handlers should
    *   be triggered.
    * @param options.autoStartRecording Whether to start recording
    *   automatically when the pipeline starts, without requiring a call to
-   *   `startRecording()` or an `AudioBufferStartRecordingFrame`. Other options
-   *   are passed to the parent class.
+   *   `startRecording()` or an `AudioBufferStartRecordingFrame`.
+   * @param options.storage Where to store each recording while the call
+   *   runs. Other options are passed to the parent class.
    */
   constructor(options: AudioBufferProcessorOptions = {}) {
     super(options);
@@ -224,6 +257,18 @@ export class AudioBufferProcessor extends FrameProcessor {
     this._bufferSize = options.bufferSize ?? 0;
     this._enableTurnAudio = options.enableTurnAudio ?? false;
     this._autoStartRecording = options.autoStartRecording ?? false;
+    this._storage = options.storage ?? null;
+    if (this._storage) {
+      this._storage.addEventHandler(
+        "on_recording_stored",
+        (storage: BaseRecordingStorage, location: string) =>
+          this._onRecordingStored(storage, location),
+      );
+      this._storage.addEventHandler(
+        "on_recording_error",
+        (storage: BaseRecordingStorage, error: unknown) => this._onRecordingError(storage, error),
+      );
+    }
 
     this._inputResampler = createStreamResampler();
     this._outputResampler = createStreamResampler();
@@ -234,6 +279,7 @@ export class AudioBufferProcessor extends FrameProcessor {
     this._registerEventHandler("on_bot_turn_audio");
     this._registerEventHandler("on_recording_started");
     this._registerEventHandler("on_recording_stopped");
+    this._registerEventHandler("on_recording_stored");
   }
 
   /** Current sample rate of the audio processor, in Hz. */
@@ -284,6 +330,14 @@ export class AudioBufferProcessor extends FrameProcessor {
     await super.setup(setup);
     this._sampleRate = this._initSampleRate || setup.audioOutSampleRate;
     this._audioBufferSize1s = this._sampleRate * 2;
+    if (this._storage && this._bufferSize === 0) {
+      // Without a buffer size, audio is emitted only when recording
+      // stops, so storage would receive the whole call at once.
+      this._bufferSize = this._audioBufferSize1s * _STORAGE_BUFFER_SECS;
+    }
+    if (this._storage) {
+      await this._storage.setup(setup.taskManager);
+    }
   }
 
   /**
@@ -299,6 +353,11 @@ export class AudioBufferProcessor extends FrameProcessor {
     }
     this._recording = true;
     this._resetRecording();
+    await this._inputResampler.reset();
+    await this._outputResampler.reset();
+    if (this._storage) {
+      await this._storage.startRecording(this._sampleRate, this._numChannels);
+    }
     await this._callEventHandler("on_recording_started");
   }
 
@@ -316,7 +375,23 @@ export class AudioBufferProcessor extends FrameProcessor {
     await this._callOnAudioDataHandler();
     this._resetRecording(false);
     this._recording = false;
+    if (this._storage) {
+      await this._storage.stopRecording();
+    }
     await this._callEventHandler("on_recording_stopped");
+  }
+
+  /**
+   * Stop recording, wait for recordings still being stored, and clean up.
+   *
+   * Waits as long as the storage's `cleanupTimeoutSecs`.
+   */
+  override async cleanup(): Promise<void> {
+    await this.stopRecording();
+    if (this._storage) {
+      await this._storage.cleanup();
+    }
+    await super.cleanup();
   }
 
   /**
@@ -364,8 +439,14 @@ export class AudioBufferProcessor extends FrameProcessor {
       this._userSpeaking = false;
     } else if (frame instanceof BotStartedSpeakingFrame) {
       this._botSpeaking = true;
+      // No bot audio arrives between replies, so each reply starts the
+      // resampler clean instead of with the end of the previous one.
+      await this._outputResampler.reset();
     } else if (frame instanceof BotStoppedSpeakingFrame) {
       this._botSpeaking = false;
+    } else if (frame instanceof UserMuteStoppedFrame) {
+      // Likewise for user audio, which doesn't arrive while the user is muted.
+      await this._inputResampler.reset();
     }
 
     let resampled: Uint8Array | null = null;
@@ -631,6 +712,9 @@ export class AudioBufferProcessor extends FrameProcessor {
 
     // Call original handler with merged audio
     const mergedAudio = this.mergeAudioBuffers();
+    if (this._storage) {
+      await this._storage.writeAudio(mergedAudio);
+    }
     await this._callEventHandler("on_audio_data", mergedAudio, this._sampleRate, this._numChannels);
 
     // Call new handler with separate tracks
@@ -641,6 +725,22 @@ export class AudioBufferProcessor extends FrameProcessor {
       this._sampleRate,
       this._numChannels,
     );
+  }
+
+  protected async _onRecordingStored(
+    _storage: BaseRecordingStorage,
+    location: string,
+  ): Promise<void> {
+    await this._callEventHandler("on_recording_stored", location);
+  }
+
+  protected async _onRecordingError(_storage: BaseRecordingStorage, error: unknown): Promise<void> {
+    // Only this recording is lost, so the processor stays usable whatever
+    // category the exception would get.
+    await this.pushError(`Recording storage failed: ${error}`, {
+      exception: error,
+      category: ErrorCategory.UNKNOWN,
+    });
   }
 
   /** Check if a buffer contains audio data. */
@@ -697,13 +797,15 @@ export class AudioBufferProcessor extends FrameProcessor {
     }
   }
 
-  /** Resample audio frame to the target sample rate. */
+  /** Mix the frame down to mono and resample it to the target sample rate. */
   protected async _resampleInputAudio(frame: InputAudioRawFrame): Promise<Uint8Array> {
-    return await this._inputResampler.resample(frame.audio, frame.sampleRate, this._sampleRate);
+    const audio = mixChannels(frame.audio, frame.numChannels);
+    return await this._inputResampler.resample(audio, frame.sampleRate, this._sampleRate);
   }
 
-  /** Resample audio frame to the target sample rate. */
+  /** Mix the frame down to mono and resample it to the target sample rate. */
   protected async _resampleOutputAudio(frame: OutputAudioRawFrame): Promise<Uint8Array> {
-    return await this._outputResampler.resample(frame.audio, frame.sampleRate, this._sampleRate);
+    const audio = mixChannels(frame.audio, frame.numChannels);
+    return await this._outputResampler.resample(audio, frame.sampleRate, this._sampleRate);
   }
 }

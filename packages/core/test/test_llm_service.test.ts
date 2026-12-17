@@ -42,7 +42,7 @@ import {
 } from "../src/services/llm_service.ts";
 import { LLMSettings } from "../src/services/settings.ts";
 import { FunctionCallUserMuteStrategy } from "../src/turns/user_mute/function_call_user_mute_strategy.ts";
-import type { UserTurnCompletionConfig } from "../src/turns/user_turn_completion_mixin.ts";
+import type { UserTurnCompletionConfig } from "../src/turns/user_turn_completion.ts";
 import { cancelToolName } from "../src/utils/async_tool_cancellation.ts";
 import { type BaseTaskManager, TaskManager } from "../src/utils/asyncio/task_manager.ts";
 import { ErrorCategory } from "../src/utils/errors.ts";

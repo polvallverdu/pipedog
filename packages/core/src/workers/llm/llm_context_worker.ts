@@ -22,9 +22,13 @@ import {
   type LLMUserAggregatorParams,
 } from "../../processors/aggregators/llm_response_universal.ts";
 import type { LLMService } from "../../services/llm_service.ts";
-import { LLMWorker } from "./llm_worker.ts";
+import { LLMWorker, type LLMWorkerOptions } from "./llm_worker.ts";
 
-export interface LLMContextWorkerOptions {
+/**
+ * Options for `LLMContextWorker`. Any other option is forwarded to
+ * `LLMWorker` and on to `PipelineWorker`.
+ */
+export interface LLMContextWorkerOptions extends Omit<LLMWorkerOptions, "pipeline"> {
   /**
    * Unique name for this worker on the bus. Auto-generated when omitted; give
    * one when other workers address this one by name, as they must when it
@@ -80,15 +84,17 @@ export class LLMContextWorker extends LLMWorker {
 
   /** Initialize the LLMContextWorker. */
   constructor(options: LLMContextWorkerOptions) {
-    const context = options.context || new LLMContext();
+    const { context: contextOption, userParams, assistantParams, ...kwargs } = options;
+    const context = contextOption || new LLMContext();
     const aggregators = new LLMContextAggregatorPair(context, {
-      userParams: options.userParams ?? null,
-      assistantParams: options.assistantParams ?? null,
+      userParams: userParams ?? null,
+      assistantParams: assistantParams ?? null,
     });
 
     const pipeline = new Pipeline([aggregators.user(), options.llm, aggregators.assistant()]);
 
     super({
+      ...kwargs,
       name: options.name ?? null,
       llm: options.llm,
       pipeline,

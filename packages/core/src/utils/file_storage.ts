@@ -201,7 +201,12 @@ export class LocalFileStorage extends FileStorage {
     return suffix;
   }
 
-  /** Keep only the most recent `maxFiles` files; delete oldest by mtime. */
+  /**
+   * Keep only the most recent `maxFiles` uploads; delete oldest by mtime.
+   *
+   * Only files named like uploads count, so other files in the folder are
+   * never trimmed.
+   */
   protected async _trim(): Promise<void> {
     if (this._maxFiles <= 0) {
       return;
@@ -209,7 +214,9 @@ export class LocalFileStorage extends FileStorage {
     const fs = this._fs();
     try {
       const entries = await fs.readdir(this._folder, { withFileTypes: true });
-      const files = entries.filter((e) => e.isFile()).map((e) => e.name);
+      const files = entries
+        .filter((e) => e.isFile() && LocalFileStorage._URL_SUFFIX_PATTERN.test(e.name))
+        .map((e) => e.name);
       if (files.length <= this._maxFiles) {
         return;
       }

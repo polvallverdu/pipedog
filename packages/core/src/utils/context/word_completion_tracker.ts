@@ -196,6 +196,12 @@ export class WordCompletionTracker {
       const head = this._llmText !== null ? this._segmentMap.lastLeadingDuplicate : 0;
       const tail = overflow ? word.length - overflow.length : word.length;
       this._frameWord = word.slice(head, tail);
+      if (!isSpace(word[0])) {
+        // Kept for callers that put no space before the word themselves
+        // (`strip = false`), so the word brings the one the text has.
+        const spacing = spoken.slice(0, spoken.length - spoken.trimStart().length);
+        this._frameWord = spacing + this._frameWord;
+      }
     }
     this._overflowWord = overflow;
 
@@ -366,9 +372,14 @@ export class WordCompletionTracker {
    * never sent brings along the text it passed over, and after a
    * force-complete this is the frame's unspoken remainder instead -- either
    * way, nothing is missing from the turn.
+   *
+   * @param strip Whether to trim surrounding whitespace. Pass false for words
+   *   that carry their own spacing (`includesInterFrameSpaces`): nothing
+   *   downstream puts a space before them, so the word brings the one the
+   *   text has (`"ค่ะ"` then `" คุณ"`).
    */
-  getWordForFrame(): string | null {
-    return this._frameWord ? this._frameWord.trim() : this._frameWord;
+  getWordForFrame(strip = true): string | null {
+    return this._wordSpan(this._frameWord, strip);
   }
 
   /**
@@ -392,12 +403,23 @@ export class WordCompletionTracker {
    * `null` when there is nothing to attribute: no `llmText` was given, the
    * word is mid-rewrite, or `llmText` is already exhausted (a trailing emoji
    * it never carried).
+   *
+   * @param strip Whether to trim surrounding whitespace. Pass false to keep the
+   *   leading space, as `getWordForFrame` does.
    */
-  getLlmConsumed(): string | null {
-    if (!this._llmConsumed) {
+  getLlmConsumed(strip = true): string | null {
+    if (!(this._llmConsumed ?? "").trim()) {
       return null;
     }
-    return this._llmConsumed.trim() || null;
+    return this._wordSpan(this._llmConsumed, strip);
+  }
+
+  /** Return `text` trimmed, or as written when `strip` is false. */
+  protected _wordSpan(text: string | null, strip: boolean): string | null {
+    if (!text || !strip) {
+      return text;
+    }
+    return text.trim();
   }
 
   /**
@@ -465,14 +487,20 @@ export class WordCompletionTracker {
    *
    * The companion to `getRemainingTtsText` when ending a frame early: that
    * supplies the text to emit, this the text to record. `null` without an
-   * `llmText`, or when nothing is left.
+   * `llmText`, or when nothing but whitespace is left.
+   *
+   * @param strip Whether to trim surrounding whitespace. Pass false to keep the
+   *   leading space, as `getRemainingTtsText` does.
    */
-  getRemainingLlmText(): string | null {
+  getRemainingLlmText(strip = true): string | null {
     if (this._llmText === null) {
       return null;
     }
-    const remaining = this._llmText.slice(this._llmSpokenPos).trim();
-    return remaining ? remaining : null;
+    const remaining = this._llmText.slice(this._llmSpokenPos);
+    if (!remaining.trim()) {
+      return null;
+    }
+    return strip ? remaining.trim() : remaining;
   }
 
   /**

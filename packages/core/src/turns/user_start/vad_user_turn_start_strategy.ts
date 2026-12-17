@@ -16,6 +16,11 @@ import { BaseUserTurnStartStrategy } from "./base_user_turn_start_strategy.ts";
  * that the user has started speaking.
  */
 export class VADUserTurnStartStrategy extends BaseUserTurnStartStrategy {
+  /** This strategy decides from VAD frames, so it needs VAD. */
+  override get requiresVad(): boolean {
+    return true;
+  }
+
   /**
    * Process an incoming frame to detect user turn start.
    *

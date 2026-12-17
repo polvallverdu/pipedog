@@ -129,6 +129,30 @@ export class ControlFrame extends Frame {}
 // Mixins
 //
 
+/** A marker for frames that came in through an input transport. */
+// biome-ignore lint/suspicious/noEmptyInterface: marker mixin.
+export interface InputFrame {}
+
+export const InputFrame = defineMixin<
+  InputFrame,
+  <B extends Ctor>(base: B) => B & Ctor<InputFrame>
+>("InputFrame", <B extends Ctor>(Base: B) => {
+  abstract class InputFrameMixin extends Base implements InputFrame {}
+  return InputFrameMixin;
+});
+
+/** A marker for frames an output transport writes out. */
+// biome-ignore lint/suspicious/noEmptyInterface: marker mixin.
+export interface OutputFrame {}
+
+export const OutputFrame = defineMixin<
+  OutputFrame,
+  <B extends Ctor>(base: B) => B & Ctor<OutputFrame>
+>("OutputFrame", <B extends Ctor>(Base: B) => {
+  abstract class OutputFrameMixin extends Base implements OutputFrame {}
+  return OutputFrameMixin;
+});
+
 /** Fields of a chunk of raw audio. */
 export interface AudioRawFrameOptions {
   /** Raw audio bytes in PCM format (16-bit little endian). */
@@ -210,7 +234,7 @@ export const ImageRawFrame = defineMixin<
  * transport supports multiple audio destinations (e.g. multiple audio tracks)
  * the destination name can be specified in `transportDestination`.
  */
-export class OutputAudioRawFrame extends AudioRawFrame(DataFrame) {
+export class OutputAudioRawFrame extends OutputFrame(AudioRawFrame(DataFrame)) {
   constructor(options: AudioRawFrameOptions) {
     super(options);
   }
@@ -350,7 +374,7 @@ export const DTMFFrame = defineMixin<DTMFFrame, <B extends Ctor>(base: B) => B &
  *   only displayed after all preceding audio has been sent. Defaults to false
  *   (image is displayed immediately when the output transport receives it).
  */
-export class OutputImageRawFrame extends ImageRawFrame(DataFrame) {
+export class OutputImageRawFrame extends OutputFrame(ImageRawFrame(DataFrame)) {
   syncWithAudio = false;
 
   constructor(options: ImageRawFrameOptions) {
@@ -434,7 +458,7 @@ export interface SpriteFrameOptions {
  *
  * - `images`: list of image frames that make up the sprite animation.
  */
-export class SpriteFrame extends DataFrame {
+export class SpriteFrame extends OutputFrame(DataFrame) {
   images: OutputImageRawFrame[];
 
   constructor(options: SpriteFrameOptions) {
@@ -466,8 +490,8 @@ export interface LLMMarkerFrameOptions {
  * (TTS, transcript). The assistant aggregator writes the marker to the context
  * so the LLM can self-condition on prior markers on subsequent turns.
  *
- * The primary use today is the `filterIncompleteUserTurns` protocol, where
- * `UserTurnCompletionLLMServiceMixin` emits the turn-completion markers
+ * The primary use today is turn completion, where
+ * `LLMTurnCompletionLLMExtension` emits the turn-completion markers
  * ● / ◐ / ○ on every response. The frame is intentionally generic so other
  * components — STT services with built-in turn signals, end-of-turn
  * classifiers, custom annotations, etc. — can use the same mechanism to inject
@@ -494,7 +518,10 @@ export class LLMMarkerFrame extends DataFrame {
 }
 
 export interface LLMMarkerResponseFrameOptions {
-  /** The response text as the LLM produced it, markers included. */
+  /**
+   * The response text as the LLM produced it, markers included; for a silent
+   * reply, its opening up to the mark.
+   */
   raw: string;
   /** The marker found, or null when the response carried none. */
   marker?: string | null;
@@ -509,16 +536,21 @@ export interface LLMMarkerResponseFrameOptions {
  *
  * Pushed when the response ends, after the `LLMMarkerFrame` and the spoken
  * text: the marker it found, what it meant, and the raw text the LLM produced
- * before anything was held back. A diagnostic, for consumers that check how
+ * before anything was held back. A reply dropped as a silent mark is reported
+ * as soon as the mark is read, broadcast both ways: the user aggregator starts
+ * its idle or waiting timer over on it, and the assistant aggregator records
+ * nothing for the reply. A diagnostic otherwise, for consumers that check how
  * well the LLM follows the marker protocol; it plays no part in the
  * conversation.
  *
- * - `raw`: the response text as the LLM produced it, markers included.
+ * - `raw`: the response text as the LLM produced it, markers included; for a
+ *   silent reply, its opening up to the mark.
  * - `marker`: the marker found, or null when the response carried none.
  * - `kind`: what the marker meant, in the emitter's own vocabulary, for
  *   consumers that should not depend on the marker text (which is
- *   configurable). The turn-completion mixin uses `"complete"`, `"short"` and
- *   `"long"`.
+ *   configurable). The turn-completion extension uses `"complete"`, `"short"`
+ *   and `"long"`; the wait-reassurance extension uses `"silent"` for a reply
+ *   it dropped as its silent mark.
  * - `markers`: every marker the emitter recognizes, so a consumer can find
  *   them in `raw` without knowing the emitter's configuration.
  */
@@ -663,8 +695,46 @@ export class AggregatedTextProgressFrame extends DataFrame {
   }
 }
 
+export interface TranscriptionSpeakerOptions {
+  /** The provider's label for the speaker (e.g. `"A"`, `"S1"`, `"2"`). */
+  label: string;
+  /** The speaker's place in the order speakers first appeared, starting at 1. */
+  number: number;
+}
+
+/**
+ * A speaker an STT service's diarization told apart in a transcription stream.
+ *
+ * Labels are opaque and provider-specific. Numbers count speakers in the order
+ * they first appeared in the STT service's session, so they read the same
+ * whatever labels the provider uses. Both only hold within that session: a
+ * provider that restarts its labels (e.g. after a reconnect) may give a known
+ * label, and so its number, to a different person, and services that diarize
+ * each speech segment separately don't keep labels across segments.
+ *
+ * - `label`: the provider's label for the speaker (e.g. `"A"`, `"S1"`, `"2"`).
+ * - `number`: the speaker's place in the order speakers first appeared,
+ *   starting at `1`.
+ */
+export class TranscriptionSpeaker {
+  readonly label: string;
+  readonly number: number;
+
+  constructor(options: TranscriptionSpeakerOptions) {
+    this.label = options.label;
+    this.number = options.number;
+  }
+
+  toString(): string {
+    return `${this.number} (${this.label})`;
+  }
+}
+
 export interface TranscriptionFrameOptions extends TextFrameOptions {
-  /** Identifier for the user who spoke. */
+  /**
+   * Identifier of the participant whose audio was transcribed, as reported by
+   * the input transport. Empty when the transport does not identify participants.
+   */
   userId: string;
   /** When the transcription occurred. */
   timestamp: string;
@@ -674,6 +744,8 @@ export interface TranscriptionFrameOptions extends TextFrameOptions {
   result?: unknown;
   /** Whether this is the final transcription for an utterance. */
   finalized?: boolean;
+  /** The speaker the STT service's diarization assigned to this text, or null. */
+  speaker?: TranscriptionSpeaker | null;
   /** How the user said these words. Part of expressive conversation (alpha). */
   perception?: PerceptionSignal[] | null;
 }
@@ -684,12 +756,19 @@ export interface TranscriptionFrameOptions extends TextFrameOptions {
  * A text frame with transcription-specific data. The `result` field contains
  * the result from the STT service if available.
  *
- * - `userId`: identifier for the user who spoke.
+ * - `userId`: identifier of the participant whose audio was transcribed, as
+ *   reported by the input transport (e.g. a Daily or LiveKit participant id).
+ *   Empty when the transport does not identify participants.
  * - `timestamp`: when the transcription occurred.
  * - `language`: detected or specified language of the speech.
  * - `result`: raw result from the STT service.
  * - `finalized`: whether this is the final transcription for an utterance.
  *   Set by STT services that support commit/finalize signals.
+ * - `speaker`: the speaker the STT service's diarization assigned to this
+ *   text, or null when diarization is off or the service gave no label.
+ *   Speakers only distinguish people within one transcription stream and are
+ *   not participant identities: several speakers can share one `userId` when
+ *   they share an audio stream.
  * - `perception`: how the user said these words, as a perception producer
  *   read them, or null. Set by an STT service that perceives, or by a
  *   processor after it. Part of expressive conversation (alpha).
@@ -700,6 +779,7 @@ export class TranscriptionFrame extends TextFrame {
   language: Language | null;
   result: unknown;
   finalized: boolean;
+  speaker: TranscriptionSpeaker | null;
   perception: PerceptionSignal[] | null;
 
   constructor(options: TranscriptionFrameOptions) {
@@ -709,16 +789,20 @@ export class TranscriptionFrame extends TextFrame {
     this.language = options.language ?? null;
     this.result = options.result ?? null;
     this.finalized = options.finalized ?? false;
+    this.speaker = options.speaker ?? null;
     this.perception = options.perception ?? null;
   }
 
   override toString(): string {
-    return `${this.name}(user: ${this.userId}, text: [${this.text}], language: ${this.language}, timestamp: ${this.timestamp})`;
+    return `${this.name}(user: ${this.userId}, speaker: ${this.speaker}, text: [${this.text}], language: ${this.language}, timestamp: ${this.timestamp})`;
   }
 }
 
 export interface InterimTranscriptionFrameOptions extends TextFrameOptions {
-  /** Identifier for the user who spoke. */
+  /**
+   * Identifier of the participant whose audio was transcribed, as reported by
+   * the input transport. Empty when the transport does not identify participants.
+   */
   userId: string;
   /** When the interim transcription occurred. */
   timestamp: string;
@@ -726,6 +810,8 @@ export interface InterimTranscriptionFrameOptions extends TextFrameOptions {
   language?: Language | null;
   /** Raw result from the STT service. */
   result?: unknown;
+  /** The speaker the STT service's diarization assigned to this text, or null. */
+  speaker?: TranscriptionSpeaker | null;
   /** A provisional reading of how the user said these words. */
   perception?: PerceptionSignal[] | null;
 }
@@ -737,10 +823,17 @@ export interface InterimTranscriptionFrameOptions extends TextFrameOptions {
  * partial results before final transcription. The `result` field contains the
  * result from the STT service if available.
  *
- * - `userId`: identifier for the user who spoke.
+ * - `userId`: identifier of the participant whose audio was transcribed, as
+ *   reported by the input transport (e.g. a Daily or LiveKit participant id).
+ *   Empty when the transport does not identify participants.
  * - `timestamp`: when the interim transcription occurred.
  * - `language`: detected or specified language of the speech.
  * - `result`: raw result from the STT service.
+ * - `speaker`: the speaker the STT service's diarization assigned to this
+ *   text, or null when diarization is off or the service gave no label.
+ *   Speakers only distinguish people within one transcription stream and are
+ *   not participant identities: several speakers can share one `userId` when
+ *   they share an audio stream.
  * - `perception`: a provisional reading of how the user said these words, or
  *   null. Part of expressive conversation (alpha).
  */
@@ -749,6 +842,7 @@ export class InterimTranscriptionFrame extends TextFrame {
   timestamp: string;
   language: Language | null;
   result: unknown;
+  speaker: TranscriptionSpeaker | null;
   perception: PerceptionSignal[] | null;
 
   constructor(options: InterimTranscriptionFrameOptions) {
@@ -757,16 +851,20 @@ export class InterimTranscriptionFrame extends TextFrame {
     this.timestamp = options.timestamp;
     this.language = options.language ?? null;
     this.result = options.result ?? null;
+    this.speaker = options.speaker ?? null;
     this.perception = options.perception ?? null;
   }
 
   override toString(): string {
-    return `${this.name}(user: ${this.userId}, text: [${this.text}], language: ${this.language}, timestamp: ${this.timestamp})`;
+    return `${this.name}(user: ${this.userId}, speaker: ${this.speaker}, text: [${this.text}], language: ${this.language}, timestamp: ${this.timestamp})`;
   }
 }
 
 export interface EagerTranscriptionFrameOptions extends TextFrameOptions {
-  /** Identifier for the user who spoke. */
+  /**
+   * Identifier of the participant whose audio was transcribed, as reported by
+   * the input transport. Empty when the transport does not identify participants.
+   */
   userId: string;
   /** When the eager end of turn occurred. */
   timestamp: string;
@@ -774,6 +872,8 @@ export interface EagerTranscriptionFrameOptions extends TextFrameOptions {
   language?: Language | null;
   /** Raw result from the STT service. */
   result?: unknown;
+  /** The speaker the STT service's diarization assigned to this text, or null. */
+  speaker?: TranscriptionSpeaker | null;
   /** How the user said the turn, read at the predicted end of turn. */
   perception?: PerceptionSignal[] | null;
 }
@@ -787,10 +887,17 @@ export interface EagerTranscriptionFrameOptions extends TextFrameOptions {
  * this one, so nothing produced from it may reach the user or the context
  * until it is confirmed. See `EagerUserTurnStopStrategy`.
  *
- * - `userId`: identifier for the user who spoke.
+ * - `userId`: identifier of the participant whose audio was transcribed, as
+ *   reported by the input transport (e.g. a Daily or LiveKit participant id).
+ *   Empty when the transport does not identify participants.
  * - `timestamp`: when the eager end of turn occurred.
  * - `language`: detected or specified language of the speech.
  * - `result`: raw result from the STT service.
+ * - `speaker`: the speaker the STT service's diarization assigned to this
+ *   text, or null when diarization is off or the service gave no label.
+ *   Speakers only distinguish people within one transcription stream and are
+ *   not participant identities: several speakers can share one `userId` when
+ *   they share an audio stream.
  * - `perception`: how the user said the turn, as a perception producer read
  *   it at the predicted end of turn, or null. A speculative inference answers
  *   the turn with it. Part of expressive conversation (alpha).
@@ -800,6 +907,7 @@ export class EagerTranscriptionFrame extends TextFrame {
   timestamp: string;
   language: Language | null;
   result: unknown;
+  speaker: TranscriptionSpeaker | null;
   perception: PerceptionSignal[] | null;
 
   constructor(options: EagerTranscriptionFrameOptions) {
@@ -808,11 +916,51 @@ export class EagerTranscriptionFrame extends TextFrame {
     this.timestamp = options.timestamp;
     this.language = options.language ?? null;
     this.result = options.result ?? null;
+    this.speaker = options.speaker ?? null;
     this.perception = options.perception ?? null;
   }
 
   override toString(): string {
-    return `${this.name}(user: ${this.userId}, text: [${this.text}], language: ${this.language}, timestamp: ${this.timestamp})`;
+    return `${this.name}(user: ${this.userId}, speaker: ${this.speaker}, text: [${this.text}], language: ${this.language}, timestamp: ${this.timestamp})`;
+  }
+}
+
+export interface TranscriptionFinalizedFrameOptions {
+  /** Identifier of the participant whose audio was transcribed. */
+  userId?: string;
+  /** When the confirmation arrived. */
+  timestamp?: string;
+}
+
+/**
+ * Confirmation that the transcription of an utterance is complete.
+ *
+ * An STT service asked to finalize may have delivered the last of the text
+ * already, before it could tell that nothing more was coming. Its
+ * confirmation then has no text to carry, and this frame is how it reaches
+ * the pipeline. It means what `finalized: true` means on a
+ * `TranscriptionFrame`, for the transcripts pushed before it.
+ *
+ * An utterance is finalized by one or the other, never both: by its last
+ * `TranscriptionFrame` when the confirmation arrives with text, and by this
+ * frame when it arrives without.
+ *
+ * - `userId`: identifier of the participant whose audio was transcribed, as
+ *   on the transcripts this confirms.
+ * - `timestamp`: when the confirmation arrived.
+ */
+export class TranscriptionFinalizedFrame extends DataFrame {
+  userId: string;
+  timestamp: string;
+
+  constructor(options: TranscriptionFinalizedFrameOptions = {}) {
+    super(options);
+    this.userId = options.userId ?? "";
+    this.timestamp = options.timestamp ?? "";
+  }
+
+  override toString(): string {
+    return `${this.name}(user: ${this.userId}, timestamp: ${this.timestamp})`;
   }
 }
 
@@ -1451,7 +1599,7 @@ export interface OutputTransportMessageFrameOptions {
  *
  * - `message`: the transport message payload.
  */
-export class OutputTransportMessageFrame extends DataFrame {
+export class OutputTransportMessageFrame extends OutputFrame(DataFrame) {
   message: unknown;
 
   constructor(options: OutputTransportMessageFrameOptions) {
@@ -1480,7 +1628,7 @@ export interface OutputDTMFFrameOptions {
  * - `buttons`: sequence of one or more DTMF keypad buttons to send. Use
  *   `fromString()` to build this from a string like `"123#"`.
  */
-export class OutputDTMFFrame extends DTMFFrame(DataFrame) {
+export class OutputDTMFFrame extends OutputFrame(DTMFFrame(DataFrame)) {
   button: KeypadEntry | null;
   buttons: KeypadEntry[] | null;
 
@@ -1732,6 +1880,30 @@ export class UserMuteStartedFrame extends SystemFrame {}
  */
 export class UserMuteStoppedFrame extends SystemFrame {}
 
+export interface PerceptionFrameOptions {
+  /** The reading. */
+  perception: PerceptionSignal[];
+}
+
+/**
+ * A reading of how the user spoke, broadcast as soon as a producer has one.
+ *
+ * A perception producer broadcasts every reading it makes, whether or not a
+ * transcription is there to carry it yet, so processors and clients can act
+ * on it right away. The LLM is given the reading a transcription carries in
+ * its `perception`. Part of expressive conversation (alpha).
+ *
+ * - `perception`: the reading.
+ */
+export class PerceptionFrame extends SystemFrame {
+  perception: PerceptionSignal[];
+
+  constructor(options: PerceptionFrameOptions) {
+    super(options);
+    this.perception = options.perception;
+  }
+}
+
 /**
  * Frame indicating the user is speaking.
  *
@@ -1962,6 +2134,8 @@ export class FunctionCallFromLLM {
 export interface FunctionCallsStartedFrameOptions {
   /** Sequence of function calls that will be executed. */
   functionCalls: FunctionCallFromLLM[];
+  /** Identifier shared by the calls of one LLM response when they run as a group. */
+  groupId?: string | null;
 }
 
 /**
@@ -1971,13 +2145,18 @@ export interface FunctionCallsStartedFrameOptions {
  * start.
  *
  * - `functionCalls`: sequence of function calls that will be executed.
+ * - `groupId`: identifier shared by the calls of one LLM response when they
+ *   run as a group, so the aggregator can tell which calls it must wait for
+ *   before running inference, even before their in-progress frames arrive.
  */
 export class FunctionCallsStartedFrame extends SystemFrame {
   functionCalls: FunctionCallFromLLM[];
+  groupId: string | null;
 
   constructor(options: FunctionCallsStartedFrameOptions) {
     super(options);
     this.functionCalls = options.functionCalls;
+    this.groupId = options.groupId ?? null;
   }
 }
 
@@ -2137,6 +2316,51 @@ export class ExternalFunctionCallCancelFrame extends SystemFrame {
   }
 }
 
+export interface BackgroundWorkStartedFrameOptions {
+  /** Identifies the work; the finished frame carries the same one. */
+  workId: string;
+}
+
+/**
+ * Background work has started: work the bot runs without blocking the conversation.
+ *
+ * Broadcast by the component that starts the work, e.g. `LLMService` for an
+ * asynchronous function call (`cancelOnInterruption: false`) and
+ * `BackendConnector` for a task delegated to an `LLMWithBackend` backend,
+ * with a `BackgroundWorkFinishedFrame` carrying the same `workId` once the
+ * work is over. Anything else that dispatches such work, like a job sent to
+ * another worker, should broadcast the same pair.
+ *
+ * - `workId`: identifies the work; the finished frame carries the same one.
+ */
+export class BackgroundWorkStartedFrame extends SystemFrame {
+  workId: string;
+
+  constructor(options: BackgroundWorkStartedFrameOptions) {
+    super(options);
+    this.workId = options.workId;
+  }
+}
+
+export interface BackgroundWorkFinishedFrameOptions {
+  /** The work that finished, as its started frame named it. */
+  workId: string;
+}
+
+/**
+ * Background work is over, whether by result, error or cancellation.
+ *
+ * - `workId`: the work that finished, as its started frame named it.
+ */
+export class BackgroundWorkFinishedFrame extends SystemFrame {
+  workId: string;
+
+  constructor(options: BackgroundWorkFinishedFrameOptions) {
+    super(options);
+    this.workId = options.workId;
+  }
+}
+
 export interface FunctionCallCancelFrameOptions {
   /** Name of the function that was cancelled. */
   functionName: string;
@@ -2198,7 +2422,7 @@ export interface InputTransportMessageFrameOptions {
  *
  * - `message`: the urgent transport message payload.
  */
-export class InputTransportMessageFrame extends SystemFrame {
+export class InputTransportMessageFrame extends InputFrame(SystemFrame) {
   message: unknown;
 
   constructor(options: InputTransportMessageFrameOptions) {
@@ -2221,7 +2445,7 @@ export interface OutputTransportMessageUrgentFrameOptions {
  *
  * - `message`: the urgent transport message payload.
  */
-export class OutputTransportMessageUrgentFrame extends SystemFrame {
+export class OutputTransportMessageUrgentFrame extends OutputFrame(SystemFrame) {
   message: unknown;
 
   constructor(options: OutputTransportMessageUrgentFrameOptions) {
@@ -2298,7 +2522,7 @@ export class UserImageRequestFrame extends SystemFrame {
  * supports multiple audio sources (e.g. multiple audio tracks) the source name
  * will be specified in `transportSource`.
  */
-export class InputAudioRawFrame extends AudioRawFrame(SystemFrame) {
+export class InputAudioRawFrame extends InputFrame(AudioRawFrame(SystemFrame)) {
   constructor(options: AudioRawFrameOptions) {
     super(options);
   }
@@ -2316,7 +2540,7 @@ export class InputAudioRawFrame extends AudioRawFrame(SystemFrame) {
  * multiple video sources (e.g. multiple video tracks) the source name will be
  * specified in `transportSource`.
  */
-export class InputImageRawFrame extends ImageRawFrame(SystemFrame) {
+export class InputImageRawFrame extends InputFrame(ImageRawFrame(SystemFrame)) {
   constructor(options: ImageRawFrameOptions) {
     super(options);
   }
@@ -2332,7 +2556,7 @@ export class InputImageRawFrame extends ImageRawFrame(SystemFrame) {
  *
  * A file usually coming from RTVI.
  */
-export class InputFileRawFrame extends FileRawFrame(SystemFrame) {
+export class InputFileRawFrame extends InputFrame(FileRawFrame(SystemFrame)) {
   constructor(options: FileRawFrameOptions) {
     super(options);
   }
@@ -2355,7 +2579,7 @@ export class InputFileRawFrame extends FileRawFrame(SystemFrame) {
  * `SystemFrame`, carries `TextFrame`'s fields, and `instanceof TextFrame`
  * holds through `addVirtualBase`.
  */
-export class InputTextRawFrame extends SystemFrame {
+export class InputTextRawFrame extends InputFrame(SystemFrame) {
   text: string;
   skipTts: boolean | null = null;
   includesInterFrameSpaces = false;
@@ -2536,7 +2760,7 @@ export interface InputDTMFFrameOptions {
  *
  * - `button`: the DTMF keypad entry that was pressed.
  */
-export class InputDTMFFrame extends DTMFFrame(SystemFrame) {
+export class InputDTMFFrame extends InputFrame(DTMFFrame(SystemFrame)) {
   button: KeypadEntry;
 
   constructor(options: InputDTMFFrameOptions) {
@@ -2565,7 +2789,7 @@ export interface OutputDTMFUrgentFrameOptions {
  * - `buttons`: sequence of one or more DTMF keypad buttons to send. Use
  *   `fromString()` to build this from a string like `"123#"`.
  */
-export class OutputDTMFUrgentFrame extends DTMFFrame(SystemFrame) {
+export class OutputDTMFUrgentFrame extends OutputFrame(DTMFFrame(SystemFrame)) {
   button: KeypadEntry | null;
   buttons: KeypadEntry[] | null;
 
@@ -3010,7 +3234,7 @@ export class PipelineFlushFrame extends ControlFrame {
   }
 
   override toString(): string {
-    return `${this.name}(flush_id: ${this.flushId}, returning: ${this.returning})`;
+    return `${this.name}(flush_id: ${this.flushId}, origin: ${this.origin}, returning: ${this.returning})`;
   }
 }
 
@@ -3025,8 +3249,11 @@ export class BotConnectedFrame extends SystemFrame {}
 /**
  * Frame indicating that a client has connected to the transport.
  *
- * Pushed downstream by the input transport when a client (participant)
- * connects. Used by observers to measure transport readiness timing.
+ * Every transport with a remote or local user pushes it downstream from its
+ * input when that user connects, alongside the transport's
+ * `on_client_connected` event. A transport with several participants pushes it
+ * for each one. Local transports push it when their input starts, since the
+ * user is present from the beginning.
  */
 export class ClientConnectedFrame extends SystemFrame {}
 
@@ -3438,6 +3665,56 @@ export class TTSUpdateSettingsFrame extends ServiceUpdateSettingsFrame<TTSSettin
 /** Frame for updating STT service settings. */
 export class STTUpdateSettingsFrame extends ServiceUpdateSettingsFrame<STTSettings> {}
 
+export interface UserTurnIdleFrameOptions {
+  /** How long nothing has been said, in seconds. */
+  quietSecs: number;
+}
+
+/**
+ * The user has been idle for the idle timeout: it is their turn, and they have said nothing.
+ *
+ * Broadcast by the user aggregator (or a `UserTurnProcessor`) when its
+ * `UserIdleController` reports the user idle, together with its
+ * `on_user_turn_idle` event, so a processor can act on the silence too. The
+ * user is idle while no background work is in progress; with background work
+ * in progress they are waiting, which a `UserWaitingFrame` reports.
+ *
+ * - `quietSecs`: how long nothing has been said, in seconds.
+ */
+export class UserTurnIdleFrame extends SystemFrame {
+  quietSecs: number;
+
+  constructor(options: UserTurnIdleFrameOptions) {
+    super(options);
+    this.quietSecs = options.quietSecs;
+  }
+}
+
+export interface UserWaitingFrameOptions {
+  /** How long nothing has been said, in seconds. */
+  quietSecs: number;
+}
+
+/**
+ * The user has waited quietly on background work for the waiting timeout.
+ *
+ * Broadcast by the user aggregator (or a `UserTurnProcessor`) when its
+ * `UserIdleController` reports the user waiting, together with its
+ * `on_user_waiting` event. Background work is what a
+ * `BackgroundWorkStartedFrame` announced and no `BackgroundWorkFinishedFrame`
+ * has ended.
+ *
+ * - `quietSecs`: how long nothing has been said, in seconds.
+ */
+export class UserWaitingFrame extends SystemFrame {
+  quietSecs: number;
+
+  constructor(options: UserWaitingFrameOptions) {
+    super(options);
+    this.quietSecs = options.quietSecs;
+  }
+}
+
 export interface UserIdleTimeoutUpdateFrameOptions {
   /** The new idle timeout in seconds. 0 disables idle detection. */
   timeout: number;
@@ -3448,8 +3725,8 @@ export interface UserIdleTimeoutUpdateFrameOptions {
  *
  * Setting timeout to 0 disables idle detection. Setting a positive value
  * enables it. Updates apply immediately: a running idle timer restarts with
- * the new duration, and if the bot is waiting for the user to speak the timer
- * is armed right away.
+ * the new duration, and if the bot is waiting for the user to speak, with no
+ * background work in progress, the timer is armed right away.
  *
  * - `timeout`: the new idle timeout in seconds. 0 disables idle detection.
  */
@@ -3457,6 +3734,31 @@ export class UserIdleTimeoutUpdateFrame extends SystemFrame {
   timeout: number;
 
   constructor(options: UserIdleTimeoutUpdateFrameOptions) {
+    super(options);
+    this.timeout = options.timeout;
+  }
+}
+
+export interface UserWaitingTimeoutUpdateFrameOptions {
+  /** The new waiting timeout in seconds. 0 disables waiting detection. */
+  timeout: number;
+}
+
+/**
+ * Frame for updating the user waiting timeout at runtime.
+ *
+ * Setting timeout to 0 disables waiting detection. Setting a positive value
+ * enables it. Updates apply immediately: a running waiting timer restarts with
+ * the new duration, and if the user is waiting on background work the timer
+ * is armed right away.
+ *
+ * - `timeout`: the new waiting timeout in seconds. 0 disables waiting
+ *   detection.
+ */
+export class UserWaitingTimeoutUpdateFrame extends SystemFrame {
+  timeout: number;
+
+  constructor(options: UserWaitingTimeoutUpdateFrameOptions) {
     super(options);
     this.timeout = options.timeout;
   }
@@ -3484,8 +3786,15 @@ export class VADParamsUpdateFrame extends ControlFrame {
   }
 }
 
-/** Base control frame for audio filter operations. */
-export class FilterControlFrame extends ControlFrame {}
+/**
+ * Base control frame for audio filter operations.
+ *
+ * A filter setting holds until the next one changes it, so an interruption
+ * doesn't drop the frame.
+ */
+export class FilterControlFrame extends ControlFrame {
+  override interruptible = false;
+}
 
 export interface FilterUpdateSettingsFrameOptions {
   /** Dictionary of filter setting name to value mappings. */
@@ -3535,8 +3844,15 @@ export class AudioBufferStopRecordingFrame extends ControlFrame {
   override interruptible = false;
 }
 
-/** Base control frame for audio mixer operations. */
-export class MixerControlFrame extends ControlFrame {}
+/**
+ * Base control frame for audio mixer operations.
+ *
+ * The frame takes effect in order with the audio before it, and an
+ * interruption doesn't drop it.
+ */
+export class MixerControlFrame extends ControlFrame {
+  override interruptible = false;
+}
 
 export interface MixerUpdateSettingsFrameOptions {
   /** Dictionary of mixer setting name to value mappings. */

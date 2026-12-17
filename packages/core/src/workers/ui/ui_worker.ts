@@ -19,7 +19,7 @@
  *   injected `<ui_event>` text is identical across ports.
  */
 
-import { Event, rethrowIfCancelled, time } from "@pipedog/asyncio";
+import { Future, rethrowIfCancelled, time } from "@pipedog/asyncio";
 import type {
   BusJobRequestMessage,
   BusJobResponseMessage,
@@ -47,15 +47,10 @@ import {
   type YesNoResult,
 } from "../../classifiers/base_classifier.ts";
 import { LLMClassifier } from "../../classifiers/llm/classifier.ts";
-import {
-  type Frame,
-  LLMContextFrame,
-  LLMMessagesAppendFrame,
-  LLMMessagesUpdateFrame,
-} from "../../frames/frames.ts";
+import { LLMMessagesAppendFrame, LLMMessagesUpdateFrame } from "../../frames/frames.ts";
 import { type JobGroup, type JobGroupResponse, JobStatus } from "../../pipeline/job_context.ts";
 import { job } from "../../pipeline/job_decorator.ts";
-import { type LLMContext, LLMSpecificMessage } from "../../processors/aggregators/llm_context.ts";
+import type { LLMContext } from "../../processors/aggregators/llm_context.ts";
 import type {
   AssistantTurnStoppedMessage,
   LLMAssistantAggregator,
@@ -72,8 +67,8 @@ import {
 import type { LLMService } from "../../services/llm_service.ts";
 import { logger } from "../../utils/logger.ts";
 import { pyJsonDumps } from "../../utils/py_json.ts";
-import type { JobGroupOptions } from "../base_worker.ts";
-import { LLMContextWorker } from "../llm/llm_context_worker.ts";
+import { LLMContextWorker, type LLMContextWorkerOptions } from "../llm/llm_context_worker.ts";
+import { UIStateLLMExtension } from "./llm_extension.ts";
 import { _collectUiEventHandlers } from "./ui_event_decorator.ts";
 import { UI_STATE_PROMPT_GUIDE } from "./ui_prompts.ts";
 
@@ -123,6 +118,13 @@ function isPlainObject(value: unknown): value is Dict {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Python truthiness of a JSON value: empty lists and dicts are falsy too. */
+function _pyTruthy(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  if (isPlainObject(value)) return Object.keys(value).length > 0;
+  return Boolean(value);
+}
+
 function isInt(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value);
 }
@@ -142,30 +144,19 @@ export class UnknownScreenActionError extends Error {
   override name = "UnknownScreenActionError";
 }
 
-/** A pending job answer (upstream: an `asyncio.Future`). */
-class _PendingAnswer {
-  readonly #event = new Event();
-  #result: { response: Dict | null; status: JobStatus } | null = null;
-
-  done(): boolean {
-    return this.#event.isSet();
-  }
-
-  setResult(result: { response: Dict | null; status: JobStatus }): void {
-    if (this.done()) {
-      throw new Error("result is already set");
-    }
-    this.#result = result;
-    this.#event.set();
-  }
-
-  async wait(): Promise<{ response: Dict | null; status: JobStatus }> {
-    await this.#event.wait();
-    return this.#result as { response: Dict | null; status: JobStatus };
-  }
+/** What `respondToJob` hands the in-flight `_runLlmTurn`. */
+interface _PendingAnswer {
+  response: Dict | null;
+  status: JobStatus;
 }
 
-export interface UIWorkerOptions {
+/**
+ * Options for `UIWorker`. Anything else `LLMContextWorker` takes (and, through
+ * it, `PipelineWorker`, such as `enableTracing` or `observers`) is forwarded
+ * unchanged; `active` and `deferToolFrames` are fixed by the worker.
+ */
+export interface UIWorkerOptions
+  extends Omit<LLMContextWorkerOptions, "name" | "active" | "deferToolFrames"> {
   /** Unique name for this worker. */
   name: string;
   /** The LLM service. */
@@ -196,8 +187,8 @@ export interface UIWorkerOptions {
   injectEvents?: boolean;
   /**
    * When true (the default), append the latest `<ui_state>` snapshot to the
-   * context before every inference (via the LLM's `on_before_process_frame`
-   * hook). Set false to inject manually with `injectUiState()`.
+   * context before every inference that answers a user turn. Set false to
+   * inject manually with `injectUiState()`.
    */
   autoInjectUiState?: boolean;
   /**
@@ -211,7 +202,7 @@ export interface UIWorkerOptions {
    */
   keepHistory?: boolean;
   /**
-   * Wire-format guide appended to the LLM's `systemInstruction` so it can
+   * Wire-format guide added to the LLM's `systemInstruction` so it can
    * parse the `<ui_state>` / `<ui_event>` messages. Defaults to
    * `UI_STATE_PROMPT_GUIDE`; pass a string to override or null to disable.
    * Living in `systemInstruction`, it survives context resets.
@@ -281,7 +272,6 @@ export interface UIWorkerOptions {
 export class UIWorker extends LLMContextWorker {
   protected _classifier: BaseClassifier;
   protected _injectEvents: boolean;
-  protected _autoInjectUiState: boolean;
   protected _keepHistory: boolean;
   protected _uiEventHandlers: Map<string, (...args: any[]) => any>;
   // Latest accessibility snapshot received from the client. Updated in
@@ -294,11 +284,20 @@ export class UIWorker extends LLMContextWorker {
   protected _currentJob: BusJobRequestMessage | null = null;
   // Resolved by `respondToJob` to hand the result back to the in-flight
   // `_runLlmTurn` handler, which then sends the job response.
-  protected _pending: _PendingAnswer | null = null;
+  protected _pending: Future<_PendingAnswer> | null = null;
 
   /** Initialize the UIWorker. */
   constructor(options: UIWorkerOptions) {
+    const {
+      classifier,
+      injectEvents,
+      autoInjectUiState,
+      keepHistory,
+      promptGuide: promptGuideOption,
+      ...rest
+    } = options;
     super({
+      ...rest,
       name: options.name,
       llm: options.llm,
       active: true,
@@ -306,42 +305,22 @@ export class UIWorker extends LLMContextWorker {
       context: options.context ?? null,
       assistantParams: options.assistantParams ?? null,
     });
-    // Auto-append the UI wire-format guide to the LLM's system instruction so
-    // the author doesn't have to concatenate it manually and it survives the
-    // per-job context reset. Pass a string to `promptGuide` to override the
-    // text, or null to disable.
-    const promptGuide =
-      options.promptGuide === undefined ? UI_STATE_PROMPT_GUIDE : options.promptGuide;
-    if (promptGuide) {
-      this.llm.appendSystemInstruction(promptGuide);
-    }
-    this._classifier = options.classifier || new LLMClassifier({ llm: options.llm });
-    this._injectEvents = options.injectEvents ?? true;
-    this._autoInjectUiState = options.autoInjectUiState ?? true;
-    this._keepHistory = options.keepHistory ?? false;
+    const promptGuide = promptGuideOption === undefined ? UI_STATE_PROMPT_GUIDE : promptGuideOption;
+    // The LLM's half of reading the screen: the wire-format guide in its
+    // system instruction, where it survives the per-job context reset, and
+    // the latest snapshot appended before each inference that answers a
+    // user turn. The snapshot is a normal, persistent developer message;
+    // growth is managed by `keepHistory` + context summarization.
+    this.llm.addExtension(
+      new UIStateLLMExtension({
+        promptGuide,
+        render: (autoInjectUiState ?? true) ? () => this.renderUiState() : null,
+      }),
+    );
+    this._classifier = classifier ?? new LLMClassifier({ llm: options.llm });
+    this._injectEvents = injectEvents ?? true;
+    this._keepHistory = keepHistory ?? false;
     this._uiEventHandlers = _collectUiEventHandlers(this);
-
-    // Auto-inject the current `<ui_state>` snapshot into the context just
-    // before each inference. Driven by the LLM's `on_before_process_frame` so
-    // it fires whenever the worker runs its LLM (e.g. a `respond` job),
-    // appending the snapshot to the same context the request is built from.
-    // The snapshot is a normal, persistent developer message; growth is
-    // managed by `keepHistory` + context summarization.
-    this.llm.addEventHandler("on_before_process_frame", async (_llm: unknown, frame: Frame) => {
-      if (!(this._autoInjectUiState && frame instanceof LLMContextFrame)) {
-        return;
-      }
-      // Only inject on a user-turn-initiating inference, not the follow-up
-      // inference the LLM runs after a tool result (which would stack a
-      // duplicate `<ui_state>` within the same turn).
-      if (!_isUserTurn(frame.context)) {
-        return;
-      }
-      const content = this.renderUiState();
-      if (content) {
-        frame.context.addMessage({ role: "developer", content });
-      }
-    });
 
     // The reply the LLM writes answers the in-flight job, unless a tool is
     // answering it: a reply that comes with tool calls is a preamble.
@@ -743,7 +722,7 @@ export class UIWorker extends LLMContextWorker {
     const value = payload.value;
     let answer: Dict;
     try {
-      answer = await this._screen(action, target, value ? String(value) : null);
+      answer = await this._screen(action, target, _pyTruthy(value) ? String(value) : null);
     } catch (e) {
       rethrowIfCancelled(e);
       if (!(e instanceof ClassifierError) && !(e instanceof UnknownScreenActionError)) throw e;
@@ -779,8 +758,8 @@ export class UIWorker extends LLMContextWorker {
    *
    * Body of the built-in `respond` job. Records the in-flight job, clears the
    * context when `keepHistory` is false, appends the rendered query, and runs
-   * the LLM (the current `<ui_state>` is injected by the
-   * `on_before_process_frame` hook). Then blocks until the LLM's reply ends
+   * the LLM (the current `<ui_state>` is injected by the worker's
+   * `UIStateLLMExtension` on the LLM). Then blocks until the LLM's reply ends
    * the turn or a `tool` calls `respondToJob`, which chooses how the answer
    * is delivered, and sends the job response.
    *
@@ -791,7 +770,7 @@ export class UIWorker extends LLMContextWorker {
    */
   protected async _runLlmTurn(message: BusJobRequestMessage): Promise<void> {
     this._currentJob = message;
-    const pending = new _PendingAnswer();
+    const pending = new Future<_PendingAnswer>();
     this._pending = pending;
     try {
       if (!this._keepHistory) {
@@ -801,15 +780,15 @@ export class UIWorker extends LLMContextWorker {
       // request to act on, whereas the SDK-injected <ui_state> / <ui_event>
       // messages are the "developer" (programmatic context) content. The
       // "user" role also marks the turn boundary that gates <ui_state>
-      // injection -- see _isUserTurn() and the on_before_process_frame hook
-      // in the constructor (a non-user tail would skip the snapshot).
+      // injection by the UIStateLLMExtension (a non-user tail would skip
+      // the snapshot).
       await this.queueFrame(
         new LLMMessagesAppendFrame({
           messages: [{ role: "user", content: this.renderQuery(message) }],
           runLlm: true,
         }),
       );
-      const result = await pending.wait();
+      const result = await pending;
       await this.sendJobResponse(message.jobId, result.response, { status: result.status });
     } finally {
       this._currentJob = null;
@@ -857,19 +836,9 @@ export class UIWorker extends LLMContextWorker {
     pending.setResult({ response, status });
   }
 
-  /**
-   * Dispatch a job group and announce it to the client.
-   *
-   * @param workerNames Names of the workers to send the job to.
-   * @param options Everything `BaseWorker.createJobGroupAndRequestJob` takes,
-   *   forwarded unchanged.
-   * @returns The created `JobGroup`.
-   */
-  override async createJobGroupAndRequestJob(
-    workerNames: string[],
-    options: JobGroupOptions = {},
-  ): Promise<JobGroup> {
-    const group = await super.createJobGroupAndRequestJob(workerNames, options);
+  /** Announce a new job group to the client, before its requests go out. */
+  override async onJobGroupCreated(group: JobGroup): Promise<void> {
+    await super.onJobGroupCreated(group);
     await this.sendBusMessage(
       new BusUIJobGroupStartedMessage({
         source: this.name,
@@ -881,7 +850,6 @@ export class UIWorker extends LLMContextWorker {
         at: Math.trunc(time() * 1000),
       }),
     );
-    return group;
   }
 
   /**
@@ -1262,23 +1230,6 @@ export class UIWorker extends LLMContextWorker {
       );
     }
   }
-}
-
-/**
- * Whether the context's last message is the user's turn.
- *
- * Distinguishes a fresh user-turn inference (tail is the user message) from
- * the follow-up inference the LLM runs after a tool result (tail is the tool
- * result / assistant output), so the `<ui_state>` snapshot is injected once
- * per turn rather than again on each tool round.
- */
-export function _isUserTurn(context: LLMContext): boolean {
-  const messages = context.messages;
-  if (messages.length === 0) {
-    return false;
-  }
-  const last = messages[messages.length - 1];
-  return isPlainObject(last) && !(last instanceof LLMSpecificMessage) && last.role === "user";
 }
 
 /**

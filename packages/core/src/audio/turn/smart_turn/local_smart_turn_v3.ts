@@ -18,17 +18,16 @@
  * - The model is not in core; `smartTurnModelPath` defaults to the upstream
  *   file name and is handed to `createSession` as is (`@pipedog/audio-smart-turn`
  *   ships the file).
- * - Resampling to 16 kHz uses the resampler engine (`audio/resamplers/engine`)
- *   instead of soxr. `_predictEndpoint` makes sure it is loaded before the
- *   (synchronous) `_resampleToModelRate` runs.
+ * - Resampling to 16 kHz uses `Resampler` from `audio/resamplers/sinc_filter`,
+ *   pipedog's pure-TypeScript stand-in for upstream's `pipecat_resampler`
+ *   C extension (same lengths and alignment, not bit-identical samples).
  * - `PIPECAT_SMART_TURN_LOG_DATA` WAV dumps need a filesystem, which core
  *   doesn't use; the dump is a stub that logs a warning.
  */
 
 import { envTruthy } from "../../../utils/env.ts";
 import { logger } from "../../../utils/logger.ts";
-import { getResamplerEngine } from "../../resamplers/engine.ts";
-import { soxrResample } from "../../resamplers/soxr_resampler.ts";
+import { Resampler } from "../../resamplers/sinc_filter.ts";
 import {
   computeWhisperLogMelFeatures,
   WHISPER_NUM_FRAMES,
@@ -75,6 +74,12 @@ export type SmartTurnSessionFactory = (
   modelPath: string,
   options: SmartTurnSessionOptions,
 ) => Promise<SmartTurnInferenceSession>;
+
+/** numpy's `rint`: round half to even. */
+function rint(x: number): number {
+  const r = Math.round(x);
+  return r - x === 0.5 && r % 2 !== 0 ? r - 1 : r;
+}
 
 /** The model file upstream bundles, and the default `smartTurnModelPath`. */
 const DEFAULT_MODEL_NAME = "smart-turn-v3.2-cpu.onnx";
@@ -139,6 +144,7 @@ function truncateAudioToLastNSeconds(
  */
 export class LocalSmartTurnAnalyzerV3 extends BaseSmartTurn {
   protected _logData: boolean;
+  protected _resampler: Resampler | null = null;
   protected _smartTurnModelPath: string;
   protected _sessionOptions: SmartTurnSessionOptions;
   protected _createSession: SmartTurnSessionFactory;
@@ -225,7 +231,7 @@ export class LocalSmartTurnAnalyzerV3 extends BaseSmartTurn {
   /**
    * Resample audio to the model's expected sample rate (16 kHz).
    *
-   * @param audioArray Audio data as a float32 array.
+   * @param audioArray Audio data as a float32 array, normalized to [-1, 1].
    * @returns Resampled audio array at 16 kHz.
    */
   protected _resampleToModelRate(audioArray: Float32Array): Float32Array {
@@ -234,7 +240,21 @@ export class LocalSmartTurnAnalyzerV3 extends BaseSmartTurn {
       return audioArray;
     }
 
-    return soxrResample(audioArray, actualRate, MODEL_SAMPLE_RATE, "HQ");
+    let resampler = this._resampler;
+    if (!resampler || resampler.inRate !== actualRate) {
+      resampler = this._resampler = new Resampler(actualRate, MODEL_SAMPLE_RATE);
+    }
+    // The audio comes from int16 samples, so it converts back to them exactly.
+    const audioInt16 = new Int16Array(audioArray.length);
+    for (let i = 0; i < audioArray.length; i++) {
+      const v = rint((audioArray[i] as number) * 32768);
+      audioInt16[i] = v < -32768 ? -32768 : v > 32767 ? 32767 : v;
+    }
+    const bytes = resampler.resample(audioInt16);
+    const resampled = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.length >> 1);
+    const out = new Float32Array(resampled.length);
+    for (let i = 0; i < resampled.length; i++) out[i] = (resampled[i] as number) / 32768.0;
+    return out;
   }
 
   /** Predict end-of-turn using local ONNX model. */
@@ -248,10 +268,6 @@ export class LocalSmartTurnAnalyzerV3 extends BaseSmartTurn {
     const actualRate = this._sampleRate || MODEL_SAMPLE_RATE;
 
     // Resample to 16 kHz if the pipeline uses a different sample rate
-    if (actualRate !== MODEL_SAMPLE_RATE) {
-      // soxr is synchronous; our engine may still need loading.
-      await getResamplerEngine();
-    }
     audioArray = this._resampleToModelRate(audioArray);
 
     // Truncate to 8 seconds (keeping the end) or pad to 8 seconds

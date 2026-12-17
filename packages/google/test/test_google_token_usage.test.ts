@@ -6,36 +6,30 @@
 
 /** Tests for the token usage reported by GoogleLLMService. */
 
-import { expect, mock, test } from "bun:test";
+import { expect, test } from "bun:test";
 
 import { GenerateContentResponse } from "@google/genai";
-import type { LLMTokenUsage } from "@pipedog/core/metrics/metrics";
-import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
-import { GoogleLLMService } from "../src/llm.ts";
+import { MetricsFrame } from "@pipedog/core/frames/frames";
+import { type LLMTokenUsage, LLMUsageMetricsData } from "@pipedog/core/metrics/metrics";
+import { chunks, FakeGenaiModels, googleLlmService, runContext } from "./google_llm_helpers.ts";
 
 function response(fields: Partial<GenerateContentResponse>): GenerateContentResponse {
   return Object.assign(new GenerateContentResponse(), fields);
 }
 
 /** Stream canned chunks through the service and return the usage it reported. */
-async function reportedUsage(...chunks: GenerateContentResponse[]): Promise<LLMTokenUsage> {
-  const service = new GoogleLLMService({ apiKey: "test-key" });
-  const startLlmUsageMetrics = mock(async (_usage: LLMTokenUsage) => {});
-  (service as any).startLlmUsageMetrics = startLlmUsageMetrics;
+async function reportedUsage(...responses: GenerateContentResponse[]): Promise<LLMTokenUsage> {
+  const service = googleLlmService(new FakeGenaiModels([chunks(...responses)]));
 
-  async function* generator() {
-    for (const chunk of chunks) {
-      yield chunk;
-    }
-  }
+  const [frames] = await runContext(service, null, { usageMetrics: true });
 
-  (service as any)._streamContent = async (_context: LLMContext) => generator();
-  (service as any).pushFrame = async (_frame: unknown, _direction?: unknown) => {};
-
-  await (service as any)._processContext(new LLMContext());
-
-  expect(startLlmUsageMetrics).toHaveBeenCalledTimes(1);
-  return startLlmUsageMetrics.mock.calls[0]![0];
+  const usage = frames
+    .filter((frame): frame is MetricsFrame => frame instanceof MetricsFrame)
+    .flatMap((frame) => frame.data)
+    .filter((data): data is LLMUsageMetricsData => data instanceof LLMUsageMetricsData)
+    .map((data) => data.value);
+  expect(usage.length).toBe(1);
+  return usage[0]!;
 }
 
 test("test_thinking_tokens_are_counted_as_completion_tokens", async () => {

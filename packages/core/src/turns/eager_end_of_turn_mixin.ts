@@ -13,11 +13,7 @@ import { logger } from "../utils/logger.ts";
 import { type Ctor, defineMixin } from "../utils/mixin.ts";
 import { timeNowIso8601 } from "../utils/time.ts";
 import type { EagerMatchPolicy } from "./user_stop/index.ts";
-import {
-  EagerUserTurnStrategies,
-  ExternalUserTurnStrategies,
-  type UserTurnStrategies,
-} from "./user_turn_strategies.ts";
+import { EagerUserTurnStrategies } from "./user_turn_strategies.ts";
 
 /** Options read by EagerEndOfTurnSTTServiceMixin from the constructor options. */
 export interface EagerEndOfTurnSTTServiceMixinOptions {
@@ -46,7 +42,9 @@ export interface EagerEndOfTurnSTTServiceMixin {
   /** Whether a prediction is awaiting a committed end of turn. */
   readonly eagerEndOfTurnPending: boolean;
 
-  recommendedUserTurnStrategies(options: { enableInterruptions: boolean }): UserTurnStrategies;
+  eagerUserTurnStrategies(options: {
+    enableInterruptions: boolean;
+  }): EagerUserTurnStrategies | null;
   _pushEagerEndOfTurn(
     transcript: string,
     options: { userId: string; language?: Language | null; result?: unknown },
@@ -79,6 +77,14 @@ export interface EagerEndOfTurnSTTServiceMixin {
  * All three are safe to call when no prediction is outstanding, and all three
  * are inert while `enableEagerEndOfTurn` is off, so a service can call them
  * wherever its protocol reports a prediction without guarding each one.
+ *
+ * The service decides which turn strategies it recommends. While eager end of
+ * turn is on, `eagerUserTurnStrategies()` builds the ones that answer its
+ * predictions.
+ *
+ * The deprecated `recommended_user_turn_strategies()` is not ported: use
+ * `eagerUserTurnStrategies()`, and recommend ExternalUserTurnStrategies from
+ * the service while eager end of turn is off.
  *
  * The base must be a FrameProcessor (upstream's mixin subclasses it).
  * Upstream: `class XSTTService(EagerEndOfTurnSTTServiceMixin, STTService)`
@@ -113,21 +119,21 @@ export const EagerEndOfTurnSTTServiceMixin = defineMixin<
     }
 
     /**
-     * Build the turn strategies this service recommends.
+     * Build the turn strategies that answer this service's predictions.
      *
-     * Both recommendations leave turn detection to the service. The eager one
-     * additionally answers a predicted end of turn, which only makes sense for
-     * a service configured to report one.
+     * They leave turn detection to the service and answer a predicted end of
+     * turn while the turn is still open.
      *
      * @param options.enableInterruptions Whether a proposal starting a turn
      *   should interrupt the bot.
-     * @returns Strategies for the caller's `STTMetadataFrame`.
+     * @returns Strategies for the caller's `STTMetadataFrame`, or null while
+     *   eager end of turn is off, leaving the recommendation to the service.
      */
-    recommendedUserTurnStrategies(options: { enableInterruptions: boolean }): UserTurnStrategies {
+    eagerUserTurnStrategies(options: {
+      enableInterruptions: boolean;
+    }): EagerUserTurnStrategies | null {
       if (!this._enableEagerEndOfTurn) {
-        return new ExternalUserTurnStrategies({
-          enableInterruptions: options.enableInterruptions,
-        });
+        return null;
       }
 
       return new EagerUserTurnStrategies({

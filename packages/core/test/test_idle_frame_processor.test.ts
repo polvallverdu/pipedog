@@ -12,12 +12,6 @@ import { TextFrame, TranscriptionFrame } from "../src/frames/frames.ts";
 import { IdleFrameProcessor } from "../src/processors/idle_frame_processor.ts";
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
 
-/** Exposes the protected members the regression test pokes at, as upstream does. */
-interface IdleInternals {
-  _idleEvent: Event;
-  _idleTaskHandler(): Promise<void>;
-}
-
 describe("TestIdleFrameProcessor", () => {
   test("test_basic_idle_detection", async () => {
     // Test that idle callback is triggered after timeout.
@@ -61,22 +55,24 @@ describe("TestIdleFrameProcessor", () => {
     expect(callbackCalled.isSet()).toBe(false);
   });
 
-  test("test_signal_preserved_during_callback", async () => {
-    // Regression: event set during callback must not be cleared.
-    class _Sentinel extends Error {}
+  test("test_cleanup_leaves_no_tasks_running", async () => {
+    // Cleanup cancels the processor's own tasks as well as the idle task.
+    const idleCallback = async (_processor: IdleFrameProcessor) => {};
 
-    const callback = async (proc: IdleFrameProcessor) => {
-      (proc as unknown as IdleInternals)._idleEvent.set();
-      throw new _Sentinel();
-    };
+    const processor = new IdleFrameProcessor({ callback: idleCallback, timeout: 5 });
 
-    const processor = new IdleFrameProcessor({ callback, timeout: 0.01 });
-    const internals = processor as unknown as IdleInternals;
-    internals._idleEvent = new Event();
+    await runTest(processor, {
+      framesToSend: [new TextFrame({ text: "hello" })],
+      expectedDownFrames: [TextFrame],
+    });
 
-    await expect(internals._idleTaskHandler()).rejects.toThrow(_Sentinel);
-
-    expect(internals._idleEvent.isSet()).toBe(true);
+    // DIVERGENCE: JS has no `asyncio.all_tasks()`; the tasks still running are
+    // read from the task manager that created the processor's tasks.
+    const leftover = processor.taskManager
+      .currentTasks()
+      .filter((t) => !t.done() && t.getName().startsWith(`${processor}::`))
+      .map((t) => t.getName());
+    expect(leftover).toEqual([]);
   });
 
   test("test_specific_frame_types", async () => {

@@ -14,7 +14,11 @@
  * labels and how sure it is of each, or a measure such as speech rate. It
  * declares the signals it reports with `PerceptionCapabilities`, and
  * broadcasts them at start in a `PerceptionMetadataFrame`, so the LLM can be
- * told how to read them.
+ * told how to read them. A turn read more than once is merged with
+ * `mergePerception`, keeping the higher of each signal. A producer after
+ * another adds its reading to the one the transcription carries and declares
+ * both producers' signals together, so the latest declaration names every signal
+ * a transcription can carry.
  *
  * **Alpha.** These types are likely to change between releases.
  */
@@ -96,6 +100,34 @@ export class PerceptionCapabilities {
   constructor(options: PerceptionCapabilitiesOptions = {}) {
     this.signals = options.signals ?? [];
   }
+
+  /**
+   * Merge another producer's signals into these.
+   *
+   * A signal both report keeps every label either can report and the first
+   * description that isn't empty.
+   *
+   * @param other The other producer's signals.
+   * @returns The signals of both, these first.
+   */
+  merge(other: PerceptionCapabilities): PerceptionCapabilities {
+    const mergedTerm = (earlier: PerceptionTerm, term: PerceptionTerm): PerceptionTerm => {
+      const added = term.labels.filter((label) => !earlier.labels.includes(label));
+      const labels = [...earlier.labels, ...added];
+      return new PerceptionTerm({
+        name: term.name,
+        description: earlier.description || term.description,
+        labels,
+      });
+    };
+
+    const terms = new Map<string, PerceptionTerm>(this.signals.map((term) => [term.name, term]));
+    for (const term of other.signals) {
+      const earlier = terms.get(term.name);
+      terms.set(term.name, earlier ? mergedTerm(earlier, term) : term);
+    }
+    return new PerceptionCapabilities({ signals: [...terms.values()] });
+  }
 }
 
 /** Python's `format(value, ".2f")`: two decimals, an exact tie rounded to even. */
@@ -154,4 +186,47 @@ export function formatPerception(signals: PerceptionSignal[]): string {
     return `[${signal.name} ${pairs}]`;
   };
   return `(${signals.map((signal) => category(signal)).join(",")})`;
+}
+
+/**
+ * Merge a reading into the readings of the same turn so far, keeping the higher of each.
+ *
+ * A signal read as a value keeps its highest value. A signal read as labels
+ * keeps every label either reading has, each with its highest confidence,
+ * likeliest first. A signal only one of them has is kept as it is, and the
+ * signals stay in the order they were first read.
+ *
+ * @param merged The readings merged so far, or null before the first.
+ * @param reading The reading to merge in.
+ * @returns The merged reading.
+ */
+export function mergePerception(
+  merged: PerceptionSignal[] | null,
+  reading: PerceptionSignal[],
+): PerceptionSignal[] {
+  const mergedSignal = (earlier: PerceptionSignal, signal: PerceptionSignal): PerceptionSignal => {
+    if (earlier.labels.length > 0 || signal.labels.length > 0) {
+      const confidences = new Map<string, number>(earlier.labels);
+      for (const [label, confidence] of signal.labels) {
+        confidences.set(label, Math.max(confidence, confidences.get(label) ?? confidence));
+      }
+      // A stable sort, as Python's sorted.
+      const likeliest = [...confidences.entries()].sort((a, b) => b[1] - a[1]);
+      return new PerceptionSignal({ name: signal.name, labels: likeliest });
+    }
+    const values = [earlier.value, signal.value].filter((value): value is number => value !== null);
+    return new PerceptionSignal({
+      name: signal.name,
+      value: values.length > 0 ? Math.max(...values) : null,
+    });
+  };
+
+  const signals = new Map<string, PerceptionSignal>(
+    (merged ?? []).map((signal) => [signal.name, signal]),
+  );
+  for (const signal of reading) {
+    const earlier = signals.get(signal.name);
+    signals.set(signal.name, earlier ? mergedSignal(earlier, signal) : signal);
+  }
+  return [...signals.values()];
 }

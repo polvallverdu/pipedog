@@ -27,6 +27,8 @@ import {
   Event,
   gather,
   Lock,
+  monotonic,
+  shield,
   sleep,
   type Task,
   type TaskFn,
@@ -267,6 +269,8 @@ function checkWorkerNames(worker: BaseWorker, workerNames: readonly unknown[]): 
  * - `onJobUpdate(message)`: Called when a worker sends a progress update.
  * - `onJobUpdateRequested(message)`: Called when the requester asks for a
  *   progress update.
+ * - `onJobGroupCreated(group)`: Called when this worker creates a job group,
+ *   before its requests go out.
  * - `onJobCompleted(result)`: Called when all workers in a job group have
  *   responded.
  * - `onJobError(message)`: Called when a worker errors and the group is
@@ -289,6 +293,7 @@ function checkWorkerNames(worker: BaseWorker, workerNames: readonly unknown[]): 
  * - on_job_response: A worker sent a response.
  * - on_job_update: A worker sent a progress update.
  * - on_job_update_requested: Requester asked for a progress update.
+ * - on_job_group_created: This worker created a job group.
  * - on_job_completed: All workers in a job group responded.
  * - on_job_error: A worker errored and the group was cancelled.
  * - on_job_stream_start: A worker started streaming.
@@ -363,6 +368,7 @@ export class BaseWorker extends BusSubscriber(BaseObject) {
     this._registerEventHandler("on_job_response");
     this._registerEventHandler("on_job_update");
     this._registerEventHandler("on_job_update_requested");
+    this._registerEventHandler("on_job_group_created");
     this._registerEventHandler("on_job_completed");
     this._registerEventHandler("on_job_error");
     this._registerEventHandler("on_job_stream_start");
@@ -715,6 +721,13 @@ export class BaseWorker extends BusSubscriber(BaseObject) {
    * Override to send back a progress update via `sendJobUpdate()`.
    */
   async onJobUpdateRequested(_message: BusJobUpdateRequestMessage): Promise<void> {}
+
+  /**
+   * Called when this worker creates a job group, before its requests go out.
+   *
+   * If this raises or is cancelled, the group is cancelled.
+   */
+  async onJobGroupCreated(_group: JobGroup): Promise<void> {}
 
   /** Called when all workers in a job group have responded. */
   async onJobCompleted(_result: JobGroupResponse): Promise<void> {}
@@ -1075,6 +1088,7 @@ export class BaseWorker extends BusSubscriber(BaseObject) {
     options: JobGroupOptions = {},
   ): Promise<JobGroup> {
     const groupParams = options.params ?? new JobGroupParams();
+    const started = monotonic();
     const allReady = await this._waitWorkersReady(workerNames);
     try {
       await waitFor(allReady, groupParams.timeout);
@@ -1085,13 +1099,26 @@ export class BaseWorker extends BusSubscriber(BaseObject) {
       throw e;
     }
 
-    const group = this._createJobGroup(workerNames, { params: groupParams });
+    // The timeout covers the wait for readiness too, so the job has what is left of it.
+    let timeout = groupParams.timeout;
+    if (timeout !== null) {
+      timeout = Math.max(timeout - (monotonic() - started), 0.0);
+    }
+    const group = this._createJobGroup(workerNames, { params: groupParams, timeout });
 
-    for (const workerName of workerNames) {
-      await this._sendJobRequest(workerName, group.jobId, {
-        jobName: groupParams.name,
-        payload: groupParams.payload,
-      });
+    try {
+      await this.onJobGroupCreated(group);
+      await this._callEventHandler("on_job_group_created", group);
+      for (const workerName of workerNames) {
+        await this._sendJobRequest(workerName, group.jobId, {
+          jobName: groupParams.name,
+          payload: groupParams.payload,
+        });
+      }
+    } catch (e) {
+      // The caller never gets the group, so nothing else would close it.
+      await shield(() => this.cancelJobGroup(group.jobId, { reason: "request not sent" }));
+      throw e;
     }
 
     return group;
@@ -1440,7 +1467,16 @@ export class BaseWorker extends BusSubscriber(BaseObject) {
         await handler(message);
       }
     } catch (e) {
-      if (!(e instanceof CancelledError)) throw e;
+      if (!(e instanceof CancelledError)) {
+        if (this._activeJobs.has(jobId)) {
+          await this.sendJobResponse(
+            jobId,
+            { error: e instanceof Error ? e.message : String(e) },
+            { status: JobStatus.ERROR },
+          );
+        }
+        throw e;
+      }
     } finally {
       this._jobHandlerTasks.delete(jobId);
     }
@@ -1573,8 +1609,11 @@ export class BaseWorker extends BusSubscriber(BaseObject) {
     await this._trackJobGroupResponse(message.jobId, message.source, message.data);
   }
 
-  protected _createJobGroup(workerNames: string[], options: { params: JobGroupParams }): JobGroup {
-    const { params } = options;
+  protected _createJobGroup(
+    workerNames: string[],
+    options: { params: JobGroupParams; timeout: number | null },
+  ): JobGroup {
+    const { params, timeout } = options;
     const jobId = crypto.randomUUID();
     const group = new JobGroup({
       jobId,
@@ -1585,7 +1624,6 @@ export class BaseWorker extends BusSubscriber(BaseObject) {
     });
     this._jobGroups.set(jobId, group);
 
-    const timeout = params.timeout;
     if (timeout !== null) {
       group.timeoutTask = this.createTask(
         () => this._taskTimeout(jobId, timeout),
@@ -1657,8 +1695,8 @@ export class BaseWorker extends BusSubscriber(BaseObject) {
 
   protected _pushJobGroupEvent(jobId: string, event: JobGroupEvent): void {
     const group = this._jobGroups.get(jobId);
-    if (group?.eventQueue) {
-      group.eventQueue.putNowait(event);
+    if (group) {
+      group.eventQueue?.putNowait(event);
     }
   }
 

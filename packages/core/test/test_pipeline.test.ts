@@ -239,7 +239,10 @@ describe("TestPipelineFlush", () => {
 
     const drive = async (): Promise<void> => {
       await started.wait();
-      const flushing = Array.from({ length: flushes }, () => () => worker.flushPipeline(1.0));
+      const flushing = Array.from(
+        { length: flushes },
+        () => () => worker.flushPipeline({ timeout: 1.0 }),
+      );
       results.push(...(await gather(...flushing)));
       await worker.queueFrame(new EndFrame());
     };

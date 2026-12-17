@@ -102,7 +102,7 @@ import {
 import {
   USER_TURN_COMPLETE_MARKER,
   USER_TURN_INCOMPLETE_SHORT_MARKER,
-} from "../src/turns/user_turn_completion_mixin.ts";
+} from "../src/turns/user_turn_completion.ts";
 import {
   ExternalUserTurnStrategies,
   FilterIncompleteUserTurnStrategies,

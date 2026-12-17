@@ -36,6 +36,45 @@ import { type Ctor, defineMixin } from "../utils/mixin.ts";
 import { exponentialBackoffTime, QuickFailureTracker } from "../utils/network.ts";
 
 /**
+ * Raised instead of opening a connection while failed attempts hold it back.
+ *
+ * `WebsocketService._websocketConnect()` raises it without a handshake,
+ * either during the wait that follows a failed one or once the service has
+ * given up connecting.
+ *
+ * Python's `ConnectionError` subclass; a plain `Error` subclass here.
+ */
+export class WebsocketConnectDeferredError extends Error {
+  override name = "WebsocketConnectDeferredError";
+}
+
+/**
+ * The websocket connection API a websocket service uses.
+ *
+ * A `WebsocketClientConnection` provides it. A service can store anything
+ * else that does, such as a connection that reconnects on its own.
+ */
+export interface WebsocketConnection {
+  /** The connection's state. */
+  readonly state: State;
+  /** Send a message. */
+  send(message: WebsocketData | ArrayBuffer): Promise<void>;
+  /** Receive the next message. */
+  recv(): Promise<WebsocketData>;
+  /**
+   * Send a protocol ping. Upstream returns a future for its pong; see
+   * `WebsocketClientConnection.ping()` for what the `WebSocket` API allows.
+   */
+  ping(): Promise<unknown>;
+  /** Close the connection. */
+  close(): Promise<void>;
+  /** Wait until the connection is closed. */
+  waitClosed(): Promise<void>;
+  /** Iterate over received messages until the connection closes normally. */
+  [Symbol.asyncIterator](): AsyncIterator<WebsocketData>;
+}
+
+/**
  * Reports an error a websocket service ran into.
  *
  * Implemented by the owning service, which usually pairs pushing the error
@@ -122,6 +161,26 @@ export class ConnectionClosedError extends ConnectionClosed {
 
 /** A message received from a websocket: text, or bytes for a binary frame. */
 export type WebsocketData = string | Uint8Array;
+
+/**
+ * The server refused the opening handshake with an HTTP status other than 101
+ * (`websockets.exceptions.InvalidStatus`).
+ *
+ * DIVERGENCE: the standard `WebSocket` API doesn't expose a refused
+ * handshake's response, so only connections opened through `fetch()` (on
+ * Cloudflare Workers) raise it; elsewhere a refused handshake is a plain
+ * `Error`.
+ */
+export class InvalidStatus extends Error {
+  override name = "InvalidStatus";
+  /** The HTTP response that refused the handshake. */
+  readonly response: { status: number; headers: Headers };
+
+  constructor(response: { status: number; headers: Headers }, message?: string) {
+    super(message ?? `server rejected WebSocket connection: HTTP ${response.status}`);
+    this.response = response;
+  }
+}
 
 type Waiter = {
   resolve: (data: WebsocketData) => void;
@@ -332,6 +391,26 @@ export class WebsocketClientConnection {
     }
   }
 
+  /** Wait until the connection is closed. A cancellation point. */
+  async waitClosed(): Promise<void> {
+    await this.#waitClosed(null);
+  }
+
+  /**
+   * Drop the connection without a closing handshake (`transport.abort()` in
+   * `websockets`): it is marked closed with code 1006 at once, releasing
+   * everything waiting on it, and the socket is closed.
+   */
+  abort(): void {
+    if (this.#closed) return;
+    this.#onClose(1006, "");
+    try {
+      this.#ws.close();
+    } catch {
+      // Already closing; nothing else to release.
+    }
+  }
+
   /**
    * Perform the closing handshake, waiting at most `closeTimeout` seconds for
    * the peer to acknowledge it. Logs if the peer never acknowledged it, which
@@ -454,7 +533,10 @@ async function connectWorkersWebSocket(
   }
   const ws = (response as Response & { webSocket?: WebSocket & { accept(): void } }).webSocket;
   if (!ws) {
-    throw new Error(`websocket connection to ${uri} failed: HTTP ${response.status}`);
+    throw new InvalidStatus(
+      { status: response.status, headers: response.headers },
+      `websocket connection to ${uri} failed: HTTP ${response.status}`,
+    );
   }
   ws.accept();
   return ws;
@@ -574,6 +656,12 @@ export interface WebsocketServiceOptions {
 
 /** Members a class gets from the `WebsocketService` mixin. */
 export interface WebsocketService {
+  /**
+   * DIVERGENCE: typed as `WebsocketClientConnection` rather than upstream's
+   * `WebsocketConnection` protocol, so services keep its full API (close
+   * codes, timeouts) without casting. The setter's abort logic only applies
+   * to `WebsocketClientConnection` anyway.
+   */
   _websocket: WebsocketClientConnection | null;
   _reconnectBackoffMinWait: number;
   _reconnectBackoffMaxWait: number;
@@ -584,7 +672,13 @@ export interface WebsocketService {
   _disconnecting: boolean;
   _quickFailureTracker: QuickFailureTracker;
   _lastConnectTime: number;
+  _handshakeFailures: number;
+  _handshakeNotBefore: number;
   readonly _isServiceUsable: boolean;
+  readonly _handshakeWait: number;
+  readonly _connectHeldBack: boolean;
+  _checkConnectAllowed(): void;
+  _recordConnectFailure(error: unknown): Promise<void>;
   _websocketConnect(
     uri: string,
     options?: WebsocketConnectOptions,
@@ -629,6 +723,24 @@ export interface WebsocketService {
  * `FrameProcessor.pushErrorFrame()`, so that giving up and saying so are the
  * same act.
  *
+ * Opening a connection is held back after failed handshakes, wherever the
+ * attempt comes from: a service that connects on demand, for example on each
+ * text to speak, doesn't make a new handshake each time. The first failure
+ * is retried on the next attempt, since a one-off failure shouldn't cost the
+ * next request. After a second failure in a row, `_websocketConnect()`
+ * raises `WebsocketConnectDeferredError` instead of connecting until the
+ * reconnect backoff has passed. A refused handshake's `Retry-After` can ask
+ * for a longer wait after any failure. After `_connectMaxFailures` failed
+ * handshakes in a row it reports the error as permanent and stops connecting
+ * until the service is made usable again. The receive loop's reconnects wait
+ * out their own backoff, so they aren't held back, but their failures count
+ * toward the same limit.
+ *
+ * Errors the mixin reports itself go through `_reportError()`, which only
+ * logs; services override it to push the error. It is left out of the
+ * `WebsocketService` interface so that services can keep their override
+ * `protected`.
+ *
  * A mixin: `class MyService(TTSService, WebsocketService)` upstream is
  * `class MyService extends WebsocketService(TTSService)` here. Its options
  * (`WebsocketServiceOptions`) are read from the constructor's options object.
@@ -638,7 +750,11 @@ export const WebsocketService = defineMixin<
   <B extends Ctor>(base: B) => B & (abstract new (...args: any[]) => WebsocketService)
 >("WebsocketService", <B extends Ctor>(Base: B) => {
   abstract class WebsocketServiceMixin extends Base implements WebsocketService {
-    _websocket: WebsocketClientConnection | null = null;
+    /** Failed handshakes in a row after which the service stops connecting. */
+    static _connectMaxFailures = 4;
+    /** The longest wait, in seconds, a refused handshake's `Retry-After` gets. */
+    static _connectMaxRetryAfter = 30.0;
+
     _reconnectBackoffMinWait: number;
     _reconnectBackoffMaxWait: number;
     _reconnectOnError: boolean;
@@ -653,6 +769,10 @@ export const WebsocketService = defineMixin<
     // survives after being established.
     _quickFailureTracker = new QuickFailureTracker();
     _lastConnectTime = 0.0;
+    // Failed handshakes in a row, and the monotonic time before which no
+    // other handshake starts.
+    _handshakeFailures = 0;
+    _handshakeNotBefore = 0.0;
 
     constructor(...args: any[]) {
       super(...args);
@@ -663,6 +783,41 @@ export const WebsocketService = defineMixin<
       this._wsCloseTimeout = options.wsCloseTimeout ?? WS_CLOSE_TIMEOUT;
       this._wsSendTimeout =
         options.wsSendTimeout === undefined ? WS_SEND_TIMEOUT : options.wsSendTimeout;
+    }
+
+    /**
+     * The connection the service is using, if any.
+     *
+     * Replacing or clearing it aborts a `WebsocketClientConnection` it held
+     * unless that connection is already closed, so the service never loses
+     * track of an open connection. The abort is synchronous: a disconnect
+     * cancelled before its close completes still ends the connection when it
+     * clears the reference. Any other `WebsocketConnection` is left for its
+     * owner to close.
+     *
+     * Stored outside the instance's own fields so it reads null before the
+     * mixin's constructor runs: some subclasses initialize their other bases
+     * first.
+     */
+    get _websocket(): WebsocketClientConnection | null {
+      return websocketConnections.get(this) ?? null;
+    }
+
+    set _websocket(websocket: WebsocketClientConnection | null) {
+      const previous = websocketConnections.get(this) ?? null;
+      if (
+        previous !== websocket &&
+        previous instanceof WebsocketClientConnection &&
+        previous.state !== State.CLOSED
+      ) {
+        logger.debug(`${this}: dropping a websocket connection that is still open, aborting it`);
+        previous.abort();
+      }
+      if (websocket === null) {
+        websocketConnections.delete(this);
+      } else {
+        websocketConnections.set(this, websocket);
+      }
     }
 
     /**
@@ -681,23 +836,150 @@ export const WebsocketService = defineMixin<
      * Wraps `websocketConnect()`, defaulting `closeTimeout` to
      * `wsCloseTimeout` and bounding each send by `wsSendTimeout`. Pass
      * `closeTimeout` explicitly to override it for a service whose peer needs
-     * different closing behavior.
+     * different closing behavior. Failed handshakes hold back the next ones,
+     * as the class describes.
      *
      * @param uri The websocket URI to connect to.
      * @param options Additional options passed to `websocketConnect()`.
      * @returns The connected websocket.
+     * @throws WebsocketConnectDeferredError if failed handshakes hold this one
+     *   back.
      */
     async _websocketConnect(
       uri: string,
       options: WebsocketConnectOptions = {},
     ): Promise<WebsocketClientConnection> {
-      const websocket = await websocketConnect(uri, {
-        ...options,
-        closeTimeout:
-          options.closeTimeout === undefined ? this._wsCloseTimeout : options.closeTimeout,
-      });
+      this._checkConnectAllowed();
+      let websocket: WebsocketClientConnection;
+      try {
+        websocket = await websocketConnect(uri, {
+          ...options,
+          closeTimeout:
+            options.closeTimeout === undefined ? this._wsCloseTimeout : options.closeTimeout,
+        });
+      } catch (e) {
+        rethrowIfCancelled(e);
+        await this._recordConnectFailure(e);
+        throw e;
+      }
+      this._handshakeFailures = 0;
+      this._handshakeNotBefore = 0.0;
       websocket.sendTimeout = this._wsSendTimeout;
       return websocket;
+    }
+
+    /** Seconds left before failed handshakes allow another, or 0. */
+    get _handshakeWait(): number {
+      return Math.max(this._handshakeNotBefore - monotonic(), 0.0);
+    }
+
+    /**
+     * Whether failed handshakes hold back a new one.
+     *
+     * A service that connects on demand can check this to skip connecting
+     * quietly, rather than have `_websocketConnect()` raise
+     * `WebsocketConnectDeferredError`.
+     */
+    get _connectHeldBack(): boolean {
+      if (this._handshakeFailures >= this.#connectMaxFailures) {
+        return !this._isServiceUsable;
+      }
+      return this._handshakeWait > 0;
+    }
+
+    /** `_connectMaxFailures`, read from the class so subclasses can override it. */
+    get #connectMaxFailures(): number {
+      return (this.constructor as { _connectMaxFailures?: number })._connectMaxFailures ?? 4;
+    }
+
+    /** Raise if failed handshakes hold back a new one. */
+    _checkConnectAllowed(): void {
+      if (this._handshakeFailures >= this.#connectMaxFailures) {
+        if (!this._isServiceUsable) {
+          throw new WebsocketConnectDeferredError(
+            `${this} not connecting: gave up after ${this._handshakeFailures} failed attempts`,
+          );
+        }
+        // Made usable again since giving up, so the attempts start over.
+        this._handshakeFailures = 0;
+        this._handshakeNotBefore = 0.0;
+        return;
+      }
+
+      const remaining = this._handshakeWait;
+      if (remaining > 0 && !this._reconnectInProgress) {
+        throw new WebsocketConnectDeferredError(
+          `${this} not connecting for another ${remaining.toFixed(1)}s after ` +
+            `${this._handshakeFailures} failed attempts`,
+        );
+      }
+    }
+
+    /**
+     * Count a failed handshake, then hold the next one back or give up.
+     *
+     * @param error The exception the handshake failed with.
+     */
+    async _recordConnectFailure(error: unknown): Promise<void> {
+      this._handshakeFailures += 1;
+      if (this._handshakeFailures >= this.#connectMaxFailures) {
+        const msg = `${this} failed to connect ${this._handshakeFailures} times in a row: ${errorText(error)}`;
+        await this._reportError(new ErrorFrame({ error: msg, exception: error }), {
+          forceTreatAsPermanent: true,
+        });
+        return;
+      }
+
+      let wait: number;
+      if (this._handshakeFailures === 1) {
+        wait = 0.0;
+      } else {
+        wait = exponentialBackoffTime(
+          this._handshakeFailures - 1,
+          this._reconnectBackoffMinWait,
+          this._reconnectBackoffMaxWait,
+        );
+      }
+      const retryAfter = _retryAfter(error);
+      if (retryAfter !== null) {
+        const maxRetryAfter =
+          (this.constructor as { _connectMaxRetryAfter?: number })._connectMaxRetryAfter ?? 30.0;
+        wait = Math.max(wait, Math.min(retryAfter, maxRetryAfter));
+      }
+      this._handshakeNotBefore = monotonic() + wait;
+      logger.warning(
+        `${this} connection attempt ${this._handshakeFailures} failed, ` +
+          `next one in ${wait.toFixed(1)}s: ${errorText(error)}`,
+      );
+    }
+
+    /**
+     * Report a connection error.
+     *
+     * Services override this to push the error. This default only logs it.
+     *
+     * @param error The error to report.
+     * @param options.forceTreatAsPermanent Whether the error leaves the
+     *   service unusable.
+     */
+    async _reportError(
+      error: ErrorFrame,
+      options: { forceTreatAsPermanent?: boolean } = {},
+    ): Promise<void> {
+      // Upstream's services list `WebsocketService` after their main base
+      // (`class X(TTSService, WebsocketService)`), so a `_report_error` that
+      // base defines wins over this default in the MRO. Here the mixin sits
+      // above the base, so defer to the base's own when it has one.
+      const inherited = (
+        Base.prototype as {
+          _reportError?: (e: ErrorFrame, o: { forceTreatAsPermanent?: boolean }) => Promise<void>;
+        }
+      )._reportError;
+      if (typeof inherited === "function") {
+        await inherited.call(this, error, options);
+        return;
+      }
+      logger.error(`${this} ${error.error}`);
     }
 
     /**
@@ -722,11 +1004,20 @@ export const WebsocketService = defineMixin<
     /**
      * Reconnect the websocket with the current attempt number.
      *
+     * Waits first while failed handshakes still hold back a new one, as when
+     * a refused handshake's `Retry-After` asks for longer than the receive
+     * loop's own backoff.
+     *
      * @param attemptNumber Current retry attempt number for logging.
      * @returns True if reconnection and verification successful.
      * @throws Error if the reconnected websocket fails verification.
      */
     async _reconnectWebsocket(attemptNumber: number): Promise<boolean> {
+      const wait = this._handshakeWait;
+      if (wait) {
+        logger.debug(`${this} waiting ${wait.toFixed(1)}s before reconnecting`);
+        await sleep(wait);
+      }
       logger.warning(`${this} reconnecting (attempt: ${attemptNumber})`);
       await this._disconnectWebsocket();
       await this._connectWebsocket();
@@ -1015,6 +1306,31 @@ export const WebsocketService = defineMixin<
   }
   return WebsocketServiceMixin;
 });
+
+/**
+ * Each mixed-in service's connection (see `WebsocketService._websocket`).
+ * Kept outside the instance so the getter works before the mixin's
+ * constructor has run.
+ */
+const websocketConnections = new WeakMap<object, WebsocketClientConnection>();
+
+/**
+ * The seconds a refused handshake's `Retry-After` header asks to wait, if any.
+ *
+ * A websocket handshake is an HTTP request, so a provider that refuses one
+ * (a `429` at its rate or concurrency limit, a `503` while it is down)
+ * answers with an HTTP response, and `Retry-After` is the standard HTTP
+ * header (RFC 9110) for saying how long to wait before trying again. It is
+ * read here for every provider since it is part of HTTP, not of any
+ * provider's protocol; providers that don't send it get the normal backoff.
+ *
+ * Only the delay-seconds form is read; an HTTP date is ignored.
+ */
+function _retryAfter(error: unknown): number | null {
+  if (!(error instanceof InvalidStatus)) return null;
+  const value = (error.response.headers.get("Retry-After") ?? "").trim();
+  return /^\d+$/.test(value) ? Number.parseFloat(value) : null;
+}
 
 /** Python's `f"{e}"` for an exception. */
 function errorText(e: unknown): string {

@@ -12,7 +12,7 @@
  * and release in frame processing pipelines.
  */
 
-import { type Frame, SystemFrame } from "../../frames/frames.ts";
+import { EndFrame, type Frame, StopFrame, SystemFrame } from "../../frames/frames.ts";
 import { logger } from "../../utils/logger.ts";
 import { FrameDirection, FrameProcessor } from "../frame_processor.ts";
 
@@ -25,7 +25,9 @@ export type GateFn = (frame: Frame) => boolean;
  * Yields gate-opening frame before any accumulated frames, then ensuing frames
  * until and not including the gate-closed frame. The aggregator maintains an
  * internal gate state that controls whether frames are passed through
- * immediately or accumulated for later release.
+ * immediately or accumulated for later release. `EndFrame` and `StopFrame`
+ * always pass through, and frames still held when the pipeline ends are
+ * dropped.
  */
 export class GatedAggregator extends FrameProcessor {
   protected _gateOpenFn: GateFn;
@@ -64,8 +66,9 @@ export class GatedAggregator extends FrameProcessor {
   override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
     await super.processFrame(frame, direction);
 
-    // We must not block system frames.
-    if (frame instanceof SystemFrame) {
+    // Frames that must never be held: system frames, and the frames that end or
+    // stop the pipeline.
+    if (frame instanceof SystemFrame || frame instanceof EndFrame || frame instanceof StopFrame) {
       await this.pushFrame(frame, direction);
       return;
     }

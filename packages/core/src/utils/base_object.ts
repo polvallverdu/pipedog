@@ -25,11 +25,17 @@ import { objCount, objId } from "./utils.ts";
 
 export type EventHandlerFn<Self = any> = (self: Self, ...args: any[]) => unknown;
 
-/** Stores an event name, its handlers, and whether they run inline (sync). */
+/**
+ * Stores an event name, its handlers, and whether they run inline (sync).
+ *
+ * `skipIfRunning`: whether a call of the event is skipped while a handler task
+ * from an earlier call is still running.
+ */
 export interface EventHandler {
   name: string;
   handlers: EventHandlerFn[];
   isSync: boolean;
+  skipIfRunning: boolean;
 }
 
 export interface BaseObjectOptions {
@@ -147,11 +153,20 @@ export abstract class BaseObject {
   /**
    * Register an event handler type.
    *
+   * @param eventName The name of the event type to register.
    * @param sync Whether handlers run inline (awaited) instead of in a task.
+   * @param skipIfRunning Whether to skip a call of the event while a handler
+   *   task from an earlier call is still running, instead of running the
+   *   handlers again alongside it. Only applies when `sync` is `false`.
    */
-  protected _registerEventHandler(eventName: string, sync = false): void {
+  protected _registerEventHandler(eventName: string, sync = false, skipIfRunning = false): void {
     if (!this._eventHandlers.has(eventName)) {
-      this._eventHandlers.set(eventName, { name: eventName, handlers: [], isSync: sync });
+      this._eventHandlers.set(eventName, {
+        name: eventName,
+        handlers: [],
+        isSync: sync,
+        skipIfRunning,
+      });
     } else {
       logger.warning(`${this}: event handler ${eventName} already registered`);
     }
@@ -171,7 +186,14 @@ export abstract class BaseObject {
     const eventHandler = this._eventHandlers.get(eventName);
     if (!eventHandler) return;
 
-    for (const handler of eventHandler.handlers) {
+    if (eventHandler.skipIfRunning && this._isEventRunning(eventName)) {
+      logger.debug(`${this}: skipping ${eventName}, a previous call is still running`);
+      return;
+    }
+
+    // Iterate over a copy, so that a handler that adds or removes handlers
+    // for this event doesn't change which handlers this call runs.
+    for (const handler of [...eventHandler.handlers]) {
       if (eventHandler.isSync) {
         await this._runHandler(eventHandler.name, handler, ...args);
       } else {
@@ -195,6 +217,19 @@ export abstract class BaseObject {
         e,
       );
     }
+  }
+
+  /**
+   * Check whether a handler task for the given event is still running.
+   *
+   * @param eventName The name of the event to check.
+   * @returns True if a handler task for the event hasn't finished yet.
+   */
+  protected _isEventRunning(eventName: string): boolean {
+    for (const [name, task] of this._eventTasks) {
+      if (name === eventName && !task.done()) return true;
+    }
+    return false;
   }
 
   toString(): string {

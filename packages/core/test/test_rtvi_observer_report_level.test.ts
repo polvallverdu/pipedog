@@ -93,4 +93,38 @@ describe("TestRTVIObserverReportLevel", () => {
       ],
     );
   });
+
+  test("test_full_level_reports_a_falsy_result_as_returned", async () => {
+    // Python's `type(x) is type(result)`: dict, list, int, bool and str stay distinct.
+    const typeOf = (v: unknown) => Object.prototype.toString.call(v);
+    for (const result of [{}, [], 0, false, ""] as unknown[]) {
+      // subTest(result=result)
+      const observer = new RTVIObserver(null, {
+        params: new RTVIObserverParams({
+          functionCallReportLevel: { "*": RTVIFunctionCallReportLevel.FULL },
+        }),
+      });
+      const sent: SentMessage[] = [];
+      observer.sendRtviMessage = mock(async (m: SentMessage) => {
+        sent.push(m);
+      });
+
+      await runTest(new IdentityFilter(), {
+        framesToSend: [
+          new FunctionCallResultFrame({
+            functionName: "search",
+            toolCallId: "call_1",
+            arguments: {},
+            result,
+          }),
+        ],
+        observers: [observer],
+      });
+
+      expect(sent.length).toEqual(1);
+      expect(sent[0].type).toEqual("llm-function-call-stopped");
+      expect(sent[0].data.result).toEqual(result);
+      expect(typeOf(sent[0].data.result)).toBe(typeOf(result));
+    }
+  });
 });

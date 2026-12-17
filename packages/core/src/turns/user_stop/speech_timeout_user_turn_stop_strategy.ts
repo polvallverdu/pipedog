@@ -12,6 +12,7 @@ import {
   type Frame,
   InterimTranscriptionFrame,
   STTMetadataFrame,
+  TranscriptionFinalizedFrame,
   TranscriptionFrame,
   VADUserStartedSpeakingFrame,
   VADUserStoppedSpeakingFrame,
@@ -86,6 +87,11 @@ export class SpeechTimeoutUserTurnStopStrategy extends BaseUserTurnStopStrategy 
     super(options);
     this._userSpeechTimeout = options.userSpeechTimeout ?? 0.6;
     this._waitForTranscript = options.waitForTranscript ?? true;
+  }
+
+  /** This strategy decides from VAD frames, so it needs VAD. */
+  override get requiresVad(): boolean {
+    return true;
   }
 
   /** Whether transcripts gate end-of-turn signalling. */
@@ -173,6 +179,11 @@ export class SpeechTimeoutUserTurnStopStrategy extends BaseUserTurnStopStrategy 
       await this._handleVadUserStoppedSpeaking(frame);
     } else if (frame instanceof TranscriptionFrame) {
       await this._handleTranscription(frame);
+    } else if (frame instanceof TranscriptionFinalizedFrame) {
+      await this._handleTranscriptionFinalized();
+      // If the other wait is already done too, the turn was waiting on
+      // this.
+      await this._maybeReportUserTurnStopped();
     } else if (frame instanceof InterimTranscriptionFrame) {
       // An interim means more transcription is still on the way, so an
       // earlier finalized transcript no longer covers all of the user's
@@ -248,16 +259,7 @@ export class SpeechTimeoutUserTurnStopStrategy extends BaseUserTurnStopStrategy 
     this._text += frame.text;
 
     if (frame.finalized) {
-      this._transcriptFinalized = true;
-      // Short-circuit the sttTimeout safety net: STT has told us
-      // there's nothing more coming.
-      if (!this._sttWaitDone) {
-        this._sttWaitDone = true;
-        if (this._sttTimeoutTask) {
-          await this.taskManager.cancelTask(this._sttTimeoutTask);
-          this._sttTimeoutTask = null;
-        }
-      }
+      await this._handleTranscriptionFinalized();
     }
 
     // If both waits are already done, the turn was waiting on text —
@@ -274,6 +276,25 @@ export class SpeechTimeoutUserTurnStopStrategy extends BaseUserTurnStopStrategy 
     if (!this._vadUserSpeaking && !this._vadStopped) {
       this._sttWaitDone = true;
       await this._restartUserSpeechTimer();
+    }
+  }
+
+  /**
+   * Handle the STT confirming that no more transcription is coming.
+   *
+   * The confirmation arrives on the last transcript or, when the text came
+   * before it, as a `TranscriptionFinalizedFrame` of its own.
+   */
+  protected async _handleTranscriptionFinalized(): Promise<void> {
+    this._transcriptFinalized = true;
+    // Short-circuit the sttTimeout safety net: STT has told us
+    // there's nothing more coming.
+    if (!this._sttWaitDone) {
+      this._sttWaitDone = true;
+      if (this._sttTimeoutTask) {
+        await this.taskManager.cancelTask(this._sttTimeoutTask);
+        this._sttTimeoutTask = null;
+      }
     }
   }
 

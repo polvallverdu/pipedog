@@ -62,6 +62,7 @@ export const ExpressionDelivery = {
   AGITATED: "agitated",
   ALARMED: "alarmed",
   AMAZED: "amazed",
+  AMUSED: "amused",
   ANGRY: "angry",
   ANNOYED: "annoyed",
   ANTICIPATING: "anticipating",
@@ -97,6 +98,7 @@ export const ExpressionDelivery = {
   ELATED: "elated",
   EMBARRASSED: "embarrassed",
   EMPATHETIC: "empathetic",
+  ENCOURAGING: "encouraging",
   ENTHUSIASTIC: "enthusiastic",
   ENVIOUS: "envious",
   EUPHORIC: "euphoric",
@@ -118,9 +120,11 @@ export const ExpressionDelivery = {
   IRONIC: "ironic",
   JEALOUS: "jealous",
   LONELY: "lonely",
+  LOUD: "loud",
   MAD: "mad",
   MELANCHOLIC: "melancholic",
   MISCHIEVOUS: "mischievous",
+  MOCKING: "mocking",
   MOVED: "moved",
   MUTTERING: "muttering",
   MYSTERIOUS: "mysterious",
@@ -131,6 +135,7 @@ export const ExpressionDelivery = {
   PANICKED: "panicked",
   PEACEFUL: "peaceful",
   PESSIMISTIC: "pessimistic",
+  PLAYFUL: "playful",
   PROFESSIONAL: "professional",
   PROUD: "proud",
   QUESTIONING: "questioning",
@@ -138,6 +143,7 @@ export const ExpressionDelivery = {
   REGRETFUL: "regretful",
   REJECTED: "rejected",
   RELAXED: "relaxed",
+  RELIEVED: "relieved",
   RESIGNED: "resigned",
   SAD: "sad",
   SARCASTIC: "sarcastic",
@@ -145,11 +151,16 @@ export const ExpressionDelivery = {
   SCARED: "scared",
   SCREAMING: "screaming",
   SERENE: "serene",
+  SERIOUS: "serious",
   SHEEPISH: "sheepish",
   SHOUTING: "shouting",
+  SINCERE: "sincere",
   SINGING: "singing",
   SKEPTICAL: "skeptical",
   SLOW: "slow",
+  SOFT: "soft",
+  SOMBER: "somber",
+  STERN: "stern",
   SURPRISED: "surprised",
   SYMPATHETIC: "sympathetic",
   THOUGHTFUL: "thoughtful",
@@ -160,6 +171,7 @@ export const ExpressionDelivery = {
   UNCERTAIN: "uncertain",
   UNHAPPY: "unhappy",
   UPSET: "upset",
+  URGENT: "urgent",
   WARM: "warm",
   WHISPERING: "whispering",
   WISTFUL: "wistful",
@@ -176,34 +188,48 @@ export type ExpressionDelivery = (typeof ExpressionDelivery)[keyof typeof Expres
 export const ExpressionSound = {
   BREATH: "breath",
   BURP: "burp",
+  CACKLE: "cackle",
   CHUCKLE: "chuckle",
   CLEAR_THROAT: "clear throat",
   COUGH: "cough",
+  CRY: "cry",
   DEEP_BREATH: "deep breath",
   EXHALE: "exhale",
   GASP: "gasp",
   GIGGLE: "giggle",
   GROAN: "groan",
+  GROWL: "growl",
+  GRUNT: "grunt",
   GULP: "gulp",
+  HICCUP: "hiccup",
   HISS: "hiss",
+  HUFF: "huff",
   HUM: "hum",
   INHALE: "inhale",
   LAUGH: "laugh",
   LAUGH_HARDER: "laugh harder",
   LIGHT_BREATH: "light breath",
   LIP_SMACK: "lip smack",
+  MOAN: "moan",
   PANT: "pant",
+  SCOFF: "scoff",
   SHARP_EXHALE: "sharp exhale",
+  SHRIEK: "shriek",
+  SHUSH: "shush",
   SIGH: "sigh",
   SNEEZE: "sneeze",
   SNIFF: "sniff",
+  SNIFFLE: "sniffle",
   SNORE: "snore",
   SNORT: "snort",
   SOB: "sob",
   START_LAUGHING: "start laughing",
   SWALLOW: "swallow",
+  TONGUE_CLICK: "tongue click",
   UM: "um",
   WHEEZE: "wheeze",
+  WHIMPER: "whimper",
+  WHISTLE: "whistle",
   WOO: "woo",
   YAWN: "yawn",
 } as const;
@@ -282,11 +308,10 @@ export interface ExpressionCapabilitiesOptions {
   sounds?: ExpressionTerm[];
   /** Deliveries the service can apply to the words that follow, by its own names. */
   delivery?: ExpressionTerm[];
-  /**
-   * Whether the service also accepts sounds and deliveries outside `sounds`
-   * and `delivery`, described in a few words.
-   */
-  allowsFreeText?: boolean;
+  /** Whether the service also accepts sounds outside `sounds`, described in a few words. */
+  allowsFreeTextSounds?: boolean;
+  /** Whether the service also accepts deliveries outside `delivery`, described in a few words. */
+  allowsFreeTextDelivery?: boolean;
   /**
    * The shortest and longest pause the service can make, in milliseconds, or
    * null when it can't pause.
@@ -334,8 +359,10 @@ export class ExpressionCapabilities {
   sounds: ExpressionTerm[];
   /** Deliveries the service can apply to the words that follow, by its own names. */
   delivery: ExpressionTerm[];
-  /** Whether the service also accepts sounds and deliveries outside `sounds` and `delivery`. */
-  allowsFreeText: boolean;
+  /** Whether the service also accepts sounds outside `sounds`, described in a few words. */
+  allowsFreeTextSounds: boolean;
+  /** Whether the service also accepts deliveries outside `delivery`, described in a few words. */
+  allowsFreeTextDelivery: boolean;
   /** The shortest and longest pause the service can make, in milliseconds, or null. */
   pauseRangeMs: readonly [number, number] | null;
   /** Whether the service can stress words marked `^^word^^`. */
@@ -348,7 +375,8 @@ export class ExpressionCapabilities {
   constructor(options: ExpressionCapabilitiesOptions = {}) {
     this.sounds = options.sounds ?? [];
     this.delivery = options.delivery ?? [];
-    this.allowsFreeText = options.allowsFreeText ?? false;
+    this.allowsFreeTextSounds = options.allowsFreeTextSounds ?? false;
+    this.allowsFreeTextDelivery = options.allowsFreeTextDelivery ?? false;
     this.pauseRangeMs = options.pauseRangeMs ?? null;
     this.emphasis = options.emphasis ?? false;
     this.deliveryScope = options.deliveryScope ?? DeliveryScope.ANYWHERE;
@@ -366,7 +394,12 @@ export class ExpressionCapabilities {
    * @returns The name to send the service.
    */
   deliveryName(name: string): string | null {
-    return this._performedName(name, this.delivery, EXPRESSION_DELIVERY_VALUES);
+    return this._performedName(
+      name,
+      this.delivery,
+      EXPRESSION_DELIVERY_VALUES,
+      this.allowsFreeTextDelivery,
+    );
   }
 
   /**
@@ -378,13 +411,19 @@ export class ExpressionCapabilities {
    * @returns The name to send the service.
    */
   soundName(name: string): string | null {
-    return this._performedName(name, this.sounds, EXPRESSION_SOUND_VALUES);
+    return this._performedName(
+      name,
+      this.sounds,
+      EXPRESSION_SOUND_VALUES,
+      this.allowsFreeTextSounds,
+    );
   }
 
   protected _performedName(
     name: string,
     terms: ExpressionTerm[],
     universal: ReadonlySet<string>,
+    freeText: boolean,
   ): string | null {
     const declared = new Set(terms.map((term) => term.name));
     let names: string[] = [];
@@ -393,7 +432,7 @@ export class ExpressionCapabilities {
       names = this.serviceVocabulary[name as ExpressionDelivery | ExpressionSound] ?? [];
     }
     for (const candidate of [...names, name]) {
-      if (this.allowsFreeText || declared.has(candidate)) {
+      if (freeText || declared.has(candidate)) {
         return candidate;
       }
     }

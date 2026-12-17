@@ -6,21 +6,35 @@
 
 /** Base classes for Speech-to-Text services with continuous and segmented processing. */
 
-import { monotonic, Queue, rethrowIfCancelled, sleep, type Task, time } from "@pipedog/asyncio";
-import { pcmToWav } from "../audio/utils.ts";
+import {
+  CancelledError,
+  monotonic,
+  Queue,
+  rethrowIfCancelled,
+  sleep,
+  type Task,
+  time,
+} from "@pipedog/asyncio";
+import type { BaseAudioResampler } from "../audio/resamplers/base_audio_resampler.ts";
+import { SpeechSegmentBuffer } from "../audio/speech_segment_buffer.ts";
+import { createFileResampler, createStreamResampler, pcmToWav } from "../audio/utils.ts";
 import {
   type CancelFrame,
+  EagerTranscriptionFrame,
   type EndFrame,
-  type ErrorFrame,
+  ErrorFrame,
   type Frame,
   InputAudioRawFrame,
+  InterimTranscriptionFrame,
   InterruptionFrame,
   LLMContextAssistantTurnFrame,
   STTMetadataFrame,
   STTMuteFrame,
   STTUpdateSettingsFrame,
   type StartFrame,
+  TranscriptionFinalizedFrame,
   TranscriptionFrame,
+  TranscriptionSpeaker,
   UserAudioRawFrame,
   UserStoppedSpeakingFrame,
   VADUserStartedSpeakingFrame,
@@ -30,6 +44,8 @@ import { STTUsage } from "../metrics/metrics.ts";
 import { FrameDirection, type FrameProcessorSetup } from "../processors/frame_processor.ts";
 import { isLanguage, type Language } from "../transcriptions/language.ts";
 import { logger } from "../utils/logger.ts";
+import type { TextTransform } from "../utils/text/transforms/text_transform.ts";
+import { timeNowIso8601 } from "../utils/time.ts";
 import { isGiven } from "../utils/types.ts";
 import { AIService, type AIServiceOptions } from "./ai_service.ts";
 import { STTSettings } from "./settings.ts";
@@ -42,6 +58,35 @@ const KEEPALIVE_SILENCE_DURATION = 0.1;
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
+
+/**
+ * Python `str.format` with named fields, as `_applySpeakerFormat` uses it:
+ * `{name}` is replaced by the field's value and `{{` / `}}` are literal
+ * braces. Format specs and conversions are not supported. An unknown field
+ * throws, as Python's `KeyError` would.
+ */
+function formatSpeaker(format: string, fields: Record<string, string | number>): string {
+  return format.replace(/\{\{|\}\}|\{([^{}]*)\}/g, (match, name: string | undefined) => {
+    if (match === "{{") return "{";
+    if (match === "}}") return "}";
+    if (name === undefined || !Object.hasOwn(fields, name)) {
+      throw new Error(`KeyError: '${name ?? ""}'`);
+    }
+    return String(fields[name]);
+  });
+}
+
+/**
+ * The text type an STT service's text transforms see a transcript as.
+ *
+ * Separate from `TextType` (in `utils/text/base_text_aggregator`), the types
+ * of the bot's own text, which the RTVI protocol carries.
+ */
+export const TranscriptionType = {
+  FINAL: "transcription",
+  INTERIM: "interim_transcription",
+} as const;
+export type TranscriptionType = (typeof TranscriptionType)[keyof typeof TranscriptionType];
 
 export interface STTServiceOptions extends AIServiceOptions {
   /** Whether to pass audio frames downstream after processing. Defaults to true. */
@@ -68,6 +113,12 @@ export interface STTServiceOptions extends AIServiceOptions {
   keepaliveTimeout?: number | null;
   /** Seconds between idle checks when keepalive is enabled. */
   keepaliveInterval?: number;
+  /**
+   * Transforms to rewrite each transcript with before it is pushed, as
+   * `[textType, transform]` pairs: `TranscriptionType.FINAL`,
+   * `TranscriptionType.INTERIM`, or `"*"` for both. They run in order.
+   */
+  textTransforms?: [TranscriptionType | string, TextTransform][] | null;
   /** The runtime-updatable settings for the STT service. */
   settings?: STTSettings | null;
 }
@@ -78,6 +129,10 @@ export interface STTServiceOptions extends AIServiceOptions {
  * Provides common functionality for STT services including audio
  * passthrough, muting, settings management, and audio processing. Subclasses
  * must implement the `runStt` method to provide actual speech recognition.
+ *
+ * Input audio reaches `runStt` at `sendSampleRate`, resampled when it arrives
+ * at another rate. A service whose provider takes only some rates overrides
+ * `sendSampleRate` and gives the provider that rate.
  *
  * Includes an optional keepalive mechanism that sends silent audio when no
  * real audio has been sent for a configurable timeout, preventing servers from
@@ -92,6 +147,23 @@ export interface STTServiceOptions extends AIServiceOptions {
  * one to a speech or turn boundary measures how long the user talked.
  * SegmentedSTTService does issue a discrete request per utterance, so its
  * subclasses time that call and report both.
+ *
+ * Services that support speaker diarization put each transcript's speaker,
+ * from `_speaker()`, in the frame's `speaker`, splitting a final result into
+ * one frame per contiguous speaker run with `_diarizedRuns()` and pushing them
+ * with `_pushTranscriptionRuns()`, so only the last run is finalized. They
+ * declare their own enable flag and a `speakerFormat` field in their
+ * `Settings`, treated as local (changing it does not reconnect). `userId`
+ * always remains the transport participant.
+ *
+ * `textTransforms` rewrite each transcript before the service pushes it, with
+ * the text type `TranscriptionType.FINAL` for a final transcript and
+ * `TranscriptionType.INTERIM` for an interim one. An eager transcript gets
+ * `TranscriptionType.FINAL` too, as it predicts the final one. Everything
+ * after the service sees only the rewritten text, observers included, so a
+ * transform can keep text such as a card number out of the context, the
+ * client and the logs. A transcription whose text a transform changed loses
+ * its `result`, the provider's response with the text as heard.
  *
  * Event handlers:
  *
@@ -119,9 +191,12 @@ export abstract class STTService extends AIService {
   protected _audioPassthrough: boolean;
   protected _initSampleRate: number | null;
   protected _sampleRate = 0;
+  protected _sendResampler: BaseAudioResampler = createStreamResampler();
 
   protected _muted = false;
   protected _userId = "";
+  // Diarization speakers by provider label, numbered in order of first appearance.
+  protected _speakers = new Map<string, TranscriptionSpeaker>();
   protected _ttfsP99Latency: number | null;
 
   // STT TTFB tracking state
@@ -137,6 +212,8 @@ export abstract class STTService extends AIService {
   protected _keepaliveInterval: number;
   protected _keepaliveTask: Task<unknown> | null = null;
   protected _lastAudioTime = 0;
+
+  protected _textTransforms: [TranscriptionType | string, TextTransform][];
 
   // Client-measured audio seconds submitted to the service since the last
   // usage report (see emitSttUsageMetrics).
@@ -179,6 +256,10 @@ export abstract class STTService extends AIService {
    *   ServiceSwitcher).
    * @param options.keepaliveInterval Seconds between idle checks when
    *   keepalive is enabled.
+   * @param options.textTransforms Transforms to rewrite each transcript with
+   *   before it is pushed, as `[textType, transform]` pairs:
+   *   `TranscriptionType.FINAL`, `TranscriptionType.INTERIM`, or `"*"` for
+   *   both. They run in order.
    * @param options.settings The runtime-updatable settings for the STT
    *   service. Other options are passed to the parent AIService.
    */
@@ -218,6 +299,9 @@ export abstract class STTService extends AIService {
     this._keepaliveTimeout = options.keepaliveTimeout ?? null;
     this._keepaliveInterval = options.keepaliveInterval ?? 5.0;
 
+    // `text_transforms or []`: an empty list given is not the one kept.
+    this._textTransforms = options.textTransforms?.length ? options.textTransforms : [];
+
     this._registerEventHandler("on_connected");
     this._registerEventHandler("on_disconnected");
     this._registerEventHandler("on_connection_error");
@@ -231,6 +315,36 @@ export abstract class STTService extends AIService {
   /** Whether the STT service is currently muted and will not process audio. */
   get isMuted(): boolean {
     return this._muted;
+  }
+
+  /**
+   * Rewrite transcripts of a type with a transform before they are pushed.
+   *
+   * @param transformFunction The transform, an async callable taking the text
+   *   and its type and returning the rewritten text.
+   * @param textType `TranscriptionType.FINAL`, `TranscriptionType.INTERIM`,
+   *   or `"*"` for both. Defaults to `"*"`.
+   */
+  addTextTransformer(
+    transformFunction: TextTransform,
+    textType: TranscriptionType | string = "*",
+  ): void {
+    this._textTransforms.push([textType, transformFunction]);
+  }
+
+  /**
+   * Stop rewriting transcripts of a type with a transform.
+   *
+   * @param transformFunction The transform to remove.
+   * @param textType The text type it was added for.
+   */
+  removeTextTransformer(
+    transformFunction: TextTransform,
+    textType: TranscriptionType | string = "*",
+  ): void {
+    this._textTransforms = this._textTransforms.filter(
+      ([transformType, func]) => !(transformType === textType && func === transformFunction),
+    );
   }
 
   /**
@@ -252,7 +366,8 @@ export abstract class STTService extends AIService {
    *
    * Call this when the server response confirms finalization (e.g.,
    * Deepgram's from_finalize=True). The next TranscriptionFrame pushed will be
-   * marked as finalized.
+   * marked as finalized. When the confirmation comes with no text to push,
+   * follow it with `_pushTranscriptionFinalized()`.
    *
    * Only has effect if `requestFinalize()` was previously called.
    */
@@ -269,13 +384,29 @@ export abstract class STTService extends AIService {
   }
 
   /**
+   * The sample rate audio is sent to the provider at, in Hz.
+   *
+   * Input audio at another rate is resampled to it before `runStt`. Defaults
+   * to `sampleRate`.
+   */
+  get sendSampleRate(): number {
+    return this.sampleRate;
+  }
+
+  /** Return the frame's audio at the send sample rate. */
+  protected async _resampleAudioFrame(frame: InputAudioRawFrame): Promise<Uint8Array> {
+    return await this._sendResampler.resample(frame.audio, frame.sampleRate, this.sendSampleRate);
+  }
+
+  /**
    * Accumulate client-measured audio seconds for usage metrics.
    *
-   * @param audio Raw 16-bit mono PCM audio bytes submitted to the service.
+   * @param audio Raw 16-bit mono PCM audio bytes submitted to the service, at
+   *   the send sample rate.
    */
   protected _recordSttAudioUsage(audio: Uint8Array): void {
-    if (this.sampleRate > 0) {
-      this._sttUsagePendingSeconds += audio.length / (this.sampleRate * 2);
+    if (this.sendSampleRate > 0) {
+      this._sttUsagePendingSeconds += audio.length / (this.sendSampleRate * 2);
     }
   }
 
@@ -316,6 +447,202 @@ export abstract class STTService extends AIService {
   }
 
   /**
+   * Split a transcript into contiguous speaker runs.
+   *
+   * Each word is located in `transcript` in order, and the transcript is cut
+   * where the speaker changes, so each run keeps the provider's text and
+   * punctuation. Runs are stripped of surrounding whitespace.
+   *
+   * @param transcript The full transcript of one result.
+   * @param words `[text, speaker]` pairs in transcript order.
+   * @returns `[speaker, text]` runs, or an empty list if any word has no
+   *   speaker or cannot be located in the transcript.
+   */
+  protected static _speakerRuns<SpeakerT>(
+    transcript: string,
+    words: [string, SpeakerT | null | undefined][],
+  ): [SpeakerT, string][] {
+    if (!transcript || words.length === 0) {
+      return [];
+    }
+
+    // Where each run starts. The first starts at 0, so text before the first
+    // word (e.g. an audio event) stays in it.
+    const boundaries: [SpeakerT, number][] = [];
+    let cursor = 0;
+    for (const [text, speaker] of words) {
+      if (speaker === null || speaker === undefined || !text) {
+        return [];
+      }
+      const start = transcript.indexOf(text, cursor);
+      if (start < 0) {
+        return [];
+      }
+      const last = boundaries[boundaries.length - 1];
+      if (last === undefined) {
+        boundaries.push([speaker, 0]);
+      } else if (speaker !== last[0]) {
+        boundaries.push([speaker, start]);
+      }
+      cursor = start + text.length;
+    }
+
+    const runs: [SpeakerT, string][] = [];
+    for (let index = 0; index < boundaries.length; index++) {
+      const [speaker, start] = boundaries[index] as [SpeakerT, number];
+      const next = boundaries[index + 1];
+      const end = next !== undefined ? next[1] : transcript.length;
+      const text = transcript.slice(start, end).trim();
+      if (text) {
+        runs.push([speaker, text]);
+      }
+    }
+    return runs;
+  }
+
+  /**
+   * Return the speaker for a provider's diarization label.
+   *
+   * A label seen for the first time is numbered after the speakers before it,
+   * so numbers follow the order speakers first appeared in the session.
+   *
+   * @param label The provider's speaker label, of any type, or `null`.
+   * @returns The speaker, or `null` when there is no label.
+   */
+  protected _speaker(label: unknown): TranscriptionSpeaker | null {
+    if (label === null || label === undefined) {
+      return null;
+    }
+    const key = String(label);
+    let speaker = this._speakers.get(key);
+    if (speaker === undefined) {
+      speaker = new TranscriptionSpeaker({ label: key, number: this._speakers.size + 1 });
+      this._speakers.set(key, speaker);
+    }
+    return speaker;
+  }
+
+  /**
+   * Apply the service's `speakerFormat` setting to a diarized transcript.
+   *
+   * `speakerFormat` uses `{speaker}` for the provider's speaker label,
+   * `{speaker_number}` for the speaker's number, which stays the same
+   * whatever labels the provider uses, and `{text}` for the transcript text
+   * (e.g. `"Speaker {speaker_number}: {text}"`). Services without that
+   * setting leave text unchanged.
+   *
+   * @param text The transcript text.
+   * @param speaker The speaker of `text`, if any.
+   * @returns The formatted text, or `text` unchanged when there is no format
+   *   or no speaker.
+   */
+  protected _applySpeakerFormat(text: string, speaker: TranscriptionSpeaker | null): string {
+    const speakerFormat = (this._settings as unknown as { speakerFormat?: unknown }).speakerFormat;
+    if (typeof speakerFormat === "string" && speakerFormat && speaker !== null) {
+      return formatSpeaker(speakerFormat, {
+        speaker: speaker.label,
+        speaker_number: speaker.number,
+        text,
+      });
+    }
+    return text;
+  }
+
+  /**
+   * Split a diarized result into runs by speaker, with formatted text.
+   *
+   * @param transcript The full transcript of one result.
+   * @param words `[text, label]` pairs in transcript order, with the
+   *   provider's speaker label for each word, or `null` when the result has
+   *   no speaker information.
+   * @returns One `[speaker, text]` pair per contiguous speaker run, with the
+   *   text formatted by `speakerFormat`. When `words` is empty or can't be
+   *   matched to the transcript (see `_speakerRuns()`), a single
+   *   `[null, transcript]`.
+   */
+  protected _diarizedRuns(
+    transcript: string,
+    words: [string, unknown][] | null,
+  ): [TranscriptionSpeaker | null, string][] {
+    if (words === null) {
+      return [[null, transcript]];
+    }
+
+    const runs = STTService._speakerRuns(transcript, words);
+    if (runs.length === 0) {
+      logger.debug(`${this} could not split result by speaker, emitting it unsplit`);
+      return [[null, transcript]];
+    }
+
+    const diarizedRuns: [TranscriptionSpeaker | null, string][] = [];
+    for (const [label, text] of runs) {
+      const speaker = this._speaker(label);
+      diarizedRuns.push([speaker, this._applySpeakerFormat(text, speaker)]);
+    }
+    return diarizedRuns;
+  }
+
+  /**
+   * Push one TranscriptionFrame per run of a final result.
+   *
+   * Only the last frame can be finalized, whether by `finalized` or by a
+   * pending `confirmFinalize()`: a finalized transcript ends the user's turn,
+   * which must not happen before every run has arrived.
+   *
+   * @param runs `[speaker, text]` pairs, as from `_diarizedRuns()`.
+   * @param options.language Language of the transcript.
+   * @param options.result Raw result from the STT service, attached to every
+   *   frame.
+   * @param options.finalized Whether the result closes the utterance.
+   */
+  protected async _pushTranscriptionRuns(
+    runs: [TranscriptionSpeaker | null, string][],
+    options: { language?: Language | null; result?: unknown; finalized?: boolean } = {},
+  ): Promise<void> {
+    const finalized = (options.finalized ?? false) || this._finalizePending;
+    this._finalizePending = false;
+    const timestamp = timeNowIso8601();
+    for (let index = 0; index < runs.length; index++) {
+      const [speaker, text] = runs[index] as [TranscriptionSpeaker | null, string];
+      const last = index === runs.length - 1;
+      await this.pushFrame(
+        new TranscriptionFrame({
+          text,
+          userId: this._userId,
+          timestamp,
+          language: options.language ?? null,
+          result: options.result ?? null,
+          finalized: finalized && last,
+          speaker,
+        }),
+      );
+    }
+  }
+
+  /**
+   * Push a confirmed finalization that has no transcript to carry it.
+   *
+   * A service's own endpointing can deliver the last of the text before the
+   * service is asked to finalize, so its confirmation arrives empty. Call
+   * this after `confirmFinalize()` in that case: the transcripts already
+   * pushed are confirmed with a TranscriptionFinalizedFrame, which the
+   * pipeline treats as it does a finalized transcript.
+   *
+   * Only has effect while a confirmed finalization is waiting for a
+   * transcript, so a confirmation that arrives after the user started
+   * speaking again finalizes nothing.
+   */
+  protected async _pushTranscriptionFinalized(): Promise<void> {
+    if (!this._finalizePending) {
+      return;
+    }
+    this._finalizePending = false;
+    await this.pushFrame(
+      new TranscriptionFinalizedFrame({ userId: this._userId, timestamp: timeNowIso8601() }),
+    );
+  }
+
+  /**
    * Called when the assistant's turn completes with the aggregated reply text.
    *
    * Override in subclasses to react to each completed bot reply — for
@@ -332,7 +659,7 @@ export abstract class STTService extends AIService {
    * This method must be implemented by subclasses to provide actual speech
    * recognition functionality.
    *
-   * @param audio Raw audio bytes to transcribe.
+   * @param audio Raw audio bytes to transcribe, at `sendSampleRate`.
    * @returns An async generator yielding frames containing transcription
    *   results (typically TextFrame).
    */
@@ -414,8 +741,9 @@ export abstract class STTService extends AIService {
    *
    * If a reconnect is in progress, the frame is buffered and replayed once
    * the connection is restored. If the service is muted, the frame is
-   * dropped. Otherwise the frame is sent to the STT service and, if a userId
-   * is present, it is stored for use in transcription results.
+   * dropped. Otherwise the frame's audio is resampled to `sendSampleRate`
+   * and sent to the STT service and, if a userId is present, it is stored for
+   * use in transcription results.
    *
    * @param frame The audio frame to process.
    * @param direction The direction of frame processing.
@@ -453,9 +781,11 @@ export abstract class STTService extends AIService {
       return;
     }
 
-    this._recordSttAudioUsage(frame.audio);
+    const audio = await this._resampleAudioFrame(frame);
 
-    await this.processGenerator(this.runStt(frame.audio));
+    this._recordSttAudioUsage(audio);
+
+    await this.processGenerator(this.runStt(audio));
   }
 
   /**
@@ -491,8 +821,7 @@ export abstract class STTService extends AIService {
         await this._updateSettings(frame.delta);
       }
     } else if (frame instanceof STTMuteFrame) {
-      this._muted = frame.mute;
-      logger.debug(`STT service ${frame.mute ? "muted" : "unmuted"}`);
+      await this._handleSttMute(frame);
     } else if (frame instanceof InterruptionFrame) {
       await this._resetSttTtfbState();
       await this.pushFrame(frame, direction);
@@ -507,10 +836,14 @@ export abstract class STTService extends AIService {
   /**
    * Push a frame downstream, tracking TranscriptionFrame timestamps for TTFB.
    *
+   * A transcription going downstream is rewritten with the text transforms
+   * first, so nothing after this service sees the text as heard.
+   *
    * Stores the timestamp of each TranscriptionFrame for TTFB calculation. If
    * the frame is marked as finalized (via requestFinalize/confirmFinalize),
    * reports TTFB immediately and cancels any pending timeout. Otherwise, TTFB
-   * is reported after a timeout.
+   * is reported after a timeout. A TranscriptionFinalizedFrame reports TTFB
+   * the same way a finalized transcript does.
    *
    * @param frame The frame to push.
    * @param direction The direction to push the frame.
@@ -519,6 +852,15 @@ export abstract class STTService extends AIService {
     frame: Frame,
     direction: FrameDirection = FrameDirection.DOWNSTREAM,
   ): Promise<void> {
+    if (
+      direction === FrameDirection.DOWNSTREAM &&
+      (frame instanceof TranscriptionFrame ||
+        frame instanceof InterimTranscriptionFrame ||
+        frame instanceof EagerTranscriptionFrame)
+    ) {
+      await this._transformTranscription(frame);
+    }
+
     if (frame instanceof TranscriptionFrame) {
       // Store the transcript time for TTFB calculation
       this._lastTranscriptTime = time();
@@ -535,9 +877,37 @@ export abstract class STTService extends AIService {
         // Cancel the timeout since we've already reported
         await this._cancelTtfbTimeout();
       }
+    } else if (frame instanceof TranscriptionFinalizedFrame) {
+      // The service has confirmed nothing more is coming, so the wait
+      // for the final transcript ends here.
+      await this.stopTtfbMetrics();
+      await this._cancelTtfbTimeout();
     }
 
     await super.pushFrame(frame, direction);
+  }
+
+  /** Rewrite a transcription's text with the text transforms that apply to it. */
+  protected async _transformTranscription(
+    frame: TranscriptionFrame | InterimTranscriptionFrame | EagerTranscriptionFrame,
+  ): Promise<void> {
+    if (this._textTransforms.length === 0) {
+      return;
+    }
+    const textType =
+      frame instanceof TranscriptionFrame || frame instanceof EagerTranscriptionFrame
+        ? TranscriptionType.FINAL
+        : TranscriptionType.INTERIM;
+    let text = frame.text;
+    for (const [transformType, transform] of this._textTransforms) {
+      if (transformType === textType || transformType === "*") {
+        text = await transform(text, textType);
+      }
+    }
+    if (text !== frame.text) {
+      frame.text = text;
+      frame.result = null;
+    }
   }
 
   /**
@@ -662,6 +1032,17 @@ export abstract class STTService extends AIService {
     this._ttfbTimeoutTask = this.createTask(() => this._ttfbTimeoutHandler(), "stt_ttfb_timeout");
   }
 
+  /** Mute or unmute transcription. */
+  protected async _handleSttMute(frame: STTMuteFrame): Promise<void> {
+    this._muted = frame.mute;
+    logger.debug(`STT service ${frame.mute ? "muted" : "unmuted"}`);
+    if (frame.mute) {
+      // Audio is dropped while muted, so the audio after unmuting must
+      // not start with the end of the audio before.
+      await this._sendResampler.reset();
+    }
+  }
+
   /**
    * Wait for timeout then report TTFB using the last transcript timestamp.
    *
@@ -686,9 +1067,10 @@ export abstract class STTService extends AIService {
         // transcript to be measured against.
         await this.cancelTtfbMetrics();
       }
+    } catch (e) {
+      // Task was cancelled (new utterance or interruption), which is expected behavior
+      if (!(e instanceof CancelledError)) throw e;
     } finally {
-      // A cancellation here (new utterance or interruption) is expected
-      // behavior; it propagates so the task ends as cancelled.
       this._ttfbTimeoutTask = null;
     }
   }
@@ -796,7 +1178,7 @@ export abstract class STTService extends AIService {
         if (elapsed < keepaliveTimeout) {
           continue;
         }
-        const numSamples = Math.trunc(this.sampleRate * KEEPALIVE_SILENCE_DURATION);
+        const numSamples = Math.trunc(this.sendSampleRate * KEEPALIVE_SILENCE_DURATION);
         const silence = new Uint8Array(numSamples * 2);
         await this._sendKeepalive(silence);
         this._lastAudioTime = monotonic();
@@ -856,7 +1238,8 @@ export interface SegmentedSTTServiceOptions extends STTServiceOptions {
  * consume raw 16-bit PCM directly override `wantsWavSegments` to return false
  * so they receive the unwrapped buffer instead. This is a subclass-level
  * contract, not a user-configurable option: the format is dictated by what
- * the model expects.
+ * the model expects. Likewise, a model that reads one sample rate overrides
+ * `segmentSampleRate`, and each segment is resampled to it.
  *
  * A segment ends right where the VAD stopped, and models tend to drop or
  * garble the final word when the audio ends that abruptly, so each segment is
@@ -873,12 +1256,19 @@ export abstract class SegmentedSTTService extends STTService {
   protected _trailingSilenceSecs: number;
   protected _content: unknown = null;
   protected _wave: unknown = null;
-  protected _audioBuffer: Uint8Array = new Uint8Array(0);
-  protected _audioBufferSize1s = 0;
-  // Segments awaiting transcription, drained in order by _segmentTask;
-  // null tells the task to finish.
-  protected _segmentQueue = new Queue<Uint8Array | null>();
+  protected _speechBuffer = new SpeechSegmentBuffer();
+  protected _segmentResampler: BaseAudioResampler = createFileResampler();
+  // Numbers the user's speech segments, so a transcript can tell whether
+  // its segment is still the latest.
+  protected _segmentCount = 0;
+  protected _transcribingSegment = 0;
+  // Segments awaiting transcription, with their numbers, drained in order
+  // by _segmentTask; null tells the task to finish.
+  protected _segmentQueue = new Queue<[Uint8Array, number] | null>();
   protected _segmentTask: Task<unknown> | null = null;
+  // Set while a segment's transcript has more frames to come, so the one
+  // being pushed is not finalized.
+  protected _segmentHasMoreTranscripts = false;
 
   /**
    * Initialize the segmented STT service.
@@ -893,7 +1283,6 @@ export abstract class SegmentedSTTService extends STTService {
   constructor(options: SegmentedSTTServiceOptions = {}) {
     super(options);
     this._trailingSilenceSecs = options.trailingSilenceSecs ?? 0.5;
-    this._userSpeaking = false;
   }
 
   /**
@@ -903,7 +1292,7 @@ export abstract class SegmentedSTTService extends STTService {
    */
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
-    this._audioBufferSize1s = this.sampleRate * 2;
+    this._speechBuffer.setSampleRate(this.sampleRate);
   }
 
   /**
@@ -940,6 +1329,12 @@ export abstract class SegmentedSTTService extends STTService {
     await super.cancel(frame);
   }
 
+  /** Stop the transcription task at teardown. */
+  override async cleanup(): Promise<void> {
+    await super.cleanup();
+    await this._cancelSegmentTask();
+  }
+
   /**
    * Whether segments are passed to `runStt` as a WAV container.
    *
@@ -953,11 +1348,24 @@ export abstract class SegmentedSTTService extends STTService {
   }
 
   /**
-   * Push a frame, marking TranscriptionFrames as finalized.
+   * The sample rate of the segments passed to `runStt`.
    *
-   * Segmented STT services process complete speech segments and return a
-   * single TranscriptionFrame per segment, so every transcription is
-   * inherently finalized.
+   * Defaults to the service's input sample rate. Local models that read a
+   * fixed rate override this to receive their segments at that rate.
+   */
+  get segmentSampleRate(): number {
+    return this.sampleRate;
+  }
+
+  /**
+   * Push a frame, marking a TranscriptionFrame finalized when its segment is
+   * the latest.
+   *
+   * Once the user speaks again, the transcript of an earlier segment covers
+   * only the words before they resumed, so it isn't finalized, the same way
+   * STTService drops a pending finalize when the user starts speaking. When a
+   * segment's transcript arrives as several diarized TranscriptionFrames (one
+   * per speaker run), only the last one can be.
    *
    * @param frame The frame to push.
    * @param direction The direction of frame flow in the pipeline.
@@ -967,7 +1375,8 @@ export abstract class SegmentedSTTService extends STTService {
     direction: FrameDirection = FrameDirection.DOWNSTREAM,
   ): Promise<void> {
     if (frame instanceof TranscriptionFrame) {
-      frame.finalized = true;
+      frame.finalized =
+        this._transcribingSegment === this._segmentCount && !this._segmentHasMoreTranscripts;
     }
     await super.pushFrame(frame, direction);
   }
@@ -984,23 +1393,42 @@ export abstract class SegmentedSTTService extends STTService {
   }
 
   protected async _handleUserStartedSpeaking(_frame: VADUserStartedSpeakingFrame): Promise<void> {
-    this._userSpeaking = true;
+    this._speechBuffer.start();
+    this._segmentCount += 1;
+  }
+
+  /** Mute or unmute transcription, dropping the audio kept from before speech. */
+  protected override async _handleSttMute(frame: STTMuteFrame): Promise<void> {
+    await super._handleSttMute(frame);
+    // Outside a segment, the buffer holds the audio from before speech, which
+    // would open the next segment: a turn spoken entirely while muted would
+    // still be transcribed. A segment already under way keeps what was said
+    // before the mute.
+    if (frame.mute && !this._speechBuffer.speaking) {
+      this._speechBuffer.stop();
+    }
   }
 
   protected async _handleUserStoppedSpeaking(_frame: VADUserStoppedSpeakingFrame): Promise<void> {
-    this._userSpeaking = false;
+    const segment = this._speechBuffer.stop();
+
+    // No audio was kept, e.g. the whole turn was spoken while muted. The
+    // trailing silence alone is nothing to transcribe, and with no segment
+    // queued for this turn, the one before it is still the latest.
+    if (segment.length === 0) {
+      this._segmentCount -= 1;
+      return;
+    }
 
     // A service that can no longer work can't transcribe this segment.
     if (!this.isUsable) {
-      this._audioBuffer = new Uint8Array(0);
       return;
     }
 
     const trailing = this._trailingSilence();
-    const pcm = new Uint8Array(this._audioBuffer.length + trailing.length);
-    pcm.set(this._audioBuffer, 0);
-    pcm.set(trailing, this._audioBuffer.length);
-    this._audioBuffer = new Uint8Array(0);
+    let pcm: Uint8Array = new Uint8Array(segment.length + trailing.length);
+    pcm.set(segment, 0);
+    pcm.set(trailing, segment.length);
 
     // The padded segment is what the provider receives, so it is what
     // usage measures. Usage is reported before transcription so tracing
@@ -1008,27 +1436,31 @@ export abstract class SegmentedSTTService extends STTService {
     this._recordSttAudioUsage(pcm);
     await this.emitSttUsageMetrics();
 
+    pcm = await this._segmentResampler.resample(pcm, this.sampleRate, this.segmentSampleRate);
+
     let audio: Uint8Array;
     if (this.wantsWavSegments) {
-      audio = pcmToWav(pcm, this.sampleRate);
+      audio = pcmToWav(pcm, this.segmentSampleRate);
     } else {
       // Local models read the buffer as raw 16-bit PCM; wrapping it in a
       // WAV container would make them misread the 44-byte header as audio.
       audio = pcm;
     }
 
-    await this._segmentQueue.put(audio);
+    await this._segmentQueue.put([audio, this._segmentCount]);
   }
 
   /** Transcribe queued segments one at a time, in order, until told to finish. */
   protected async _segmentTaskHandler(): Promise<void> {
     let running = true;
     while (running) {
-      const audio = await this._segmentQueue.get();
-      running = audio !== null;
-      if (audio && audio.length > 0) {
+      const segment = await this._segmentQueue.get();
+      running = segment !== null;
+      if (segment) {
+        const [audio] = segment;
+        this._transcribingSegment = segment[1];
         try {
-          await this.processGenerator(this.runStt(audio));
+          await this._pushSegmentFrames(audio);
         } catch (e) {
           rethrowIfCancelled(e);
           await this.pushError(`${this}: transcription failed: ${errorMessage(e)}`, {
@@ -1036,6 +1468,41 @@ export abstract class SegmentedSTTService extends STTService {
           });
         }
       }
+    }
+  }
+
+  /**
+   * Transcribe one segment and push the frames `runStt` yields, in order.
+   *
+   * A diarized transcription frame (one with a `speaker`) is held until the
+   * next frame arrives, so that only the last of a segment's speaker runs is
+   * finalized. Any other frame is pushed as soon as it is yielded.
+   */
+  protected async _pushSegmentFrames(audio: Uint8Array): Promise<void> {
+    let held: TranscriptionFrame | null = null;
+    for await (const frame of this.runStt(audio)) {
+      if (!frame) {
+        continue;
+      }
+      if (held !== null) {
+        this._segmentHasMoreTranscripts = frame instanceof TranscriptionFrame;
+        try {
+          await this.pushFrame(held);
+        } finally {
+          this._segmentHasMoreTranscripts = false;
+        }
+        held = null;
+      }
+      if (frame instanceof TranscriptionFrame && frame.speaker !== null) {
+        held = frame;
+      } else if (frame instanceof ErrorFrame) {
+        await this.pushErrorFrame(frame);
+      } else {
+        await this.pushFrame(frame);
+      }
+    }
+    if (held !== null) {
+      await this.pushFrame(held);
     }
   }
 
@@ -1058,7 +1525,8 @@ export abstract class SegmentedSTTService extends STTService {
    * Continuously buffers audio, growing the buffer while user is speaking and
    * maintaining a small buffer when not speaking to account for VAD delay.
    *
-   * If the frame has a userId, it is stored for later use in transcription.
+   * If the service is muted, the frame is dropped. If the frame has a
+   * userId, it is stored for later use in transcription.
    *
    * @param frame The audio frame to process.
    * @param direction The direction of frame processing.
@@ -1067,6 +1535,10 @@ export abstract class SegmentedSTTService extends STTService {
     frame: InputAudioRawFrame,
     _direction: FrameDirection,
   ): Promise<void> {
+    if (this._muted) {
+      return;
+    }
+
     // UserAudioRawFrame contains a userId (e.g. Daily, Livekit)
     if (frame instanceof UserAudioRawFrame) {
       this._userId = frame.userId;
@@ -1076,17 +1548,7 @@ export abstract class SegmentedSTTService extends STTService {
       this._userId = "";
     }
 
-    // If the user is speaking the audio buffer will keep growing.
-    const grown = new Uint8Array(this._audioBuffer.length + frame.audio.length);
-    grown.set(this._audioBuffer, 0);
-    grown.set(frame.audio, this._audioBuffer.length);
-    this._audioBuffer = grown;
-
-    // If the user is not speaking we keep just a little bit of audio.
-    if (!this._userSpeaking && this._audioBuffer.length > this._audioBufferSize1s) {
-      const discarded = this._audioBuffer.length - this._audioBufferSize1s;
-      this._audioBuffer = this._audioBuffer.slice(discarded);
-    }
+    this._speechBuffer.append(frame.audio);
   }
 }
 

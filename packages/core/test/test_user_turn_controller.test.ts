@@ -49,7 +49,7 @@ import {
   type UserTurnStoppedParams,
 } from "../src/turns/user_stop/index.ts";
 import type { TurnAnalyzerUserTurnStopStrategyOptions } from "../src/turns/user_stop/turn_analyzer_user_turn_stop_strategy.ts";
-import { UserTurnCompletionConfig } from "../src/turns/user_turn_completion_mixin.ts";
+import { UserTurnCompletionConfig } from "../src/turns/user_turn_completion.ts";
 import { UserTurnController } from "../src/turns/user_turn_controller.ts";
 import {
   ExternalUserTurnStrategies,

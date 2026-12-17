@@ -26,29 +26,51 @@
  *     This is the equivalent of upstream's `__set_name__` hook.
  * - `start_as_current_span` → the span is started with the parent context and
  *   made current with `context.with()` when the registered API provides it.
- * - Gemini Live messages are read with the camelCase field names of the
- *   Gemini Live JSON protocol (`toolCall.functionCalls`, `usageMetadata.promptTokenCount`);
- *   OpenAI Realtime events keep their snake_case wire names.
+ * - `tracedRealtimeLlm` is a class decorator; it patches the class prototype,
+ *   so it also works as a plain call (`tracedRealtimeLlm(MyService)`).
  * - JSON serialization (`jsonDumps`) matches Python's `json.dumps` defaults:
  *   `", "`/`": "` separators and ASCII-escaped output.
  */
 
-import { CancelledError, rethrowIfCancelled } from "@pipedog/asyncio";
 import {
+  CancelledError,
+  currentTask,
+  rethrowIfCancelled,
+  sleep,
+  type Task,
+  time,
+} from "@pipedog/asyncio";
+import {
+  CancelFrame,
+  EndFrame,
   type Frame,
+  FunctionCallCancelFrame,
+  FunctionCallInProgressFrame,
+  FunctionCallResultFrame,
+  InterruptionFrame,
+  LLMFullResponseEndFrame,
+  LLMFullResponseStartFrame,
+  LLMTextFrame,
   MetricsFrame,
+  ProposedUserStartedSpeakingFrame,
+  TranscriptionFinalizedFrame,
   TranscriptionFrame,
+  TTSAudioRawFrame,
   TTSStoppedFrame,
+  TTSTextFrame,
+  UserStartedSpeakingFrame,
   UserStoppedSpeakingFrame,
   VADUserStartedSpeakingFrame,
+  VADUserStoppedSpeakingFrame,
 } from "../../frames/frames.ts";
 import { LLMTokenUsage, TTFBMetricsData } from "../../metrics/metrics.ts";
 import { NOT_GIVEN } from "../../processors/aggregators/llm_context.ts";
-import { FrameDirection } from "../../processors/frame_processor.ts";
+import { FrameDirection, type FrameProcessor } from "../../processors/frame_processor.ts";
 import { logger } from "../logger.ts";
 import { pyJsonDumps } from "../py_json.ts";
 import { isGiven } from "../types.ts";
 import {
+  _getProviderNameFromServiceName,
   addGeminiLiveSpanAttributes,
   addLlmSpanAttributes,
   addOpenaiRealtimeSpanAttributes,
@@ -86,6 +108,11 @@ function toHrTime(seconds: number): [number, number] {
 
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/** Python `text[:n]`: the first `n` code points (not UTF-16 units). */
+function pySlice(text: string, n: number): string {
+  return Array.from(text).slice(0, n).join("");
 }
 
 function isDict(value: unknown): value is Dict {
@@ -520,7 +547,9 @@ function installAudioContextPatches(service: Service): void {
         addTtsSpanAttributes(span, {
           serviceName: service.constructor.name,
           model: _getModelName(service),
-          voiceId: settings?.voice ?? "unknown",
+          // `getattr(settings, "voice", "unknown")`: a null voice stays null.
+          voiceId:
+            isObject(settings) && "voice" in settings ? (settings.voice as string) : "unknown",
           settings,
           operationName: "tts",
         });
@@ -890,6 +919,9 @@ function handleSttPrePush(service: Service, frame: Frame, state: SttSpanState): 
  * `segmentStartTime`) and closes on `finalized=true`. Multiple finalized
  * transcripts in a single turn produce multiple spans.
  *
+ * A finalization confirmed after its text arrives as a
+ * `TranscriptionFinalizedFrame` and closes the span the same way.
+ *
  * For services that never set `frame.finalized=true` (e.g. Deepgram, which
  * only marks it via `confirmFinalize()`), the span closes on
  * `UserStoppedSpeakingFrame`. To capture `metrics.ttfb` for those spans we
@@ -961,6 +993,19 @@ async function handleSttPostPush(service: Service, frame: Frame, state: SttSpanS
       state.segmentStartTime = null;
       state.segments = [];
     }
+  } else if (frame instanceof TranscriptionFinalizedFrame) {
+    // The finalization arrived after its text, so the span
+    // holding that text closes here rather than on a transcript.
+    const span = state.span;
+    if (span === null) {
+      return;
+    }
+    span.setAttribute("is_final", true);
+    attachPendingUsage(state);
+    span.end();
+    state.span = null;
+    state.segmentStartTime = null;
+    state.segments = [];
   }
 }
 
@@ -1382,28 +1427,6 @@ export function tracedLlm(
 // Gemini Live
 //
 
-/**
- * Get the AUDIO token count from a Gemini modality breakdown, if reported.
- *
- * Duck-typed (`entry.modality` / `entry.tokenCount`) so this module doesn't
- * depend on Google types. Gemini omits modalities with no tokens (and omits
- * the list entirely when there is no breakdown), so absence means "not
- * reported" rather than zero.
- *
- * @param details A modality breakdown from usage metadata, e.g. `promptTokensDetails`.
- * @returns The AUDIO token count, or null if not reported.
- */
-export function _geminiAudioModalityTokens(details: unknown): number | null {
-  for (const entry of (details as Service[] | null | undefined) ?? []) {
-    const modality = entry?.modality;
-    const value = isObject(modality) && "value" in modality ? modality.value : modality;
-    if (value === "AUDIO") {
-      return entry.tokenCount;
-    }
-  }
-  return null;
-}
-
 function toolField(tool: Service, field: string, fallback: unknown): unknown {
   return isObject(tool) && field in tool ? tool[field] : fallback;
 }
@@ -1420,7 +1443,7 @@ function serializeToolList(tools: readonly Service[]): string {
 }
 
 /** Collect the operation-specific Gemini Live attributes. */
-function geminiOperationAttributes(self: Service, operation: string, args: unknown[]): Dict {
+function geminiOperationAttributes(self: Service, operation: string): Dict {
   const operationAttrs: Dict = {};
 
   if (operation === "llm_setup") {
@@ -1462,113 +1485,7 @@ function geminiOperationAttributes(self: Service, operation: string, args: unkno
     const systemInstruction = _getSystemInstruction(self, self._context ?? null);
     if (systemInstruction) {
       // Truncate if very long
-      operationAttrs["gen_ai.system_instructions"] = systemInstruction.slice(0, 500);
-    }
-  } else if (operation === "llm_tool_call" && args.length > 0) {
-    // Extract tool call information
-    const msg = args[0] as Service;
-    const functionCalls = msg?.toolCall?.functionCalls as Service[] | undefined;
-    if (msg && functionCalls && functionCalls.length > 0) {
-      // Add information about the first function call
-      const call = functionCalls[0];
-      operationAttrs["tool.function_name"] = call.name;
-      operationAttrs["tool.call_id"] = call.id;
-      operationAttrs["tool.calls_count"] = functionCalls.length;
-
-      // Add all function names being called
-      const allFunctionNames = functionCalls.map((c) => c.name);
-      operationAttrs["tool.all_function_names"] = allFunctionNames.join(",");
-
-      // Add arguments for the first call (truncated if too long)
-      try {
-        let argsStr = call.args ? jsonDumps(call.args) : "{}";
-        if (argsStr.length > 1000) {
-          argsStr = `${argsStr.slice(0, 1000)}...`;
-        }
-        operationAttrs["tool.arguments"] = argsStr;
-      } catch (e) {
-        rethrowIfCancelled(e);
-        operationAttrs["tool.arguments"] = String(call.args).slice(0, 1000);
-      }
-    }
-  } else if (operation === "llm_tool_result" && args.length >= 3) {
-    // _toolResult(toolCallId, toolCallName, result); its positional args, in
-    // order. `result` is expected to be Gemini's FunctionResponse.response
-    // payload (a dict), but is validated at runtime rather than assumed.
-    const [toolCallId, toolCallName, result] = args;
-    try {
-      if (toolCallId) {
-        operationAttrs["tool.call_id"] = toolCallId;
-      }
-      if (toolCallName) {
-        operationAttrs["tool.function_name"] = toolCallName;
-      }
-      if (isDict(result)) {
-        let resultStr = jsonDumps(result);
-        if (resultStr.length > 2000) {
-          // larger limit for results
-          resultStr = `${resultStr.slice(0, 2000)}...`;
-        }
-        operationAttrs["tool.result"] = resultStr;
-        if ("error" in result) {
-          operationAttrs["tool.result_status"] = "error";
-        } else if ("success" in result) {
-          operationAttrs["tool.result_status"] = "success";
-        } else {
-          operationAttrs["tool.result_status"] = "completed";
-        }
-      }
-    } catch (e) {
-      rethrowIfCancelled(e);
-      logger.warning(`Error capturing tool result attributes for tracing: ${errorMessage(e)}`);
-    }
-  } else if (operation === "llm_response" && args.length > 0) {
-    // Extract usage and response metadata from turn complete event
-    const msg = args[0] as Service;
-
-    if (msg?.usageMetadata) {
-      const usage = msg.usageMetadata;
-      operationAttrs["gen_ai.usage.input_tokens"] =
-        (usage.promptTokenCount || 0) + (usage.toolUsePromptTokenCount || 0);
-      operationAttrs["gen_ai.usage.output_tokens"] =
-        (usage.responseTokenCount || 0) + (usage.thoughtsTokenCount || 0);
-      if (usage.cachedContentTokenCount !== null && usage.cachedContentTokenCount !== undefined) {
-        operationAttrs["gen_ai.usage.cache_read.input_tokens"] = usage.cachedContentTokenCount;
-      }
-      if (usage.thoughtsTokenCount !== null && usage.thoughtsTokenCount !== undefined) {
-        operationAttrs["gen_ai.usage.reasoning.output_tokens"] = usage.thoughtsTokenCount;
-      }
-      const inputAudioTokens = _geminiAudioModalityTokens(usage.promptTokensDetails);
-      if (inputAudioTokens !== null && inputAudioTokens !== undefined) {
-        operationAttrs["gen_ai.usage.audio.input_tokens"] = inputAudioTokens;
-      }
-      const outputAudioTokens = _geminiAudioModalityTokens(usage.responseTokensDetails);
-      if (outputAudioTokens !== null && outputAudioTokens !== undefined) {
-        operationAttrs["gen_ai.usage.audio.output_tokens"] = outputAudioTokens;
-      }
-      const cachedAudioTokens = _geminiAudioModalityTokens(usage.cacheTokensDetails);
-      if (cachedAudioTokens !== null && cachedAudioTokens !== undefined) {
-        operationAttrs["gen_ai.usage.audio.cache_read.input_tokens"] = cachedAudioTokens;
-      }
-    }
-
-    // Get output text and modality from service state
-    const text = self._botTextBuffer ?? "";
-    const audioText = self._llmOutputBuffer ?? "";
-
-    if (text) {
-      // TEXT modality
-      operationAttrs.output = text;
-      operationAttrs.output_modality = "TEXT";
-    } else if (audioText) {
-      // AUDIO modality
-      operationAttrs.output = audioText;
-      operationAttrs.output_modality = "AUDIO";
-    }
-
-    // Add turn completion status
-    if (msg?.serverContent?.turnComplete) {
-      operationAttrs.turn_complete = true;
+      operationAttrs["gen_ai.system_instructions"] = pySlice(systemInstruction, 500);
     }
   }
 
@@ -1609,7 +1526,7 @@ function makeGeminiLiveWrapper(operation: string, func: AnyFn): AnyFn {
           }
 
           // Operation-specific attribute collection
-          const operationAttrs = geminiOperationAttributes(this, operation, args);
+          const operationAttrs = geminiOperationAttributes(this, operation);
 
           // Add all attributes to the span
           addGeminiLiveSpanAttributes(currentSpan, {
@@ -1622,12 +1539,6 @@ function makeGeminiLiveWrapper(operation: string, func: AnyFn): AnyFn {
             modalities,
             settings,
           });
-
-          // Capture TTFB metric if available
-          const ttfb: number | null | undefined = this._metrics?.ttfb;
-          if (ttfb !== null && ttfb !== undefined) {
-            currentSpan.setAttribute("metrics.ttfb", ttfb);
-          }
 
           // Run the original function
           fnCalled = true;
@@ -1654,14 +1565,11 @@ function makeGeminiLiveWrapper(operation: string, func: AnyFn): AnyFn {
 /**
  * Trace Gemini Live service methods with operation-specific attributes.
  *
- * This decorator automatically captures relevant information based on the operation type:
+ * The only operation left is `llm_setup`: configuration, tool definitions
+ * and the system instruction, recorded when the session is set up. Replies
+ * and tool calls are traced by {@link tracedRealtimeLlm}.
  *
- * - llm_setup: Configuration, tools definitions, and system instructions
- * - llm_tool_call: Function call information
- * - llm_tool_result: Function execution results
- * - llm_response: Complete LLM response with usage and output
- *
- * @param operation The operation name (matches the event type being handled).
+ * @param operation The operation name. Only `"llm_setup"` is meaningful.
  * @returns A decorator that wraps the method with Gemini Live specific tracing.
  */
 export function tracedGeminiLive(operation: string): TracedMethodDecorator {
@@ -1673,11 +1581,7 @@ export function tracedGeminiLive(operation: string): TracedMethodDecorator {
 //
 
 /** Collect the operation-specific OpenAI Realtime attributes. */
-function openaiRealtimeOperationAttributes(
-  self: Service,
-  operation: string,
-  args: unknown[],
-): Dict {
+function openaiRealtimeOperationAttributes(self: Service, operation: string): Dict {
   const operationAttrs: Dict = {};
 
   if (operation === "llm_setup") {
@@ -1712,7 +1616,7 @@ function openaiRealtimeOperationAttributes(
         // Extract instructions
         const instructions = propsDict.instructions;
         if (typeof instructions === "string" && instructions) {
-          operationAttrs.instructions = instructions.slice(0, 500);
+          operationAttrs.instructions = pySlice(instructions, 500);
         }
       } catch (e) {
         rethrowIfCancelled(e);
@@ -1746,117 +1650,6 @@ function openaiRealtimeOperationAttributes(
         logger.warning(`Error extracting context tools: ${errorMessage(e)}`);
       }
     }
-  } else if (operation === "llm_request") {
-    // Capture context messages being sent
-    if (self._context) {
-      try {
-        const messages = self.getLlmAdapter().getMessagesForLogging(self._context);
-        if (messages && messages.length > 0) {
-          operationAttrs.contextMessages = jsonDumps(messages);
-        }
-      } catch (e) {
-        rethrowIfCancelled(e);
-        logger.warning(`Error getting context messages: ${errorMessage(e)}`);
-      }
-    }
-  } else if (operation === "llm_response" && args.length > 0) {
-    // Extract usage and response metadata
-    const evt = args[0] as Service;
-    if (isObject(evt) && "response" in evt) {
-      const response = evt.response as Service;
-
-      // Token usage, including the audio/cached breakdown needed for cost
-      // attribution (realtime audio tokens are priced separately from text
-      // and cached-audio tokens).
-      if (isObject(response) && "usage" in response) {
-        const usage = response.usage as Service;
-        if (isObject(usage) && "input_tokens" in usage) {
-          operationAttrs["gen_ai.usage.input_tokens"] = usage.input_tokens;
-        }
-        if (isObject(usage) && "output_tokens" in usage) {
-          operationAttrs["gen_ai.usage.output_tokens"] = usage.output_tokens;
-        }
-        const inputDetails = usage?.input_token_details;
-        if (inputDetails) {
-          if (inputDetails.cached_tokens !== null && inputDetails.cached_tokens !== undefined) {
-            operationAttrs["gen_ai.usage.cache_read.input_tokens"] = inputDetails.cached_tokens;
-          }
-          if (inputDetails.audio_tokens !== null && inputDetails.audio_tokens !== undefined) {
-            operationAttrs["gen_ai.usage.audio.input_tokens"] = inputDetails.audio_tokens;
-          }
-          const cachedDetails = inputDetails.cached_tokens_details;
-          if (
-            cachedDetails &&
-            cachedDetails.audio_tokens !== null &&
-            cachedDetails.audio_tokens !== undefined
-          ) {
-            operationAttrs["gen_ai.usage.audio.cache_read.input_tokens"] =
-              cachedDetails.audio_tokens;
-          }
-        }
-        const outputDetails = usage?.output_token_details;
-        if (
-          outputDetails &&
-          outputDetails.audio_tokens !== null &&
-          outputDetails.audio_tokens !== undefined
-        ) {
-          operationAttrs["gen_ai.usage.audio.output_tokens"] = outputDetails.audio_tokens;
-        }
-      }
-
-      // Response status and metadata
-      if (isObject(response) && "status" in response) {
-        operationAttrs["response.status"] = response.status;
-      }
-
-      if (isObject(response) && "id" in response) {
-        operationAttrs["response.id"] = response.id;
-      }
-
-      // Output items and extract transcript for output field
-      const output = response?.output as Service[] | undefined;
-      if (output && output.length > 0) {
-        operationAttrs["response.output_items"] = output.length;
-
-        // Extract assistant transcript and function calls
-        let assistantTranscript = "";
-        const functionCalls: Dict[] = [];
-
-        for (const item of output) {
-          if (item?.content && item.content.length > 0 && item.role === "assistant") {
-            for (const content of item.content) {
-              if (content?.transcript) {
-                assistantTranscript += `${content.transcript} `;
-              }
-            }
-          } else if (item?.type === "function_call") {
-            const functionCallInfo: Dict = {
-              name: item.name ?? "unknown",
-              call_id: item.call_id ?? "unknown",
-            };
-            if (isObject(item) && "arguments" in item) {
-              let argsStr = String(item.arguments);
-              if (argsStr.length > 500) {
-                argsStr = `${argsStr.slice(0, 500)}...`;
-              }
-              functionCallInfo.arguments = argsStr;
-            }
-            functionCalls.push(functionCallInfo);
-          }
-        }
-
-        if (assistantTranscript.trim()) {
-          operationAttrs.output = assistantTranscript.trim();
-        }
-
-        if (functionCalls.length > 0) {
-          operationAttrs.functionCalls = functionCalls;
-          operationAttrs["function_calls.count"] = functionCalls.length;
-          const allNames = functionCalls.map((call) => call.name);
-          operationAttrs["function_calls.all_names"] = allNames.join(",");
-        }
-      }
-    }
   }
 
   return operationAttrs;
@@ -1882,7 +1675,7 @@ function makeOpenaiRealtimeWrapper(operation: string, func: AnyFn): AnyFn {
           const modelName = _getModelName(this);
 
           // Operation-specific attribute collection
-          const operationAttrs = openaiRealtimeOperationAttributes(this, operation, args);
+          const operationAttrs = openaiRealtimeOperationAttributes(this, operation);
 
           // Add all attributes to the span
           addOpenaiRealtimeSpanAttributes(currentSpan, {
@@ -1891,14 +1684,6 @@ function makeOpenaiRealtimeWrapper(operation: string, func: AnyFn): AnyFn {
             model: modelName,
             operationName: operation,
           });
-
-          // Capture TTFB metric if available
-          if (operation === "llm_response") {
-            const ttfb: number | null | undefined = this._metrics?.ttfb;
-            if (ttfb !== null && ttfb !== undefined) {
-              currentSpan.setAttribute("metrics.ttfb", ttfb);
-            }
-          }
 
           // Run the original function
           fnCalled = true;
@@ -1927,15 +1712,680 @@ function makeOpenaiRealtimeWrapper(operation: string, func: AnyFn): AnyFn {
 /**
  * Trace OpenAI Realtime service methods with operation-specific attributes.
  *
- * This decorator automatically captures relevant information based on the operation type:
+ * The only operation left is `llm_setup`: session configuration, tools and
+ * instructions, recorded when the session is created. Replies and tool calls
+ * are traced by {@link tracedRealtimeLlm}.
  *
- * - llm_setup: Session configuration and tools
- * - llm_request: Context and input messages
- * - llm_response: Usage metadata, output, and function calls
- *
- * @param operation The operation name (matches the event type being handled).
+ * @param operation The operation name. Only `"llm_setup"` is meaningful.
  * @returns A decorator that wraps the method with OpenAI Realtime specific tracing.
  */
 export function tracedOpenaiRealtime(operation: string): TracedMethodDecorator {
   return makeMethodDecorator((func) => makeOpenaiRealtimeWrapper(operation, func), null);
+}
+
+//
+// Realtime (speech-to-speech) LLM tracing
+//
+
+const _REALTIME_TOOL_ATTR_MAX_CHARS = 2000;
+const _REALTIME_REPLY_EXPORT_GRACE_SECS = 2.0;
+
+/** `time.time_ns()`: wall-clock time in nanoseconds. */
+function timeNs(): number {
+  return Math.trunc(time() * 1e9);
+}
+
+/** Nanoseconds since the epoch → OpenTelemetry `HrTime`. */
+function nsToHrTime(ns: number): [number, number] {
+  return toHrTime(ns / 1e9);
+}
+
+/**
+ * Add a usage report to a running total, field by field.
+ *
+ * Services that report usage in parts (Nova Sonic's partial `usageEvent`
+ * reports, Gemini's per-call reports on a held thinking turn) are summed
+ * into one figure for the reply. A field that neither report sets stays
+ * `null`, so "not reported" is kept apart from zero.
+ */
+export function _sumTokenUsage(total: LLMTokenUsage | null, usage: LLMTokenUsage): LLMTokenUsage {
+  if (total === null) {
+    return new LLMTokenUsage({ ...usage });
+  }
+
+  const add = (a: number | null, b: number | null): number | null => {
+    if (a === null || a === undefined) {
+      return b;
+    }
+    if (b === null || b === undefined) {
+      return a;
+    }
+    return a + b;
+  };
+
+  return new LLMTokenUsage({
+    promptTokens: total.promptTokens + usage.promptTokens,
+    completionTokens: total.completionTokens + usage.completionTokens,
+    totalTokens: total.totalTokens + usage.totalTokens,
+    cacheReadInputTokens: add(total.cacheReadInputTokens, usage.cacheReadInputTokens),
+    cacheCreationInputTokens: add(total.cacheCreationInputTokens, usage.cacheCreationInputTokens),
+    reasoningTokens: add(total.reasoningTokens, usage.reasoningTokens),
+    inputAudioTokens: add(total.inputAudioTokens, usage.inputAudioTokens),
+    outputAudioTokens: add(total.outputAudioTokens, usage.outputAudioTokens),
+    cacheReadInputAudioTokens: add(
+      total.cacheReadInputAudioTokens,
+      usage.cacheReadInputAudioTokens,
+    ),
+  });
+}
+
+/** Join text pieces, adding a space between pieces that don't carry their own. */
+export function _joinTextPieces(pieces: readonly (readonly [string, boolean])[]): string {
+  let out = "";
+  for (const [text, includesSpaces] of pieces) {
+    if (!text) {
+      continue;
+    }
+    if (includesSpaces || !out) {
+      out += text;
+    } else {
+      out += ` ${text}`;
+    }
+  }
+  return out.trim();
+}
+
+/** Serialize `value` as JSON for a span attribute, truncated to a sane size. */
+export function _jsonTruncated(value: unknown): string {
+  let text: string;
+  try {
+    // Upstream passes `default=str`; objects that are not dicts are encoded by
+    // their own properties here (see `lenientDefault`).
+    text = jsonDumps(value);
+  } catch (e) {
+    rethrowIfCancelled(e);
+    text = String(value);
+  }
+  if (text.length > _REALTIME_TOOL_ATTR_MAX_CHARS) {
+    text = `${text.slice(0, _REALTIME_TOOL_ATTR_MAX_CHARS)}...`;
+  }
+  return text;
+}
+
+type TextPiece = [string, boolean];
+
+/**
+ * One model reply of a realtime service, from end of user speech to reply end.
+ *
+ * The span is opened when the reply starts and exported later, once the data
+ * that arrives after the reply ends (usage, the user transcript) is in, or
+ * the grace period runs out.
+ */
+class _RealtimeReply {
+  span: TracedSpan;
+  startNs: number;
+  endNs: number | null = null;
+  answersSpeech: boolean;
+  seq: number;
+  interrupted = false;
+  inputPieces: string[] = [];
+  llmText: TextPiece[] = [];
+  ttsText: TextPiece[] = [];
+  hadAudio = false;
+  ttfb: number | null = null;
+  usage: LLMTokenUsage | null = null;
+  graceTask: Task<unknown> | null = null;
+  exported = false;
+
+  constructor(span: TracedSpan, startNs: number, answersSpeech: boolean, seq: number) {
+    this.span = span;
+    this.startNs = startNs;
+    this.answersSpeech = answersSpeech;
+    this.seq = seq;
+  }
+
+  /**
+   * Whether the reply can be exported before the grace period runs out.
+   *
+   * Usage is reported once, so a reply that answers no speech is done when
+   * it has usage. A reply that answers speech is never complete early: the
+   * user's transcript comes in pieces (Gemini Live sends one frame per
+   * sentence, plus a trailing fragment on a timeout), and nothing marks
+   * the last one. It waits for the grace period or the next reply.
+   */
+  get complete(): boolean {
+    return this.usage !== null && !this.answersSpeech;
+  }
+}
+
+/**
+ * Per-service state for {@link tracedRealtimeLlm}.
+ *
+ * Everything here changes synchronously, from the frame handlers and the
+ * usage hook. Frames reach a realtime service's `pushFrame` from several
+ * of its tasks, so no state change may `await` partway through.
+ */
+class _RealtimeLLMTraceState {
+  reply: _RealtimeReply | null = null;
+  pending: _RealtimeReply | null = null;
+  seq = 0;
+  // Speech end since the previous reply opened, in seconds, plus the turn
+  // context that was current when it ended.
+  speechEnd: number | null = null;
+  speechEndTurnCtx: OtelContext | null = null;
+  // Earliest speech onset since the last speech end, in seconds.
+  speechOnset: number | null = null;
+  // Whether the user has spoken since the last reply that answered them
+  // opened. Speech not yet answered keeps its transcripts out of the
+  // replies around it.
+  userStartedSinceReply = true;
+  // Data that arrived while no reply was open, kept for the next one.
+  heldTtfb: number | null = null;
+  heldText: TextPiece[] = [];
+  heldTtsText: TextPiece[] = [];
+  heldTranscript: string[] = [];
+  toolSpans = new Map<string, TracedSpan>();
+}
+
+function getRealtimeState(service: Service): _RealtimeLLMTraceState {
+  let state = service._realtimeLlmTraceState as _RealtimeLLMTraceState | undefined | null;
+  if (state === undefined || state === null) {
+    state = new _RealtimeLLMTraceState();
+    service._realtimeLlmTraceState = state;
+  }
+  return state;
+}
+
+function realtimeTurnContext(service: Service): OtelContext | null {
+  return _getTurnContext(service) || _getParentServiceContext(service);
+}
+
+function discardHeld(state: _RealtimeLLMTraceState): void {
+  state.heldTtfb = null;
+  state.heldText = [];
+  state.heldTtsText = [];
+}
+
+/** Set the reply's attributes and end its span at the recorded end time. */
+function exportReply(_service: Service, state: _RealtimeLLMTraceState, reply: _RealtimeReply) {
+  if (reply.exported) {
+    return;
+  }
+  reply.exported = true;
+  const graceTask = reply.graceTask;
+  reply.graceTask = null;
+  if (graceTask !== null && graceTask !== currentTask()) {
+    graceTask.cancel();
+  }
+  if (state.pending === reply) {
+    state.pending = null;
+  }
+  if (state.reply === reply) {
+    state.reply = null;
+  }
+  const span = reply.span;
+  try {
+    span.setAttribute("gen_ai.output.type", reply.hadAudio ? "speech" : "text");
+    const output = _joinTextPieces(reply.llmText.length > 0 ? reply.llmText : reply.ttsText);
+    if (output) {
+      span.setAttribute("output", output);
+    }
+    span.setAttribute("output_modality", reply.hadAudio ? "AUDIO" : "TEXT");
+    if (reply.inputPieces.length > 0) {
+      span.setAttribute("input", reply.inputPieces.map((p) => p.trim()).join(" "));
+      span.setAttribute("input_modality", "AUDIO");
+    }
+    if (reply.ttfb !== null) {
+      span.setAttribute("metrics.ttfb", reply.ttfb);
+      span.setAttribute("gen_ai.response.time_to_first_chunk", reply.ttfb);
+    }
+    if (reply.usage !== null) {
+      _addTokenUsageToSpan(span, reply.usage);
+    }
+    span.setAttribute("llm.interrupted", reply.interrupted);
+  } catch (e) {
+    rethrowIfCancelled(e);
+    logger.warning(`Error setting realtime llm_response attributes: ${errorMessage(e)}`);
+  }
+  const endNs = reply.endNs !== null ? reply.endNs : timeNs();
+  span.end(nsToHrTime(Math.max(endNs, reply.startNs)));
+}
+
+function exportIfComplete(service: Service, state: _RealtimeLLMTraceState): void {
+  const pending = state.pending;
+  if (pending?.complete) {
+    exportReply(service, state, pending);
+  }
+}
+
+/**
+ * Export the pending reply after the grace period, unless it was already exported.
+ *
+ * Exporting the reply cancels the timer without awaiting it, so no state
+ * change has to `await`. The timer still checks that its reply is the
+ * one waiting, in case it runs before the cancellation lands.
+ */
+function scheduleGraceExport(
+  service: Service,
+  state: _RealtimeLLMTraceState,
+  reply: _RealtimeReply,
+): void {
+  const grace = async () => {
+    await sleep(_REALTIME_REPLY_EXPORT_GRACE_SECS);
+    if (state.pending === reply && !reply.exported) {
+      exportReply(service, state, reply);
+    }
+  };
+
+  try {
+    reply.graceTask = service.createTask(() => grace(), "realtime-llm-trace-export");
+  } catch (e) {
+    rethrowIfCancelled(e);
+    logger.warning(`Error scheduling realtime llm_response export: ${errorMessage(e)}`);
+    exportReply(service, state, reply);
+  }
+}
+
+/** Record the end of the open reply and move it to pending. */
+function endReply(
+  service: Service,
+  state: _RealtimeLLMTraceState,
+  endNs: number,
+  interrupted: boolean,
+): void {
+  const reply = state.reply;
+  if (reply === null) {
+    return;
+  }
+  reply.endNs = Math.max(endNs, reply.startNs);
+  reply.interrupted = interrupted;
+  state.reply = null;
+  if (state.pending !== null && state.pending !== reply) {
+    exportReply(service, state, state.pending);
+  }
+  state.pending = reply;
+  if (reply.complete) {
+    exportReply(service, state, reply);
+  } else {
+    scheduleGraceExport(service, state, reply);
+  }
+}
+
+function openReply(service: Service, state: _RealtimeLLMTraceState): void {
+  if (state.pending !== null) {
+    exportReply(service, state, state.pending);
+  }
+  const speechEnd = state.speechEnd;
+  const answersSpeech = speechEnd !== null;
+  const startSecs = speechEnd !== null ? speechEnd : time();
+  const parent = (answersSpeech ? state.speechEndTurnCtx : null) || realtimeTurnContext(service);
+  const startNs = Math.trunc(startSecs * 1e9);
+  const span = getTracer().startSpan(
+    "llm_response",
+    { startTime: nsToHrTime(startNs) },
+    parent ?? undefined,
+  ) as TracedSpan;
+  state.seq += 1;
+  const reply = new _RealtimeReply(span, startNs, answersSpeech, state.seq);
+  try {
+    span.setAttribute(
+      "gen_ai.provider.name",
+      _getProviderNameFromServiceName(service.constructor.name),
+    );
+    span.setAttribute("gen_ai.request.model", _getModelName(service));
+    span.setAttribute("gen_ai.operation.name", "chat");
+  } catch (e) {
+    rethrowIfCancelled(e);
+    logger.warning(`Error setting realtime llm_response attributes: ${errorMessage(e)}`);
+  }
+  // Data that arrived before the start frame belongs to this reply.
+  reply.ttfb = state.heldTtfb;
+  reply.llmText = [...state.heldText];
+  reply.ttsText = [...state.heldTtsText];
+  if (answersSpeech && state.heldTranscript.length > 0) {
+    reply.inputPieces = [...state.heldTranscript];
+    state.heldTranscript = [];
+  }
+  discardHeld(state);
+  state.speechEnd = null;
+  state.speechEndTurnCtx = null;
+  // speechOnset is kept: a user already speaking when the reply starts
+  // ends it at their onset, clamped to the reply's own start.
+  if (answersSpeech) {
+    // This reply answers the user's speech; what they say from now on
+    // is theirs. A reply that answers no speech (a tool follow-up)
+    // leaves an utterance already under way to the reply that will
+    // answer it.
+    state.userStartedSinceReply = false;
+  }
+  state.reply = reply;
+}
+
+/**
+ * Mark a reply the service ended itself on interruption.
+ *
+ * The OpenAI family pushes `LLMFullResponseEndFrame` from its
+ * interruption handler, so the reply has already ended when the
+ * `InterruptionFrame` passes. The user's speech onset falling inside
+ * the reply tells that End apart from one that ended the reply normally
+ * before the user spoke.
+ */
+function markPendingInterrupted(state: _RealtimeLLMTraceState): void {
+  const pending = state.pending;
+  const onset = state.speechOnset;
+  if (pending === null || pending.exported || pending.endNs === null || onset === null) {
+    return;
+  }
+  const onsetNs = Math.trunc(onset * 1e9);
+  if (onsetNs < pending.endNs) {
+    pending.interrupted = true;
+    pending.endNs = Math.max(onsetNs, pending.startNs);
+  }
+}
+
+/** When an interrupted reply ends: the user's speech onset, if known. */
+function interruptedEndNs(state: _RealtimeLLMTraceState): number {
+  if (state.speechOnset !== null) {
+    return Math.trunc(state.speechOnset * 1e9);
+  }
+  return timeNs();
+}
+
+function noteSpeechOnset(state: _RealtimeLLMTraceState, onset: number): void {
+  if (state.speechOnset === null || onset < state.speechOnset) {
+    state.speechOnset = onset;
+  }
+  state.userStartedSinceReply = true;
+  discardHeld(state);
+}
+
+function noteSpeechEnd(service: Service, state: _RealtimeLLMTraceState, end: number): void {
+  state.speechEnd = end;
+  state.speechEndTurnCtx = _getTurnContext(service);
+  state.speechOnset = null;
+  discardHeld(state);
+}
+
+/** Route a user transcript to the reply it answers, or hold it for the next. */
+function handleRealtimeTranscript(state: _RealtimeLLMTraceState, text: string): void {
+  if (!text) {
+    return;
+  }
+  const target = state.reply ?? state.pending;
+  if (target !== null && !state.userStartedSinceReply) {
+    target.inputPieces.push(text);
+  } else {
+    state.heldTranscript.push(text);
+  }
+}
+
+/** Close everything still open: pipeline end or service cleanup. */
+function closeAll(service: Service, state: _RealtimeLLMTraceState): void {
+  const reply = state.reply;
+  if (reply !== null) {
+    reply.endNs = Math.max(timeNs(), reply.startNs);
+    reply.interrupted = true;
+    exportReply(service, state, reply);
+  }
+  if (state.pending !== null) {
+    exportReply(service, state, state.pending);
+  }
+  for (const span of [...state.toolSpans.values()]) {
+    try {
+      span.setAttribute("tool.cancelled", true);
+      span.end();
+    } catch (e) {
+      rethrowIfCancelled(e);
+      logger.warning(`Error ending realtime llm_tool_call span: ${errorMessage(e)}`);
+    }
+  }
+  state.toolSpans = new Map();
+}
+
+function handleToolFrame(service: Service, state: _RealtimeLLMTraceState, frame: Frame): void {
+  if (frame instanceof FunctionCallInProgressFrame) {
+    if (state.toolSpans.has(frame.toolCallId)) {
+      return;
+    }
+    const span = getTracer().startSpan(
+      "llm_tool_call",
+      {},
+      realtimeTurnContext(service) ?? undefined,
+    ) as TracedSpan;
+    span.setAttribute("gen_ai.operation.name", "execute_tool");
+    span.setAttribute("gen_ai.tool.name", frame.functionName);
+    span.setAttribute("gen_ai.tool.call.id", frame.toolCallId);
+    span.setAttribute("gen_ai.tool.call.arguments", _jsonTruncated(frame.arguments));
+    state.toolSpans.set(frame.toolCallId, span);
+  } else if (frame instanceof FunctionCallResultFrame) {
+    const properties = frame.properties;
+    if (properties !== null && !properties.isFinal) {
+      return;
+    }
+    const span = state.toolSpans.get(frame.toolCallId);
+    state.toolSpans.delete(frame.toolCallId);
+    if (span === undefined) {
+      return;
+    }
+    span.setAttribute("gen_ai.tool.call.result", _jsonTruncated(frame.result));
+    if (frame.error) {
+      span.setAttribute("error.type", "tool_error");
+      span.setStatus?.({ code: SPAN_STATUS_ERROR, message: frame.error });
+    }
+    span.end();
+  } else if (frame instanceof FunctionCallCancelFrame) {
+    const span = state.toolSpans.get(frame.toolCallId);
+    state.toolSpans.delete(frame.toolCallId);
+    if (span === undefined) {
+      return;
+    }
+    span.setAttribute("tool.cancelled", true);
+    span.end();
+  }
+}
+
+function handleRealtimeFrame(
+  service: Service,
+  state: _RealtimeLLMTraceState,
+  frame: Frame,
+  direction: FrameDirection,
+): void {
+  if (direction === FrameDirection.UPSTREAM) {
+    if (frame instanceof TranscriptionFrame) {
+      handleRealtimeTranscript(state, frame.text);
+    }
+    return;
+  }
+
+  if (frame instanceof LLMFullResponseStartFrame) {
+    if (state.reply === null) {
+      openReply(service, state);
+    }
+  } else if (frame instanceof LLMFullResponseEndFrame) {
+    endReply(service, state, timeNs(), false);
+  } else if (frame instanceof InterruptionFrame) {
+    if (state.reply !== null) {
+      endReply(service, state, interruptedEndNs(state), true);
+    } else {
+      markPendingInterrupted(state);
+    }
+    discardHeld(state);
+  } else if (frame instanceof VADUserStoppedSpeakingFrame) {
+    noteSpeechEnd(service, state, frame.timestamp - frame.stopSecs);
+  } else if (frame instanceof VADUserStartedSpeakingFrame) {
+    noteSpeechOnset(state, frame.timestamp - frame.startSecs);
+  } else if (frame instanceof UserStoppedSpeakingFrame) {
+    // A turn strategy can end the user's turn after a service using its
+    // own VAD has started replying; that stop is not the next reply's
+    // start. Local VAD, when present, is the better measure.
+    if (state.reply === null && state.speechEnd === null) {
+      noteSpeechEnd(service, state, time());
+    } else {
+      const reply = state.reply;
+      const onset = state.speechOnset;
+      if (reply !== null && onset !== null && Math.trunc(onset * 1e9) < reply.startNs) {
+        // The onset was of the speech this stop ends, not a barge-in
+        // on the reply, so the next onset must replace it.
+        state.speechOnset = null;
+      }
+      discardHeld(state);
+    }
+  } else if (frame instanceof UserStartedSpeakingFrame) {
+    noteSpeechOnset(state, time());
+  } else if (frame instanceof ProposedUserStartedSpeakingFrame) {
+    noteSpeechOnset(state, time());
+  } else if (frame instanceof LLMTextFrame) {
+    const piece: TextPiece = [frame.text, frame.includesInterFrameSpaces];
+    if (state.reply !== null) {
+      state.reply.llmText.push(piece);
+    } else {
+      state.heldText.push(piece);
+    }
+  } else if (frame instanceof TTSTextFrame) {
+    const piece: TextPiece = [frame.text, frame.includesInterFrameSpaces];
+    if (state.reply !== null) {
+      state.reply.ttsText.push(piece);
+    } else {
+      state.heldTtsText.push(piece);
+    }
+  } else if (frame instanceof TTSAudioRawFrame) {
+    if (state.reply !== null) {
+      state.reply.hadAudio = true;
+    }
+  } else if (frame instanceof MetricsFrame) {
+    for (const data of frame.data) {
+      if (data instanceof TTFBMetricsData && data.processor === service.name) {
+        if (state.reply !== null) {
+          if (state.reply.ttfb === null) {
+            state.reply.ttfb = data.value;
+          }
+        } else if (state.heldTtfb === null) {
+          state.heldTtfb = data.value;
+        }
+        break;
+      }
+    }
+  } else if (
+    frame instanceof FunctionCallInProgressFrame ||
+    frame instanceof FunctionCallResultFrame ||
+    frame instanceof FunctionCallCancelFrame
+  ) {
+    if (frame instanceof FunctionCallInProgressFrame && state.reply === null) {
+      // A function call is model output, so a reply is under way even
+      // when no Start frame announced it: OpenAI Realtime pushes none
+      // for a response that only calls tools.
+      openReply(service, state);
+    }
+    handleToolFrame(service, state, frame);
+  } else if (frame instanceof EndFrame || frame instanceof CancelFrame) {
+    closeAll(service, state);
+  }
+}
+
+/**
+ * Trace a realtime (speech-to-speech) LLM service, one span per reply.
+ *
+ * A realtime model takes audio in and sends audio out; there is no separate
+ * speech-to-text stage to measure. So instead of `stt` and per-handler
+ * `llm_response` spans, the service gets:
+ *
+ * - one `llm_response` span per reply, from the end of the user's speech to
+ *   the end of the reply (or the interruption), nested inside its `turn`
+ *   span. The user's transcript and the reply text are attributes on it,
+ *   along with token usage, TTFB and the modalities.
+ * - one `llm_tool_call` span per function call, beside the reply.
+ *
+ * A reply opens on `LLMFullResponseStartFrame`, or on the first
+ * `FunctionCallInProgressFrame` when no Start came first. It ends on
+ * `LLMFullResponseEndFrame` or `InterruptionFrame` and is exported once
+ * its late data (usage, the user's transcript) is in: at once for a reply
+ * that answers no speech, otherwise when the next reply opens or after a
+ * short grace period.
+ *
+ * The decorator wraps the class's `pushFrame` (reading each frame after
+ * the original push), `startLlmUsageMetrics` and `cleanup`. It checks
+ * `_tracingEnabled` when called and is idempotent, so subclasses inherit
+ * one wrapping. Only frames the service itself pushes drive the spans:
+ * downstream frames, plus the `TranscriptionFrame` realtime services push
+ * upstream.
+ *
+ * Works as a TC39 class decorator, a legacy class decorator, or a plain call
+ * (`tracedRealtimeLlm(MyService)`, e.g. from a static block). DIVERGENCE:
+ * upstream returns the class untouched when tracing is unavailable at import
+ * time; here the wrappers are always installed and check
+ * `isTracingAvailable()` when they run.
+ *
+ * @param cls The realtime LLM service class.
+ * @returns The same class, with the tracing wrappers installed.
+ */
+export function tracedRealtimeLlm<P extends abstract new (...args: any[]) => FrameProcessor>(
+  cls: P,
+  _context?: unknown,
+): P {
+  const proto = cls.prototype as Service;
+  if (proto.__realtimeLlmTracingWrapped__) {
+    return cls;
+  }
+
+  const tracingOn = (service: Service) => Boolean(service._tracingEnabled) && isTracingAvailable();
+
+  const originalPushFrame = proto.pushFrame as AnyFn;
+  proto.pushFrame = async function patchedPushFrame(
+    this: Service,
+    frame: Frame,
+    direction: FrameDirection = FrameDirection.DOWNSTREAM,
+  ) {
+    await originalPushFrame.call(this, frame, direction);
+    if (!tracingOn(this)) {
+      return;
+    }
+    try {
+      handleRealtimeFrame(this, getRealtimeState(this), frame, direction);
+    } catch (e) {
+      rethrowIfCancelled(e);
+      logger.warning(`Error in realtime LLM tracing: ${errorMessage(e)}`);
+    }
+  };
+
+  const originalStartLlmUsageMetrics = proto.startLlmUsageMetrics as AnyFn;
+  proto.startLlmUsageMetrics = async function patchedStartLlmUsageMetrics(
+    this: Service,
+    tokens: LLMTokenUsage,
+  ) {
+    await originalStartLlmUsageMetrics.call(this, tokens);
+    if (!tracingOn(this)) {
+      return;
+    }
+    try {
+      const state = getRealtimeState(this);
+      const target = state.reply ?? state.pending;
+      if (target === null) {
+        return;
+      }
+      target.usage = _sumTokenUsage(target.usage, tokens);
+      if (target === state.pending) {
+        exportIfComplete(this, state);
+      }
+    } catch (e) {
+      rethrowIfCancelled(e);
+      logger.warning(`Error in realtime LLM usage tracing: ${errorMessage(e)}`);
+    }
+  };
+
+  const originalCleanup = proto.cleanup as AnyFn;
+  proto.cleanup = async function patchedCleanup(this: Service) {
+    await originalCleanup.call(this);
+    if (!tracingOn(this)) {
+      return;
+    }
+    try {
+      closeAll(this, getRealtimeState(this));
+    } catch (e) {
+      rethrowIfCancelled(e);
+      logger.warning(`Error in realtime LLM cleanup tracing: ${errorMessage(e)}`);
+    }
+  };
+
+  proto.__realtimeLlmTracingWrapped__ = true;
+  return cls;
 }

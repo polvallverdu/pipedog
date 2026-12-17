@@ -15,7 +15,9 @@ import {
   StartFrame,
   UserStartedSpeakingFrame,
   UserStoppedSpeakingFrame,
+  UserTurnIdleFrame,
   UserTurnResponseCancelFrame,
+  UserWaitingFrame,
 } from "../frames/frames.ts";
 import {
   FrameDirection,
@@ -42,11 +44,25 @@ export interface UserTurnProcessorOptions extends FrameProcessorOptions {
    */
   userTurnStopTimeout?: number;
   /**
-   * Timeout in seconds for detecting user idle state. The processor will emit
-   * an `on_user_turn_idle` event when the user has been idle (not speaking)
-   * for this duration. Set to 0 to disable idle detection.
+   * Seconds of quiet, while no background work is in progress (see
+   * `userWaitingTimeout`), before the processor emits an `on_user_turn_idle`
+   * event: it is the user's turn, and they have said nothing. Set to 0 to
+   * disable idle detection.
    */
   userIdleTimeout?: number;
+  /**
+   * Seconds of quiet, while background work is in progress (e.g. an
+   * asynchronous function call, or a task delegated to an `LLMWithBackend`
+   * backend), before the processor emits an `on_user_waiting` event. Set to 0
+   * to disable waiting detection.
+   */
+  userWaitingTimeout?: number;
+  /**
+   * Whether the wait for the user also starts when a client connects, for a
+   * conversation that opens on the user's turn. A bot that speaks first
+   * cancels it.
+   */
+  userIdleOnClientConnected?: boolean;
 }
 
 /**
@@ -71,7 +87,11 @@ export interface UserTurnProcessorOptions extends FrameProcessorOptions {
  *   the bot and whether that inference was triggered.
  * - on_user_turn_stop_timeout: Emitted when the stop timeout ends a user turn
  *   its stop strategies didn't end.
- * - on_user_turn_idle: Emitted when the user has been idle for the configured timeout.
+ * - on_user_turn_idle: Emitted when the user has been idle, with no background
+ *   work in progress, for the configured timeout. A `UserTurnIdleFrame` is
+ *   broadcast with it.
+ * - on_user_waiting: Emitted when the user has waited quietly on background
+ *   work for the configured timeout. A `UserWaitingFrame` is broadcast with it.
  *
  * @example
  * processor.eventHandler("on_user_turn_started", async (processor, strategy) => { ... });
@@ -80,6 +100,7 @@ export interface UserTurnProcessorOptions extends FrameProcessorOptions {
  * processor.eventHandler("on_user_turn_resumed", async (processor, params) => { ... });
  * processor.eventHandler("on_user_turn_stop_timeout", async (processor) => { ... });
  * processor.eventHandler("on_user_turn_idle", async (processor) => { ... });
+ * processor.eventHandler("on_user_waiting", async (processor) => { ... });
  */
 export class UserTurnProcessor extends FrameProcessor {
   protected _userTurnController: UserTurnController;
@@ -93,6 +114,7 @@ export class UserTurnProcessor extends FrameProcessor {
     this._registerEventHandler("on_user_turn_resumed");
     this._registerEventHandler("on_user_turn_stop_timeout");
     this._registerEventHandler("on_user_turn_idle");
+    this._registerEventHandler("on_user_waiting");
     this._registerEventHandler("on_user_turn_inference_triggered");
 
     this._userTurnController = new UserTurnController({
@@ -128,8 +150,11 @@ export class UserTurnProcessor extends FrameProcessor {
 
     this._userIdleController = new UserIdleController({
       userIdleTimeout: options.userIdleTimeout ?? 0,
+      userWaitingTimeout: options.userWaitingTimeout ?? 0,
+      userIdleOnClientConnected: options.userIdleOnClientConnected ?? false,
     });
     this._userIdleController.addEventHandler("on_user_turn_idle", (c) => this._onUserTurnIdle(c));
+    this._userIdleController.addEventHandler("on_user_waiting", (c) => this._onUserWaiting(c));
   }
 
   /**
@@ -278,8 +303,14 @@ export class UserTurnProcessor extends FrameProcessor {
     await this._callEventHandler("on_user_turn_stop_timeout");
   }
 
-  protected async _onUserTurnIdle(_controller: UserIdleController): Promise<void> {
+  protected async _onUserTurnIdle(controller: UserIdleController): Promise<void> {
+    await this.broadcastFrame(UserTurnIdleFrame, { quietSecs: controller.quietSecs });
     await this._callEventHandler("on_user_turn_idle");
+  }
+
+  protected async _onUserWaiting(controller: UserIdleController): Promise<void> {
+    await this.broadcastFrame(UserWaitingFrame, { quietSecs: controller.quietSecs });
+    await this._callEventHandler("on_user_waiting");
   }
 
   protected async _onUserTurnInferenceTriggered(

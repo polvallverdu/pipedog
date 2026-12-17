@@ -7,6 +7,8 @@
 /** Turn start strategy configuration. */
 
 import { LocalSmartTurnAnalyzerV3 } from "../audio/turn/smart_turn/local_smart_turn_v3.ts";
+import type { BaseClassifier } from "../classifiers/base_classifier.ts";
+import type { LLMContext } from "../processors/aggregators/llm_context.ts";
 import {
   type BaseUserTurnStartStrategy,
   ExternalUserTurnStartStrategy,
@@ -15,13 +17,14 @@ import {
 } from "./user_start/index.ts";
 import {
   type BaseUserTurnStopStrategy,
+  ClassifierUserTurnStopStrategy,
   type EagerMatchPolicy,
   EagerUserTurnStopStrategy,
   ExternalUserTurnStopStrategy,
   LLMTurnCompletionUserTurnStopStrategy,
   TurnAnalyzerUserTurnStopStrategy,
 } from "./user_stop/index.ts";
-import type { UserTurnCompletionConfig } from "./user_turn_completion_mixin.ts";
+import type { UserTurnCompletionConfig } from "./user_turn_completion.ts";
 
 /**
  * Return the default user turn start strategies.
@@ -215,6 +218,11 @@ export class UserTurnStrategies {
     }
   }
 
+  /** Whether any start or stop strategy needs voice activity detection. */
+  get requiresVad(): boolean {
+    return [...(this.start ?? []), ...(this.stop ?? [])].some((s) => s.requiresVad);
+  }
+
   /**
    * Combine these strategies with the ones a service recommends.
    *
@@ -305,10 +313,11 @@ export class ExternalUserTurnStrategies extends UserTurnStrategies {
 
 export interface FilterIncompleteUserTurnStrategiesOptions extends UserTurnStrategiesOptions {
   /**
-   * Optional configuration applied to the LLM via the
-   * `filter_incomplete_user_turns` setting. Customizes the turn-completion
-   * instructions, incomplete-turn timeouts, and re-prompts. If null, defaults
-   * from UserTurnCompletionConfig are used.
+   * Optional configuration of the LLM's `LLMTurnCompletionLLMExtension`
+   * (`turns/user_stop/llm_turn_completion/llm_extension`). Customizes the
+   * turn-completion instructions, incomplete-turn timeouts, and re-prompts.
+   * If null, defaults from `UserTurnCompletionConfig`
+   * (`turns/user_turn_completion`) are used.
    */
   config?: UserTurnCompletionConfig | null;
 }
@@ -331,10 +340,10 @@ export interface FilterIncompleteUserTurnStrategiesOptions extends UserTurnStrat
  * the LLM gate and any stop strategies given join the ones a service
  * recommends instead, such as an STT service's own turn detection.
  *
- * - `config`: Optional configuration applied to the LLM via the
- *   `filter_incomplete_user_turns` setting. Customizes the turn-completion
+ * - `config`: Optional configuration of the LLM's
+ *   `LLMTurnCompletionLLMExtension`. Customizes the turn-completion
  *   instructions, incomplete-turn timeouts, and re-prompts. If null, defaults
- *   from UserTurnCompletionConfig are used.
+ *   from `UserTurnCompletionConfig` are used.
  *
  * @example
  * userTurnStrategies: new FilterIncompleteUserTurnStrategies()
@@ -374,6 +383,110 @@ export class FilterIncompleteUserTurnStrategies extends UserTurnStrategies {
     // Extending a service's stop strategies adds the LLM gate and the stop
     // strategies given, never the default ones.
     this._stopExtension = [...(this._stopExtension ?? []), gate];
+  }
+}
+
+export interface ClassifierUserTurnStrategiesOptions extends UserTurnStrategiesOptions {
+  /** What decides whether a turn is complete. Required. */
+  classifier?: BaseClassifier | null;
+  /**
+   * The conversation, so the classifier sees the assistant's last message
+   * along with the user's turn.
+   */
+  context?: LLMContext | null;
+  /**
+   * Seconds to wait after a `short` verdict before the classifier strategy
+   * decides the user is done.
+   */
+  shortTimeout?: number;
+  /**
+   * Seconds to wait after a `long` verdict before the classifier strategy
+   * decides the user is done.
+   */
+  longTimeout?: number;
+  /**
+   * Seconds to wait for the classifier before leaving the decision to the
+   * other stop strategies.
+   */
+  classificationTimeout?: number;
+}
+
+/**
+ * Stop strategies that let a classifier decide whether the user's turn is complete.
+ *
+ * An alternative to `FilterIncompleteUserTurnStrategies` for an LLM that
+ * doesn't follow the turn-completion marker instructions well. A classifier
+ * decides from the user's words, and the bot's last line, whether the user
+ * finished their thought, and the LLM only answers complete turns.
+ *
+ * `ClassifierUserTurnStopStrategy`, which asks at every pause with new words,
+ * is added after the stop strategies given, or after the default ones (smart
+ * turn) when none are given, and the turn ends once all of them have decided.
+ * Smart turn hears from how the user sounds that more is coming after words
+ * that read complete, such as "I want to go to Paris", which the classifier
+ * can't tell from the words. A turn the classifier found complete then waits
+ * for smart turn too, up to its silence fallback when smart turn finds it
+ * incomplete. For the classifier alone, build the stop list yourself:
+ *
+ * ```ts
+ * new UserTurnStrategies({
+ *   stop: [new ClassifierUserTurnStopStrategy({ classifier: ..., context })],
+ * })
+ * ```
+ *
+ * With `new UserTurnStrategiesParams({ stopMergeMode: MergeMode.EXTEND })`,
+ * the classifier strategy and any stop strategies given join the ones a
+ * service recommends instead.
+ *
+ * - `classifier`: What decides whether a turn is complete. Required.
+ * - `context`: The conversation, so the classifier sees the assistant's last
+ *   message along with the user's turn.
+ * - `shortTimeout`: Seconds to wait after a `short` verdict before the
+ *   classifier strategy decides the user is done.
+ * - `longTimeout`: Seconds to wait after a `long` verdict before the
+ *   classifier strategy decides the user is done.
+ * - `classificationTimeout`: Seconds to wait for the classifier before
+ *   leaving the decision to the other stop strategies.
+ *
+ * @example
+ * userTurnStrategies: new ClassifierUserTurnStrategies({
+ *   classifier: new JevClassifier({ apiKey: process.env.TYPESAFE_API_KEY }),
+ *   context,
+ * })
+ */
+export class ClassifierUserTurnStrategies extends UserTurnStrategies {
+  classifier: BaseClassifier | null;
+  context: LLMContext | null;
+  shortTimeout: number;
+  longTimeout: number;
+  classificationTimeout: number;
+
+  constructor(options: ClassifierUserTurnStrategiesOptions = {}) {
+    super(options);
+    this.classifier = options.classifier ?? null;
+    this.context = options.context ?? null;
+    this.shortTimeout = options.shortTimeout ?? 5.0;
+    this.longTimeout = options.longTimeout ?? 10.0;
+    this.classificationTimeout = options.classificationTimeout ?? 1.0;
+    if (runsPostInit(new.target, ClassifierUserTurnStrategies)) this._postInit();
+  }
+
+  protected override _postInit(): void {
+    super._postInit();
+    if (this.classifier === null) {
+      throw new Error("ClassifierUserTurnStrategies needs a classifier");
+    }
+    const strategy = new ClassifierUserTurnStopStrategy({
+      classifier: this.classifier,
+      context: this.context,
+      shortTimeout: this.shortTimeout,
+      longTimeout: this.longTimeout,
+      classificationTimeout: this.classificationTimeout,
+    });
+    this.stop = [...(this.stop ?? []), strategy];
+    // Extending a service's stop strategies adds the classifier strategy and
+    // the stop strategies given, never the default ones.
+    this._stopExtension = [...(this._stopExtension ?? []), strategy];
   }
 }
 
@@ -451,4 +564,5 @@ export class EagerUserTurnStrategies extends ExternalUserTurnStrategies {
 postInitClasses.add(UserTurnStrategies);
 postInitClasses.add(ExternalUserTurnStrategies);
 postInitClasses.add(FilterIncompleteUserTurnStrategies);
+postInitClasses.add(ClassifierUserTurnStrategies);
 postInitClasses.add(EagerUserTurnStrategies);

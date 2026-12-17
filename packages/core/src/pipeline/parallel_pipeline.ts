@@ -19,6 +19,7 @@ import type {
   FrameProcessorSetup,
 } from "../processors/frame_processor.ts";
 import { logger } from "../utils/logger.ts";
+import { WeakValueMap } from "../utils/weak_value_map.ts";
 import { BasePipeline } from "./base_pipeline.ts";
 import { Pipeline, PipelineSink, PipelineSource } from "./pipeline.ts";
 
@@ -33,7 +34,10 @@ import { Pipeline, PipelineSink, PipelineSource } from "./pipeline.ts";
 export class ParallelPipeline extends BasePipeline {
   protected _pipelines: Pipeline[] = [];
 
-  protected _seenIds = new Set<number>();
+  // Frames that have come out of a branch, so the copies from the other
+  // branches are dropped. Held weakly: a frame no branch holds can't come
+  // out again, so an entry goes away with its frame.
+  protected _seenFrames = new WeakValueMap<number, Frame>();
   protected _frameCounter = new Map<number, number>();
   protected _synchronizing = false;
   protected _bufferedFrames: [Frame, FrameDirection][] = [];
@@ -180,8 +184,8 @@ export class ParallelPipeline extends BasePipeline {
    * have finished processing the lifecycle frame.
    */
   protected async _parallelPushFrame(frame: Frame, direction: FrameDirection): Promise<void> {
-    if (!this._seenIds.has(frame.id)) {
-      this._seenIds.add(frame.id);
+    if (!this._seenFrames.has(frame.id)) {
+      this._seenFrames.set(frame.id, frame);
       if (this._synchronizing) {
         this._bufferedFrames.push([frame, direction]);
       } else {

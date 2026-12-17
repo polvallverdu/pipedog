@@ -26,10 +26,17 @@
  *   it belongs to. Fields holding a (non-string) upstream `Enum` are declared
  *   with `registerEnumField()` so they are tagged as upstream tags them
  *   (`BusFrameMessage.direction` is declared by default). Class-based enums
- *   (`ErrorCategory`) are recognized on their own. `StrEnum` values are plain
- *   strings on both sides.
+ *   (`ErrorCategory`) are recognized on their own. Upstream tags `StrEnum`
+ *   members too, so the `StrEnum` fields frames carry (`language`, `textType`,
+ *   `button`/`buttons`) are declared by default; a string that is not a
+ *   member of the declared enum is sent as a plain string.
  * - Pydantic models and dataclasses are both plain classes in TS and are
- *   serialized the same way (fields set to null are left out).
+ *   serialized the same way: fields set to null are kept (upstream's
+ *   dataclass rule), `undefined` fields are left out. Upstream leaves out a
+ *   Pydantic model's null fields that were never set; TS can't tell those
+ *   apart, so they travel as explicit nulls.
+ * - JS has no tuples: arrays are sent as lists. A `"tuple"`-tagged value from
+ *   a Python peer is decoded as an array.
  * - On deserialization the decoded fields are passed to the class's options
  *   constructor and then assigned to the instance, which covers upstream's
  *   `init=False` fields.
@@ -37,15 +44,18 @@
 
 import { FunctionSchema } from "../../adapters/llm/schemas/function_schema.ts";
 import { ToolsSchema } from "../../adapters/llm/schemas/tools_schema.ts";
+import { KeypadEntry } from "../../audio/dtmf/types.ts";
 import * as frames from "../../frames/frames.ts";
 import * as metrics from "../../metrics/metrics.ts";
 import { LLMContext, LLMSpecificMessage } from "../../processors/aggregators/llm_context.ts";
 import { FrameDirection } from "../../processors/frame_processor.ts";
 import * as registryTypes from "../../registry/types.ts";
+import { Language } from "../../transcriptions/language.ts";
 import { base64ToBytes, bytesToBase64 } from "../../utils/base64.ts";
 import { ErrorCategory } from "../../utils/errors.ts";
 import { logger } from "../../utils/logger.ts";
 import type { Ctor } from "../../utils/mixin.ts";
+import { TextType } from "../../utils/text/base_text_aggregator.ts";
 import type { TypeAdapter } from "../adapters/base.ts";
 import { LLMContextAdapter, ToolsSchemaAdapter } from "../adapters/index.ts";
 import * as messages from "../messages.ts";
@@ -136,6 +146,36 @@ function registerDefaultTypes(): void {
     ErrorCategory as unknown as SerializableType,
   );
   registerEnumField(BusFrameMessage, "direction", FrameDirection);
+
+  // `StrEnum` fields of frames (upstream tags `StrEnum` members as enums).
+  registerSerializableType("pipecat.transcriptions.language.Language", Language);
+  registerSerializableType("pipecat.audio.dtmf.types.KeypadEntry", KeypadEntry);
+  registerSerializableType("pipecat.utils.text.base_text_aggregator.TextType", TextType);
+  for (const type of [
+    frames.TranscriptionFrame,
+    frames.InterimTranscriptionFrame,
+    frames.EagerTranscriptionFrame,
+    frames.TranslationFrame,
+  ]) {
+    registerEnumField(type, "language", Language);
+  }
+  for (const type of [
+    frames.AggregatedTextFrame,
+    frames.AggregatedTextProgressFrame,
+    frames.TTSSpeakFrame,
+  ]) {
+    registerEnumField(type, "textType", TextType);
+  }
+  for (const type of [
+    frames.OutputDTMFFrame,
+    frames.InputDTMFFrame,
+    frames.OutputDTMFUrgentFrame,
+  ]) {
+    registerEnumField(type, "button", KeypadEntry);
+  }
+  for (const type of [frames.OutputDTMFFrame, frames.OutputDTMFUrgentFrame]) {
+    registerEnumField(type, "buttons", KeypadEntry);
+  }
 }
 
 function camelToSnake(name: string): string {
@@ -186,7 +226,7 @@ function enumFieldType(type: Ctor, field: string): EnumObject | undefined {
 /**
  * Serialize bus messages as JSON with pluggable type adapters.
  *
- * Handles JSON-native types, enums, bytes, dataclasses, and any type with a
+ * Handles JSON-native types, enums, tuples, bytes, dataclasses, and any type with a
  * registered `TypeAdapter` (e.g. `LLMContext`, `ToolsSchema`). Adapters for
  * common Pipecat types are registered by default. Additional type adapters
  * can be registered via `registerAdapter()`.
@@ -245,14 +285,17 @@ export class JSONMessageSerializer extends MessageSerializer {
 
   /** Recursively serialize a value to a JSON-compatible representation. */
   protected _serializeValue(value: unknown): unknown {
-    if (isJsonNative(value)) {
-      return value ?? null;
-    }
-    if (isClassEnum((value as object).constructor)) {
+    // Before the native types: a StrEnum or IntEnum is also a str or int.
+    // (In TS only class-based enums carry their type; `as const` enum
+    // fields are tagged through `registerEnumField()`.)
+    if (value !== null && value !== undefined && isClassEnum((value as object).constructor)) {
       const name = namesByType.get((value as object).constructor as Ctor);
       if (name !== undefined) {
         return { __type__: name, __data__: (value as { name: string }).name };
       }
+    }
+    if (isJsonNative(value)) {
+      return value ?? null;
     }
     if (isPlainObject(value)) {
       return Object.fromEntries(
@@ -285,12 +328,13 @@ export class JSONMessageSerializer extends MessageSerializer {
     if (typeof value === "object" && typeName !== undefined) {
       const fields: Record<string, unknown> = {};
       for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-        if (v === null || v === undefined) {
+        if (v === undefined) {
           continue;
         }
-        const enumType = enumFieldType(type, key);
+        const enumType = v === null ? undefined : enumFieldType(type, key);
         const serialized = enumType ? this._serializeEnum(enumType, v) : this._serializeValue(v);
-        if (serialized !== null) {
+        // Preserve explicit nulls without retaining unsupported values.
+        if (v === null || serialized !== null) {
           fields[camelToSnake(key)] = serialized;
         }
       }
@@ -304,6 +348,9 @@ export class JSONMessageSerializer extends MessageSerializer {
 
   /** Tag a value of an `as const` enum with its member name. */
   protected _serializeEnum(enumType: EnumObject, value: unknown): unknown {
+    if (Array.isArray(value)) {
+      return value.map((v) => this._serializeEnum(enumType, v));
+    }
     const typeName = namesByType.get(enumType);
     const member = Object.entries(enumType).find(([, v]) => v === value)?.[0];
     if (typeName === undefined || member === undefined) {
@@ -335,6 +382,9 @@ export class JSONMessageSerializer extends MessageSerializer {
   protected _deserializeTyped(typeName: string, data: unknown): unknown {
     if (typeName === "bytes") {
       return base64ToBytes(data as string);
+    }
+    if (typeName === "tuple") {
+      return (data as unknown[]).map((v) => this._deserializeValue(v));
     }
     const type = resolveType(typeName);
     if (type === null) {

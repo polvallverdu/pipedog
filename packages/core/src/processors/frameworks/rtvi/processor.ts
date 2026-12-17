@@ -136,6 +136,11 @@ export class RTVIProcessor extends FrameProcessor {
     return this._clientVersion;
   }
 
+  /** Whether the client has sent its `client-ready` message. */
+  get clientReady(): boolean {
+    return this._clientReady;
+  }
+
   /**
    * Creates a new RTVI Observer.
    *
@@ -165,7 +170,7 @@ export class RTVIProcessor extends FrameProcessor {
     await this._sendBotReady(about);
   }
 
-  /** Send a bot interruption frame upstream. */
+  /** Interrupt the bot, as `broadcastInterruption()` does. */
   async interruptBot(): Promise<void> {
     await this.broadcastInterruption();
   }
@@ -309,7 +314,12 @@ export class RTVIProcessor extends FrameProcessor {
   protected async _handleTransportMessage(frame: InputTransportMessageFrame): Promise<void> {
     try {
       const transportMessage = frame.message as Record<string, unknown>;
-      if (transportMessage.label !== RTVI.MESSAGE_LABEL) {
+      if (
+        typeof transportMessage !== "object" ||
+        transportMessage === null ||
+        Array.isArray(transportMessage) ||
+        transportMessage.label !== RTVI.MESSAGE_LABEL
+      ) {
         logger.warning(`Ignoring not RTVI message: ${JSON.stringify(transportMessage)}`);
         return;
       }
@@ -422,10 +432,16 @@ export class RTVIProcessor extends FrameProcessor {
           await this._handleSendFile(data, message.id);
           break;
         }
-        case "raw-audio":
-        case "raw-audio-batch":
-          await this._handleAudioBuffer(message.data);
+        case "raw-audio": {
+          const data = RTVI.RawAudioData.modelValidate(message.data);
+          await this._handleAudioBuffer([data.base64Audio], data.sampleRate, data.numChannels);
           break;
+        }
+        case "raw-audio-batch": {
+          const data = RTVI.RawAudioBatchData.modelValidate(message.data);
+          await this._handleAudioBuffer(data.base64AudioBatch, data.sampleRate, data.numChannels);
+          break;
+        }
         case "dtmf": {
           const data = RTVI.DTMFInputData.modelValidate(message.data);
           await this._handleDtmf(data);
@@ -509,50 +525,27 @@ export class RTVIProcessor extends FrameProcessor {
   }
 
   /**
-   * Handle incoming audio buffer data.
+   * Handle chunks of the user's audio from a `raw-audio` or `raw-audio-batch` message.
    *
    * The RTVIProcessor is prepended to the very top of the pipeline, so
    * pushing `InputAudioRawFrame` downstream reaches the input transport,
    * which feeds it through its VAD/processing path. Frame-based so we don't
    * hold a transport reference.
+   *
+   * @param chunks Chunks of 16-bit PCM audio, each base64-encoded, in order.
+   * @param sampleRate The audio's sample rate, in Hz.
+   * @param numChannels The audio's number of channels.
    */
-  protected async _handleAudioBuffer(data: unknown): Promise<void> {
-    const raw = data as Record<string, unknown>;
-    // Extract audio batch ensuring it's a list
-    // Python `or`: an empty batch list is falsy, so fall back to the single chunk.
-    const batch = raw.base64AudioBatch;
-    const audioList = (
-      batch && !(Array.isArray(batch) && batch.length === 0) ? batch : [raw.base64Audio]
-    ) as unknown[];
-
-    try {
-      // Filter out null/empty values
-      for (const base64Audio of audioList.filter(Boolean)) {
-        if (typeof base64Audio !== "string") {
-          throw new TypeError("base64 audio must be a string");
-        }
-        for (const key of ["sampleRate", "numChannels"]) {
-          if (!(key in raw)) throw new RangeError(`missing key '${key}'`);
-        }
-        const pcmBytes = base64ToBytes(base64Audio);
-        const frame = new InputAudioRawFrame({
-          audio: pcmBytes,
-          sampleRate: raw.sampleRate as number,
-          numChannels: raw.numChannels as number,
-        });
-        await this.pushFrame(frame);
-      }
-    } catch (e) {
-      rethrowIfCancelled(e);
-      // Upstream catches only (KeyError, TypeError, ValueError); anything else
-      // (e.g. from pushFrame) propagates to `_handleMessage`.
-      const handled =
-        e instanceof TypeError ||
-        e instanceof RangeError ||
-        (e instanceof Error && e.name === "InvalidCharacterError");
-      if (!handled) throw e;
-      // Handle missing keys, decoding errors, and invalid types
-      logger.error(`Error processing audio buffer: ${errorMessage(e)}`);
+  protected async _handleAudioBuffer(
+    chunks: string[],
+    sampleRate: number,
+    numChannels: number,
+  ): Promise<void> {
+    // Decode every chunk first, so a bad one pushes none of the batch.
+    const audio = chunks.map((chunk) => b64decodeValidate(chunk));
+    for (const pcmBytes of audio) {
+      const frame = new InputAudioRawFrame({ audio: pcmBytes, sampleRate, numChannels });
+      await this.pushFrame(frame);
     }
   }
 
@@ -776,4 +769,26 @@ export class RTVIProcessor extends FrameProcessor {
     const message = new RTVI.ErrorResponse({ id, data: new RTVI.ErrorResponseData({ error }) });
     await this.pushTransportMessage(message);
   }
+}
+
+/**
+ * `base64.b64decode(encoded, validate=True)`: a character outside the base64
+ * alphabet, or wrong padding, raises instead of being discarded.
+ */
+function b64decodeValidate(encoded: string): Uint8Array {
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
+    throw new Error("Non-base64 digit found");
+  }
+  const data = encoded.replace(/=+$/, "");
+  const padding = encoded.length - data.length;
+  const rest = data.length % 4;
+  if (rest === 1) {
+    throw new Error(
+      `Invalid base64-encoded string: number of data characters (${data.length}) cannot be 1 more than a multiple of 4`,
+    );
+  }
+  if ((rest === 2 && padding < 2) || (rest === 3 && padding < 1)) {
+    throw new Error("Incorrect padding");
+  }
+  return base64ToBytes(data);
 }

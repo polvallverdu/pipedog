@@ -45,8 +45,8 @@ export abstract class BaseAudioMixer {
   /**
    * Process mixer control frames from the transport.
    *
-   * This will be called when the output transport receives a
-   * MixerControlFrame.
+   * The output transport calls this once the audio before the frame has
+   * been sent.
    *
    * @param frame The mixer control frame to process.
    */

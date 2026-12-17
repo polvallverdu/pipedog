@@ -16,9 +16,10 @@
  * task_messages: !include prompts/greeting.yaml
  * ```
  *
- * Include paths are not confined to the base directory; `..` and absolute
- * paths reach anywhere the process can read. Use these loaders only on
- * trusted documents.
+ * A path resolves relative to the file that names it, so an included file's own
+ * includes resolve against its directory. Paths are not confined to that
+ * directory; `..` and absolute paths reach anywhere the process can read. Use
+ * these loaders only on trusted documents.
  *
  * Porting notes: upstream builds on PyYAML's loader classes. `SafeLoader`,
  * `load()` and `addImplicitResolver()` here reproduce the parts of PyYAML's
@@ -603,21 +604,65 @@ export type YamlFileReader = (path: string) => string;
 export interface IncludeOptions {
   /** Reads `!include`d files, e.g. `(p) => readFileSync(p, "utf8")`. */
   readFile: YamlFileReader;
+  /**
+   * Resolves a path to the canonical form used to detect include cycles
+   * (upstream's `Path.resolve()`), e.g. `(p) => realpathSync(resolve(p))`.
+   * Pipedog-only: core has no filesystem, so the default only normalizes the
+   * path lexically (`.` and `..` segments, repeated separators) and does not
+   * follow symlinks or make relative paths absolute.
+   */
+  resolvePath?: (path: string) => string;
+}
+
+function isAbsolutePath(path: string): boolean {
+  return path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(path);
 }
 
 /** `Path(baseDir) / path`: `path` itself when absolute, else joined onto `baseDir`. */
 function joinPath(baseDir: string, path: string): string {
-  if (path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(path)) return path;
-  if (baseDir === "") return path;
+  if (isAbsolutePath(path)) return path;
+  if (baseDir === "" || baseDir === ".") return path;
   return /[\\/]$/.test(baseDir) ? `${baseDir}${path}` : `${baseDir}/${path}`;
 }
+
+/** `Path(path).parent`: the path without its last segment (`.` when there is none). */
+function parentPath(path: string): string {
+  const trimmed = path.replace(/(?<=.)[\\/]+$/, "");
+  const i = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (i < 0) return ".";
+  if (i === 0) return trimmed.slice(0, 1);
+  if (/^[A-Za-z]:$/.test(trimmed.slice(0, i))) return trimmed.slice(0, i + 1);
+  return trimmed.slice(0, i);
+}
+
+/** Lexical stand-in for `Path.resolve()`: collapses `.`, `..` and repeated separators. */
+function normalizePath(path: string): string {
+  const root = /^([A-Za-z]:)?[\\/]/.exec(path)?.[0] ?? "";
+  const parts: string[] = [];
+  for (const part of path.slice(root.length).split(/[\\/]+/)) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") parts.pop();
+      else if (!root) parts.push("..");
+      continue;
+    }
+    parts.push(part);
+  }
+  return root + parts.join("/") || ".";
+}
+
+/** The files being loaded on the way to a loader class's document (`_including` upstream). */
+const INCLUDING = new WeakMap<YamlLoaderClass, readonly string[]>();
 
 /**
  * Register an `!include <relative-path>` constructor on `loaderClass`.
  *
- * Included files load with the same loader class, so nested includes work and
- * scalars get the same resolver treatment as the top-level document. Paths
- * resolve against `baseDir` and may reach outside it.
+ * Paths resolve against `baseDir` and may reach outside it. An included
+ * file loads with a subclass of the loading class whose own includes resolve
+ * against that file's directory, so a fragment's includes work wherever the
+ * fragment is included from, and scalars and constructors get the same
+ * treatment as in the top-level document. A file that includes itself,
+ * directly or through the files it includes, is an error.
  *
  * This mutates `loaderClass`. Register on a private subclass rather than on
  * `SafeLoader` itself so the constructor has no global side effects;
@@ -637,7 +682,18 @@ export function addIncludeConstructor(
       throw new ConstructorError("!include expects a file path", node.startMark);
     }
     const includePath = joinPath(baseDir, String(loader.constructScalar(node)));
-    return load(options.readFile(includePath), loaderClass);
+    // The files being loaded on the way to this one. A file among them
+    // that is included again would include itself without end.
+    const loaderType = loader.constructor as YamlLoaderClass;
+    const including = INCLUDING.get(loaderType) ?? [];
+    const resolved = (options.resolvePath ?? normalizePath)(includePath);
+    if (including.includes(resolved)) {
+      const chain = [...including, resolved].join(" -> ");
+      throw new ConstructorError(`!include cycle: ${chain}`, node.startMark);
+    }
+    const includedLoader = includeLoader(parentPath(includePath), { ...options, base: loaderType });
+    INCLUDING.set(includedLoader, [...including, resolved]);
+    return load(options.readFile(includePath), includedLoader);
   };
 
   loaderClass.addConstructor("!include", include);
@@ -657,8 +713,9 @@ export interface IncludeLoaderOptions extends IncludeOptions {
  * Returns a fresh subclass of `base` with the include constructor
  * registered, so `base` itself is left untouched.
  *
- * @param baseDir Directory that `!include` paths resolve against, typically
- *   the directory of the document being loaded.
+ * @param baseDir Directory that the document's `!include` paths resolve
+ *   against, typically the directory of the document being loaded. An
+ *   included file's own includes resolve against its directory.
  * @param options How to read included files, and the loader class to subclass.
  * @returns A loader class to pass to `load`.
  *

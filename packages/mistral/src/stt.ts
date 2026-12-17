@@ -53,7 +53,7 @@ import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
 import { installTracedStt } from "@pipedog/core/utils/tracing/service_decorators";
-import { assertGiven } from "@pipedog/core/utils/types";
+import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -66,15 +66,33 @@ function errorText(event: Record<string, any>): string {
   return typeof message === "string" ? message : pyJsonDumps(message);
 }
 
-export interface MistralSTTSettingsOptions extends STTSettingsOptions {}
+// Voxtral realtime models that do not accept session-level context biasing.
+// voxtral-mini-transcribe-realtime-3 and later document `context_bias` support.
+const MODELS_WITHOUT_CONTEXT_BIAS_SUPPORT: ReadonlySet<string> = new Set([
+  "voxtral-mini-transcribe-realtime-2602",
+]);
+
+export interface MistralSTTSettingsOptions extends STTSettingsOptions {
+  /**
+   * Keyphrases that steer transcription toward expected names, terms and
+   * acronyms. Requires a model that supports context biasing (e.g.
+   * voxtral-mini-transcribe-realtime-3).
+   */
+  contextBias?: string[] | null | NotGiven;
+}
 
 /**
  * Settings for MistralSTTService.
  *
  * - `model`: STT model identifier.
  * - `language`: Language hint for transcription.
+ * - `contextBias`: Keyphrases that steer transcription toward expected names,
+ *   terms and acronyms. Requires a model that supports context biasing (e.g.
+ *   voxtral-mini-transcribe-realtime-3).
  */
 export class MistralSTTSettings extends STTSettings {
+  contextBias: string[] | null | NotGiven = NOT_GIVEN;
+
   constructor(options: MistralSTTSettingsOptions = {}) {
     super(options);
     this._assignOptions(options);
@@ -151,6 +169,7 @@ export class MistralSTTService extends STTService {
     const defaultSettings = new (new.target as typeof MistralSTTService).Settings({
       model: "voxtral-mini-transcribe-realtime-2602",
       language: null,
+      contextBias: null,
     });
 
     if (options.settings !== undefined && options.settings !== null) {
@@ -307,6 +326,20 @@ export class MistralSTTService extends STTService {
       };
       if (this._targetStreamingDelayMs !== null) {
         session.target_streaming_delay_ms = this._targetStreamingDelayMs;
+      }
+      // Upstream also checks that the installed mistralai SDK accepts
+      // `context_bias` (>=3.6.0); the protocol is spoken directly here, so
+      // only the model check applies.
+      const contextBias = this._settings.contextBias;
+      if (Array.isArray(contextBias) && contextBias.length > 0) {
+        if (MODELS_WITHOUT_CONTEXT_BIAS_SUPPORT.has(model)) {
+          logger.warning(
+            `${this}: model ${model} does not support context biasing; ` +
+              "ignoring the context_bias setting",
+          );
+        } else {
+          session.context_bias = [...contextBias];
+        }
       }
       await this._send({ type: "session.update", session });
 

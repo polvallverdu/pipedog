@@ -28,7 +28,7 @@ const CAPABILITIES = new ExpressionCapabilities({
   deliveryScope: DeliveryScope.SENTENCE,
 });
 
-const EXPRESSIVE = new PipelineParams({ enableExpressiveConversation: true });
+const EXPRESSIVE = new PipelineParams({ enableExpressiveConversation: true, enableMetrics: false });
 
 class DeclaringAdapter extends BaseExpressionAdapter {
   #capabilities: ExpressionCapabilities | null;

@@ -576,7 +576,7 @@ async function _makeWedgingTransport(
   const params = new TransportParams({
     audioOutEnabled: true,
     audioOutEndSilenceSecs: 0,
-    audioOutWriteTimeoutSecs: options.timeout,
+    writeTimeoutSecs: options.timeout,
   });
   const transport: Patchable = new BaseOutputTransport(params);
   transport.pushFrame = asyncMock();

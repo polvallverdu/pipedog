@@ -60,8 +60,7 @@ export class GatedLLMContextAggregator extends FrameProcessor {
     if (frame instanceof StartFrame) {
       await this.pushFrame(frame);
       await this._start();
-    }
-    if (frame instanceof EndFrame || frame instanceof CancelFrame) {
+    } else if (frame instanceof EndFrame || frame instanceof CancelFrame) {
       await this._stop();
       await this.pushFrame(frame);
     } else if (frame instanceof LLMContextFrame) {
@@ -72,8 +71,6 @@ export class GatedLLMContextAggregator extends FrameProcessor {
         this._lastContextFrame = frame;
       }
     } else {
-      // NOTE: as upstream, a StartFrame also reaches this branch and is pushed
-      // a second time.
       await this.pushFrame(frame, direction);
     }
   }

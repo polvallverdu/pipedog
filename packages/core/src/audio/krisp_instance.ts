@@ -166,6 +166,22 @@ export function krispSdkUsesNanobindBindings(): boolean {
   return true;
 }
 
+// IP `process()` accepts a bot-speaking flag as its third argument starting in
+// 1.14.0; earlier builds take only (frame, voice_detected).
+const IP_BOT_SPEAKING_SDK_VERSION: [number, number, number] = [1, 14, 0];
+
+/** Whether the installed krisp_audio IP `process()` takes a bot-speaking flag (>= 1.14.0). */
+export function krispSdkIpAcceptsBotSpeaking(): boolean {
+  const version = krispAudio.getVersion();
+  const v = [version.major, version.minor, version.patch];
+  for (let i = 0; i < 3; i++) {
+    if ((v[i] as number) !== IP_BOT_SPEAKING_SDK_VERSION[i]) {
+      return (v[i] as number) > IP_BOT_SPEAKING_SDK_VERSION[i];
+    }
+  }
+  return true;
+}
+
 function getEnv(name: string): string | undefined {
   return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[
     name

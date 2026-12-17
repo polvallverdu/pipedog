@@ -7,17 +7,24 @@
 /**
  * Shared XML/SSML markup utilities for text matching and cursor advancement.
  *
- * Two notions of "what is markup" live here, and they differ on a single point
- * -- a `'<'` with no later `'>'`:
+ * What counts as a tag is decided in one place, `markupEnd`, by the character
+ * right after the `'<'`: a tag opens with a letter, `'/'`, `'!'` or `'?'`
+ * (`<break/>`, `</spell>`, `<!-- -->`), or is a single digit- or `'#'`-led
+ * word such as Rime's `<500.0>`, `<400ms>` or MiniMax's `<#0.5#>`. Any other
+ * `'<'` is content, so comparisons like `"3 < 5 and 7 > 2"` or `"a <= b"` are
+ * left alone.
+ *
+ * Two views of markup are built on that rule, and they differ on a single point
+ * -- a `'<'` that could open a tag but has no `'>'` yet:
  *
  * - `stripMarkup` treats it as an open tag and swallows the rest of the
  *   string. Correct for a *fragment* that may have been cut mid-tag, such as a
  *   single token from a TTS word-timestamp stream.
  * - `stripCompleteMarkup` treats it as content. Correct for a *complete*
- *   text, where a lone `'<'` is real (`"5 < 10"`, `"<3"`).
+ *   text, where an unclosed `'<'` is real (`"<3"`).
  *
- * Every markup decision in the word-timestamp path routes through one of the
- * two, so the callers can't disagree about which characters are a tag.
+ * Every markup decision in the word-timestamp path routes through these, so the
+ * callers can't disagree about which characters are a tag.
  *
  * Positions are UTF-16 code unit offsets, as everywhere in JavaScript.
  */
@@ -25,23 +32,19 @@
 /**
  * Yield `[rawIndex, char]` for each character of `text` outside markup.
  *
- * The fragment-tolerant definition of markup -- anything between '<' and '>',
- * syntax-based and tag-name independent -- shared by `stripMarkup` and
- * `rawOffsetAfterCleanChars` so the two can't disagree. An unclosed '<'
- * swallows the rest of the string.
+ * The fragment-tolerant view of markup shared by `stripMarkup` and
+ * `rawOffsetAfterCleanChars`, so the two can't disagree. A tag still open at
+ * the end of `text` swallows the rest of it.
  */
 function* iterCleanChars(text: string): Generator<[number, string]> {
-  let inTag = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i] as string;
-    if (inTag) {
-      if (ch === ">") {
-        inTag = false;
-      }
-    } else if (ch === "<") {
-      inTag = true;
+  let pos = 0;
+  while (pos < text.length) {
+    const end = markupEnd(text, pos, { fragment: true });
+    if (end !== null) {
+      pos = end;
     } else {
-      yield [i, ch];
+      yield [pos, text[pos] as string];
+      pos += 1;
     }
   }
 }
@@ -49,9 +52,10 @@ function* iterCleanChars(text: string): Generator<[number, string]> {
 /**
  * Remove XML/SSML-like markup from a possibly-truncated text fragment.
  *
- * Syntax-based, not tag-name based: treats anything between '<' and '>' as
- * markup and preserves text outside it. An unclosed '<' swallows the rest of
- * `text`, matching how a raw word-timestamp token can arrive mid-tag.
+ * Syntax-based, not tag-name based: removes every tag `markupEnd` recognizes
+ * and preserves text outside them. A tag still open at the end swallows the
+ * rest of `text`, matching how a raw word-timestamp token can arrive mid-tag
+ * (see `iterCleanChars`).
  *
  * For a *complete* text, use `stripCompleteMarkup` instead.
  *
@@ -65,21 +69,90 @@ export function stripMarkup(text: string): string {
 }
 
 /**
- * Matched '<...>' pairs in a complete text.
+ * What may follow a tag's `'<'`: a letter, `'/'`, `'!'` or `'?'` and then
+ * anything up to the `'>'`, or a digit- or `'#'`-led word with no spaces.
  *
- * The definition of markup for a static text, shared by `stripCompleteMarkup`
- * and `splitMarkupRuns` so the two can't disagree about which characters a
- * segment split may treat as a tag.
+ * `\p{Nd}` is Python's Unicode `\d` (the patterns use the `u` flag).
  */
-const COMPLETE_MARKUP_RE = /<[^>]+>/g;
+const TAG_BODY = "(?:[A-Za-z/!?][^>]*|[\\p{Nd}#][^>\\s]*)";
+
+/** A complete tag, from its `'<'` to its `'>'`. */
+const COMPLETE_MARKUP_RE = new RegExp(`<${TAG_BODY}>`, "gu");
+
+/** `COMPLETE_MARKUP_RE` anchored where matching starts (Python's `pattern.match(text, pos)`). */
+const COMPLETE_MARKUP_AT_RE = new RegExp(`<${TAG_BODY}>`, "uy");
+
+/** A `'<'` at the end of a fragment that could still become a tag. */
+const OPEN_MARKUP_AT_RE = new RegExp(`<${TAG_BODY}?$`, "uy");
+
+/**
+ * Fills a span the caller has marked as markup, for text no one reads.
+ *
+ * A run of it counts as a tag in `markupEnd`, and so is crossed for free by
+ * `advanceByChars` and `advanceByAlnums` (in `alnum_utils`).
+ */
+export const LLM_MARKUP_MASK = "\x00";
+
+/**
+ * Return the position just past the tag that starts at `pos`, or null.
+ *
+ * The single definition of a tag in the word-timestamp path (see the module
+ * docs). A run of `LLM_MARKUP_MASK` also counts as one.
+ *
+ * @param text The text to look in.
+ * @param pos Where the tag would start.
+ * @param options.fragment Whether `text` may end mid-tag. If so, a `'<'` that
+ *   could still open a tag but has no `'>'` runs to the end of `text`.
+ * @returns The position just past the tag, or null when no tag starts at `pos`.
+ */
+export function markupEnd(
+  text: string,
+  pos: number,
+  options: { fragment?: boolean } = {},
+): number | null {
+  if (pos >= text.length) {
+    return null;
+  }
+  if (text[pos] === LLM_MARKUP_MASK) {
+    let end = pos;
+    while (end < text.length && text[end] === LLM_MARKUP_MASK) {
+      end += 1;
+    }
+    return end;
+  }
+  if (text[pos] !== "<") {
+    return null;
+  }
+  COMPLETE_MARKUP_AT_RE.lastIndex = pos;
+  const match = COMPLETE_MARKUP_AT_RE.exec(text);
+  if (match) {
+    return pos + match[0].length;
+  }
+  if (options.fragment ?? false) {
+    OPEN_MARKUP_AT_RE.lastIndex = pos;
+    if (OPEN_MARKUP_AT_RE.test(text)) {
+      return text.length;
+    }
+  }
+  return null;
+}
+
+/** Return true if `text` holds a tag, or a `'<'` that could still open one. */
+export function hasMarkup(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (markupEnd(text, i, { fragment: true }) !== null) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Remove well-formed '<...>' markup from a complete, static text.
  *
- * Unlike `stripMarkup`, only strips matched '<...>' pairs -- a lone '<' with
- * no later '>' is left in place as real content rather than swallowing the
- * rest of `text`, since there is no streamed fragment here that could be
- * mid-tag.
+ * Unlike `stripMarkup`, only strips complete tags -- a `'<'` with no later
+ * `'>'` is left in place as real content rather than swallowing the rest of
+ * `text`, since there is no streamed fragment here that could be mid-tag.
  *
  * Used by `TextSegment.isTransformed`, by `alnumOnly`, and by
  * `WordCompletionTracker` to default `userFacingText` to a tag-free string.

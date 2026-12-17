@@ -39,7 +39,7 @@
  *   and its `async for` is `for await`.
  */
 
-import { Event, Queue, rethrowIfCancelled, shield } from "@pipedog/asyncio";
+import { Event, rethrowIfCancelled, shield } from "@pipedog/asyncio";
 import type { BusJobCancelMessage, BusJobRequestMessage } from "../../bus/messages.ts";
 import {
   type ErrorFrame,
@@ -86,7 +86,7 @@ import { ExternalUserTurnStrategies } from "../../turns/user_turn_strategies.ts"
 import { ErrorCategory } from "../../utils/errors.ts";
 import { logger } from "../../utils/logger.ts";
 import type { BaseWorker } from "../base_worker.ts";
-import { LLMContextWorker } from "./llm_context_worker.ts";
+import { LLMContextWorker, type LLMContextWorkerOptions } from "./llm_context_worker.ts";
 
 type Dict = Record<string, unknown>;
 
@@ -119,7 +119,7 @@ export const ERROR_UPDATE_TYPE = "error";
  * writes a note paragraph and then a marked one, so a mark at the start of a
  * later line splits the message, a note before it and a spoken message from it
  * on, rather than losing the result. The turn-completion markers are read the
- * same way (`user_turn_completion_mixin`).
+ * same way (`user_turn_completion`).
  */
 export const SPOKEN_MARK = ">>";
 
@@ -507,7 +507,12 @@ class _AttachedFrontend {
   }
 }
 
-export interface BackendLLMWorkerOptions {
+/**
+ * Options for `BackendLLMWorker`. Any other option is forwarded to
+ * `LLMContextWorker` and on to `PipelineWorker`, such as `enableTracing` or
+ * `observers`.
+ */
+export interface BackendLLMWorkerOptions extends Omit<LLMContextWorkerOptions, "active"> {
   /** The backend LLM service. */
   llm: LLMService;
   /**
@@ -641,7 +646,13 @@ export class BackendLLMWorker extends LLMContextWorker {
         userTurnStrategies: new ExternalUserTurnStrategies(),
       });
     }
+    const {
+      transformOutput: _transformOutput,
+      pairingInstruction: _pairingInstruction,
+      ...kwargs
+    } = options;
     super({
+      ...kwargs,
       name: options.name ?? null,
       llm,
       active: true,
@@ -1156,7 +1167,6 @@ export class _BackendSession implements AsyncIterableIterator<BackendEvent> {
     this._group = await this._worker.createJobGroupAndRequestJob([this._backendName], {
       params: new JobGroupParams({ name: ATTACH_JOB_NAME }),
     });
-    this._group.eventQueue = new Queue();
     return this;
   }
 
@@ -1192,11 +1202,11 @@ export class _BackendSession implements AsyncIterableIterator<BackendEvent> {
 
   /** The next event from the backend (`__anext__`). */
   async next(): Promise<IteratorResult<BackendEvent>> {
-    if (this._group === null || this._group.eventQueue === null) {
+    if (this._group === null) {
       throw new Error("not open");
     }
     const group = this._group;
-    const queue = group.eventQueue as NonNullable<JobGroup["eventQueue"]>;
+    const queue = group.eventQueue;
     while (true) {
       const event = await queue.get();
       if (event === null) {
@@ -1262,14 +1272,7 @@ export class _BackendSession implements AsyncIterableIterator<BackendEvent> {
       await shortJob.run(async () => {});
     } catch (e) {
       if (e instanceof JobError) {
-        // The job may have failed before it started (no response to read).
-        let response: Dict | null = null;
-        try {
-          response = shortJob.response;
-        } catch {
-          response = null;
-        }
-        throw new JobError(_withReason(e.message, response), { cause: e });
+        throw new JobError(_withReason(e.message, shortJob.response), { cause: e });
       }
       throw e;
     }

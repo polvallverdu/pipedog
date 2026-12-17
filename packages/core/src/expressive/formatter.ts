@@ -647,7 +647,9 @@ export class ExpressionFormatter {
       }
       let delivery = this._performedDelivery([...segment.delivery], capabilities);
       if (sentenceDelivery !== null) {
-        delivery = sentenceDelivery;
+        // Stress stays on its own words, which a service stresses in its text.
+        const stressed = delivery.includes(EMPHASIS_DELIVERY) ? [EMPHASIS_DELIVERY] : [];
+        delivery = [...sentenceDelivery, ...stressed];
       }
       spans.push(new ExpressionSpan({ start: segment.start, end: segment.end, delivery }));
       if (!segment.text.trim()) {
@@ -713,8 +715,8 @@ export class ExpressionFormatter {
    * It is the delivery its words start in, and any span's, which such a
    * service can perform only over the whole request: `"Your code is
    * <<slow: A B 7>>."` is spoken slowly. Emphasis is the exception, as
-   * stress over a whole sentence stresses nothing. Clients are told the
-   * delivery that was requested.
+   * stress over a whole sentence stresses nothing: it stays on its own
+   * words. Clients are told the delivery that was requested.
    */
   protected _sentenceDelivery(
     segments: Segment[],
@@ -724,7 +726,7 @@ export class ExpressionFormatter {
     if (words.length === 0) {
       return null;
     }
-    const delivery = [...(words[0] as Text).delivery];
+    const delivery = (words[0] as Text).delivery.filter((t) => t !== EMPHASIS_DELIVERY);
     for (const segment of words) {
       const spread = segment.span.filter((t) => t !== EMPHASIS_DELIVERY && !delivery.includes(t));
       delivery.push(...spread);

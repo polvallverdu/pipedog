@@ -35,10 +35,13 @@ export function errorRepr(e: unknown): string {
 export class HttpResponse {
   readonly statusCode: number;
   readonly text: string;
+  /** The response's headers. */
+  readonly headers: Headers;
 
-  constructor(statusCode: number, text: string) {
+  constructor(statusCode: number, text: string, headers: Headers = new Headers()) {
     this.statusCode = statusCode;
     this.text = text;
+    this.headers = headers;
   }
 
   /** The body parsed as JSON; throws a SyntaxError if it is not JSON. */
@@ -48,8 +51,8 @@ export class HttpResponse {
 }
 
 export interface HttpClientOptions {
-  /** Prepended to every request path. */
-  baseUrl: string;
+  /** Prepended to every request path that is not an absolute URL. */
+  baseUrl?: string;
   /** Headers sent with every request. */
   headers?: Record<string, string>;
   /** Seconds to wait for a reply before giving up. */
@@ -63,6 +66,8 @@ export interface HttpRequestOptions {
   params?: Record<string, string>;
   /** A body to send as JSON. */
   json?: unknown;
+  /** A raw body to send (httpx's `content=`); set its Content-Type in `headers`. */
+  content?: Uint8Array<ArrayBuffer> | string;
   /** Headers for this request, on top of the client's. */
   headers?: Record<string, string>;
 }
@@ -77,7 +82,7 @@ export class HttpClient {
   protected _closed = false;
 
   constructor(options: HttpClientOptions) {
-    this._baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this._baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
     this._headers = options.headers ?? {};
     this._timeout = options.timeout ?? 5.0;
     this.transport = options.fetch ?? ((input, init) => fetch(input, init));
@@ -91,6 +96,11 @@ export class HttpClient {
   /** Send a GET request. */
   async get(path: string, options: HttpRequestOptions = {}): Promise<HttpResponse> {
     return await this.request("GET", path, options);
+  }
+
+  /** Send an OPTIONS request. */
+  async options(path: string, options: HttpRequestOptions = {}): Promise<HttpResponse> {
+    return await this.request("OPTIONS", path, options);
   }
 
   /** Send a POST request. */
@@ -112,15 +122,20 @@ export class HttpClient {
     if (this._closed) {
       throw new Error("Cannot send a request, as the client has been closed.");
     }
-    let url = `${this._baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
+    // An absolute URL is sent as is, as httpx does.
+    let url = /^[a-z][a-z0-9+.-]*:\/\//i.test(path)
+      ? path
+      : `${this._baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
     if (options.params && Object.keys(options.params).length > 0) {
       url += `?${new URLSearchParams(options.params).toString()}`;
     }
     const headers: Record<string, string> = { ...this._headers, ...(options.headers ?? {}) };
-    let body: string | undefined;
+    let body: string | Uint8Array<ArrayBuffer> | undefined;
     if (options.json !== undefined) {
       body = JSON.stringify(options.json);
       headers["Content-Type"] = "application/json";
+    } else if (options.content !== undefined) {
+      body = options.content;
     }
     const timeoutSignal = AbortSignal.timeout(this._timeout * 1000);
     const signal = AbortSignal.any([currentSignal(), timeoutSignal]);
@@ -129,7 +144,7 @@ export class HttpClient {
         (async () => {
           const response = await this.transport(url, { method, headers, body, signal });
           const text = await response.text();
-          return new HttpResponse(response.status, text);
+          return new HttpResponse(response.status, text, response.headers);
         })(),
       );
     } catch (e) {

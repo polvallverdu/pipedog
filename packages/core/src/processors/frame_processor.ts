@@ -13,6 +13,7 @@
  */
 
 import {
+  currentTask,
   Event,
   PriorityQueue,
   pythonCompare,
@@ -958,10 +959,18 @@ export class FrameProcessor extends BaseObject {
    *
    * @param frame The frame to stop processing.
    * @returns Whether `frame` was in progress and its processing was cancelled.
+   * @throws Error (upstream: RuntimeError) If called from the processing of
+   *   `frame` itself, which can't cancel itself.
    */
   protected async _cancelFrameInProgress(frame: Frame): Promise<boolean> {
     if (this.#processCurrentFrame !== frame || !this.#processFrameTask) {
       return false;
+    }
+    if (currentTask() === this.#processFrameTask) {
+      throw new Error(
+        `${this}: ${frame} can't be cancelled from its own processing; cancel it ` +
+          "while processing a system frame",
+      );
     }
     await this.#cancelProcessTask();
     this.#processFrameTask = this.createTask(

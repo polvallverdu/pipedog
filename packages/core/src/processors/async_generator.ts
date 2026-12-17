@@ -56,9 +56,8 @@ export class AsyncGeneratorProcessor extends FrameProcessor {
     if (frame instanceof CancelFrame || frame instanceof EndFrame) {
       await this._dataQueue.put(null);
     } else {
-      const data = await this._serializer.serialize(frame);
-      if (isTruthy(data)) {
-        await this._dataQueue.put(data);
+      for (const payload of await this._serializer.serialize(frame)) {
+        await this._dataQueue.put(payload);
       }
     }
   }

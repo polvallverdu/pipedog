@@ -14,12 +14,19 @@
  * `BaseClassifier.ask()` takes any mix of kinds, and
  * `BaseClassifier.yesNo()`, `BaseClassifier.choice()` and
  * `BaseClassifier.score()` take questions of one kind and return typed
- * results. Classifiers that can see images take `ClassifierImage` alongside
- * the state.
+ * results. Questions can come with inputs alongside the state, of the kinds
+ * the classifier takes: images (`ClassifierImage`), clips of audio
+ * (`ClassifierAudio`) and files such as PDFs or videos (`ClassifierFile`).
+ *
+ * PORTING NOTE: the `images` argument of `ask()`, `yesNo()`, `choice()` and
+ * `score()` is deprecated upstream (since 1.16.0, removed in 2.0.0) and is
+ * not ported: pass images in `inputs`.
  */
 
 import { monotonic } from "@pipedog/asyncio";
-import type { ImageRawFrame } from "../frames/frames.ts";
+import type { BaseAudioResampler } from "../audio/resamplers/base_audio_resampler.ts";
+import { createFileResampler } from "../audio/utils.ts";
+import type { FileRawFrame, ImageRawFrame } from "../frames/frames.ts";
 import {
   type LLMTokenUsage,
   LLMUsageMetricsData,
@@ -27,6 +34,7 @@ import {
   ProcessingMetricsData,
 } from "../metrics/metrics.ts";
 import { BaseObject, type BaseObjectOptions } from "../utils/base_object.ts";
+import { base64ToBytes } from "../utils/base64.ts";
 import { encodeImage } from "../utils/image.ts";
 
 /** A classifier could not answer a question. */
@@ -203,6 +211,120 @@ function sniffImageType(data: Uint8Array): string | null {
   return null;
 }
 
+export interface ClassifierAudioOptions {
+  /** The clip, as 16-bit mono PCM. */
+  audio: Uint8Array;
+  /** The clip's sample rate in Hz. */
+  sampleRate: number;
+}
+
+/** A clip of audio the questions can hear, alongside the state. */
+export class ClassifierAudio {
+  audio: Uint8Array;
+  sampleRate: number;
+
+  constructor(options: ClassifierAudioOptions) {
+    this.audio = options.audio;
+    this.sampleRate = options.sampleRate;
+  }
+
+  /** How long the clip is, in seconds. */
+  get durationSecs(): number {
+    return this.audio.length / (2 * this.sampleRate);
+  }
+
+  toString(): string {
+    return `ClassifierAudio(sample_rate=${this.sampleRate})`;
+  }
+}
+
+export interface ClassifierFileOptions {
+  /** The file's MIME type, such as `application/pdf` or `video/mp4`. */
+  contentType: string;
+  /** The file's bytes. One of `data` and `url` is required. */
+  data?: Uint8Array | null;
+  /** Where the file can be fetched from, for a classifier whose provider fetches files itself. */
+  url?: string | null;
+}
+
+/** An encoded file the questions can look at, alongside the state, such as a PDF or a video. */
+export class ClassifierFile {
+  contentType: string;
+  data: Uint8Array | null;
+  url: string | null;
+
+  /** @throws Error If the file has both data and a URL, or neither. */
+  constructor(options: ClassifierFileOptions) {
+    this.contentType = options.contentType;
+    this.data = options.data ?? null;
+    this.url = options.url ?? null;
+    this._hasDataOrUrl();
+  }
+
+  /**
+   * Build a file from a file frame, such as a file the user sent.
+   *
+   * @param frame The file frame, holding a base64 data URL or a URL.
+   * @returns The file.
+   */
+  static fromFrame(frame: FileRawFrame): ClassifierFile {
+    if (frame.type === "url") {
+      return new ClassifierFile({ contentType: frame.format, url: frame.file });
+    }
+    return new ClassifierFile({
+      contentType: frame.format,
+      data: ClassifierFile._decode(frame.file),
+    });
+  }
+
+  /** Throws (upstream's ValueError) if the file has both data and a URL or neither. */
+  protected _hasDataOrUrl(): void {
+    if ((this.data === null) === (this.url === null)) {
+      throw new Error("ClassifierFile takes either data or a url");
+    }
+  }
+
+  /** The bytes of a base64 data URL, or of plain base64. */
+  protected static _decode(file: string): Uint8Array {
+    if (file.startsWith("data:")) {
+      const comma = file.indexOf(",");
+      // Python's split(",", 1)[1] raises IndexError when there is no comma.
+      if (comma < 0) {
+        throw new Error("list index out of range");
+      }
+      return base64ToBytes(file.slice(comma + 1));
+    }
+    return base64ToBytes(file);
+  }
+
+  toString(): string {
+    return `ClassifierFile(content_type='${this.contentType}', url=${this.url === null ? "None" : `'${this.url}'`})`;
+  }
+}
+
+/** What can come with the state: an image, a clip of audio or a file. */
+export type ClassifierInput = ClassifierImage | ClassifierAudio | ClassifierFile;
+
+/**
+ * Python's `format(x, ".2f")`. `toFixed` rounds an exact tie (0.125) up;
+ * Python rounds it to even.
+ */
+function format2f(x: number): string {
+  const scaled = x * 100;
+  const floor = Math.floor(scaled);
+  // An exact tie needs x * 8 to be an integer (x = n + 0.125, 0.375, ...).
+  if (Number.isInteger(x * 8) && scaled - floor === 0.5 && floor % 2 === 0) {
+    return (floor / 100).toFixed(2);
+  }
+  return x.toFixed(2);
+}
+
+/** Python's `format(x, "g")`: six significant digits, trailing zeros dropped. */
+function formatG(x: number): string {
+  if (!Number.isFinite(x)) return String(x);
+  return String(Number(x.toPrecision(6)));
+}
+
 export interface YesNoResultOptions {
   /** How likely the answer is yes, from 0 to 1. */
   probability: number;
@@ -341,8 +463,8 @@ export type ClassifierResult = YesNoResult | ChoiceResult | ScoreResult;
 
 /** Options for the questions-asking methods. */
 export interface ClassifierAskOptions {
-  /** Images the questions can look at, for a classifier that supports them. */
-  images?: readonly ClassifierImage[] | null;
+  /** Images, clips of audio and files that come with the state, of the kinds the classifier takes. */
+  inputs?: readonly ClassifierInput[] | null;
 }
 
 export type BaseClassifierOptions = BaseObjectOptions;
@@ -356,8 +478,13 @@ export type BaseClassifierOptions = BaseObjectOptions;
  * methods are built on it and take questions of one kind. Subclasses
  * implement `_ask()`.
  *
- * Classifiers that can see images say so in `supportsImages`, and then take
- * `images` with the state. The others refuse them.
+ * Questions can come with `inputs`: images, clips of audio and files. A
+ * classifier says which it takes, in `supportsImages`, `supportsAudio` and
+ * `fileTypes`, and refuses the rest. One that hears declares the clips it
+ * accepts: from `minAudioSecs` to `maxAudioSecs` long, resampled to
+ * `audioSampleRate` before `_ask()` gets them. A clip of another length is
+ * refused. It also says how long a clip it answers best, in
+ * `preferredAudioSecs`.
  *
  * An owner that runs inside a worker calls `setup()` with its task manager
  * before the first question, and `cleanup()` when it is done.
@@ -377,8 +504,11 @@ export type BaseClassifierOptions = BaseObjectOptions;
  * });
  */
 export abstract class BaseClassifier extends BaseObject {
+  protected _resampler: BaseAudioResampler;
+
   constructor(options: BaseClassifierOptions = {}) {
     super(options);
+    this._resampler = createFileResampler();
 
     this._registerEventHandler("on_metrics");
   }
@@ -393,31 +523,62 @@ export abstract class BaseClassifier extends BaseObject {
     return false;
   }
 
+  /** Whether questions can come with a clip of audio. */
+  get supportsAudio(): boolean {
+    return false;
+  }
+
+  /** The shortest clip the classifier accepts, in seconds. */
+  get minAudioSecs(): number {
+    return 0.0;
+  }
+
+  /** The longest clip the classifier accepts, in seconds, or null for no limit. */
+  get maxAudioSecs(): number | null {
+    return null;
+  }
+
+  /** How long a clip the classifier answers best, in seconds: its shortest by default. */
+  get preferredAudioSecs(): number {
+    return this.minAudioSecs;
+  }
+
+  /** The sample rate clips are resampled to, or null to keep their own. */
+  get audioSampleRate(): number | null {
+    return null;
+  }
+
+  /** The MIME types of the files questions can come with; none by default. */
+  get fileTypes(): ReadonlySet<string> {
+    return new Set<string>();
+  }
+
   /**
    * Answer several questions about one state.
    *
    * @param state What the questions are about.
    * @param questions The questions, by name.
-   * @param options Images the questions can look at, for a classifier that
-   *   supports them.
+   * @param options `inputs`: images, clips of audio and files that come
+   *   with the state, of the kinds the classifier takes.
    * @returns One result per question, by the same names, each of the type
    *   its question calls for.
    * @throws ClassifierError If the answers could not be produced, or not in
    *   time: every classifier answers or raises within a bound of its own, so
-   *   a caller waiting on it is never left hanging. Also if images come to a
-   *   classifier that cannot see them.
+   *   a caller waiting on it is never left hanging. Also if an input is of a
+   *   kind the classifier doesn't take, or a clip of a length it doesn't
+   *   accept.
    */
   async ask(
     state: ClassifierValue,
     questions: Readonly<Record<string, ClassifierQuestion>>,
     options: ClassifierAskOptions = {},
   ): Promise<Record<string, ClassifierResult>> {
-    const images = options.images;
-    if (images && images.length > 0 && !this.supportsImages) {
-      throw new ClassifierError(`${this} cannot see images`);
+    const checked: ClassifierInput[] = [];
+    for (const item of options.inputs ?? []) {
+      checked.push(await this._check(item));
     }
     const started = monotonic();
-    const [results, usage] = await this._ask(state, questions, [...(images ?? [])]);
+    const [results, usage] = await this._ask(state, questions, checked);
     await this._callEventHandler("on_metrics", this._metrics(monotonic() - started, usage));
     return results;
   }
@@ -427,8 +588,8 @@ export abstract class BaseClassifier extends BaseObject {
    *
    * @param state What the questions are about.
    * @param questions The questions, by name.
-   * @param options Images the questions can look at, for a classifier that
-   *   supports them.
+   * @param options `inputs`: images, clips of audio and files that come
+   *   with the state, of the kinds the classifier takes.
    * @returns How likely each answer is yes, by the same names.
    * @throws ClassifierError If the answers could not be produced.
    */
@@ -445,8 +606,8 @@ export abstract class BaseClassifier extends BaseObject {
    *
    * @param state What the questions are about.
    * @param questions The questions, by name.
-   * @param options Images the questions can look at, for a classifier that
-   *   supports them.
+   * @param options `inputs`: images, clips of audio and files that come
+   *   with the state, of the kinds the classifier takes.
    * @returns The option that fits and how likely each one is, by the same
    *   names.
    * @throws ClassifierError If the answers could not be produced.
@@ -464,8 +625,8 @@ export abstract class BaseClassifier extends BaseObject {
    *
    * @param state What the questions are about.
    * @param questions The questions, by name.
-   * @param options Images the questions can look at, for a classifier that
-   *   supports them.
+   * @param options `inputs`: images, clips of audio and files that come
+   *   with the state, of the kinds the classifier takes.
    * @returns The position on each scale and how likely each level is, by
    *   the same names.
    * @throws ClassifierError If the answers could not be produced.
@@ -481,13 +642,57 @@ export abstract class BaseClassifier extends BaseObject {
   /**
    * Answer the questions, and say what tokens the call used if that is known.
    *
-   * `images` is always empty for a classifier that does not support images.
+   * `inputs` holds only the kinds the classifier takes, each clip of an
+   * accepted length and at `audioSampleRate`.
    */
   protected abstract _ask(
     state: ClassifierValue,
     questions: Readonly<Record<string, ClassifierQuestion>>,
-    images?: readonly ClassifierImage[],
+    inputs?: readonly ClassifierInput[],
   ): Promise<[Record<string, ClassifierResult>, LLMTokenUsage | null]>;
+
+  /** The input as `_ask()` gets it, or a ClassifierError if it isn't taken. */
+  protected async _check(item: ClassifierInput): Promise<ClassifierInput> {
+    if (item instanceof ClassifierAudio) {
+      return await this._clip(item);
+    }
+    if (item instanceof ClassifierImage && !this.supportsImages) {
+      throw new ClassifierError(`${this} cannot see images`);
+    }
+    if (item instanceof ClassifierFile && !this.fileTypes.has(item.contentType)) {
+      throw new ClassifierError(`${this} doesn't take ${item.contentType} files`);
+    }
+    return item;
+  }
+
+  /** The clip at `audioSampleRate`, or a ClassifierError if it isn't accepted. */
+  protected async _clip(audio: ClassifierAudio): Promise<ClassifierAudio> {
+    if (!this.supportsAudio) {
+      throw new ClassifierError(`${this} cannot hear audio`);
+    }
+    const duration = audio.durationSecs;
+    if (duration < this.minAudioSecs) {
+      throw new ClassifierError(
+        `${this} needs at least ${formatG(this.minAudioSecs)}s of audio, got ${format2f(duration)}s`,
+      );
+    }
+    const maxAudioSecs = this.maxAudioSecs;
+    if (maxAudioSecs !== null && duration > maxAudioSecs) {
+      throw new ClassifierError(
+        `${this} takes at most ${formatG(maxAudioSecs)}s of audio, got ${format2f(duration)}s`,
+      );
+    }
+    const audioSampleRate = this.audioSampleRate;
+    if (audioSampleRate && audio.sampleRate !== audioSampleRate) {
+      const resampled = await this._resampler.resample(
+        audio.audio,
+        audio.sampleRate,
+        audioSampleRate,
+      );
+      audio = new ClassifierAudio({ audio: resampled, sampleRate: audioSampleRate });
+    }
+    return audio;
+  }
 
   protected _metrics(seconds: number, usage: LLMTokenUsage | null): MetricsData[] {
     const data: MetricsData[] = [

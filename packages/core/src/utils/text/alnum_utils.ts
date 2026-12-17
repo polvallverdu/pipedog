@@ -14,7 +14,7 @@
  * for characters outside the Basic Multilingual Plane.
  */
 
-import { stripCompleteMarkup } from "./markup_utils.ts";
+import { markupEnd, stripCompleteMarkup } from "./markup_utils.ts";
 
 //
 // Python `str` predicates, for one character (code point).
@@ -197,8 +197,8 @@ export function hasAlnum(text: string): boolean {
 /**
  * Return the position in `text` after advancing past `n` characters.
  *
- * XML/HTML tags (`<...>`) are crossed without counting against the budget, so
- * the span returned includes any tag met on the way. Everything else counts,
+ * Tags (as `markupEnd` defines them) are crossed without counting against the
+ * budget, so the span returned includes any tag met on the way. Everything else counts,
  * punctuation and spaces included.
  *
  * This keeps a cursor in step with one walking the same content written
@@ -215,9 +215,9 @@ export function advanceByChars(text: string, startPos: number, n: number): numbe
   let pos = startPos;
   let count = 0;
   while (pos < text.length && count < n) {
-    if (text[pos] === "<") {
-      const end = text.indexOf(">", pos);
-      pos = end !== -1 ? end + 1 : pos + 1;
+    const end = markupEnd(text, pos);
+    if (end !== null) {
+      pos = end;
     } else {
       const len = charAt(text, pos).length;
       count += len;
@@ -231,8 +231,8 @@ export function advanceByChars(text: string, startPos: number, n: number): numbe
  * Return the position in `text` after advancing past `n` alphanumeric chars.
  *
  * Moves through the text one character at a time, counting only alphanumeric
- * characters. XML/HTML tags (`<...>`) are skipped entirely — their content is
- * not counted against the budget, so the returned span includes the full tag.
+ * characters. Tags (as `markupEnd` defines them) are skipped entirely — their
+ * content is not counted against the budget, so the returned span includes the full tag.
  * Other non-alphanumeric characters (spaces, punctuation) are also passed over
  * without decrementing the budget.
  *
@@ -251,9 +251,9 @@ export function advanceByAlnums(text: string, startPos: number, n: number): numb
   let pos = startPos;
   let count = 0;
   while (pos < text.length && count < n) {
-    if (text[pos] === "<") {
-      const end = text.indexOf(">", pos);
-      pos = end !== -1 ? end + 1 : pos + 1;
+    const end = markupEnd(text, pos);
+    if (end !== null) {
+      pos = end;
     } else {
       const ch = charAt(text, pos);
       if (isAlnum(ch)) {
@@ -264,14 +264,18 @@ export function advanceByAlnums(text: string, startPos: number, n: number): numb
   }
 
   while (pos < text.length) {
-    if (text[pos] === "<") {
+    const end = markupEnd(text, pos);
+    if (end === null && markupEnd(text, pos, { fragment: true }) !== null) {
+      // A tag not closed yet is left for the next word.
+      break;
+    }
+    if (end !== null) {
       // A tag goes with the word it touches, so with none consumed it is
       // left for the next word.
-      const end = text.indexOf(">", pos);
-      if (end === -1 || !count) {
+      if (!count) {
         break;
       }
-      pos = end + 1;
+      pos = end;
       continue;
     }
     const ch = charAt(text, pos);

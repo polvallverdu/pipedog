@@ -61,6 +61,8 @@ type AnyFunction = ((...args: any[]) => unknown) & DirectFunctionMetadata;
 interface ParsedParameter {
   name: string;
   hasDefault: boolean;
+  /** A rest parameter (`...args`), the JS counterpart of `*args`/`**kwargs`. */
+  isRest: boolean;
 }
 
 /**
@@ -74,7 +76,7 @@ function parseParameters(fn: AnyFunction): ParsedParameter[] {
   // `async x => ...` (single parameter, no parentheses).
   const single = /^\s*async\s+([A-Za-z_$][\w$]*)\s*=>/.exec(src);
   if (single) {
-    return [{ name: single[1] as string, hasDefault: false }];
+    return [{ name: single[1] as string, hasDefault: false, isRest: false }];
   }
 
   const open = src.indexOf("(");
@@ -137,8 +139,10 @@ function parseParameters(fn: AnyFunction): ParsedParameter[] {
           break;
         }
       }
-      const rawName = (eq >= 0 ? part.slice(0, eq) : part).trim().replace(/^\.\.\./, "");
-      return { name: rawName, hasDefault: eq >= 0 };
+      const declared = (eq >= 0 ? part.slice(0, eq) : part).trim();
+      const isRest = declared.startsWith("...");
+      const rawName = declared.replace(/^\.\.\./, "");
+      return { name: rawName, hasDefault: eq >= 0, isRest };
     });
 }
 
@@ -243,6 +247,7 @@ export class BaseDirectFunctionWrapper {
   protected _argumentNames(): string[] {
     return parseParameters(this.function)
       .slice(1)
+      .filter((p) => !p.isRest)
       .map((p) => p.name)
       .filter((name) => name !== "self");
   }
@@ -266,13 +271,17 @@ export class BaseDirectFunctionWrapper {
 
     const params = parseParameters(func);
     for (let i = 0; i < params.length; i++) {
-      const { name, hasDefault } = params[i] as ParsedParameter;
+      const { name, hasDefault, isRest } = params[i] as ParsedParameter;
       // Ignore 'self' parameter
       if (name === "self") continue;
 
       // Ignore the first parameter, which is expected to be the "special" one
       // (We have already validated that this is the case in validateFunction())
       if (i === 0) continue;
+
+      // *args and **kwargs are not arguments the LLM can pass by name
+      // (in JS: a rest parameter, `...args`)
+      if (isRest) continue;
 
       const typeHint = Object.hasOwn(hints, name) ? hints[name] : undefined;
 
