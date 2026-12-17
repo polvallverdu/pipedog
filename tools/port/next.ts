@@ -4,8 +4,10 @@
 // Select the next porting work from porting/manifest.json and pack it into
 // work units for the port workflow. Prints JSON.
 //
-//   bun tools/port/next.ts modules [--mvp] [--package @pipedog/x] [--modules a,b] [--max-lines 3500]
-//   bun tools/port/next.ts tests   [--package @pipedog/x] [--mvp] [--limit 40]
+//   bun tools/port/next.ts modules [--mvp] [--package @pipedog/x] [--modules a,b] [--max-lines 3500] [--offset 0 --count n]
+//   bun tools/port/next.ts tests   [--package @pipedog/x] [--mvp] [--limit 40] [--offset 0 --count n]
+// --offset/--count page through the output (units keep their ids), so a large plan can be read
+// in pieces.
 //
 // `modules` returns units of related modules (same directory first) up to
 // --max-lines of Python each. `tests` returns upstream test files whose
@@ -44,6 +46,8 @@ const flag = (name: string) => {
   const i = rest.indexOf(`--${name}`);
   return i >= 0 ? (rest[i + 1] ?? "true") : undefined;
 };
+const offset = Number(flag("offset") ?? 0);
+const count = Number(flag("count") ?? Number.POSITIVE_INFINITY);
 const done = (s: string) => s === "ported" || s === "tested" || s === "skipped";
 const byName = new Map(manifest.modules.map((m) => [m.module, m]));
 
@@ -103,20 +107,23 @@ if (kind === "modules") {
   flush();
   console.log(
     JSON.stringify(
-      units.map((mods, i) => ({
-        id: `u${String(i + 1).padStart(2, "0")}`,
-        package: mods[0]!.package,
-        lines: mods.reduce((a, m) => a + m.lines, 0),
-        modules: mods.map(({ module, upstream, ts, lines, status, notes, portedAt }) => ({
-          module,
-          upstream,
-          ts,
-          lines,
-          status,
-          notes,
-          portedAt,
+      units
+        .map((mods, i) => ({ mods, i }))
+        .slice(offset, offset + count)
+        .map(({ mods, i }) => ({
+          id: `u${String(i + 1).padStart(2, "0")}`,
+          package: mods[0]!.package,
+          lines: mods.reduce((a, m) => a + m.lines, 0),
+          modules: mods.map(({ module, upstream, ts, lines, status, notes, portedAt }) => ({
+            module,
+            upstream,
+            ts,
+            lines,
+            status,
+            notes,
+            portedAt,
+          })),
         })),
-      })),
     ),
   );
 } else if (kind === "tests") {
@@ -128,7 +135,8 @@ if (kind === "modules") {
     .filter((t) => t.missing.length === 0)
     .filter((t) => !flag("mvp") || t.imports.every((m) => byName.get(m)?.mvp))
     .sort((a, b) => a.lines - b.lines)
-    .slice(0, limit);
+    .slice(0, limit)
+    .slice(offset, offset + count);
   console.log(
     JSON.stringify(
       ready.map(({ file, ts, lines, package: pkg, imports }) => ({

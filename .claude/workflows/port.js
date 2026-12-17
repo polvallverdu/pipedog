@@ -107,6 +107,21 @@ drop the deprecated API instead, and say so in notes.`
 // Single-quote for the shell: notes quote code (backticks, `$`), which double quotes would expand.
 const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`
 
+// Plans can be too large for one agent to relay verbatim (hundreds of KB), so read them a page at a time.
+async function planPages(cmd, pageSize, label, phaseName) {
+  const all = []
+  for (let page = 0; ; page++) {
+    const r = await agent(
+      `Run exactly: ${cmd} --offset ${page * pageSize} --count ${pageSize}
+and return its stdout verbatim in the json field. Do nothing else.`,
+      { label: `${label}:${page + 1}`, phase: phaseName, schema: UNITS_SCHEMA, effort: 'low', model: models.plan },
+    )
+    const items = JSON.parse(r.json)
+    all.push(...items)
+    if (items.length < pageSize) return all
+  }
+}
+
 async function record(commands, label) {
   if (!commands.length) return
   await agent(
@@ -118,12 +133,7 @@ let portResults = []
 
 if (!opts.testsOnly) {
   phase('Plan')
-  const plan = await agent(
-    `Run exactly: bun tools/port/next.ts modules ${opts.select} --max-lines ${opts.maxLines}
-and return its stdout verbatim in the json field. Do nothing else.`,
-    { label: 'plan', schema: UNITS_SCHEMA, effort: 'low', model: models.plan },
-  )
-  const units = JSON.parse(plan.json)
+  const units = await planPages(`bun tools/port/next.ts modules ${opts.select} --max-lines ${opts.maxLines}`, 12, 'plan', 'Plan')
   log(`${units.length} units, ${units.reduce((a, u) => a + u.lines, 0)} Python lines`)
   units.forEach((u) => packagesTouched.add(u.package))
 
@@ -224,12 +234,7 @@ let testResults = []
 if (opts.tests) {
   phase('Tests')
   const pkgFlag = opts.select.startsWith('--package') ? opts.select : opts.select === '--mvp' ? '--mvp' : ''
-  const ready = await agent(
-    `Run exactly: bun tools/port/next.ts tests ${pkgFlag} --limit ${opts.testLimit}
-and return its stdout verbatim in the json field. Do nothing else.`,
-    { label: 'plan-tests', phase: 'Tests', schema: UNITS_SCHEMA, effort: 'low', model: models.plan },
-  )
-  const tests = JSON.parse(ready.json)
+  const tests = await planPages(`bun tools/port/next.ts tests ${pkgFlag} --limit ${opts.testLimit}`, 60, 'plan-tests', 'Tests')
   log(`${tests.length} upstream test files ready to port`)
   testResults = (
     await pipeline(tests, (t) =>
