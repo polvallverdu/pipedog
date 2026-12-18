@@ -211,7 +211,10 @@ async function geminiLiveStt(): Promise<void> {
       ],
     });
     const sent = lastLive?.sent ?? [];
-    check(sent[0]?.setup?.model === "models/gemini-transcribe-live-1", `live setup ${sent[0]?.setup?.model}`);
+    check(
+      sent[0]?.setup?.model === "models/gemini-transcribe-live-1",
+      `live setup ${sent[0]?.setup?.model}`,
+    );
     check(sent[1]?.realtimeInput?.audio?.mimeType === "audio/pcm;rate=16000", "live audio");
     check(sent[2]?.realtimeInput?.audioStreamEnd === true, "live stream end");
     const final = down.find((f) => f instanceof TranscriptionFrame) as TranscriptionFrame;
