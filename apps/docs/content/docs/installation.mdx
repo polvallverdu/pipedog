@@ -41,11 +41,19 @@ the `@pipedog` scope and released together at one version: upgrade them together
 | `@pipedog/heygen`, `@pipedog/transport-heygen` | [HeyGen](/docs/services/video/heygen) avatars, as a video service and as a transport |
 | `@pipedog/serializer-protobuf`, `@pipedog/serializer-rtvi-client` | serializers for Pipecat clients |
 | `@pipedog/serializer-twilio`, `@pipedog/serializer-telnyx`, `@pipedog/serializer-plivo`, `@pipedog/serializer-exotel`, `@pipedog/serializer-vonage`, `@pipedog/serializer-genesys` | telephony serializers (see [Telephony](/docs/telephony)) |
+| `@pipedog/fal`, `@pipedog/plivo` | Fal (Wizper STT, image generation) and Plivo Koyal TTS |
+| `@pipedog/mem0`, `@pipedog/keenable`, `@pipedog/moondream`, `@pipedog/model`, `@pipedog/strands-agents`, `@pipedog/openclaw` | memory, web search, vision, the Tone models, and agent frameworks (Strands Agents, OpenClaw) |
+| `@pipedog/simli`, `@pipedog/tavus` | Simli and Tavus avatar video services |
+| `@pipedog/transport-daily`, `@pipedog/transport-tavus`, `@pipedog/transport-lemonslice`, `@pipedog/transport-vonage`, `@pipedog/transport-moq`, `@pipedog/transport-sip`, `@pipedog/gstreamer` | Daily, Tavus, LemonSlice, Vonage Video, Media over QUIC and SIP transports, and a GStreamer source. Each needs its native SDK supplied by the app (SIP's isn't ported yet) |
+| `@pipedog/serializer-jambonz`, `@pipedog/serializer-amazon-connect` | serializers for jambonz and Amazon Connect |
+| `@pipedog/audio-krisp-viva-filter`, `@pipedog/audio-krisp-viva-vad`, `@pipedog/audio-krisp-viva-turn`, `@pipedog/audio-krisp-viva-availability`, `@pipedog/audio-aic-filter`, `@pipedog/audio-aic-quail-vad`, `@pipedog/aic-tyto-observer`, `@pipedog/audio-koala-filter` | Krisp VIVA, ai-coustics and Koala audio filters, VAD and turn detection, with the vendor SDK supplied by the app |
+| `@pipedog/bus-redis`, `@pipedog/bus-pgmq`, `@pipedog/worker-proxy` | distributed worker buses over Redis or Postgres Message Queue, and a WebSocket proxy worker |
+| `@pipedog/s3`, `@pipedog/spec` | S3 recording storage, and the RTVI protocol specification |
 | `@pipedog/runner` | the [development runner](/docs/runner): `main()`, `createTransport()`, the prebuilt client |
 | `@pipedog/extensions` | [telephony extensions](/docs/telephony/extensions): `IVRNavigator` for phone menus and `VoicemailDetector` for outbound calls |
 | `@pipedog/evals` | [evals](/docs/evals): end-to-end tests of a bot with scripted or simulated users and an LLM judge, and the `pipedog-eval` CLI |
 | `@pipedog/cli` | the [`pipedog` command](/docs/cli): `pipedog init` scaffolds a bot project and sets up coding agents, `pipedog eval` runs evals |
-| `@pipedog/resampler-wasm`, `@pipedog/sentencex-wasm` | high-quality resampling and sentence segmentation, compiled to WebAssembly |
+| `@pipedog/resampler-wasm`, `@pipedog/sentencex-wasm` | an optional standalone WASM resampler (core resamples in pure TypeScript and no longer uses it) and sentence segmentation, compiled to WebAssembly |
 | `@pipedog/effect` | the [Effect adapter](/docs/guides/effect): run a pipeline as a scoped Effect, frames in and out as `Stream`s, processors as Effect functions |
 | `@pipedog/mcp-client` | the [MCP client](/docs/services/mcp-client): `MCPClient` connects to an MCP server over stdio, SSE or streamable HTTP and gives its tools to an LLM service |
 | `@pipedog/mcp` | the docs as a local MCP server for coding agents (see [Docs for AI tools](/docs/guides/llms#mcp-server)) |

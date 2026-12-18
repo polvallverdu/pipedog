@@ -328,6 +328,15 @@ All packages are published under the `@pipedog` scope and released together at o
 | [`@pipedog/tone`](packages/tone) | Pipecat Tone's reader and tagger models, run locally on ONNX Runtime, for the `PipecatToneReader` and `PipecatToneTagger` processors in `@pipedog/core` (expressive conversation, alpha). |
 | [`@pipedog/pocket-tts`](packages/pocket-tts) | `PocketTTSService`: Kyutai's Pocket TTS, run locally on ONNX Runtime, faster than real time on a CPU. |
 | [`@pipedog/espeak-ng`](packages/espeak-ng) | eSpeak NG phonemization (WebAssembly, GPL-3.0 optional peer) for the local Kokoro and Piper voices. |
+| [`@pipedog/fal`](packages/fal) | Fal services: Wizper segmented speech-to-text and text-to-image generation. |
+| [`@pipedog/plivo`](packages/plivo) | Plivo Koyal text-to-speech over the Realtime WebSocket API and the Batch API. |
+| [`@pipedog/mem0`](packages/mem0) | Long-term conversational memory for the LLM context, stored and searched through Mem0's API. |
+| [`@pipedog/keenable`](packages/keenable) | Web search tools for voice agents, served by Keenable's hosted MCP server. |
+| [`@pipedog/moondream`](packages/moondream) | Moondream vision-language image description. Model inference isn't ported: supply a model loader. |
+| [`@pipedog/model`](packages/model) | Pipecat Tone and Voice Reader ONNX models for tone tagging, run locally. |
+| [`@pipedog/strands-agents`](packages/strands-agents) | Runs a Strands agent or multi-agent graph as a pipeline processor, streaming its reply as LLM text. |
+| [`@pipedog/openclaw`](packages/openclaw) | Drives an OpenClaw agent over its Gateway WebSocket, with frames to send, steer and abort runs. |
+| [`@pipedog/simli`](packages/simli), [`@pipedog/tavus`](packages/tavus) | Simli and Tavus avatar video services. Simli needs a supplied client; Tavus runs on the Daily SDK, which is injected. |
 | [`@pipedog/langchain`](packages/langchain) | LangChain integration (`LangchainProcessor`). |
 | [`@pipedog/ai-sdk`](packages/ai-sdk) | `AISDKLLMService`: any [Vercel AI SDK](https://ai-sdk.dev) language model (OpenAI, Google, Anthropic, Ollama, the AI Gateway, ...) as the pipeline's LLM, with pipedog's function calling. |
 | [`@pipedog/flows`](packages/flows) | Structured conversations from nodes, functions and actions (Pipecat Flows), as code or YAML/JSON configs. |
@@ -338,6 +347,12 @@ All packages are published under the `@pipedog` scope and released together at o
 | [`@pipedog/transport-local`](packages/transport-local) | `LocalAudioTransport`: the machine's microphone and speakers through sox or ffmpeg, no native addon. |
 | [`@pipedog/transport-cloudflare-realtime`](packages/transport-cloudflare-realtime) | Cloudflare Realtime transport (pipedog only): WebRTC users through the Realtime SFU's WebSocket adapters, for bots in a Worker or Durable Object, plus a Realtime API helper. |
 | [`@pipedog/transport-websocket`](packages/transport-websocket) | WebSocket transports: client, server and bring-your-own-socket, with servers for Bun, Node and Deno, and fetch handlers for Workers. |
+| [`@pipedog/transport-daily`](packages/transport-daily) | Daily transport (audio, video, dial-in/out, transcription, recording) and REST helpers. The native Daily SDK is injected. |
+| [`@pipedog/transport-tavus`](packages/transport-tavus), [`@pipedog/transport-lemonslice`](packages/transport-lemonslice) | Tavus and LemonSlice avatars in a Daily room, on the Daily transport. |
+| [`@pipedog/transport-vonage`](packages/transport-vonage) | Vonage Video Connector transport for audio, video and captions. The native Vonage SDK is injected. |
+| [`@pipedog/transport-moq`](packages/transport-moq) | Media over QUIC transport for Opus audio and RTVI messages. The moq-rs binding is injected. |
+| [`@pipedog/transport-sip`](packages/transport-sip) | SIP endpoint transport: registration, calls, DTMF, hold and transfer. The baresip binding isn't ported yet. |
+| [`@pipedog/gstreamer`](packages/gstreamer) | Plays a GStreamer pipeline as an audio and video source. Needs a GStreamer binding from the app. |
 | [`@pipedog/serializer-protobuf`](packages/serializer-protobuf) | `ProtobufFrameSerializer`, wire-compatible with Pipecat's `frames.proto`. |
 | [`@pipedog/serializer-rtvi-client`](packages/serializer-rtvi-client) | `RTVIClientSerializer`: a pipeline acting as an RTVI client of another bot. |
 | [`@pipedog/serializer-telnyx`](packages/serializer-telnyx) | `TelnyxFrameSerializer` for Telnyx WebSocket media streams. |
@@ -346,6 +361,8 @@ All packages are published under the `@pipedog` scope and released together at o
 | [`@pipedog/serializer-exotel`](packages/serializer-exotel) | `ExotelFrameSerializer` for Exotel's Voicebot media streams. |
 | [`@pipedog/serializer-vonage`](packages/serializer-vonage) | `VonageFrameSerializer` for the Vonage Audio Connector. |
 | [`@pipedog/serializer-genesys`](packages/serializer-genesys) | `GenesysAudioHookSerializer` for Genesys Cloud AudioHook. |
+| [`@pipedog/serializer-jambonz`](packages/serializer-jambonz) | `JambonzFrameSerializer` for jambonz's listen verb WebSocket. |
+| [`@pipedog/serializer-amazon-connect`](packages/serializer-amazon-connect) | Amazon Connect agent-to-agent serializer for voice and chat contacts. |
 | [`@pipedog/runner`](packages/runner) | Pipecat's development runner: `createTransport()` from the runner arguments, and `main()`, a dev server with the prebuilt browser client, SmallWebRTC signalling, LiveKit session tokens, and telephony webhooks and WebSockets for Twilio, Telnyx, Plivo and Exotel. Also a fetch handler (`createRunnerApp()`) to mount in your own server. |
 | [`@pipedog/evals`](packages/evals) | Pipecat's evals: test a bot end to end with scripted or LLM-simulated users, matchers and an LLM judge, from YAML scenarios, with the `pipedog-eval` CLI and multi-bot suites. |
 | [`@pipedog/cli`](packages/cli) | The `pipedog` command, Pipecat's CLI: `pipedog init` scaffolds a TypeScript bot project (runner, services, client, README, coding-agent guides and the docs MCP server), `pipedog eval` runs evals. `bunx @pipedog/cli init`. |
@@ -355,8 +372,11 @@ All packages are published under the `@pipedog` scope and released together at o
 | [`@pipedog/audio-rnnoise-filter`](packages/audio-rnnoise-filter) | `RNNoiseFilter`: RNNoise noise suppression compiled to WebAssembly, on every runtime. |
 | [`@pipedog/audio-soundfile-mixer`](packages/audio-soundfile-mixer) | `SoundfileMixer`: background sound from WAV files (bytes, URL or path) mixed into the bot's audio, in pure TypeScript. |
 | [`@pipedog/audio-ducking`](packages/audio-ducking) | `AudioDuckingFilter`: lowers the bot's voice while the user talks over it, applied as audio leaves the output transport, with any transport. pipedog only. |
+| [`@pipedog/audio-krisp-viva-filter`](packages/audio-krisp-viva-filter), [`@pipedog/audio-krisp-viva-vad`](packages/audio-krisp-viva-vad), [`@pipedog/audio-krisp-viva-turn`](packages/audio-krisp-viva-turn), [`@pipedog/audio-krisp-viva-availability`](packages/audio-krisp-viva-availability) | Krisp VIVA noise reduction, VAD and end-of-turn detection. The Krisp SDK binding is supplied by the app. |
+| [`@pipedog/audio-aic-filter`](packages/audio-aic-filter), [`@pipedog/audio-aic-quail-vad`](packages/audio-aic-quail-vad), [`@pipedog/aic-tyto-observer`](packages/aic-tyto-observer) | ai-coustics speech enhancement, Quail VAD and Tyto call-quality scoring. The SDK binding is injected. |
+| [`@pipedog/audio-koala-filter`](packages/audio-koala-filter) | Picovoice Koala noise suppression. The Koala engine is injected, not bundled. |
 | [`@pipedog/onnx`](packages/onnx) | Small ONNX inference backend: `onnxruntime-node` when installed, else `onnxruntime-web`, with a Workers variant. |
-| [`@pipedog/resampler-wasm`](packages/resampler-wasm) | High-quality PCM resampling (rubato sinc, compiled to WebAssembly), one-shot and streaming. |
+| [`@pipedog/resampler-wasm`](packages/resampler-wasm) | Optional standalone PCM resampler (rubato sinc, compiled to WebAssembly), one-shot and streaming. Core resamples in pure TypeScript and no longer uses it. |
 | [`@pipedog/sentencex-wasm`](packages/sentencex-wasm) | Wikimedia sentencex sentence segmentation, compiled to WebAssembly. |
 | [`@pipedog/extensions`](packages/extensions) | Pipecat's extensions: `IVRNavigator` (an LLM navigates phone menus with DTMF) and `VoicemailDetector` with `TTSGate` (person or voicemail on outbound calls). |
 | [`@pipedog/sentry`](packages/sentry) | `SentryMetrics`: TTFB and processing time as Sentry transactions, with the Sentry SDK of any runtime. |
@@ -364,6 +384,10 @@ All packages are published under the `@pipedog` scope and released together at o
 | [`@pipedog/effect`](packages/effect) | Effect adapter: a `PipelineWorker` as a scoped Effect (interruption cancels the pipeline, a cancelled pipeline interrupts the fiber), frames in and out as `Stream`s, and frame processors written as Effect functions with services from Layers. |
 | [`@pipedog/mcp-client`](packages/mcp-client) | `MCPClient`: connects to an MCP server over stdio, SSE or streamable HTTP and gives its tools to an LLM service as function-call tools. |
 | [`@pipedog/mcp`](packages/mcp) | A local MCP server with these docs and the API of every package, for coding agents: `claude mcp add pipedog -- npx -y @pipedog/mcp`. |
+| [`@pipedog/bus-redis`](packages/bus-redis), [`@pipedog/bus-pgmq`](packages/bus-pgmq) | Distributed worker bus over Redis pub/sub or Postgres Message Queue; bring your own client. |
+| [`@pipedog/worker-proxy`](packages/worker-proxy) | WebSocket proxy worker that forwards bus messages between a remote client and a local worker. |
+| [`@pipedog/s3`](packages/s3) | Stores `AudioBufferProcessor` recordings as WAV files in S3 or S3-compatible storage. |
+| [`@pipedog/spec`](packages/spec) | The RTVI protocol specification: message and behaviour tables and the AsyncAPI documents per version. |
 
 Where Python installs `pipecat-ai[deepgram,openai]`, you add `@pipedog/core`, `@pipedog/deepgram`
 and `@pipedog/openai`. Modules are imported by their upstream path:

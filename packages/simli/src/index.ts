@@ -4,4 +4,6 @@
 //
 // Ported from pipecat: src/pipecat/services/simli/__init__.py
 
-export {};
+/** Simli avatar video for pipedog. The subpath mirrors upstream: `/video`. */
+
+export * from "./video.ts";

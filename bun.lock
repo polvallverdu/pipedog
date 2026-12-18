@@ -89,7 +89,6 @@
         "@pipedog/piper": "workspace:*",
         "@pipedog/pocket-tts": "workspace:*",
         "@pipedog/qwen": "workspace:*",
-        "@pipedog/resampler-wasm": "workspace:*",
         "@pipedog/resembleai": "workspace:*",
         "@pipedog/rime": "workspace:*",
         "@pipedog/runner": "workspace:*",
@@ -410,6 +409,7 @@
       "name": "@pipedog/audio-aic-quail-vad",
       "version": "0.11.0",
       "dependencies": {
+        "@pipedog/asyncio": "workspace:*",
         "@pipedog/core": "workspace:*",
       },
     },
@@ -431,6 +431,7 @@
       "name": "@pipedog/audio-krisp-viva-availability",
       "version": "0.11.0",
       "dependencies": {
+        "@pipedog/asyncio": "workspace:*",
         "@pipedog/audio-krisp-viva-filter": "workspace:*",
         "@pipedog/core": "workspace:*",
       },

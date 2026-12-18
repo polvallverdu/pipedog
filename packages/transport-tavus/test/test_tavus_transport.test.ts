@@ -88,6 +88,7 @@ afterEach(() => {
 /** Make the transport build `factory(options)` wherever it would build a `DailyTransportClient`. */
 function patchDailyClient(factory: (options: Any) => Any): void {
   // A plain function, so `new` yields the object the factory returns.
+  // biome-ignore lint/complexity/useArrowFunction: an arrow function can't be called with `new`.
   const FakeDailyTransportClient = function (options: Any) {
     return factory(options);
   } as Any;

@@ -25,6 +25,7 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
+    ".": "./src/index.ts",
     "./*": "./src/*.ts"
   },
   "files": [
@@ -35,6 +36,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@pipedog/asyncio": "workspace:*",
     "@pipedog/core": "workspace:*"
   },
   "pipecat": {

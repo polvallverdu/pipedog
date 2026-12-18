@@ -25,6 +25,7 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
+    ".": "./src/index.ts",
     "./*": "./src/*.ts"
   },
   "files": [
@@ -32,6 +33,7 @@
     "src"
   ],
   "dependencies": {
+    "@pipedog/asyncio": "workspace:*",
     "@pipedog/audio-krisp-viva-filter": "workspace:*",
     "@pipedog/core": "workspace:*"
   },
