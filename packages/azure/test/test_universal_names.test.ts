@@ -28,7 +28,7 @@ import {
   InworldFlashExpressionAdapter,
 } from "../../inworld/src/inworld_adapter.ts";
 import { MiniMaxExpressionAdapter } from "../../minimax/src/minimax_adapter.ts";
-import { MistralExpressionAdapter } from "../../mistral/src/mistral_adapter.ts";
+import { MistralExpressionAdapter } from "../../mistral/src/mistral_tts_adapter.ts";
 import { SonioxExpressionAdapter } from "../../soniox/src/soniox_adapter.ts";
 import { AzureHDExpressionAdapter } from "../src/azure_adapter.ts";
 

@@ -171,6 +171,10 @@ def ts_path(mod, src, pkg):
     if pkg != "@pipedog/core" and mod.startswith(ADAPTER_PREFIXES):
         # A provider's adapters sit at its package root (adapters/llm/services/x.py -> x.ts).
         rel = rel.split("/")[-1]
+        llm_twin = os.path.join(src, "pipecat", "adapters", "llm", "services", rel[:-3] + ".py")
+        if mod.startswith("pipecat.adapters.tts.services.") and os.path.exists(llm_twin):
+            # An LLM adapter has the same name (gemini_adapter): x_adapter.ts -> x_tts_adapter.ts.
+            rel = rel[: -len("_adapter.ts")] + "_tts_adapter.ts"
     elif pkg != "@pipedog/core":
         # Strip the directory that names the package (services/deepgram/stt.py -> stt.ts).
         parts = rel.split("/")
@@ -263,6 +267,7 @@ def main():
 
     mods = set(graph)
     layer, scc_size = layers(graph, mods)
+    computed = {ts_path(m, src, package_for(m, core, graph[m]["third"])) for m in mods}
     out = []
     for mod in sorted(mods):
         pkg = package_for(mod, core, graph[mod]["third"])
@@ -273,8 +278,11 @@ def main():
             "upstream": os.path.relpath(module_path(src, mod), up),
             "lines": lines,
             "package": pkg,
-            # Keep a hand-adjusted path, but never one left over from a different package.
-            "ts": prev["ts"] if prev.get("ts", "").startswith(package_dir(pkg) + "/") else ts_path(mod, src, pkg),
+            # Keep a hand-adjusted path, but never one left over from a different package, nor one
+            # that is now another module's own path (an older rule gave both the same file).
+            "ts": prev["ts"] if prev.get("ts", "").startswith(package_dir(pkg) + "/")
+            and (prev["ts"] == ts_path(mod, src, pkg) or prev["ts"] not in computed)
+            else ts_path(mod, src, pkg),
             "layer": layer[mod],
             # Part of the first milestone: the closure of PipelineWorker/WorkerRunner/run_test.
             "mvp": mod in core,
@@ -311,7 +319,7 @@ def main():
 
     os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
     json.dump({"upstreamCommit": upstream["commit"], "modules": out, "tests": tests},
-              open(manifest_path, "w"), indent=2)
+              open(manifest_path, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
     pk = {}
     for m in out:
         pk.setdefault(m["package"], [0, 0])

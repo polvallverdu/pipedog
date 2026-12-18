@@ -52,6 +52,7 @@
     ],
     "upstream": [
       "src/pipecat/adapters/llm/services/mistral_adapter.py",
+      "src/pipecat/adapters/tts/services/mistral_adapter.py",
       "src/pipecat/services/mistral"
     ]
   }

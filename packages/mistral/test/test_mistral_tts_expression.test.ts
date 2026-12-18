@@ -8,7 +8,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { BaseExpressionAdapter } from "@pipedog/core/adapters/tts/base_expression_adapter";
-import { MistralExpressionAdapter } from "../src/mistral_adapter.ts";
+import { MistralExpressionAdapter } from "../src/mistral_tts_adapter.ts";
 import { MistralTTSService } from "../src/tts.ts";
 
 describe("TestMistralExpressionAdapter", () => {

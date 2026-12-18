@@ -35,7 +35,7 @@ import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
-import { MistralExpressionAdapter } from "./mistral_adapter.ts";
+import { MistralExpressionAdapter } from "./mistral_tts_adapter.ts";
 
 export interface MistralTTSSettingsOptions extends TTSSettingsOptions {
   /** Whether Mistral marks the generated audio with an audio watermark. */
