@@ -105,7 +105,7 @@ async function geminiTts(): Promise<void> {
   const [down] = await runTest(tts, { framesToSend: [new TTSSpeakFrame({ text: "Hello." })] });
   check(requests.length === 1, `gemini tts: ${requests.length} requests`);
   check(
-    requests[0]!.url.includes("/models/gemini-3.1-flash-tts-preview:streamGenerateContent"),
+    requests[0]!.url.includes("/models/gemini-3.8-flash-lite-tts:streamGenerateContent"),
     `gemini tts url ${requests[0]!.url}`,
   );
   check(
@@ -211,7 +211,7 @@ async function geminiLiveStt(): Promise<void> {
       ],
     });
     const sent = lastLive?.sent ?? [];
-    check(sent[0]?.setup?.model === "models/gemini-3.5-transcribe-live", "live setup");
+    check(sent[0]?.setup?.model === "models/gemini-transcribe-live-1", `live setup ${sent[0]?.setup?.model}`);
     check(sent[1]?.realtimeInput?.audio?.mimeType === "audio/pcm;rate=16000", "live audio");
     check(sent[2]?.realtimeInput?.audioStreamEnd === true, "live stream end");
     const final = down.find((f) => f instanceof TranscriptionFrame) as TranscriptionFrame;

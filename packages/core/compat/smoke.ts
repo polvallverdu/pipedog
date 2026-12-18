@@ -3,7 +3,7 @@
 //
 // Runtime smoke test for tools/compat: imports the core pipeline modules and
 // runs a one-processor pipeline end to end with runTest(), then resamples
-// audio with the default (WASM) resampler engine, then checks that the
+// audio with the default pure-TypeScript sinc resamplers, then checks that the
 // optional OpenTelemetry peer is detected exactly when it is installed.
 
 import { defineTool } from "@pipedog/core/adapters/llm/schemas/standard_tool";
@@ -119,8 +119,7 @@ function risingZeroCrossings(audio: Uint8Array): number {
 }
 
 async function resampling(): Promise<void> {
-  // The WASM engine must load here: a fallback to the TypeScript engine logs
-  // a warning, which counts as a failure on this runtime.
+  // Resampling must not log a warning on any runtime.
   const warnings: string[] = [];
   const original = logger.warning.bind(logger);
   logger.warning = (message: string) => {
@@ -142,9 +141,11 @@ async function resampling(): Promise<void> {
     const stream = createStreamResampler();
     const head = await stream.resample(pcm.subarray(0, 8000), 8000, 48000);
     const rest = await stream.resample(pcm.subarray(8000), 8000, 48000);
-    const tail = await stream.flush();
-    const total = head.length + rest.length + tail.length;
+    // Streaming keeps pace with the input; flush() then emits the filter delay.
+    const total = head.length + rest.length;
     check(total === 96000, `stream resampler gave ${total} bytes, expected 96000`);
+    const tail = await stream.flush();
+    check(tail.length > 0, "stream resampler flushed nothing");
 
     check(warnings.length === 0, `resampler warning: ${warnings.join("; ")}`);
   } finally {

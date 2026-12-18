@@ -79,15 +79,15 @@ const TYPES: Record<string, new (...args: any[]) => Frame> = {
   InterruptionFrame,
 };
 
-// Known divergences, see test/golden.test.ts.
-const DIVERGENT = new Set(["message NaN", "text huge id", "invalid utf-8 string"]);
+// Known divergence, see test/golden.test.ts: uint64 fields are JS numbers, exact up to 2^53.
+const DIVERGENT = new Set(["text huge id"]);
 
 export default async function smoke(): Promise<void> {
   logger.setLevel("CRITICAL");
   const serializer = new ProtobufFrameSerializer();
   for (const { input, hex } of golden.serialize as { input: Spec; hex: string | null }[]) {
     const out = await serializer.serialize(makeFrame(input));
-    const got = out === null ? null : toHex(out as Uint8Array);
+    const got = out.length === 0 ? null : toHex(out[0] as Uint8Array);
     check(got === hex, `serialize ${input.kind} ${input.name}: ${got} != ${hex}`);
   }
   for (const v of golden.deserialize as {
@@ -97,18 +97,14 @@ export default async function smoke(): Promise<void> {
     error?: string;
   }[]) {
     if (DIVERGENT.has(v.label)) continue;
-    let frame: Frame | null;
-    try {
-      frame = await serializer.deserialize(fromHex(v.hex));
-    } catch (e) {
-      check(v.error !== undefined, `deserialize ${v.label} threw ${e}`);
+    // Upstream logs protobuf's DecodeError and returns no frames.
+    const frames = await serializer.deserialize(fromHex(v.hex));
+    if (v.error !== undefined || v.frame == null) {
+      check(frames.length === 0, `deserialize ${v.label} should give no frames`);
       continue;
     }
-    check(v.error === undefined, `deserialize ${v.label} should throw`);
-    if (v.frame == null) {
-      check(frame === null, `deserialize ${v.label} should give null`);
-      continue;
-    }
+    check(frames.length === 1, `deserialize ${v.label}: ${frames.length} frames`);
+    const frame = frames[0] as Frame;
     const Type = TYPES[v.frame.type];
     check(Type && frame instanceof Type, `deserialize ${v.label}: not a ${v.frame.type}`);
     if (frame instanceof InputTransportMessageFrame) {

@@ -5,7 +5,7 @@
 // a temp directory (a cascade bot with an eval transport and two transports), and checks what it
 // wrote.
 
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Io } from "../src/_io.ts";

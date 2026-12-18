@@ -3,8 +3,7 @@
 //
 // Runtime smoke test for tools/compat: replays the upstream golden vectors
 // (test/fixtures/golden.json) on each runtime: 8 kHz PCM byte-exact,
-// resampling to and from the pipeline rate (core's WASM resampler, which
-// Workers must load as a module), DTMF and other events, and transport
+// resampling to and from the pipeline rate (core's pure-TypeScript sinc resampler), DTMF and other events, and transport
 // messages.
 
 import { SystemClock } from "@pipedog/core/clocks/system_clock";
@@ -34,6 +33,12 @@ function check(cond: unknown, message: string): asserts cond {
   if (!cond) throw new Error(`serializer-exotel smoke: ${message}`);
 }
 
+/** The single payload or frame of a serialize()/deserialize() list, or null when it is empty. */
+function one<T>(items: T[]): T | null {
+  check(items.length <= 1, `expected at most one item, got ${items.length}`);
+  return items[0] ?? null;
+}
+
 async function makeSerializer(rate: number): Promise<ExotelFrameSerializer> {
   const serializer = new ExotelFrameSerializer({ streamSid: "stream123", callSid: "call123" });
   await serializer.setup(
@@ -53,7 +58,7 @@ async function audio(): Promise<void> {
     const serializer = await makeSerializer(c.rate);
     let samples = 0;
     for (const [k, message] of (c.inbound as string[]).entries()) {
-      const frame = await serializer.deserialize(message);
+      const frame = one(await serializer.deserialize(message));
       if (c.rate === 8000) {
         check(
           (frame ? toHex((frame as InputAudioRawFrame).audio) : null) === c.deserialized[k],
@@ -70,12 +75,14 @@ async function audio(): Promise<void> {
     if (c.rate === 8000) {
       const pcm = fromHex(c.pipelinePcm);
       for (let i = 0, k = 0; i < pcm.length; i += 320, k++) {
-        const out = await serializer.serialize(
-          new OutputAudioRawFrame({
-            audio: pcm.slice(i, i + 320),
-            sampleRate: 8000,
-            numChannels: 1,
-          }),
+        const out = one(
+          await serializer.serialize(
+            new OutputAudioRawFrame({
+              audio: pcm.slice(i, i + 320),
+              sampleRate: 8000,
+              numChannels: 1,
+            }),
+          ),
         );
         check(out === c.serialized[k], `${name}: media message ${k}`);
       }
@@ -87,7 +94,7 @@ async function events(): Promise<void> {
   const serializer = await makeSerializer(8000);
   for (const e of golden.events as Any[]) {
     if (e.error) continue;
-    const frame = await serializer.deserialize(e.input);
+    const frame = one(await serializer.deserialize(e.input));
     if (e.frame === null) check(frame === null, `event ${e.input} should be ignored`);
     else
       check(
@@ -102,7 +109,7 @@ async function events(): Promise<void> {
     else if (input.kind === "message")
       frame = new OutputTransportMessageFrame({ message: input.message });
     else frame = new OutputTransportMessageUrgentFrame({ message: input.message });
-    const got = await serializer.serialize(frame);
+    const got = one(await serializer.serialize(frame));
     check(got === out, `serialize ${input.kind}: ${got} != ${out}`);
   }
 }

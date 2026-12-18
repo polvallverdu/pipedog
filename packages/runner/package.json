@@ -51,6 +51,7 @@
     "@pipedog/serializer-protobuf": "workspace:*",
     "@pipedog/serializer-telnyx": "workspace:*",
     "@pipedog/serializer-twilio": "workspace:*",
+    "@pipedog/transport-sip": "workspace:*",
     "@pipedog/transport-smallwebrtc": "workspace:*",
     "@pipedog/transport-websocket": "workspace:*",
     "livekit-server-sdk": "2.19.1"
@@ -60,7 +61,6 @@
     "@pipedog/transport-daily": "workspace:*",
     "@pipedog/transport-livekit": "workspace:*",
     "@pipedog/transport-moq": "workspace:*",
-    "@pipedog/transport-sip": "workspace:*",
     "@pipedog/transport-vonage": "workspace:*",
     "@pipedog/transport-whatsapp": "workspace:*",
     "ws": "^8.0.0"
@@ -76,9 +76,6 @@
       "optional": true
     },
     "@pipedog/transport-moq": {
-      "optional": true
-    },
-    "@pipedog/transport-sip": {
       "optional": true
     },
     "@pipedog/transport-vonage": {

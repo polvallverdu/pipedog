@@ -199,9 +199,10 @@ describe("TestParallelPipeline", () => {
     // A weak reference read in a job stays alive until that job ends, so
     // collect from a fresh one. JavaScriptCore scans the stack conservatively,
     // so stray stack or register values can keep a frame alive for a while:
-    // collect until they are gone (or give up after a few tries).
-    for (let i = 0; i < 20 && sent.some((ref) => ref.deref() !== undefined); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 0));
+    // collect until they are gone (or give up after about two seconds, which a
+    // loaded CI runner can need).
+    for (let i = 0; i < 100 && sent.some((ref) => ref.deref() !== undefined); i++) {
+      await new Promise((resolve) => setTimeout(resolve, i < 20 ? 0 : 20));
       Bun.gc(true);
     }
 

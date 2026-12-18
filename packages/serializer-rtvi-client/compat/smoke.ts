@@ -14,6 +14,7 @@ import {
   TextFrame,
 } from "@pipedog/core/frames/frames";
 import { logger } from "@pipedog/core/utils/logger";
+import { pyJsonDumps } from "@pipedog/core/utils/py_json";
 
 import { RTVIClientSerializer } from "../src/rtvi_client.ts";
 import golden from "../test/fixtures/golden.json" with { type: "json" };
@@ -21,7 +22,6 @@ import golden from "../test/fixtures/golden.json" with { type: "json" };
 type Any = any;
 
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
-const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 
 function check(cond: unknown, message: string): asserts cond {
   if (!cond) throw new Error(`serializer-rtvi-client smoke: ${message}`);
@@ -44,29 +44,19 @@ export default async function smoke(): Promise<void> {
       });
     else frame = new TextFrame({ text: input.text });
     const got = await serializer.serialize(frame);
-    check(got === out, `serialize ${input.kind}: ${got} != ${out}`);
+    check(
+      JSON.stringify(got) === JSON.stringify(out === null ? [] : [out]),
+      `serialize ${input.kind}: ${JSON.stringify(got)} != ${out}`,
+    );
   }
-  for (const { input, frame: expected, error } of golden.deserialize as Any[]) {
-    let frame: Frame | null;
-    try {
-      frame = await new RTVIClientSerializer().deserialize(input);
-    } catch (e) {
-      check(error !== undefined && e instanceof TypeError, `deserialize ${input} threw ${e}`);
-      continue;
-    }
-    check(error === undefined, `deserialize ${input} should throw`);
+  for (const { input, frame: expected } of golden.deserialize as Any[]) {
+    const frames = await new RTVIClientSerializer().deserialize(input);
     if (expected == null) {
-      check(frame === null, `deserialize ${input} should give null`);
+      check(frames.length === 0, `deserialize ${input} should give no frames`);
       continue;
     }
-    check(frame !== null, `deserialize ${input} gave null`);
-    for (const [key, value] of Object.entries(expected)) {
-      if (key === "type") continue;
-      const got = (frame as Any)[camel(key)];
-      check(
-        JSON.stringify(got) === JSON.stringify(value),
-        `deserialize ${input}: ${key} ${JSON.stringify(got)} != ${JSON.stringify(value)}`,
-      );
-    }
+    check(frames.length === 1, `deserialize ${input}: ${frames.length} frames`);
+    const message = pyJsonDumps((frames[0] as Any).message);
+    check(message === expected.message, `deserialize ${input}: message ${message}`);
   }
 }
