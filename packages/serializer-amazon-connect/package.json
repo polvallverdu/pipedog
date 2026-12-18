@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/serializer-amazon-connect",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Amazon Connect agent-to-agent (A2A) frame serializer (ConnectA2ASerializer) for pipedog.",
   "keywords": [
     "pipecat",

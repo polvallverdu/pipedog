@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/audio-aic-filter",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "ai-coustics AIC SDK audio enhancement filter for pipedog: a port of Pipecat's AICFilter.",
   "keywords": [
     "pipecat",

@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/gstreamer",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "GStreamerPipelineSource for pipedog: a frame processor that uses a GStreamer pipeline as an audio/video source. Needs a GStreamer binding supplied by the app.",
   "keywords": [
     "pipecat",

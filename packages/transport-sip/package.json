@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/transport-sip",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "SIP transport for pipedog: registration, inbound and outbound calls, DTMF, hold and transfer over a SIP stack. The baresip binding is not ported yet.",
   "keywords": [
     "pipecat",

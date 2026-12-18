@@ -1,5 +1,13 @@
 # @pipedog/resembleai
 
+## 0.12.0
+
+### Patch Changes
+
+- Updated dependencies [[`ca1bcf4`](https://github.com/polvallverdu/pipedog/commit/ca1bcf4e0fea10bfb5b3a0637c50612a47130006), [`0f2f573`](https://github.com/polvallverdu/pipedog/commit/0f2f573b3579640f8b4918df93bf07c896af4d98)]:
+  - @pipedog/core@0.12.0
+  - @pipedog/asyncio@0.12.0
+
 ## 0.11.0
 
 ### Patch Changes

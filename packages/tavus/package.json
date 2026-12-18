@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/tavus",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Tavus avatar video service for pipedog: TavusVideoService proxies audio to a Tavus replica and receives its audio and video.",
   "keywords": [
     "pipecat",

@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/moondream",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Moondream vision service for pipedog: a port of Pipecat's MoondreamService (model inference is not ported yet).",
   "keywords": [
     "pipecat",

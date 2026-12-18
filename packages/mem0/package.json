@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/mem0",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Mem0 memory service (Mem0MemoryService) for pipedog.",
   "keywords": [
     "pipecat",

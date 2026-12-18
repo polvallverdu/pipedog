@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/worker-proxy",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "WebSocket proxy workers for pipedog: receive bus messages from a remote client over a server-side WebSocket.",
   "keywords": [
     "pipecat",

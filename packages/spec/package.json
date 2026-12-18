@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/spec",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Machine-readable specification of the RTVI protocol for pipedog: a port of Pipecat's RTVI spec module.",
   "keywords": [
     "pipecat",

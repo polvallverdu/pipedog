@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/transport-lemonslice",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "LemonSlice transport for pipedog: adds a LemonSlice avatar to a Daily room alongside the bot and the user.",
   "keywords": [
     "pipecat",

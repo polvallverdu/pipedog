@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/keenable",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Keenable web search for pipedog: a port of Pipecat's KeenableWebSearch. Free, low-latency web search tools for voice agents, served by Keenable's hosted MCP server.",
   "keywords": [
     "pipecat",
