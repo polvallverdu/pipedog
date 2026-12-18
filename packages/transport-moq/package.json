@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/transport-moq",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "MOQ (Media over QUIC) transport for pipedog: bidirectional audio and RTVI over a MoQ relay or a direct session.",
   "keywords": [
     "pipecat",

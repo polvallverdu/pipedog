@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/transport-vonage",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Vonage Video Connector transport for pipedog.",
   "keywords": [
     "pipecat",

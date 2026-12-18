@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/audio-krisp-viva-filter",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Krisp VIVA noise reduction for pipedog: a port of Pipecat's KrispVivaFilter. The Krisp SDK binding must be supplied by the caller.",
   "license": "BSD-2-Clause",
   "repository": {

@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/fal",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Fal services (image generation, Wizper STT) for pipedog.",
   "keywords": [
     "pipecat",

@@ -1,5 +1,12 @@
 # @pipedog/grok
 
+## 0.12.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @pipedog/xai@0.12.0
+
 ## 0.11.0
 
 ### Patch Changes

@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/audio-krisp-viva-vad",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Krisp VIVA voice activity detection for pipedog: a port of Pipecat KrispVivaVadAnalyzer (the Krisp SDK is not ported yet; inject one).",
   "keywords": [
     "pipecat",

@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/aic-tyto-observer",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "ai-coustics Tyto audio quality observer for pipedog: a port of Pipecat's AICTytoObserver.",
   "keywords": [
     "pipecat",

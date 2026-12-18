@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/transport-daily",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Daily transport and REST helpers for pipedog.",
   "keywords": [
     "pipecat",

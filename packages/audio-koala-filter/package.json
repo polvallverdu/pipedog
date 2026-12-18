@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/audio-koala-filter",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Koala noise suppression for pipedog: a port of Pipecat's KoalaFilter (the Picovoice engine is not ported yet; inject one).",
   "keywords": [
     "pipecat",

@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/audio-aic-quail-vad",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Standalone ai-coustics Quail VAD analyzer (AICQuailVADAnalyzer) for pipedog. The ai-coustics SDK is supplied by the caller.",
   "keywords": [
     "pipecat",

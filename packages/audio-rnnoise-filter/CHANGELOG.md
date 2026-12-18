@@ -1,5 +1,40 @@
 # @pipedog/audio-rnnoise-filter
 
+## 0.12.0
+
+### Minor Changes
+
+- [#118](https://github.com/polvallverdu/pipedog/pull/118) [`0f2f573`](https://github.com/polvallverdu/pipedog/commit/0f2f573b3579640f8b4918df93bf07c896af4d98) Thanks [@polvallverdu](https://github.com/polvallverdu)! - Ported to upstream Pipecat 595cbf52 (2026-12-17, after 1.18.0): the upstream changes since
+  8c3558bd in core and every provider, transport and tool package, with their tests. Breaking, as
+  upstream:
+  
+  - `FrameSerializer.serialize()` returns a list of payloads and `deserialize()` a list of frames
+    (empty when there is nothing to send or nothing was decoded), in place of a value or `null`.
+  - `BaseOutputTransport` writes through a single `writeFrame(frame)`. The deprecated
+    `writeAudioFrame`, `writeVideoFrame`, `sendMessage`, `writeTransportFrame` and `writeDtmf`
+    overrides are gone, and `audioOutWriteTimeoutSecs` is now `writeTimeoutSecs`.
+  - Resampling: `createFileResampler()` / `createStreamResampler()` return windowed-sinc resamplers,
+    in pure TypeScript on every runtime. `SOXRAudioResampler` and `SOXRStreamAudioResampler` are
+    removed, the G.711 helpers moved from `audio/utils` to `audio/g711`, and `RNNoiseFilter`'s
+    `resamplerQuality` is gone. `RNNoiseFilter.start()` now throws if RNNoise fails to load.
+  - `PipelineWorker` adds an `RTVIProcessor` by default (`enableRtvi: false` turns it off).
+  - Other deprecated APIs dropped upstream are removed: `recommendedUserTurnStrategies` (use
+    `eagerUserTurnStrategies()`), `turns/user_turn_completion_mixin` (now `turns/user_turn_completion`),
+    Speechmatics `speakerActiveFormat` (`speakerFormat`), Gladia `region` (`url`), Vonage
+    `vonageSampleRate` (`audioInSampleRate` / `audioOutSampleRate`), and the classifiers' `images`
+    (`inputs`).
+  - New defaults follow upstream, among them Novita, SambaNova, Sarvam, AssemblyAI, Gemini Live STT
+    and Gemini TTS models.
+  - `pipedog init` writes `AGENTS.md` (no `CLAUDE.md`), asks fewer questions, and enables evals by
+    default.
+  - Mistral's TTS expression adapter moved to `@pipedog/mistral/mistral_tts_adapter`.
+
+### Patch Changes
+
+- Updated dependencies [[`ca1bcf4`](https://github.com/polvallverdu/pipedog/commit/ca1bcf4e0fea10bfb5b3a0637c50612a47130006), [`0f2f573`](https://github.com/polvallverdu/pipedog/commit/0f2f573b3579640f8b4918df93bf07c896af4d98)]:
+  - @pipedog/core@0.12.0
+  - @pipedog/asyncio@0.12.0
+
 ## 0.11.0
 
 ### Patch Changes

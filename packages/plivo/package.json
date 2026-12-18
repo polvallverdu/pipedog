@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/plivo",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Plivo text-to-speech for pipedog.",
   "keywords": [
     "pipecat",

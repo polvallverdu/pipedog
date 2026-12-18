@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/bus-redis",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Redis pub/sub worker bus for distributed pipedog workers.",
   "keywords": [
     "pipecat",

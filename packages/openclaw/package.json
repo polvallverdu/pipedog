@@ -1,6 +1,6 @@
 {
   "name": "@pipedog/openclaw",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "OpenClaw Gateway service (OpenClawGatewayService) for pipedog.",
   "keywords": [
     "pipecat",

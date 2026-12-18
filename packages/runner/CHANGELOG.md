@@ -1,5 +1,34 @@
 # @pipedog/runner
 
+## 0.12.0
+
+### Patch Changes
+
+- [#110](https://github.com/polvallverdu/pipedog/pull/110) [`ca1bcf4`](https://github.com/polvallverdu/pipedog/commit/ca1bcf4e0fea10bfb5b3a0637c50612a47130006) Thanks [@polvallverdu](https://github.com/polvallverdu)! - The docs moved to https://pipedog.polv.dev. Package READMEs, the CLI's templates, the runner's
+  messages and the MCP server's docs snapshot link there.
+
+- [#118](https://github.com/polvallverdu/pipedog/pull/118) [`0f2f573`](https://github.com/polvallverdu/pipedog/commit/0f2f573b3579640f8b4918df93bf07c896af4d98) Thanks [@polvallverdu](https://github.com/polvallverdu)! - `@pipedog/transport-sip` is now a regular dependency instead of an optional peer. The runner imports
+  its `SIPMediaEncryption` setting at load time, as upstream does, so without the package installed the
+  runner failed to load.
+- Updated dependencies [[`ca1bcf4`](https://github.com/polvallverdu/pipedog/commit/ca1bcf4e0fea10bfb5b3a0637c50612a47130006), [`0f2f573`](https://github.com/polvallverdu/pipedog/commit/0f2f573b3579640f8b4918df93bf07c896af4d98), [`0f2f573`](https://github.com/polvallverdu/pipedog/commit/0f2f573b3579640f8b4918df93bf07c896af4d98)]:
+  - @pipedog/core@0.12.0
+  - @pipedog/serializer-amazon-connect@0.12.0
+  - @pipedog/transport-daily@0.12.0
+  - @pipedog/transport-moq@0.12.0
+  - @pipedog/transport-sip@0.12.0
+  - @pipedog/transport-vonage@0.12.0
+  - @pipedog/transport-websocket@0.12.0
+  - @pipedog/serializer-twilio@0.12.0
+  - @pipedog/serializer-telnyx@0.12.0
+  - @pipedog/serializer-plivo@0.12.0
+  - @pipedog/serializer-exotel@0.12.0
+  - @pipedog/serializer-protobuf@0.12.0
+  - @pipedog/evals@0.12.0
+  - @pipedog/transport-livekit@0.12.0
+  - @pipedog/transport-smallwebrtc@0.12.0
+  - @pipedog/transport-whatsapp@0.12.0
+  - @pipedog/asyncio@0.12.0
+
 ## 0.11.0
 
 ### Minor Changes
