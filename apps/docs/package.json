@@ -70,7 +70,6 @@
     "@pipedog/piper": "workspace:*",
     "@pipedog/pocket-tts": "workspace:*",
     "@pipedog/qwen": "workspace:*",
-    "@pipedog/resampler-wasm": "workspace:*",
     "@pipedog/resembleai": "workspace:*",
     "@pipedog/rime": "workspace:*",
     "@pipedog/runner": "workspace:*",

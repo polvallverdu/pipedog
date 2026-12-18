@@ -35,8 +35,9 @@ const serializer = new ExotelFrameSerializer({
 
 `test/golden.test.ts` replays vectors recorded from upstream Pipecat
 (`tools/golden/telephony.py`): `media` events byte-identical both ways at 8 kHz, DTMF and other
-events with upstream's log lines, `clear`, and transport messages. Resampled audio is compared by
-signal-to-noise ratio (libsoxr upstream, `@pipedog/resampler-wasm` here).
+events with upstream's log lines, `clear`, and transport messages. Audio that is not resampled is
+compared byte for byte; resampled audio by aligned signal-to-noise ratio, since our TypeScript port
+of upstream's Sinc resampler is not bit-identical.
 
 ## License
 

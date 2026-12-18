@@ -49,8 +49,8 @@ const params = new TransportParams({
 ```
 
 RNNoise works on 480-sample frames (10 ms) at 48 kHz. The filter buffers incoming audio into frames
-and, when the transport is not at 48 kHz, resamples in and out with the
-soxr-style stream resampler (`@pipedog/resampler-wasm`). A call
+and, when the transport is not at 48 kHz, resamples in and out with core's
+stream resampler (`createStreamResampler()`, pure TypeScript). A call
 returns the frames that completed, so the first calls can be empty, and the output lags the input by
 less than one frame.
 
@@ -68,7 +68,6 @@ await worker.queueFrame(new FilterEnableFrame({ enable: false }));
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `resamplerQuality` | `"VHQ" \| "HQ" \| "MQ" \| "LQ" \| "QQ"` | `"QQ"` | Resampler preset when the transport is not at 48 kHz. `"QQ"` has the lowest latency. |
 | `rnnoise` | `({ sampleRate }) => RNNoiseLike` | the bundled WASM build | Create your own denoiser, for example a fake in tests. |
 
 Lower-level pieces are exported too: `initRnnoise(source?)` loads the module from bytes, a

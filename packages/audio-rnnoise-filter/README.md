@@ -30,7 +30,7 @@ compile WebAssembly from bytes), so wrangler or your bundler must treat `.wasm` 
 
 RNNoise always runs at 48 kHz on 480-sample (10 ms) frames. The filter buffers incoming audio into
 frames. When the transport's rate is not 48 kHz, it resamples in and out with core's
-`SOXRStreamAudioResampler` (`@pipedog/resampler-wasm`), at quality `"QQ"` by default. A call
+`createStreamResampler()` (pure TypeScript, no quality option). A call
 returns the frames that completed, so the first calls can be empty and the output lags the input
 by under one frame, as upstream.
 

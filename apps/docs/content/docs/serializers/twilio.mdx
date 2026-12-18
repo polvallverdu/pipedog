@@ -112,7 +112,7 @@ The serializer uses the global `fetch` for the hang-up and runs on Bun, Node, De
 Workers. Accept the Twilio WebSocket with `websocketFetchHandler` (Deno, Workers) or any of the
 [WebSocket](/docs/transports/websocket) server adapters.
 
-Resampling between 8 kHz and the pipeline rate goes through core's resampler engine
-(`@pipedog/resampler-wasm` by default) in place of libsoxr, so resampled samples differ slightly
-from upstream's. At 8 kHz the wire output is byte-identical; the package's golden tests replay
+Resampling between 8 kHz and the pipeline rate uses core's Sinc resampler, as upstream does. It is
+a pure TypeScript port, so resampled samples can differ from upstream's by about one least
+significant bit, and chunk boundaries can shift by a sample. At 8 kHz the wire output is byte-identical; the package's golden tests replay
 vectors recorded from upstream.

@@ -119,7 +119,7 @@ constraints:
 
 ## Native and ML dependencies
 
-Where Pipecat uses native modules (onnxruntime, Krisp, Koala, soxr), the pipedog package takes
+Where Pipecat uses native modules (onnxruntime, Krisp, Koala), the pipedog package takes
 the model as an external file or URL and accepts an injected runtime: `onnxruntime-node` on
-Bun/Node, `onnxruntime-web` (WASM) on Workers. Pure-algorithm fallbacks, such as a linear
-resampler, may live in core.
+Bun/Node, `onnxruntime-web` (WASM) on Workers. Pure-TypeScript algorithms, such as the
+Sinc resampler, live in core.

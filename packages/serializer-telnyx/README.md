@@ -18,8 +18,7 @@ bun add @pipedog/serializer-telnyx @pipedog/transport-websocket
 | `TelnyxFrameSerializer` | ✅ | ✅ | ✅ | ✅ |
 | TeXML helpers (`/texml`) | ✅ | ✅ | ✅ | ✅ |
 
-It is pure: codecs come from core, resampling from core's WASM resampler (a module import on
-Workers), and the hang-up call uses `fetch`. `compat/smoke.ts` runs the golden vectors below on
+It is pure: codecs come from core, resampling from core's pure TypeScript Sinc resampler, and the hang-up call uses `fetch`. `compat/smoke.ts` runs the golden vectors below on
 all four runtimes.
 
 ## Example: a Telnyx media stream bot
@@ -132,11 +131,10 @@ return new Response(answerTexml("wss://your.host/telnyx"), { headers: { "content
   `Authorization` and the empty body. Only the HTTP client's own headers differ (User-Agent,
   Accept, Accept-Encoding). The log output for 200, 422 with error 90018 ("already ended"),
   other 422s and 500s also matches.
-- **Resampled audio**, with a pipeline at 16 or 24 kHz: upstream uses libsoxr and we use
-  `@pipedog/resampler-wasm`. The presets share names but are not bit-identical, so the test
-  compares by signal-to-noise ratio after alignment: about 50 dB decoding (8 kHz to the pipeline
-  rate) and about 39 dB encoding (bounded by the 8-bit companding). libsoxr also holds back about
-  100 ms before its first output; ours streams from the first chunk.
+- **Resampled audio**, with a pipeline at 16 or 24 kHz: upstream and we both use a Sinc
+  resampler, but ours is a TypeScript port that differs by about one least significant bit and can
+  place chunk boundaries a sample apart. The test compares by signal-to-noise ratio after
+  alignment (at least 70 dB). Audio that is not resampled is compared byte for byte.
 
 Differences from upstream:
 

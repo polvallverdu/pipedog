@@ -131,7 +131,7 @@ The engine works on its own too:
   torchao's, so quantized output is not bit-identical to upstream's.
 - The exported flow LM has a fixed 1000-position KV cache. A text chunk that would overflow it is
   cut short with a warning; pocket-tts' 50-token chunks with the predefined voices stay far below it.
-- Audio prompts are read from WAV only, and resampled to 24 kHz with soxr.
+- Audio prompts are read from WAV only, and resampled to 24 kHz with core's Sinc resampler.
 - `TTSModel.loadModel` has no `config` argument (custom YAML model configs).
 - `modelOptions` is a pipedog option: pocket-tts downloads to its own cache.
 

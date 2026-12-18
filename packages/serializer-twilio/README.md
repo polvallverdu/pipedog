@@ -17,8 +17,7 @@ bun add @pipedog/serializer-twilio @pipedog/transport-websocket
 |---|:-:|:-:|:-:|:-:|
 | `TwilioFrameSerializer` | ✅ | ✅ | ✅ | ✅ |
 
-It is pure: codecs come from core, resampling from core's WASM resampler (a module import on
-Workers), and the hang-up call uses `fetch`. `compat/smoke.ts` replays the golden vectors below on
+It is pure: codecs come from core, resampling from core's pure TypeScript Sinc resampler, and the hang-up call uses `fetch`. `compat/smoke.ts` replays the golden vectors below on
 all four runtimes.
 
 ## Example
@@ -77,8 +76,10 @@ are required. `region` and `edge` select a regional API host (`api.{edge}.{regio
   (`Status=completed`), `Content-Type`, `Content-Length` and Basic `Authorization`, for the default
   and a regional host. The log lines for 200, 404 with code 20404 ("already ended"), other 404s,
   404s that aren't JSON and 500s also match.
-- **Resampled audio** (pipeline at 16 or 24 kHz) is compared by signal-to-noise ratio, since
-  upstream's libsoxr and `@pipedog/resampler-wasm` are not bit-identical.
+- **Resampled audio** (pipeline at 16 or 24 kHz) is compared by signal-to-noise ratio after
+  alignment (at least 70 dB), since upstream's Sinc resampler and our TypeScript port differ by
+  about one least significant bit and can place chunk boundaries a sample apart. Audio that is not
+  resampled is compared byte for byte.
 
 Differences from upstream: the hang-up uses `fetch` in place of `aiohttp` (cancelled with the
 pipeline), and its Basic credentials are UTF-8 encoded where aiohttp uses Latin-1 (the same for
