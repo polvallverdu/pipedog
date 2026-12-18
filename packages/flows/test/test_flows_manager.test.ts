@@ -17,18 +17,31 @@
  */
 
 import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { SystemClock } from "@pipedog/core/clocks/system_clock";
 import {
+  BotStoppedSpeakingFrame,
   type Frame,
+  FunctionCallFromLLM,
+  LLMContextFrame,
   LLMMessagesAppendFrame,
   LLMMessagesUpdateFrame,
   LLMRunFrame,
   LLMSetToolsFrame,
   LLMUpdateSettingsFrame,
 } from "@pipedog/core/frames/frames";
+import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
+import { LLMContextAggregatorPair } from "@pipedog/core/processors/aggregators/llm_response_universal";
+import { FrameDirection, FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
+
+import { RTVIFlowNodeEnteredFrame } from "@pipedog/core/processors/frameworks/rtvi/frames";
 import {
   FunctionCallParams,
   type FunctionCallParamsOptions,
+  type FunctionCallRegistryItem,
+  type FunctionCallRunnerItem,
+  LLMService,
 } from "@pipedog/core/services/llm_service";
+import { TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
 import { FlowError, FlowTransitionError } from "@pipedog/flows/exceptions";
 import { FlowManager } from "@pipedog/flows/manager";
 import {
@@ -39,6 +52,7 @@ import {
   flowsToolOptions,
   NO_RESPONSE,
   type NodeConfig,
+  NodeEntered,
   TRANSITION_IN_YAML,
 } from "@pipedog/flows/types";
 import { OpenAILLMService } from "@pipedog/openai/llm";
@@ -70,6 +84,48 @@ function makeParams(
   });
 }
 
+/** Build a setup configuration for a processor used outside a pipeline. */
+function frameProcessorSetup(taskManager: TaskManager): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    taskManager,
+  });
+}
+
+/** An LLM service that is handed tool sets and shows how it would run a call. */
+class ToolsLLMService extends LLMService {
+  /** Advertise `tools` in a context frame, as every inference does. */
+  async advertise(tools: unknown): Promise<void> {
+    await this.processFrame(
+      new LLMContextFrame({ context: new LLMContext({ tools: tools as never }) }),
+      FrameDirection.DOWNSTREAM,
+    );
+  }
+
+  /**
+   * The registry item a call to `functionName` runs with.
+   *
+   * Starts the call, reads it from the calls in flight and cancels it before
+   * its handler runs.
+   */
+  async registration(functionName: string): Promise<FunctionCallRegistryItem> {
+    await this.runFunctionCalls([
+      new FunctionCallFromLLM({
+        functionName,
+        toolCallId: "probe",
+        arguments: {},
+        context: new LLMContext(),
+      }),
+    ]);
+    const calls = this.runningFunctionCalls();
+    expect(calls).toHaveLength(1);
+    const [call] = calls as [FunctionCallRunnerItem];
+    await this.cancelFunctionCalls();
+    return call.registryItem;
+  }
+}
+
 describe("TestFlowManager", () => {
   let mockWorker: MockWorker;
   let mockLlm: OpenAILLMService;
@@ -87,6 +143,57 @@ describe("TestFlowManager", () => {
 
   /** The frames of the first `queueFrames` call since the last reset. */
   const firstBatch = (): Frame[] => getQueuedFramesBatches(mockWorker)[0]!;
+
+  /**
+   * Call an advertised tool the way the LLM service would.
+   *
+   * Returns the result and the result properties the tool reported.
+   */
+  const invoke = async (
+    name: string,
+    args: Record<string, unknown> = {},
+  ): Promise<[unknown, any]> => {
+    const handler = getAdvertisedToolHandlers(mockWorker)[name]!;
+    const results: [unknown, any][] = [];
+    await handler(
+      makeParams({
+        functionName: name,
+        toolCallId: "id",
+        arguments: args,
+        worker: mockWorker,
+        resultCallback: async (result, options) => {
+          results.push([result, options?.properties ?? null]);
+        },
+      }),
+    );
+    return results[0]!;
+  };
+
+  /**
+   * Set a node whose one function runs `handler`, then call it.
+   *
+   * Returns the result the function reported.
+   */
+  const callFunction = async (
+    flowManager: FlowManager,
+    handler: any,
+    args: Record<string, unknown> = {},
+  ): Promise<any> => {
+    await flowManager.setNodeFromConfig({
+      taskMessages: [],
+      functions: [
+        new FlowsFunctionSchema({
+          name: "probe",
+          description: "Probe",
+          properties: {},
+          required: [],
+          handler,
+        }),
+      ],
+    });
+    const [result] = await invoke("probe", args);
+    return result;
+  };
 
   beforeEach(() => {
     mockWorker = makeMockWorker();
@@ -157,7 +264,87 @@ describe("TestFlowManager", () => {
     await flowManager.setNodeFromConfig(testNode);
 
     expect(mockFunction).not.toHaveBeenCalled(); // Shouldn't be called until function is used
-    expect(flowManager._currentNode).toBe("test");
+    expect(flowManager.currentNode).toBe("test");
+  });
+
+  test("test_function_schema_metadata", () => {
+    // Metadata is the schema's last field and stays out of the LLM's schema.
+    const handler = mock(async () => ({ status: "success" }));
+
+    // DIVERGENCE: upstream also builds the schema positionally; a TS schema
+    // takes an options object.
+    const plain = new FlowsFunctionSchema({
+      name: "n",
+      description: "d",
+      properties: {},
+      required: [],
+      handler,
+    });
+    expect(plain.handler).toBe(handler);
+    expect(plain.metadata).toBeNull();
+
+    const withOptions = new FlowsFunctionSchema({
+      name: "n",
+      description: "d",
+      properties: {},
+      required: [],
+      handler,
+      cancelOnInterruption: true,
+      timeoutSecs: 5.0,
+    });
+    expect(withOptions.cancelOnInterruption).toBe(true);
+    expect(withOptions.timeoutSecs).toBe(5.0);
+    expect(withOptions.metadata).toBeNull();
+
+    const schema = new FlowsFunctionSchema({
+      name: "n",
+      description: "d",
+      properties: { size: { type: "string" } },
+      required: ["size"],
+      handler,
+      metadata: { x: 1 },
+    });
+    expect(schema.metadata).toEqual({ x: 1 });
+    const functionSchema = schema.toFunctionSchema();
+    expect("metadata" in functionSchema).toBe(false);
+    expect(functionSchema.toDefaultDict()).toEqual({
+      name: "n",
+      description: "d",
+      parameters: {
+        type: "object",
+        properties: { size: { type: "string" } },
+        required: ["size"],
+      },
+    });
+  });
+
+  test("test_node_metadata_passes_through", async () => {
+    // A node with metadata is set as any other, and its tools are advertised without it.
+    const flowManager = newManager();
+    const node: NodeConfig = {
+      name: "tagged",
+      metadata: { graph_node: "n1" },
+      taskMessages: [{ role: "developer", content: "Test message" }],
+      functions: [
+        new FlowsFunctionSchema({
+          name: "test_function",
+          description: "Test function",
+          properties: {},
+          required: [],
+          handler: mock(async () => ({ status: "success" })),
+          metadata: { exit: "done" },
+        }),
+      ],
+    };
+
+    await flowManager.initialize(node);
+
+    expect(flowManager.currentNode).toBe("tagged");
+    const tools = getAdvertisedTools(mockWorker) as any;
+    expect(tools.standardTools).toHaveLength(1);
+    const tool = tools.standardTools[0];
+    expect(tool.name).toBe("test_function");
+    expect("metadata" in tool).toBe(false);
   });
 
   test("test_node_validation", async () => {
@@ -174,8 +361,8 @@ describe("TestFlowManager", () => {
     // Test valid config
     await flowManager.setNodeFromConfig({ name: "test", taskMessages: [] });
 
-    expect(flowManager._currentNode).toBe("test");
-    expect(flowManager._currentFunctions).toEqual(new Set());
+    expect(flowManager.currentNode).toBe("test");
+    expect(getAdvertisedToolHandlers(mockWorker)).toEqual({});
   });
 
   test("test_function_registration", async () => {
@@ -225,7 +412,6 @@ describe("TestFlowManager", () => {
 
     // Initialize normally
     await flowManager.initialize();
-    expect(flowManager._initialized).toBe(true);
 
     // Test node setting error
     mockWorker.queueFrames.mockImplementation(async () => {
@@ -234,7 +420,9 @@ describe("TestFlowManager", () => {
     await expect(flowManager.setNodeFromConfig(sampleNode)).rejects.toThrow(FlowError);
 
     // Verify flow manager remains initialized despite error
-    expect(flowManager._initialized).toBe(true);
+    mockWorker.queueFrames.mockImplementation(async () => {});
+    await flowManager.setNodeFromConfig({ name: "after_error", taskMessages: [] });
+    expect(flowManager.currentNode).toBe("after_error");
   });
 
   test("test_state_management", async () => {
@@ -274,10 +462,9 @@ describe("TestFlowManager", () => {
 
     await flowManager.setNodeFromConfig(nodeConfig);
 
-    // Verify all functions were advertised (each carrying a handler) and tracked
+    // Verify all functions were advertised, each carrying a handler
     const handlers = getAdvertisedToolHandlers(mockWorker);
     expect(new Set(Object.keys(handlers))).toEqual(new Set(["func_0", "func_1", "func_2"]));
-    expect(flowManager._currentFunctions.size).toBe(3);
   });
 
   test("test_advertised_handlers_register_with_node_call_options", async () => {
@@ -329,24 +516,29 @@ describe("TestFlowManager", () => {
       ],
     });
 
-    // Register the advertised tools the way the LLM service does on inference.
-    (mockLlm as any)._syncRegisteredToolHandlers(getAdvertisedTools(mockWorker));
-    const functions = (mockLlm as any)._functions as Map<string, any>;
+    // Advertise the tools to an LLM service, which registers their handlers.
+    const llm = new ToolsLLMService();
+    await llm.setup(frameProcessorSetup(new TaskManager()));
+    try {
+      await llm.advertise(getAdvertisedTools(mockWorker));
 
-    // FlowsFunctionSchema default: Flows' false default survives (not the service's true).
-    const defaults = functions.get("defaults");
-    expect(defaults.cancelOnInterruption).toBe(false);
-    expect(defaults.timeoutSecs).toBeNull();
+      // FlowsFunctionSchema default: Flows' false default survives (not the service's true).
+      const defaults = await llm.registration("defaults");
+      expect(defaults.cancelOnInterruption).toBe(false);
+      expect(defaults.timeoutSecs).toBeNull();
 
-    // FlowsFunctionSchema explicit overrides are honored.
-    const overrides = functions.get("overrides");
-    expect(overrides.cancelOnInterruption).toBe(true);
-    expect(overrides.timeoutSecs).toBe(12.5);
+      // FlowsFunctionSchema explicit overrides are honored.
+      const overrides = await llm.registration("overrides");
+      expect(overrides.cancelOnInterruption).toBe(true);
+      expect(overrides.timeoutSecs).toBe(12.5);
 
-    // A direct function's flowsToolOptions values are honored.
-    const direct = functions.get("direct_tool");
-    expect(direct.cancelOnInterruption).toBe(true);
-    expect(direct.timeoutSecs).toBe(7);
+      // A direct function's flowsToolOptions values are honored.
+      const direct = await llm.registration("direct_tool");
+      expect(direct.cancelOnInterruption).toBe(true);
+      expect(direct.timeoutSecs).toBe(7);
+    } finally {
+      await llm.cleanup();
+    }
   });
 
   test("test_redeclared_function_rebinds_new_handler", async () => {
@@ -427,13 +619,21 @@ describe("TestFlowManager", () => {
     expect(warnings.length).toBe(1);
   });
 
-  test("test_register_action", () => {
+  test("test_register_action", async () => {
     const flowManager = newManager();
 
-    const customAction = async (_action: unknown) => {};
+    const calls: unknown[] = [];
+    const customAction = async (action: any, _flowManager: FlowManager) => {
+      calls.push(action.type);
+    };
 
     flowManager.registerAction("custom", customAction);
-    expect(flowManager._actionManager._actionHandlers.has("custom")).toBe(true);
+    await flowManager.initialize();
+    await flowManager.setNodeFromConfig({
+      taskMessages: [],
+      preActions: [{ type: "custom" }],
+    });
+    expect(calls).toEqual(["custom"]);
   });
 
   test("test_call_handler_variations", async () => {
@@ -445,12 +645,12 @@ describe("TestFlowManager", () => {
 
     // Test handler with args
     const handlerWithArgs = async (args: FlowArgs) => ({ status: "success", args });
-    let result: any = await flowManager._callHandler(handlerWithArgs, { test: "value" });
+    let result: any = await callFunction(flowManager, handlerWithArgs, { test: "value" });
     expect(result.args.test).toBe("value");
 
     // Test handler without args
     const handlerNoArgs = async () => ({ status: "success" });
-    result = await flowManager._callHandler(handlerNoArgs, {});
+    result = await callFunction(flowManager, handlerNoArgs, {});
     expect(result.status).toBe("success");
 
     // Test handler with FlowManager parameter (2+ parameters)
@@ -460,7 +660,7 @@ describe("TestFlowManager", () => {
       flow_manager: flowManagerParam, // Return for verification
       args,
     });
-    result = await flowManager._callHandler(handlerWithFlowManager, { test: "value" });
+    result = await callFunction(flowManager, handlerWithFlowManager, { test: "value" });
     expect(result.status).toBe("success");
     expect(result.has_flow_manager).toBe(true);
     expect(result.flow_manager).toBe(flowManager); // Verify it's the same instance
@@ -503,15 +703,18 @@ describe("TestFlowManager", () => {
     const testInstance = new TestHandlerClass();
 
     // Test instance method (1 parameter)
-    result = await flowManager._callHandler(testInstance.instanceMethodHandler.bind(testInstance), {
-      test: "value",
-    });
+    result = await callFunction(
+      flowManager,
+      testInstance.instanceMethodHandler.bind(testInstance),
+      { test: "value" },
+    );
     expect(result.status).toBe("success");
     expect(result.instance_data).toBe("test_instance");
     expect(result.args.test).toBe("value");
 
     // Test instance method with FlowManager (2+ parameters)
-    result = await flowManager._callHandler(
+    result = await callFunction(
+      flowManager,
       testInstance.instanceMethodWithFlowManager.bind(testInstance),
       { test: "value" },
     );
@@ -522,7 +725,7 @@ describe("TestFlowManager", () => {
     expect(result.args.test).toBe("value");
 
     // Test static method (1 parameter)
-    result = await flowManager._callHandler(TestHandlerClass.classMethodHandler, {
+    result = await callFunction(flowManager, TestHandlerClass.classMethodHandler, {
       test: "value",
     });
     expect(result.status).toBe("success");
@@ -530,7 +733,7 @@ describe("TestFlowManager", () => {
     expect(result.args.test).toBe("value");
 
     // Test static method with FlowManager (2+ parameters)
-    result = await flowManager._callHandler(TestHandlerClass.classMethodWithFlowManager, {
+    result = await callFunction(flowManager, TestHandlerClass.classMethodWithFlowManager, {
       test: "value",
     });
     expect(result.status).toBe("success");
@@ -544,27 +747,14 @@ describe("TestFlowManager", () => {
     const flowManager = newManager();
     await flowManager.initialize();
 
-    const errorHandler = async (_args: FlowArgs) => {
+    const errorHandler = async (_args: FlowArgs, _flowManager: FlowManager) => {
       throw new Error("Test error");
     };
 
-    const transitionFunc = await flowManager._createTransitionFunc("test", errorHandler);
-
-    // Mock result callback
-    let callbackCalled = false;
-
-    const resultCallback = async (result: any) => {
-      callbackCalled = true;
-      expect(result).toHaveProperty("error");
-      expect(result.status).toBe("error");
-      expect(result.error).toContain("Test error");
-    };
-
-    // The transition function should catch the error and pass it to the callback
-    await transitionFunc(
-      makeParams({ functionName: "test", toolCallId: "id", worker: mockWorker, resultCallback }),
-    );
-    expect(callbackCalled).toBe(true);
+    // The function catches the error and reports it as its result
+    const result = await callFunction(flowManager, errorHandler);
+    expect(result.status).toBe("error");
+    expect(result.error).toContain("Test error");
   });
 
   test("test_transition_in_yaml_rejected_outside_a_configured_flow", async () => {
@@ -575,22 +765,10 @@ describe("TestFlowManager", () => {
     const defers = async (_args: FlowArgs, _fm: FlowManager) =>
       [{ ok: true }, TRANSITION_IN_YAML] as const;
 
-    const transitionFunc = await flowManager._createTransitionFunc("defers", defers);
-    const results: any[] = [];
-
-    await transitionFunc(
-      makeParams({
-        functionName: "defers",
-        toolCallId: "id",
-        worker: mockWorker,
-        resultCallback: async (result) => {
-          results.push(result);
-        },
-      }),
-    );
-    expect(results[0].status).toBe("error");
-    expect(results[0].error).toContain("TRANSITION_IN_YAML");
-    expect(results[0].error).toContain("not built from a flow config");
+    const result = await callFunction(flowManager, defers);
+    expect(result.status).toBe("error");
+    expect(result.error).toContain("TRANSITION_IN_YAML");
+    expect(result.error).toContain("not built from a flow config");
   });
 
   test("test_node_validation_edge_cases", async () => {
@@ -634,13 +812,14 @@ describe("TestFlowManager", () => {
     await expect(flowManager.setNodeFromConfig(nodeConfig)).rejects.toThrow(FlowError);
 
     // Verify error handling for pre and post actions separately
-    await expect(
-      flowManager._executeActions({ preActions: [{ type: "invalid_action" }] }),
-    ).rejects.toThrow(FlowError);
-
-    await expect(
-      flowManager._executeActions({ postActions: [{ type: "invalid_action" }] }),
-    ).rejects.toThrow(FlowError);
+    for (const key of ["preActions", "postActions"]) {
+      await expect(
+        flowManager.setNodeFromConfig({
+          taskMessages: [],
+          [key]: [{ type: "invalid_action" }],
+        }),
+      ).rejects.toThrow(FlowError);
+    }
   });
 
   test("test_update_llm_context_error_handling", async () => {
@@ -653,12 +832,10 @@ describe("TestFlowManager", () => {
     });
 
     await expect(
-      flowManager._updateLlmContext({
-        roleMessage: null,
+      flowManager.setNodeFromConfig({
         taskMessages: [{ role: "developer", content: "Test" }],
-        functions: [],
       }),
-    ).rejects.toThrow(FlowError);
+    ).rejects.toThrow("Context update failed: Queue error");
   });
 
   test("test_function_declarations_processing", async () => {
@@ -691,9 +868,10 @@ describe("TestFlowManager", () => {
     // Set node and verify function registration
     await flowManager.setNodeFromConfig(nodeConfig);
 
-    // Verify both functions were registered
-    expect(flowManager._currentFunctions.has("test1")).toBe(true);
-    expect(flowManager._currentFunctions.has("test2")).toBe(true);
+    // Verify both functions were advertised
+    expect(new Set(Object.keys(getAdvertisedToolHandlers(mockWorker)))).toEqual(
+      new Set(["test1", "test2"]),
+    );
   });
 
   test("test_role_message_inheritance", async () => {
@@ -906,9 +1084,8 @@ describe("TestFlowManager", () => {
     expect(properties).not.toBeNull();
     expect(properties.runLlm).toBe(false);
     expect(properties.onContextUpdated).toBeNull();
-    // Unlike an edge function, NO_RESPONSE schedules no transition and
-    // writes nothing to the (possibly shared) context.
-    expect(flowManager._pendingTransition).toBeNull();
+    // Unlike an edge function, NO_RESPONSE writes nothing to the (possibly
+    // shared) context.
     expect(mockWorker.queueFrames).not.toHaveBeenCalled();
   });
 
@@ -950,18 +1127,25 @@ describe("TestFlowManager", () => {
   });
 
   test("test_get_current_context", async () => {
-    const flowManager = newManager();
+    const messages = [{ role: "developer", content: "Test message" }];
+    let flowManager = new FlowManager({
+      worker: mockWorker as any,
+      llm: mockLlm,
+      contextAggregator: new LLMContextAggregatorPair(
+        new LLMContext({ messages: messages as any }),
+      ),
+    });
     await flowManager.initialize();
 
-    // Mock the context messages
-    const mockMessages = [{ role: "developer", content: "Test message" }];
-    mockContextAggregator.user = () => ({ context: { getMessages: () => mockMessages } });
-
     // Test getting context
-    expect(flowManager.getCurrentContext()).toEqual(mockMessages);
+    expect(flowManager.getCurrentContext()).toEqual(messages as any);
 
     // Test error when context aggregator is not available
-    flowManager._contextAggregator = null;
+    flowManager = new FlowManager({
+      worker: mockWorker as any,
+      llm: mockLlm,
+      contextAggregator: null,
+    });
     expect(() => flowManager.getCurrentContext()).toThrow(FlowError);
     expect(() => flowManager.getCurrentContext()).toThrow("No context aggregator available");
   });
@@ -980,7 +1164,7 @@ describe("TestFlowManager", () => {
       return { status: "success", args_received: args, has_flow_manager: true };
     };
 
-    const result: any = await flowManager._callHandler(modernHandler, { test: "value" });
+    const result: any = await callFunction(flowManager, modernHandler, { test: "value" });
 
     expect(handlerCalled).toBe(true);
     expect(correctFlowManager).toBe(true);
@@ -997,8 +1181,8 @@ describe("TestFlowManager", () => {
       taskMessages: [{ role: "developer", content: "Test task without functions." }],
     });
 
-    // Verify current functions is empty set
-    expect(flowManager._currentFunctions).toEqual(new Set());
+    // Verify no functions are advertised
+    expect(getAdvertisedToolHandlers(mockWorker)).toEqual({});
 
     // Verify LLM tools were still set (with empty or placeholder functions)
     const toolsBatches = getQueuedFramesBatches(mockWorker).filter((batch) =>
@@ -1017,8 +1201,8 @@ describe("TestFlowManager", () => {
       functions: [],
     });
 
-    // Verify current functions is empty set
-    expect(flowManager._currentFunctions).toEqual(new Set());
+    // Verify no functions are advertised
+    expect(getAdvertisedToolHandlers(mockWorker)).toEqual({});
 
     // Verify LLM tools were still set (with empty or placeholder functions)
     const toolsBatches = getQueuedFramesBatches(mockWorker).filter((batch) =>
@@ -1107,4 +1291,427 @@ describe("TestFlowManager", () => {
   test.skip("test_role_messages_deprecated_warning", () => {});
   test.skip("test_role_message_and_role_messages_both_specified", () => {});
   test.skip("test_role_messages_list_format_still_works", () => {});
+});
+
+describe("TestNodeEnteredEvent", () => {
+  // The `on_node_entered` event.
+  let mockWorker: MockWorker;
+  let llm: OpenAILLMService;
+  let contextAggregator: any;
+
+  beforeEach(() => {
+    mockWorker = makeMockWorker();
+    llm = new OpenAILLMService({ apiKey: "test-key" });
+    contextAggregator = {
+      user: () => ({}),
+      assistant: () => ({ hasFunctionCallsInProgress: false }),
+    };
+  });
+
+  /** A manager, and the list its `on_node_entered` handler appends to. */
+  function makeManager(
+    worker: MockWorker = mockWorker,
+    extra: Record<string, unknown> = {},
+  ): [FlowManager, NodeEntered[]] {
+    const flowManager = new FlowManager({
+      worker: worker as any,
+      llm,
+      contextAggregator,
+      ...extra,
+    });
+    const entered: NodeEntered[] = [];
+    flowManager.eventHandler("on_node_entered", async (_flowManager: unknown, event: any) => {
+      entered.push(event);
+    });
+    return [flowManager, entered];
+  }
+
+  function plainManager(worker: MockWorker = mockWorker): FlowManager {
+    return new FlowManager({ worker: worker as any, llm, contextAggregator });
+  }
+
+  function node(
+    name: string,
+    functions: FlowsFunctionSchema[] = [],
+    extras: Record<string, unknown> = {},
+  ): NodeConfig {
+    return {
+      name,
+      taskMessages: [{ role: "developer", content: name }],
+      functions,
+      ...extras,
+    };
+  }
+
+  /** A function that moves the flow to `nextNode`. */
+  function edge(
+    name: string,
+    nextNode: NodeConfig,
+    extra: { metadata?: Record<string, unknown> } = {},
+  ): FlowsFunctionSchema {
+    const handler = async (_args: FlowArgs, _flowManager: FlowManager) => [null, nextNode] as const;
+    return new FlowsFunctionSchema({
+      name,
+      description: name,
+      properties: {},
+      required: [],
+      handler,
+      ...extra,
+    });
+  }
+
+  /**
+   * Call an advertised tool the way the LLM service would, then let the
+   * context-updated callback fire so a pending transition executes.
+   */
+  async function invoke(name: string, worker: MockWorker = mockWorker): Promise<void> {
+    const handler = getAdvertisedToolHandlers(worker)[name]!;
+    await handler(
+      makeParams({
+        functionName: name,
+        toolCallId: "t1",
+        worker,
+        resultCallback: async (_result, options) => {
+          const properties = options?.properties;
+          if (properties?.onContextUpdated) {
+            await properties.onContextUpdated();
+          }
+        },
+      }),
+    );
+  }
+
+  const queuedFrameTypes = (worker: MockWorker): string[] =>
+    worker.queueFrames.mock.calls.flatMap((call) =>
+      [...(call[0] as Iterable<Frame>)].map((frame) => frame.constructor.name),
+    );
+
+  /** The data of every flow-node-entered message queued on the worker, as sent. */
+  const rtviMessages = (worker: MockWorker): Record<string, unknown>[] =>
+    worker.queueFrame.mock.calls
+      .map((call) => call[0])
+      .filter(
+        (frame): frame is RTVIFlowNodeEnteredFrame => frame instanceof RTVIFlowNodeEnteredFrame,
+      )
+      .map((frame) => frame.data.modelDump({ excludeNone: true }));
+
+  test("test_rtvi_client_is_told_about_each_node", async () => {
+    const booking = node("booking", [], { metadata: { step: 2 } });
+    const start = node("start", [edge("begin", booking, { metadata: { exit: "begun" } })]);
+    const flowManager = plainManager();
+
+    await flowManager.initialize(start);
+    expect(rtviMessages(mockWorker)).toEqual([{ node: "start" }]);
+
+    await invoke("begin");
+    expect(rtviMessages(mockWorker)[1]).toEqual({
+      node: "booking",
+      previous_node: "start",
+      function: "begin",
+      metadata: { step: 2 },
+      function_metadata: { exit: "begun" },
+    });
+  });
+
+  test("test_parent_of_a_subflow_node", async () => {
+    const [flowManager, entered] = makeManager();
+    await flowManager.initialize(node("start"));
+    await flowManager.setNodeFromConfig(node("verify.ask", [], { parent: "verify" }));
+
+    expect(entered[0]!.parent).toBeNull();
+    expect(entered[1]!.parent).toBe("verify");
+    expect(rtviMessages(mockWorker)).toEqual([
+      { node: "start" },
+      { node: "verify.ask", previous_node: "start", parent: "verify" },
+    ]);
+  });
+
+  test("test_metadata_that_is_not_json_is_left_out_of_the_rtvi_message", async () => {
+    // DIVERGENCE: upstream uses a threading.Lock and `object()`; here a class
+    // instance and a function, which JSON can't carry either.
+    class Lock {}
+    const lock = new Lock();
+    const booking = node("booking", [], { metadata: { lock } });
+    const start = node("start", [edge("begin", booking, { metadata: { handle: () => 1 } })]);
+    const [flowManager, entered] = makeManager();
+
+    const warnings = await captureLogs(async () => {
+      await flowManager.initialize(start);
+      await invoke("begin");
+    });
+
+    // The node is entered, and handlers get the metadata as the application wrote it.
+    expect(flowManager.currentNode).toBe("booking");
+    const types = queuedFrameTypes(mockWorker);
+    expect(types[types.length - 1]).toBe("LLMRunFrame");
+    expect(entered[1]!.metadata!.lock).toBe(lock);
+    expect(rtviMessages(mockWorker)[1]).toEqual({
+      node: "booking",
+      previous_node: "start",
+      function: "begin",
+    });
+    expect(warnings.length).toBe(2);
+  });
+
+  test("test_metadata_keys_reach_the_client_as_json_strings", async () => {
+    // DIVERGENCE: a JS object's integer key is already the string "1".
+    const [flowManager, entered] = makeManager();
+    await flowManager.initialize(node("start", [], { metadata: { 1: "one" } }));
+
+    expect(entered[0]!.metadata).toEqual({ 1: "one" });
+    expect(rtviMessages(mockWorker)).toEqual([{ node: "start", metadata: { "1": "one" } }]);
+  });
+
+  test("test_rtvi_message_follows_the_handlers_and_precedes_the_llm_run", async () => {
+    const order: string[] = [];
+    mockWorker.queueFrame.mockImplementation(async (frame: Frame) => {
+      order.push(frame.constructor.name);
+    });
+    mockWorker.queueFrames.mockImplementation(async (frames: Iterable<Frame>) => {
+      for (const frame of frames) {
+        order.push(frame.constructor.name);
+      }
+    });
+    const flowManager = plainManager();
+
+    flowManager.eventHandler("on_node_entered", async () => {
+      order.push("handler");
+    });
+
+    await flowManager.initialize(node("start"));
+
+    expect(order.slice(-3)).toEqual(["handler", "RTVIFlowNodeEnteredFrame", "LLMRunFrame"]);
+  });
+
+  test("test_initialize_enters_the_first_node", async () => {
+    const [flowManager, entered] = makeManager();
+    await flowManager.initialize(node("start"));
+
+    expect(entered).toEqual([new NodeEntered({ node: "start" })]);
+    expect(entered[0]!.previousNode).toBeNull();
+    expect(entered[0]!.function).toBeNull();
+  });
+
+  test("test_initialize_without_a_node_enters_nothing", async () => {
+    const [flowManager, entered] = makeManager();
+    await flowManager.initialize();
+    expect(entered).toEqual([]);
+  });
+
+  test("test_edge_function_transition", async () => {
+    const booking = node("booking", [], { metadata: { step: 2 } });
+    const start = node("start", [
+      edge("begin", booking, { metadata: { exit: "begun" } }),
+      edge("skip", booking),
+    ]);
+    const [flowManager, entered] = makeManager();
+    await flowManager.initialize(start);
+
+    await invoke("begin");
+
+    expect(entered[1]).toEqual(
+      new NodeEntered({
+        node: "booking",
+        previousNode: "start",
+        function: "begin",
+        metadata: { step: 2 },
+        functionMetadata: { exit: "begun" },
+      }),
+    );
+  });
+
+  test("test_function_without_metadata", async () => {
+    const start = node("start", [edge("skip", node("booking"))]);
+    const [flowManager, entered] = makeManager();
+    await flowManager.initialize(start);
+
+    await invoke("skip");
+
+    expect(entered[1]).toEqual(
+      new NodeEntered({ node: "booking", previousNode: "start", function: "skip" }),
+    );
+  });
+
+  test("test_global_function_transition", async () => {
+    const helpDesk = node("help_desk");
+    const [flowManager, entered] = makeManager(mockWorker, {
+      globalFunctions: [edge("get_help", helpDesk, { metadata: { exit: "help" } })],
+    });
+    await flowManager.initialize(node("start"));
+
+    await invoke("get_help");
+
+    expect(entered[1]!.function).toBe("get_help");
+    expect(entered[1]!.functionMetadata).toEqual({ exit: "help" });
+  });
+
+  test("test_function_metadata_comes_from_the_node_being_left", async () => {
+    const end = node("end");
+    const middle = node("middle", [edge("go", end, { metadata: { from: "middle" } })]);
+    const start = node("start", [edge("go", middle, { metadata: { from: "start" } })]);
+    const [flowManager, entered] = makeManager();
+    await flowManager.initialize(start);
+
+    await invoke("go");
+    await invoke("go");
+
+    expect(entered.map((e) => e.node)).toEqual(["start", "middle", "end"]);
+    expect(entered[1]!.functionMetadata).toEqual({ from: "start" });
+    expect(entered[2]!.functionMetadata).toEqual({ from: "middle" });
+  });
+
+  test("test_set_node_from_config", async () => {
+    const [flowManager, entered] = makeManager();
+    await flowManager.initialize(node("start", [], { metadata: { step: 1 } }));
+    await flowManager.setNodeFromConfig(node("other"));
+
+    expect(entered[0]!.metadata).toEqual({ step: 1 });
+    expect(entered[1]).toEqual(new NodeEntered({ node: "other", previousNode: "start" }));
+  });
+
+  test("test_reentering_a_node_fires_again", async () => {
+    const [flowManager, entered] = makeManager();
+    await flowManager.initialize(node("start"));
+    await flowManager.setNodeFromConfig(node("start"));
+
+    expect(entered).toEqual([
+      new NodeEntered({ node: "start" }),
+      new NodeEntered({ node: "start", previousNode: "start" }),
+    ]);
+  });
+
+  test("test_handler_runs_after_the_node_is_set_and_before_the_llm_runs", async () => {
+    const flowManager = plainManager();
+    const seen: [string | null, string[]][] = [];
+
+    flowManager.eventHandler("on_node_entered", async (fm: FlowManager) => {
+      seen.push([fm.currentNode, queuedFrameTypes(mockWorker)]);
+    });
+
+    await flowManager.initialize(node("start"));
+
+    expect(seen).toHaveLength(1);
+    const [currentNode, framesBefore] = seen[0]!;
+    expect(currentNode).toBe("start");
+    expect(framesBefore).toContain("LLMSetToolsFrame");
+    expect(framesBefore).not.toContain("LLMRunFrame");
+    const types = queuedFrameTypes(mockWorker);
+    expect(types[types.length - 1]).toBe("LLMRunFrame");
+  });
+
+  test("test_sync_handler", async () => {
+    const flowManager = plainManager();
+    const entered: unknown[] = [];
+    flowManager.addEventHandler("on_node_entered", (_fm: unknown, event: unknown) => {
+      entered.push(event);
+    });
+
+    await flowManager.initialize(node("start"));
+
+    expect(entered).toEqual([new NodeEntered({ node: "start" })]);
+  });
+
+  test("test_failing_handler_does_not_stop_the_transition", async () => {
+    const flowManager = plainManager();
+    const later: string[] = [];
+
+    flowManager.eventHandler("on_node_entered", async () => {
+      throw new Error("handler failed");
+    });
+
+    flowManager.eventHandler("on_node_entered", async (_fm: unknown, event: any) => {
+      later.push(event.node);
+    });
+
+    await flowManager.initialize(node("start", [edge("go", node("next"))]));
+    await invoke("go");
+
+    expect(flowManager.currentNode).toBe("next");
+    expect(later).toEqual(["start", "next"]);
+    expect(queuedFrameTypes(mockWorker).filter((t) => t === "LLMRunFrame")).toHaveLength(2);
+  });
+
+  test("test_frames_are_the_same_with_and_without_a_handler", async () => {
+    const flow = (): NodeConfig =>
+      node("start", [edge("go", node("next", [], { metadata: { step: 2 } }))]);
+
+    const withHandler = makeMockWorker();
+    const [managerWith, entered] = makeManager(withHandler);
+    await managerWith.initialize(flow());
+    await invoke("go", withHandler);
+
+    const withoutHandler = makeMockWorker();
+    const flowManager = plainManager(withoutHandler);
+    await flowManager.initialize(flow());
+    await invoke("go", withoutHandler);
+
+    expect(entered).toHaveLength(2);
+    expect(flowManager.currentNode).toBe("next");
+    expect(queuedFrameTypes(withHandler)).toEqual(queuedFrameTypes(withoutHandler));
+    expect(withHandler.queueFrame.mock.calls.length).toBe(
+      withoutHandler.queueFrame.mock.calls.length,
+    );
+  });
+});
+
+describe("TestDeferredPostActions", () => {
+  // Post-actions a node defers until the bot finishes its first reply.
+  let mockWorker: MockWorker;
+  let flowManager: FlowManager;
+  let ran: string[];
+
+  beforeEach(async () => {
+    mockWorker = makeMockWorker();
+    const contextAggregator = {
+      assistant: () => ({ hasFunctionCallsInProgress: false }),
+    } as any;
+    flowManager = new FlowManager({
+      worker: mockWorker as any,
+      llm: new OpenAILLMService({ apiKey: "test-key" }),
+      contextAggregator,
+    });
+    ran = [];
+
+    const record = async (action: any, _flowManager: FlowManager) => {
+      ran.push(action.name);
+    };
+
+    await flowManager.initialize({
+      name: "a",
+      taskMessages: [{ role: "developer", content: "a" }],
+      postActions: [{ type: "function", handler: record, name: "a_post" } as any],
+      respondImmediately: false,
+    });
+  });
+
+  const botStopsSpeaking = async () => {
+    await mockWorker.on_frame_reached_downstream!(mockWorker, new BotStoppedSpeakingFrame());
+  };
+
+  test("test_failed_transition_keeps_the_previous_nodes_post_actions", async () => {
+    const fail = async (_action: any, _flowManager: FlowManager) => {
+      throw new Error("pre-action failed");
+    };
+
+    const broken: NodeConfig = {
+      name: "b",
+      taskMessages: [{ role: "developer", content: "b" }],
+      preActions: [{ type: "fail", handler: fail } as any],
+    };
+    await expect(flowManager.setNodeFromConfig(broken)).rejects.toThrow(FlowError);
+
+    expect(flowManager.currentNode).toBe("a");
+    await botStopsSpeaking();
+    expect(ran).toEqual(["a_post"]);
+  });
+
+  test("test_entered_node_drops_the_previous_nodes_post_actions", async () => {
+    await flowManager.setNodeFromConfig({
+      name: "b",
+      taskMessages: [{ role: "developer", content: "b" }],
+    });
+
+    await botStopsSpeaking();
+    expect(ran).toEqual([]);
+  });
 });

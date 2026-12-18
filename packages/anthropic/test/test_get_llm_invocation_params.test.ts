@@ -25,7 +25,7 @@
  * - `subTest` loops are plain loops.
  */
 
-import { afterEach, describe, expect, type Mock, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, type Mock, mock, spyOn, test } from "bun:test";
 
 import {
   type BaseLLMAdapter,
@@ -48,14 +48,15 @@ import { FileResolver } from "@pipedog/core/utils/file_resolver";
 import { logger } from "@pipedog/core/utils/logger";
 
 import { AWSNovaSonicLLMAdapter } from "../../aws/src/aws_nova_sonic_adapter.ts";
-import {
-  _sanitizeBedrockDocumentName,
-  AWSBedrockLLMAdapter,
-} from "../../aws/src/bedrock_adapter.ts";
+import { AWSBedrockLLMAdapter } from "../../aws/src/bedrock_adapter.ts";
 import { AWSBedrockLLMService } from "../../aws/src/llm.ts";
 import { AzureVoiceLiveLLMAdapter } from "../../azure/src/azure_voice_live_adapter.ts";
 import { DeepSeekLLMAdapter } from "../../deepseek/src/deepseek_adapter.ts";
-import { GeminiLLMAdapter } from "../../google/src/gemini_adapter.ts";
+import {
+  GeminiLLMAdapter,
+  geminiTextBookmarkMatches,
+  geminiThoughtSignatureMessage,
+} from "../../google/src/gemini_adapter.ts";
 import { GeminiLiveLLMAdapter } from "../../google/src/gemini_live_adapter.ts";
 import { GoogleLLMService } from "../../google/src/llm.ts";
 import { GrokRealtimeLLMAdapter } from "../../grok/src/grok_realtime_adapter.ts";
@@ -133,6 +134,22 @@ async function assertRaises<E extends Error>(
   }
   expect(caught).toBeInstanceOf(cls);
   return caught as E;
+}
+
+/** A file resolver whose cache holds `data` for `url`. */
+class CachedBytesResolver extends FileResolver {
+  readonly url: string;
+  readonly data: Uint8Array;
+
+  constructor(url: string, data: Uint8Array) {
+    super();
+    this.url = url;
+    this.data = data;
+  }
+
+  override cachedBytes(url: string): Uint8Array | null {
+    return url === this.url ? this.data : super.cachedBytes(url);
+  }
 }
 
 const PNG_1X1 =
@@ -769,8 +786,7 @@ describe("TestGeminiGetLLMInvocationParams", () => {
     setUp();
     const dataUrl = "data:application/pdf;base64,aGVsbG8=";
     const cached = new TextEncoder().encode("cached raw bytes");
-    const resolver: Any = new FileResolver();
-    resolver._bytesCache.set(dataUrl, cached);
+    const resolver = new CachedBytesResolver(dataUrl, cached);
     const messages = [
       {
         role: "user",
@@ -967,7 +983,7 @@ describe("TestGeminiGetLLMInvocationParams", () => {
     expect(params.messages[1].role).toEqual("user");
   });
 
-  // --- _mergeParallelToolCallsForThinking ---
+  // --- merging parallel tool calls for thinking ---
   //
   // With thinking enabled, a batch of parallel tool calls arrives split across
   // separate messages (each call, then its response). The adapter regroups
@@ -991,13 +1007,22 @@ describe("TestGeminiGetLLMInvocationParams", () => {
     parts: [{ functionResponse: { id: callId, name: `tool_${callId}`, response: { ok: true } } }],
   });
 
-  /** Build a thought_signature dict bookmarked to a function call. */
-  const thoughtSignatureDict = (callId: string): Any => ({
-    signature: `sig-${callId}`,
-    bookmark: { function_call: callId },
-  });
+  /** Build a thought signature message bookmarked to a function call. */
+  const thoughtSignature = (callId: string): Any =>
+    geminiThoughtSignatureMessage(`sig-${callId}`, { function_call: callId });
 
-  test("test_merge_parallel_interleaved_calls_and_responses", () => {
+  /** Convert Gemini messages and their thought signatures, as stored in a context. */
+  const convert = async (thoughtSignatureDicts: Any[], messages: Any[]): Promise<Any[]> => {
+    const context = new LLMContext({
+      messages: [...messages, ...thoughtSignatureDicts].map((m) =>
+        adapter.createLlmSpecificMessage(m),
+      ) as Any,
+    });
+    const params = await adapter.getLlmInvocationParams(context);
+    return params.messages;
+  };
+
+  test("test_merge_parallel_interleaved_calls_and_responses", async () => {
     // Parallel calls interleaved with responses merge into one model and one user turn.
     setUp();
     const messages = [
@@ -1006,17 +1031,14 @@ describe("TestGeminiGetLLMInvocationParams", () => {
       toolCallMessage("c2"),
       toolResponseMessage("c2"),
     ];
-    const result = adapter._mergeParallelToolCallsForThinking(
-      [thoughtSignatureDict("c1")],
-      messages,
-    );
+    const result = await convert([thoughtSignature("c1")], messages);
 
     expect(result.map((m: Any) => m.role)).toEqual(["model", "user"]);
     expect(result[0].parts.map((p: Any) => p.functionCall.id)).toEqual(["c1", "c2"]);
     expect(result[1].parts.map((p: Any) => p.functionResponse.id)).toEqual(["c1", "c2"]);
   });
 
-  test("test_merge_batch_ordered_calls_and_responses", () => {
+  test("test_merge_batch_ordered_calls_and_responses", async () => {
     // Calls grouped first, then responses, still merge into matching turns.
     setUp();
     const messages = [
@@ -1025,17 +1047,14 @@ describe("TestGeminiGetLLMInvocationParams", () => {
       toolResponseMessage("c1"),
       toolResponseMessage("c2"),
     ];
-    const result = adapter._mergeParallelToolCallsForThinking(
-      [thoughtSignatureDict("c1")],
-      messages,
-    );
+    const result = await convert([thoughtSignature("c1")], messages);
 
     expect(result.map((m: Any) => m.role)).toEqual(["model", "user"]);
     expect(result[0].parts.map((p: Any) => p.functionCall.id)).toEqual(["c1", "c2"]);
     expect(result[1].parts.map((p: Any) => p.functionResponse.id)).toEqual(["c1", "c2"]);
   });
 
-  test("test_merge_three_parallel_calls", () => {
+  test("test_merge_three_parallel_calls", async () => {
     // Three parallel calls merge into a single model turn and user turn.
     setUp();
     const messages = [
@@ -1046,31 +1065,25 @@ describe("TestGeminiGetLLMInvocationParams", () => {
       toolCallMessage("c3"),
       toolResponseMessage("c3"),
     ];
-    const result = adapter._mergeParallelToolCallsForThinking(
-      [thoughtSignatureDict("c1")],
-      messages,
-    );
+    const result = await convert([thoughtSignature("c1")], messages);
 
     expect(result.map((m: Any) => m.role)).toEqual(["model", "user"]);
     expect(result[0].parts.length).toEqual(3);
     expect(result[1].parts.length).toEqual(3);
   });
 
-  test("test_merge_single_call_unchanged", () => {
+  test("test_merge_single_call_unchanged", async () => {
     // A lone signed call and its response pass through as-is.
     setUp();
     const messages = [toolCallMessage("c1", { signature: "sig-c1" }), toolResponseMessage("c1")];
-    const result = adapter._mergeParallelToolCallsForThinking(
-      [thoughtSignatureDict("c1")],
-      messages,
-    );
+    const result = await convert([thoughtSignature("c1")], messages);
 
     expect(result.map((m: Any) => m.role)).toEqual(["model", "user"]);
     expect(result[0].parts.length).toEqual(1);
     expect(result[1].parts.length).toEqual(1);
   });
 
-  test("test_merge_sequential_calls_with_signatures_not_merged", () => {
+  test("test_merge_sequential_calls_with_signatures_not_merged", async () => {
     // Sequential calls (each with its own signature) stay in separate turns.
     setUp();
     const messages = [
@@ -1079,16 +1092,13 @@ describe("TestGeminiGetLLMInvocationParams", () => {
       toolCallMessage("c2", { signature: "sig-c2" }),
       toolResponseMessage("c2"),
     ];
-    const result = adapter._mergeParallelToolCallsForThinking(
-      [thoughtSignatureDict("c1"), thoughtSignatureDict("c2")],
-      messages,
-    );
+    const result = await convert([thoughtSignature("c1"), thoughtSignature("c2")], messages);
 
     expect(result.map((m: Any) => m.role)).toEqual(["model", "user", "model", "user"]);
     expect(result.every((m: Any) => m.parts.length === 1)).toBe(true);
   });
 
-  test("test_merge_mixed_parallel_and_sequential_groups", () => {
+  test("test_merge_mixed_parallel_and_sequential_groups", async () => {
     // A parallel group followed by a sequential call are grouped independently.
     setUp();
     const messages = [
@@ -1099,16 +1109,13 @@ describe("TestGeminiGetLLMInvocationParams", () => {
       toolCallMessage("c3", { signature: "sig-c3" }),
       toolResponseMessage("c3"),
     ];
-    const result = adapter._mergeParallelToolCallsForThinking(
-      [thoughtSignatureDict("c1"), thoughtSignatureDict("c3")],
-      messages,
-    );
+    const result = await convert([thoughtSignature("c1"), thoughtSignature("c3")], messages);
 
     expect(result.map((m: Any) => m.role)).toEqual(["model", "user", "model", "user"]);
     expect(result.map((m: Any) => m.parts.length)).toEqual([2, 2, 1, 1]);
   });
 
-  test("test_merge_collects_interleaved_non_tool_message", () => {
+  test("test_merge_collects_interleaved_non_tool_message", async () => {
     // A non-tool message inside a group is collected and re-emitted after it.
     setUp();
     const textMessage = { role: "model", parts: [{ text: "thinking out loud" }] };
@@ -1119,10 +1126,7 @@ describe("TestGeminiGetLLMInvocationParams", () => {
       toolCallMessage("c2"),
       toolResponseMessage("c2"),
     ];
-    const result = adapter._mergeParallelToolCallsForThinking(
-      [thoughtSignatureDict("c1")],
-      messages,
-    );
+    const result = await convert([thoughtSignature("c1")], messages);
 
     // Both calls still merge (and both responses), and the interleaved text
     // is preserved after the merged group rather than stopping the merge.
@@ -1132,22 +1136,22 @@ describe("TestGeminiGetLLMInvocationParams", () => {
     expect(result[2].parts[0].text).toEqual("thinking out loud");
   });
 
-  test("test_merge_no_thought_signatures_unchanged", () => {
+  test("test_merge_no_thought_signatures_unchanged", async () => {
     // Without any function-call thought signatures, messages pass through unchanged.
     setUp();
     const messages = [toolCallMessage("c1"), toolResponseMessage("c1")];
-    const result = adapter._mergeParallelToolCallsForThinking([], messages);
+    const result = await convert([], messages);
 
     expect(result.length).toEqual(2);
   });
 
-  test("test_merge_empty_messages", () => {
+  test("test_merge_empty_messages", async () => {
     // An empty message list returns empty.
     setUp();
-    expect(adapter._mergeParallelToolCallsForThinking([], [])).toEqual([]);
+    expect(await convert([], [])).toEqual([]);
   });
 
-  // --- _addPlaceholderThoughtSignatures ---
+  // --- placeholder thought signatures ---
   //
   // Gemini 3 rejects function calls without a thought signature, so calls
   // another provider produced get the placeholder Google documents for them.
@@ -1180,7 +1184,7 @@ describe("TestGeminiGetLLMInvocationParams", () => {
     expect(callPart.thoughtSignature).toEqual(PLACEHOLDER);
   });
 
-  test("test_signed_parallel_group_left_unsigned_after_first_call", () => {
+  test("test_signed_parallel_group_left_unsigned_after_first_call", async () => {
     // A parallel batch keeps Gemini's shape: the first call signed, the rest unsigned.
     setUp();
     let messages = [
@@ -1189,25 +1193,45 @@ describe("TestGeminiGetLLMInvocationParams", () => {
       toolCallMessage("c2"),
       toolResponseMessage("c2"),
     ];
-    messages = adapter._mergeParallelToolCallsForThinking([thoughtSignatureDict("c1")], messages);
-    adapter._addPlaceholderThoughtSignatures(messages);
+    messages = await convert([thoughtSignature("c1")], messages);
 
     expect(messages[0].parts.map((p: Any) => p.thoughtSignature ?? null)).toEqual(["sig-c1", null]);
   });
 
-  test("test_placeholder_skips_text_and_user_parts", () => {
+  test("test_placeholder_skips_text_and_user_parts", async () => {
     // Text parts and user turns never receive a signature.
     setUp();
-    const messages: Any[] = [
-      { role: "user", parts: [{ text: "Hi" }] },
-      { role: "model", parts: [{ text: "Hello" }] },
-      toolResponseMessage("c1"),
-    ];
-    adapter._addPlaceholderThoughtSignatures(messages);
+    const messages = await convert(
+      [],
+      [
+        { role: "user", parts: [{ text: "Hi" }] },
+        { role: "model", parts: [{ text: "Hello" }] },
+        toolResponseMessage("c1"),
+      ],
+    );
 
     expect(
       messages.every((m: Any) => m.parts.every((p: Any) => (p.thoughtSignature ?? null) === null)),
     ).toBe(true);
+  });
+
+  test("test_text_bookmark_matching", () => {
+    // A text bookmark names a reply it equals or shares a prefix with, whitespace aside.
+    const cases: [string, string, boolean][] = [
+      ["Hello there.", "Hello there.", true],
+      ["Hello there.", "Hello", true], // interrupted reply
+      ["Hello", "Hello there.", true], // signature with the first chunk
+      ["Hello  there.\n", " Hello there.", true],
+      ["Hello there.", "Goodbye.", false],
+      ["Hello there.", "  ", false],
+    ];
+    for (const [bookmarkText, text, expected] of cases) {
+      expect([bookmarkText, text, geminiTextBookmarkMatches(bookmarkText, text)]).toEqual([
+        bookmarkText,
+        text,
+        expected,
+      ]);
+    }
   });
 
   test("test_ensure_last_message_is_user_appends_when_trailing_model", async () => {
@@ -2216,8 +2240,7 @@ describe("TestAWSBedrockGetLLMInvocationParams", () => {
     setUp();
     const dataUrl = "data:application/pdf;base64,aGVsbG8=";
     const cached = new TextEncoder().encode("cached raw bytes");
-    const resolver: Any = new FileResolver();
-    resolver._bytesCache.set(dataUrl, cached);
+    const resolver = new CachedBytesResolver(dataUrl, cached);
     const message = {
       role: "user",
       content: [
@@ -2729,29 +2752,45 @@ describe("TestAWSBedrockGetLLMInvocationParams", () => {
 });
 
 describe("TestSanitizeBedrockDocumentName", () => {
-  // Tests for bedrock_adapter._sanitizeBedrockDocumentName.
+  // Tests for the document names the Bedrock adapter sends for a file.
 
-  test("test_dot_and_underscore_replaced_with_whitespace", () => {
-    expect(_sanitizeBedrockDocumentName("my_notes.pdf")).toEqual("my notes pdf");
+  const documentName = async (filename: string): Promise<string> => {
+    const message = {
+      role: "user",
+      content: [
+        {
+          type: "file_url",
+          file: { url: "s3://bucket/file.pdf", filename, mime_type: "application/pdf" },
+        },
+      ],
+    };
+    const params: Any = await new AWSBedrockLLMAdapter().getLlmInvocationParams(
+      new LLMContext({ messages: [message] as Any }),
+    );
+    return params.messages[0].content[0].document.name;
+  };
+
+  test("test_dot_and_underscore_replaced_with_whitespace", async () => {
+    expect(await documentName("my_notes.pdf")).toEqual("my notes pdf");
   });
 
-  test("test_allowed_characters_preserved", () => {
-    expect(_sanitizeBedrockDocumentName("Report (v2) [final] - draft")).toEqual(
+  test("test_allowed_characters_preserved", async () => {
+    expect(await documentName("Report (v2) [final] - draft")).toEqual(
       "Report (v2) [final] - draft",
     );
   });
 
-  test("test_consecutive_whitespace_collapsed", () => {
-    expect(_sanitizeBedrockDocumentName("weird   spacing")).toEqual("weird spacing");
+  test("test_consecutive_whitespace_collapsed", async () => {
+    expect(await documentName("weird   spacing")).toEqual("weird spacing");
   });
 
-  test("test_leading_and_trailing_whitespace_stripped", () => {
-    expect(_sanitizeBedrockDocumentName("  notes.txt  ")).toEqual("notes txt");
+  test("test_leading_and_trailing_whitespace_stripped", async () => {
+    expect(await documentName("  notes.txt  ")).toEqual("notes txt");
   });
 
-  test("test_empty_or_fully_disallowed_name_falls_back_to_document", () => {
-    expect(_sanitizeBedrockDocumentName("")).toEqual("document");
-    expect(_sanitizeBedrockDocumentName("...")).toEqual("document");
+  test("test_empty_or_fully_disallowed_name_falls_back_to_document", async () => {
+    expect(await documentName("")).toEqual("document");
+    expect(await documentName("...")).toEqual("document");
   });
 });
 
@@ -3876,163 +3915,171 @@ describe("TestAWSNovaSonicGetLLMInvocationParams", () => {
   });
 });
 
-describe("TestBaseLLMAdapterHelpers", () => {
-  // Tests for the shared helper methods on BaseLLMAdapter.
+describe("TestInitialSystemMessage", () => {
+  // How an initial context system message and `systemInstruction` combine.
+  //
+  // Anthropic takes the system prompt as a separate parameter, so the context's
+  // initial system message is extracted from the messages. OpenAI keeps it in
+  // the messages.
 
-  let adapter: Any;
-  const setUp = () => {
-    // Use OpenAILLMAdapter as a concrete implementation for testing the base helpers
-    adapter = new OpenAILLMAdapter();
-  };
+  const anthropic = async (
+    messages: Any[],
+    systemInstruction: string | null = null,
+  ): Promise<Any> =>
+    new AnthropicLLMAdapter().getLlmInvocationParams(new LLMContext({ messages }), {
+      systemInstruction,
+      enablePromptCaching: false,
+    });
 
-  test("test_extract_system_message", () => {
+  const openai = async (messages: Any[], systemInstruction: string | null = null): Promise<Any> =>
+    new OpenAILLMAdapter().getLlmInvocationParams(new LLMContext({ messages }), {
+      systemInstruction,
+      convertDeveloperToUser: false,
+    });
+
+  test("test_extract_system_message", async () => {
     // System message is extracted from messages[0].
-    setUp();
-    const messages = [
+    const params = await anthropic([
       { role: "system", content: "Be helpful." },
       { role: "user", content: "Hello" },
-    ];
-    const content = adapter._extractInitialSystem(messages, { systemInstruction: null });
+    ]);
 
-    expect(content).toEqual("Be helpful.");
-    expect(messages.length).toEqual(1); // popped
+    expect(params.system).toEqual("Be helpful.");
+    expect(params.messages).toEqual([{ role: "user", content: "Hello" }]);
   });
 
-  test("test_extract_developer_not_extracted", () => {
-    // Developer message is not extracted by _extractInitialSystem.
-    setUp();
-    const messages = [
+  test("test_extract_developer_not_extracted", async () => {
+    // Developer message is not extracted; it is sent as user content.
+    const params = await anthropic([
       { role: "developer", content: "Context." },
       { role: "user", content: "Hello" },
-    ];
-    const content = adapter._extractInitialSystem(messages, { systemInstruction: null });
+    ]);
 
-    expect(content).toBeNull();
-    expect(messages.length).toEqual(2); // not popped
-    expect(messages[0]?.role).toEqual("developer"); // unchanged
+    expect(params.system).toBe(ANTHROPIC_NOT_GIVEN);
+    expect(params.messages[0].role).toEqual("user");
+    expect(params.messages[0].content[0].text).toEqual("Context.");
   });
 
-  test("test_developer_with_system_instruction_not_extracted", () => {
-    // Developer message with system_instruction is not handled by _extractInitialSystem.
-    setUp();
-    const messages = [
-      { role: "developer", content: "Context." },
-      { role: "user", content: "Hello" },
-    ];
-    const content = adapter._extractInitialSystem(messages, { systemInstruction: "Be helpful." });
+  test("test_developer_with_system_instruction_not_extracted", async () => {
+    // Developer message with system_instruction stays in the messages.
+    const params = await anthropic(
+      [
+        { role: "developer", content: "Context." },
+        { role: "user", content: "Hello" },
+      ],
+      "Be helpful.",
+    );
 
-    expect(content).toBeNull();
-    expect(messages.length).toEqual(2); // not popped
-    expect(messages[0]?.role).toEqual("developer"); // unchanged by helper
+    expect(params.system).toEqual("Be helpful.");
+    expect(params.messages[0].content[0].text).toEqual("Context.");
   });
 
-  test("test_single_system_message_becomes_user", () => {
+  test("test_single_system_message_becomes_user", async () => {
     // Single system message is converted to user instead of extracting (empty prevention).
-    setUp();
-    const messages = [{ role: "system", content: "Be helpful." }];
-    const content = adapter._extractInitialSystem(messages, { systemInstruction: null });
+    const params = await anthropic([{ role: "system", content: "Be helpful." }]);
 
-    expect(content).toBeNull();
-    expect(messages.length).toEqual(1); // not popped
-    expect(messages[0]?.role).toEqual("user");
+    expect(params.system).toBe(ANTHROPIC_NOT_GIVEN);
+    expect(params.messages).toEqual([{ role: "user", content: "Be helpful." }]);
   });
 
   test("test_single_system_message_with_system_instruction_warns", async () => {
     // Single system message + system_instruction still warns even though content isn't extracted.
-    setUp();
-    const messages = [{ role: "system", content: "Be helpful." }];
-
-    const adapter: Any = new OpenAILLMAdapter();
-    const content = await withMockLogger((mockLogger) => {
-      const content = adapter._extractInitialSystem(messages, { systemInstruction: "Be concise." });
+    const params = await withMockLogger(async (mockLogger) => {
+      const params = await anthropic([{ role: "system", content: "Be helpful." }], "Be concise.");
       expect(mockLogger.warningCalls.length).toEqual(1);
-      return content;
+      return params;
     });
 
-    expect(content).toBeNull();
-    expect(messages[0]?.role).toEqual("user");
+    expect(params.system).toEqual("Be concise.");
+    expect(params.messages).toEqual([{ role: "user", content: "Be helpful." }]);
   });
 
-  test("test_non_system_message_ignored", () => {
+  test("test_non_system_message_ignored", async () => {
     // Non-system/developer first message is ignored.
-    setUp();
-    const messages = [{ role: "user", content: "Hello" }];
-    const content = adapter._extractInitialSystem(messages, { systemInstruction: null });
+    const params = await anthropic([{ role: "user", content: "Hello" }]);
 
-    expect(content).toBeNull();
-    expect(messages.length).toEqual(1);
+    expect(params.system).toBe(ANTHROPIC_NOT_GIVEN);
+    expect(params.messages).toEqual([{ role: "user", content: "Hello" }]);
   });
 
-  test("test_empty_messages", () => {
-    // Empty messages list returns null.
-    setUp();
-    const messages: Any[] = [];
-    const content = adapter._extractInitialSystem(messages, { systemInstruction: null });
+  test("test_empty_messages", async () => {
+    // Empty messages give no system prompt.
+    const params = await anthropic([]);
 
-    expect(content).toBeNull();
+    expect(params.system).toBe(ANTHROPIC_NOT_GIVEN);
+    expect(params.messages).toEqual([]);
   });
 
   test("test_resolve_both_system_discard", async () => {
-    // Resolve with discard=true: system_instruction wins, warns.
-    setUp();
-    const result = await withMockLogger((mockLogger) => {
-      const result = adapter._resolveSystemInstruction("from context", "from settings", {
-        discardContextSystem: true,
-      });
+    // A separate system prompt: system_instruction wins, warns.
+    const params = await withMockLogger(async (mockLogger) => {
+      const params = await anthropic(
+        [
+          { role: "system", content: "from context" },
+          { role: "user", content: "Hello" },
+        ],
+        "from settings",
+      );
       expect(mockLogger.warningCalls.length).toEqual(1);
       expect(mockLogger.lastWarning).toContain("is not sent to the model");
-      return result;
+      return params;
     });
 
-    expect(result).toEqual("from settings");
+    expect(params.system).toEqual("from settings");
   });
 
   test("test_resolve_both_system_keep", async () => {
-    // Resolve with discard=false: warns but returns system_instruction.
-    setUp();
-    const result = await withMockLogger((mockLogger) => {
-      const result = adapter._resolveSystemInstruction("from context", "from settings", {
-        discardContextSystem: false,
-      });
+    // An inline system prompt: warns but keeps both, system_instruction first.
+    const params = await withMockLogger(async (mockLogger) => {
+      const params = await openai(
+        [
+          { role: "system", content: "from context" },
+          { role: "user", content: "Hello" },
+        ],
+        "from settings",
+      );
       expect(mockLogger.warningCalls.length).toEqual(1);
-      return result;
+      return params;
     });
 
-    expect(result).toEqual("from settings");
+    expect(params.messages.slice(0, 2)).toEqual([
+      { role: "system", content: "from settings" },
+      { role: "system", content: "from context" },
+    ]);
   });
 
   test("test_resolve_only_system_instruction", async () => {
-    // Only system_instruction: returns it, no warning.
-    setUp();
-    const result = await withMockLogger((mockLogger) => {
-      const result = adapter._resolveSystemInstruction(null, "from settings", {
-        discardContextSystem: true,
-      });
+    // Only system_instruction: it is used, no warning.
+    const params = await withMockLogger(async (mockLogger) => {
+      const params = await anthropic([{ role: "user", content: "Hello" }], "from settings");
       expect(mockLogger.warningCalls).toEqual([]);
-      return result;
+      return params;
     });
 
-    expect(result).toEqual("from settings");
+    expect(params.system).toEqual("from settings");
   });
 
-  test("test_resolve_only_context_system_discard", () => {
-    // Only context system (discard=true): returns it.
-    setUp();
-    const result = adapter._resolveSystemInstruction("from context", null, {
-      discardContextSystem: true,
-    });
+  test("test_resolve_only_context_system_discard", async () => {
+    // Only context system, sent separately: it becomes the system prompt.
+    const params = await anthropic([
+      { role: "system", content: "from context" },
+      { role: "user", content: "Hello" },
+    ]);
 
-    expect(result).toEqual("from context");
+    expect(params.system).toEqual("from context");
   });
 
-  test("test_resolve_only_context_system_keep", () => {
-    // Only context system (discard=false): returns null (already in messages).
-    setUp();
-    const result = adapter._resolveSystemInstruction("from context", null, {
-      discardContextSystem: false,
-    });
+  test("test_resolve_only_context_system_keep", async () => {
+    // Only context system, sent inline: nothing is prepended (already in messages).
+    const params = await openai([
+      { role: "system", content: "from context" },
+      { role: "user", content: "Hello" },
+    ]);
 
-    expect(result).toBeNull();
+    expect(params.messages).toEqual([
+      { role: "system", content: "from context" },
+      { role: "user", content: "Hello" },
+    ]);
   });
 });
 
@@ -4044,19 +4091,56 @@ describe("TestTrailingUserMessageInjection", () => {
   // to support prefill (so future models are covered) and stay OFF for the
   // frozen legacy set that still supports prefill.
 
-  const anthropic = (settings: Any): Any =>
-    new AnthropicLLMService({
-      apiKey: "test-key",
-      settings: new AnthropicLLMService.Settings(settings),
+  /** A context ending with an assistant message. */
+  const makeContext = () =>
+    new LLMContext({
+      messages: [
+        { role: "user", content: "Hold on a second." },
+        { role: "assistant", content: "◐" },
+      ],
     });
 
-  const bedrock = (settings: Any): Any =>
-    new AWSBedrockLLMService({
+  /** The messages an Anthropic service sends for `context`, by default `makeContext()`. */
+  const anthropicRequest = async (
+    settings: Any,
+    options: { context?: LLMContext; serviceClass?: typeof AnthropicLLMService } = {},
+  ): Promise<Any[]> => {
+    const serviceClass = options.serviceClass ?? AnthropicLLMService;
+    const create = mock(async (_params: Any) => ({ content: [] }));
+    const service = new serviceClass({
+      apiKey: "test-key",
+      client: { beta: { messages: { create } } },
+      settings: new serviceClass.Settings(settings),
+    });
+    await service.runInference(options.context ?? makeContext());
+    return create.mock.calls[0]?.[0].messages;
+  };
+
+  /** The messages a Bedrock service sends for `makeContext()`. */
+  const bedrockRequest = async (settings: Any): Promise<Any[]> => {
+    const converse = mock(async (_params: Any) => ({ output: { message: { content: [] } } }));
+    const service: Any = new AWSBedrockLLMService({
       awsRegion: "us-east-1",
       settings: new AWSBedrockLLMService.Settings(settings),
     });
+    service._createClient = () => ({ converse });
+    await service.runInference(makeContext());
+    return converse.mock.calls[0]?.[0].messages;
+  };
 
-  test("test_anthropic_no_prefill_models_inject", () => {
+  /** The contents a Google service sends for `context`, by default `makeContext()`. */
+  const googleRequest = async (settings: Any, context?: LLMContext): Promise<Any[]> => {
+    const generateContent = mock(async (_params: Any) => ({ candidates: [] }));
+    const service: Any = new GoogleLLMService({
+      apiKey: "test-key",
+      settings: new GoogleLLMService.Settings(settings),
+    });
+    service._client = { models: { generateContent } };
+    await service.runInference(context ?? makeContext());
+    return generateContent.mock.calls[0]?.[0].contents;
+  };
+
+  test("test_anthropic_no_prefill_models_inject", async () => {
     // Models without prefill support — including unknown future ones — inject.
     for (const model of [
       "claude-sonnet-4-6",
@@ -4064,12 +4148,12 @@ describe("TestTrailingUserMessageInjection", () => {
       "claude-opus-4-8",
       "claude-sonnet-5", // hypothetical future model: must default to inject
     ]) {
-      const service = anthropic({ model });
-      expect([model, service._shouldInjectTrailingUserMessage()]).toEqual([model, true]);
+      const messages = await anthropicRequest({ model });
+      expect([model, messages.at(-1).role]).toEqual([model, "user"]);
     }
   });
 
-  test("test_anthropic_legacy_prefill_models_do_not_inject", () => {
+  test("test_anthropic_legacy_prefill_models_do_not_inject", async () => {
     // Models known to support prefill are left untouched.
     for (const model of [
       "claude-haiku-4-5-20251001",
@@ -4077,56 +4161,43 @@ describe("TestTrailingUserMessageInjection", () => {
       "claude-opus-4-1",
       "claude-3-7-sonnet-latest",
     ]) {
-      const service = anthropic({ model });
-      expect([model, service._shouldInjectTrailingUserMessage()]).toEqual([model, false]);
+      const messages = await anthropicRequest({ model });
+      expect([model, messages.at(-1).role]).toEqual([model, "assistant"]);
     }
   });
 
-  test("test_prefill_patterns_overridable_by_subclass", () => {
+  test("test_prefill_patterns_overridable_by_subclass", async () => {
     // Deployments with exotic model naming can override the pattern set.
     class CustomService extends AnthropicLLMService {
       static override _PREFILL_SUPPORTED_PATTERNS: readonly string[] = ["my-claude-proxy"];
     }
 
-    const service: Any = new CustomService({
-      apiKey: "test-key",
-      settings: new CustomService.Settings({ model: "my-claude-proxy-v2" }),
-    });
-    expect(service._shouldInjectTrailingUserMessage()).toBe(false);
+    const messages = await anthropicRequest(
+      { model: "my-claude-proxy-v2" },
+      { serviceClass: CustomService },
+    );
+    expect(messages.at(-1).role).toEqual("assistant");
   });
 
   test("test_anthropic_invocation_params_append_trailing_user", async () => {
     // A trailing assistant message gets a user message appended, request-only.
-    const service = anthropic({ model: "claude-sonnet-4-6" });
-    const context = new LLMContext({
-      messages: [
-        { role: "user", content: "Hold on a second." },
-        { role: "assistant", content: "◐" },
-      ],
-    });
-    const params = await service._getLlmInvocationParams(context);
+    const context = makeContext();
+    const messages = await anthropicRequest({ model: "claude-sonnet-4-6" }, { context });
 
-    expect(params.messages.at(-1).role).toEqual("user");
-    expect(params.messages.at(-1).content).toEqual([{ type: "text", text: "." }]);
+    expect(messages.at(-1).role).toEqual("user");
+    expect(messages.at(-1).content).toEqual([{ type: "text", text: "." }]);
     // The stored context is never mutated — the fix applies to the request only.
     expect((context.messages.at(-1) as Any).role).toEqual("assistant");
   });
 
   test("test_anthropic_invocation_params_untouched_when_prefill_supported", async () => {
     // Legacy prefill-supporting models keep the trailing assistant message.
-    const service = anthropic({ model: "claude-haiku-4-5" });
-    const context = new LLMContext({
-      messages: [
-        { role: "user", content: "Hold on a second." },
-        { role: "assistant", content: "◐" },
-      ],
-    });
-    const params = await service._getLlmInvocationParams(context);
+    const messages = await anthropicRequest({ model: "claude-haiku-4-5" });
 
-    expect(params.messages.at(-1).role).toEqual("assistant");
+    expect(messages.at(-1).role).toEqual("assistant");
   });
 
-  test("test_bedrock_gate_by_model", () => {
+  test("test_bedrock_gate_by_model", async () => {
     // Bedrock IDs match by substring; non-Claude models never inject.
     const cases: Record<string, boolean> = {
       "us.anthropic.claude-sonnet-4-6-v1:0": true,
@@ -4136,15 +4207,12 @@ describe("TestTrailingUserMessageInjection", () => {
       "amazon.nova-pro-v1:0": false,
     };
     for (const [model, expected] of Object.entries(cases)) {
-      const service = bedrock({ model });
-      expect([model, service._shouldInjectTrailingUserMessage()]).toEqual([model, expected]);
+      const messages = await bedrockRequest({ model });
+      expect([model, messages.at(-1).role === "user"]).toEqual([model, expected]);
     }
   });
 
-  const google = (settings: Any): Any =>
-    new GoogleLLMService({ apiKey: "test-key", settings: new GoogleLLMService.Settings(settings) });
-
-  test("test_google_gate_by_model", () => {
+  test("test_google_gate_by_model", async () => {
     // Gemini models not known to continue a trailing model turn, including future ones, inject.
     const cases: Record<string, boolean> = {
       "gemini-3.6-flash": true,
@@ -4153,110 +4221,105 @@ describe("TestTrailingUserMessageInjection", () => {
       "gemini-flash-latest": true,
       "gemini-flash-lite-latest": true,
       "gemini-4-pro": true, // hypothetical future model: must default to inject
-      "gemini-2.5-flash": false,
+      "gemini-2.0-flash": false,
+      "gemini-2.5-flash": true, // rerouted to gemini-3.5-flash-lite
       "gemini-2.5-flash-lite": false,
-      "gemini-2.5-pro": false,
+      "gemini-2.5-pro": true, // rerouted to gemini-3.8-flash
+      "models/gemini-2.5-pro": true,
       "gemini-3-flash-preview": false,
+      "models/gemini-3-flash-preview": false,
       "gemini-3.1-pro-preview": false,
       "gemini-3.5-flash": true,
       "gemini-pro-latest": false,
     };
     for (const [model, expected] of Object.entries(cases)) {
-      const service = google({ model });
-      expect([model, service._shouldInjectTrailingUserMessage()]).toEqual([model, expected]);
+      const contents = await googleRequest({ model });
+      expect([model, contents.at(-1).role === "user"]).toEqual([model, expected]);
     }
   });
 
   test("test_google_stream_params_append_trailing_user", async () => {
     // A trailing model turn gets a user turn appended, request-only.
-    const service = google({ model: "gemini-3.6-flash" });
-    // `AsyncMock()`: a client that is never called.
-    service._client = {};
-    const context = new LLMContext({
-      messages: [
-        { role: "user", content: "What's the weather?" },
-        { role: "assistant", content: "Let me check on that." },
-      ],
-    });
-    const adapter = service.getLlmAdapter();
-    const params = await adapter.getLlmInvocationParams(context, {
-      ensureLastMessageIsUser: service._shouldInjectTrailingUserMessage(),
-    });
+    const context = makeContext();
+    const contents = await googleRequest({ model: "gemini-3.6-flash" }, context);
 
-    expect(params.messages.at(-1).role).toEqual("user");
-    expect(params.messages.at(-1).parts[0].text).toEqual(".");
+    expect(contents.at(-1).role).toEqual("user");
+    expect(contents.at(-1).parts[0].text).toEqual(".");
     expect((context.messages.at(-1) as Any).role).toEqual("assistant");
   });
+});
+
+const makeContextWithSystemMessage = () =>
+  new LLMContext({
+    messages: [
+      { role: "system", content: "You are helpful." },
+      { role: "user", content: "Hello" },
+    ],
+  });
+
+const invokeWithContextSystemMessage = (
+  adapter: Any,
+  systemInstruction: string | null,
+): Promise<unknown> => {
+  if (adapter instanceof OpenAILLMAdapter) {
+    return adapter.getLlmInvocationParams(makeContextWithSystemMessage(), {
+      systemInstruction,
+      convertDeveloperToUser: false,
+    });
+  }
+  if (adapter instanceof AnthropicLLMAdapter) {
+    return adapter.getLlmInvocationParams(makeContextWithSystemMessage(), {
+      systemInstruction,
+      enablePromptCaching: false,
+    });
+  }
+  return adapter.getLlmInvocationParams(makeContextWithSystemMessage(), { systemInstruction });
+};
+
+/** `warnings.catch_warnings(record=True)`, keeping the DeprecationWarnings. */
+const catchDeprecations = async (fn: () => Promise<unknown>): Promise<string[]> =>
+  withMockLogger(async (mockLogger) => {
+    await fn();
+    return mockLogger.deprecations;
+  });
+
+// Every adapter warns from the same line, so each runs as its own test, which
+// starts from an empty record of warned sites.
+describe("test_every_adapter_warns_about_a_context_system_message", () => {
+  const adapterClasses: (new () => BaseLLMAdapter<Any>)[] = [
+    OpenAILLMAdapter,
+    OpenAIResponsesLLMAdapter,
+    AnthropicLLMAdapter,
+    GeminiLLMAdapter,
+    GeminiLiveLLMAdapter,
+    AWSBedrockLLMAdapter,
+    AWSNovaSonicLLMAdapter,
+    OpenAIRealtimeLLMAdapter,
+    GrokRealtimeLLMAdapter as Any,
+  ];
+  for (const adapterClass of adapterClasses) {
+    for (const systemInstruction of [null, "Be concise."]) {
+      test(`[${adapterClass.name}-${systemInstruction}]`, async () => {
+        _warnedSites.clear();
+        const messages = await catchDeprecations(() =>
+          invokeWithContextSystemMessage(new adapterClass(), systemInstruction),
+        );
+        expect(messages.length, "expected a DeprecationWarning").toBeGreaterThan(0);
+        expect(messages[0]).toContain("systemInstruction");
+      });
+    }
+  }
 });
 
 describe("TestContextSystemMessageDeprecation", () => {
   // Every adapter warns when the system prompt is carried in the context.
 
-  const makeContext = () =>
-    new LLMContext({
-      messages: [
-        { role: "system", content: "You are helpful." },
-        { role: "user", content: "Hello" },
-      ],
-    });
-
-  const invoke = (adapter: Any, systemInstruction: string | null): Promise<unknown> => {
-    if (adapter instanceof OpenAILLMAdapter) {
-      return adapter.getLlmInvocationParams(makeContext(), {
-        systemInstruction,
-        convertDeveloperToUser: false,
-      });
-    }
-    if (adapter instanceof AnthropicLLMAdapter) {
-      return adapter.getLlmInvocationParams(makeContext(), {
-        systemInstruction,
-        enablePromptCaching: false,
-      });
-    }
-    return adapter.getLlmInvocationParams(makeContext(), { systemInstruction });
-  };
-
-  /** `warnings.catch_warnings(record=True)`, keeping the DeprecationWarnings. */
-  const catchDeprecations = async (fn: () => Promise<unknown>): Promise<string[]> =>
-    withMockLogger(async (mockLogger) => {
-      await fn();
-      return mockLogger.deprecations;
-    });
-
-  test("test_every_adapter_warns_with_or_without_system_instruction", async () => {
-    const adapters: (new () => BaseLLMAdapter<Any>)[] = [
-      OpenAILLMAdapter,
-      OpenAIResponsesLLMAdapter,
-      AnthropicLLMAdapter,
-      GeminiLLMAdapter,
-      GeminiLiveLLMAdapter,
-      AWSBedrockLLMAdapter,
-      AWSNovaSonicLLMAdapter,
-      OpenAIRealtimeLLMAdapter,
-      GrokRealtimeLLMAdapter as Any,
-    ];
-    for (const cls of adapters) {
-      for (const systemInstruction of [null, "Be concise."]) {
-        // Every adapter warns from the same line, so start each one
-        // from an empty record of warned sites.
-        _warnedSites.clear();
-        const messages = await catchDeprecations(() => invoke(new cls(), systemInstruction));
-        expect([cls.name, systemInstruction, messages.length > 0]).toEqual([
-          cls.name,
-          systemInstruction,
-          true,
-        ]);
-        expect(messages[0]).toContain("systemInstruction");
-      }
-    }
-  });
-
   test("test_warns_once_per_adapter", async () => {
     const adapter = new OpenAILLMAdapter();
     _warnedSites.clear();
     const deprecations = await catchDeprecations(async () => {
-      await invoke(adapter, null);
-      await invoke(adapter, null);
+      await invokeWithContextSystemMessage(adapter, null);
+      await invokeWithContextSystemMessage(adapter, null);
     });
     expect(deprecations.length).toEqual(1);
   });

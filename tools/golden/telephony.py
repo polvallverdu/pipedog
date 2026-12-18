@@ -31,6 +31,20 @@ CHUNK_MS = 20
 RATES = (8000, 16000, 24000)
 
 
+def one(out):
+    """The single payload or frame upstream returns in a list, or None for an empty list."""
+    assert len(out) <= 1, out
+    return out[0] if out else None
+
+
+async def ser(s, frame):
+    return one(await s.serialize(frame))
+
+
+async def deser(s, data):
+    return one(await s.deserialize(data))
+
+
 def summarize(frame):
     if frame is None:
         return None
@@ -46,14 +60,14 @@ def summarize(frame):
 
 async def try_deserialize(s, raw):
     try:
-        return {"frame": summarize(await s.deserialize(raw))}
+        return {"frame": summarize(await deser(s, raw))}
     except Exception as e:
         return {"error": type(e).__name__}
 
 
 async def try_serialize(s, frame):
     try:
-        out = await s.serialize(frame)
+        out = await ser(s, frame)
     except Exception as e:
         return {"error": type(e).__name__}
     if isinstance(out, bytes):
@@ -123,8 +137,8 @@ async def run_rest_cases(method, host, cases, make):
         logs, sink = capture_logs()
         try:
             s = make()
-            out1 = await s.serialize(EndFrame())
-            out2 = await s.serialize(CancelFrame())
+            out1 = await ser(s, EndFrame())
+            out2 = await ser(s, CancelFrame())
         finally:
             setattr(aiohttp.ClientSession, method, orig)
             logger.remove(sink)
@@ -158,20 +172,20 @@ async def ulaw_audio_cases(make, sine_pcm, to_inbound=lambda m: m):
         messages = []
         for i in range(0, len(src), step):
             messages.append(
-                await encoder.serialize(
+                await ser(encoder,
                     OutputAudioRawFrame(audio=src[i : i + step], sample_rate=8000, num_channels=1)
                 )
             )
         deserialized = []
         for m in messages:
-            f = await s.deserialize(to_inbound(m))
+            f = await deser(s, to_inbound(m))
             deserialized.append(f.audio.hex() if f is not None else None)
         pcm = sine_pcm(rate, rate * CHUNK_MS // 1000 * 10, amp=12000)
         ostep = rate * CHUNK_MS // 1000 * 2
         serialized = []
         for i in range(0, len(pcm), ostep):
             serialized.append(
-                await s.serialize(
+                await ser(s,
                     OutputAudioRawFrame(audio=pcm[i : i + ostep], sample_rate=rate, num_channels=1)
                 )
             )
@@ -247,7 +261,7 @@ async def twilio(write, sine_pcm, messages):
     ):
         events.append({"input": raw, **(await try_deserialize(s, raw))})
     misc = await serialize_misc(s, messages)
-    misc.append({"input": {"kind": "end"}, "out": await s.serialize(EndFrame())})
+    misc.append({"input": {"kind": "end"}, "out": await ser(s, EndFrame())})
 
     def make_hangup(**kw):
         def f():
@@ -330,7 +344,7 @@ async def plivo(write, sine_pcm, messages):
     finally:
         logger.remove(sink)
     misc = await serialize_misc(s, messages)
-    misc.append({"input": {"kind": "end"}, "out": await s.serialize(EndFrame())})
+    misc.append({"input": {"kind": "end"}, "out": await ser(s, EndFrame())})
 
     def make_hangup():
         return PlivoFrameSerializer(
@@ -377,13 +391,13 @@ async def pcm_audio_cases(make, sine_pcm, provider_rate, wrap_in, unwrap_out):
         inbound = [wrap_in(src[i : i + step]) for i in range(0, len(src), step)]
         deserialized = []
         for m in inbound:
-            f = await s.deserialize(m)
+            f = await deser(s, m)
             deserialized.append(f.audio.hex() if f is not None else None)
         pcm = sine_pcm(rate, rate * CHUNK_MS // 1000 * 10, amp=12000)
         ostep = rate * CHUNK_MS // 1000 * 2
         serialized = []
         for i in range(0, len(pcm), ostep):
-            out = await s.serialize(
+            out = await ser(s,
                 OutputAudioRawFrame(audio=pcm[i : i + ostep], sample_rate=rate, num_channels=1)
             )
             serialized.append(unwrap_out(out))
@@ -442,7 +456,7 @@ async def exotel(write, sine_pcm, messages):
     finally:
         logger.remove(sink)
     misc = await serialize_misc(s, messages)
-    misc.append({"input": {"kind": "end"}, "out": await s.serialize(EndFrame())})
+    misc.append({"input": {"kind": "end"}, "out": await ser(s, EndFrame())})
     write(
         "serializer-exotel",
         {"audio": audio, "events": events, "eventLogs": logs, "serializeMisc": misc},
@@ -485,7 +499,7 @@ async def vonage(write, sine_pcm, messages):
     finally:
         logger.remove(sink)
     misc = await serialize_misc(s, messages)
-    misc.append({"input": {"kind": "end"}, "out": await s.serialize(EndFrame())})
+    misc.append({"input": {"kind": "end"}, "out": await ser(s, EndFrame())})
     write(
         "serializer-vonage",
         {"audio": audio, "events": events, "eventLogs": logs, "serializeMisc": misc},

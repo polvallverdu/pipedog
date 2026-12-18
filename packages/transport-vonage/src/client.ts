@@ -21,6 +21,7 @@
  */
 
 import {
+  abortable,
   CancelledError,
   createTask,
   currentTask,
@@ -521,6 +522,17 @@ export const PIPECAT_TO_VONAGE_ANALOG_FORMAT_MAP: Record<PipecatImageFormat, Von
 
 /** Seconds. */
 export const VIDEO_CONNECTOR_TIMEOUT = 30;
+let videoConnectorTimeout = VIDEO_CONNECTOR_TIMEOUT;
+
+/**
+ * Override the SDK call timeout, in seconds (upstream's tests patch the module
+ * constant, which an ES module's importers cannot do).
+ *
+ * @param seconds The new timeout, or null to restore `VIDEO_CONNECTOR_TIMEOUT`.
+ */
+export function setVideoConnectorTimeout(seconds: number | null): void {
+  videoConnectorTimeout = seconds ?? VIDEO_CONNECTOR_TIMEOUT;
+}
 export const DEFAULT_SAMPLE_RATE = 48000;
 
 export const AUDIO_QUEUE_MAXSIZE = 500;
@@ -653,6 +665,19 @@ export class VonageClient {
     this._outPipecatFormat = outPipecatFormat;
     this._videoOutColorFormatVonage = PIPECAT_TO_VONAGE_ANALOG_FORMAT_MAP[this._outPipecatFormat];
     this._videoOutColorFormat = VONAGE_TO_STANDARD_FORMAT_MAP[this._videoOutColorFormatVonage];
+
+    // Bound once, so the SDK is always handed the same function (upstream's bound
+    // methods compare equal; arrow wrappers would not).
+    this._onSessionConnectedCb = this._onSessionConnectedCb.bind(this);
+    this._onPublisherErrorCb = this._onPublisherErrorCb.bind(this);
+    this._onPublisherStreamCreatedCb = this._onPublisherStreamCreatedCb.bind(this);
+    this._onPublisherStreamDestroyedCb = this._onPublisherStreamDestroyedCb.bind(this);
+    this._onSessionAudioDataCb = this._onSessionAudioDataCb.bind(this);
+    this._onStreamReceivedCb = this._onStreamReceivedCb.bind(this);
+    this._onStreamDroppedCb = this._onStreamDroppedCb.bind(this);
+    this._onSubscriberAudioDataCb = this._onSubscriberAudioDataCb.bind(this);
+    this._onSubscriberVideoDataCb = this._onSubscriberVideoDataCb.bind(this);
+    this._onSubscriberCaptionTextCb = this._onSubscriberCaptionTextCb.bind(this);
   }
 
   /** Whether the session mixed audio callback should be registered. */
@@ -1081,43 +1106,47 @@ export class VonageClient {
     const connectProc = async (): Promise<void> => {
       // the connector rejects None, so the callback is left out entirely when unused
       const sessionAudioKwargs: Pick<VonageConnectOptions, "onAudioDataCb"> = this._wantsMixedAudio
-        ? { onAudioDataCb: (session, audioData) => this._onSessionAudioDataCb(session, audioData) }
+        ? { onAudioDataCb: this._onSessionAudioDataCb }
         : {};
       if (
-        !(await this._client.connect({
-          applicationId: this._applicationId,
-          sessionId: this._sessionId,
-          token: this._token,
-          sessionSettings: {
-            av: {
-              audioPublisher: {
-                sampleRate: this._audioOutSampleRate,
-                numberOfChannels: this._params.audioOutChannels,
-              },
-              audioSubscribersMix: {
-                sampleRate: this._audioInSampleRate,
-                numberOfChannels: this._params.audioInChannels,
-              },
-              videoPublisher: {
-                resolution: {
-                  width: this._params.videoOutWidth,
-                  height: this._params.videoOutHeight,
+        !(await abortable(
+          Promise.resolve(
+            this._client.connect({
+              applicationId: this._applicationId,
+              sessionId: this._sessionId,
+              token: this._token,
+              sessionSettings: {
+                av: {
+                  audioPublisher: {
+                    sampleRate: this._audioOutSampleRate,
+                    numberOfChannels: this._params.audioOutChannels,
+                  },
+                  audioSubscribersMix: {
+                    sampleRate: this._audioInSampleRate,
+                    numberOfChannels: this._params.audioInChannels,
+                  },
+                  videoPublisher: {
+                    resolution: {
+                      width: this._params.videoOutWidth,
+                      height: this._params.videoOutHeight,
+                    },
+                    fps: this._params.videoOutFramerate,
+                    format: this._videoOutColorFormatVonage,
+                  },
                 },
-                fps: this._params.videoOutFramerate,
-                format: this._videoOutColorFormatVonage,
+                enableMigration: this._params.sessionEnableMigration,
+                logging: { level: this._params.videoConnectorLogLevel },
               },
-            },
-            enableMigration: this._params.sessionEnableMigration,
-            logging: { level: this._params.videoConnectorLogLevel },
-          },
-          onErrorCb: onSessionErrorCb,
-          onConnectedCb: (session) => this._onSessionConnectedCb(session),
-          onDisconnectedCb: onSessionDisconnectedCb,
-          onStreamReceivedCb: (session, stream) => this._onStreamReceivedCb(session, stream),
-          onStreamDroppedCb: (session, stream) => this._onStreamDroppedCb(session, stream),
-          onReadyForAudioCb: audioReadyCb,
-          ...sessionAudioKwargs,
-        }))
+              onErrorCb: onSessionErrorCb,
+              onConnectedCb: this._onSessionConnectedCb,
+              onDisconnectedCb: onSessionDisconnectedCb,
+              onStreamReceivedCb: this._onStreamReceivedCb,
+              onStreamDroppedCb: this._onStreamDroppedCb,
+              onReadyForAudioCb: audioReadyCb,
+              ...sessionAudioKwargs,
+            }),
+          ),
+        ))
       ) {
         logger.error(`Could not connect to ${this._sessionId}`);
         throw new VonageException("Could not connect to session");
@@ -1139,7 +1168,7 @@ export class VonageClient {
     };
 
     try {
-      await waitFor(() => asyncProc(), VIDEO_CONNECTOR_TIMEOUT);
+      await waitFor(() => asyncProc(), videoConnectorTimeout);
     } catch (exc) {
       if (exc instanceof TimeoutError) {
         logger.error(`Timeout connecting to Vonage session ${this._sessionId}`);
@@ -1154,11 +1183,12 @@ export class VonageClient {
         this._client.unpublish();
         this._publisher = null;
       }
-      await this._client.disconnect();
+      // cancellable, so a timeout also frees us from a blocked SDK call (upstream: executor thread)
+      await abortable(Promise.resolve(this._client.disconnect()));
     };
 
     try {
-      await waitFor(() => disconnectProc(), VIDEO_CONNECTOR_TIMEOUT);
+      await waitFor(() => disconnectProc(), videoConnectorTimeout);
     } catch (e) {
       if (e instanceof TimeoutError) {
         logger.error(`Timeout disconnecting from Vonage session ${this._sessionId}`);
@@ -1222,10 +1252,7 @@ export class VonageClient {
     const process = async (): Promise<void> => {
       const subscriberAudioKwargs: Pick<VonageSubscribeOptions, "onAudioDataCb"> = this
         ._wantsIndividualAudio
-        ? {
-            onAudioDataCb: (subscriber, audioData) =>
-              this._onSubscriberAudioDataCb(subscriber, audioData),
-          }
+        ? { onAudioDataCb: this._onSubscriberAudioDataCb }
         : {};
       logger.info(
         `Subscribing to stream ${stream.id} audio=${params.subscribeToAudio} ` +
@@ -1247,9 +1274,8 @@ export class VonageClient {
           onErrorCb,
           onConnectedCb,
           onDisconnectedCb: onSubscriberDisconnectedCb,
-          onRenderFrameCb: (subscriber, frame) => this._onSubscriberVideoDataCb(subscriber, frame),
-          onCaptionTextCb: (subscriber, captionData) =>
-            this._onSubscriberCaptionTextCb(subscriber, captionData),
+          onRenderFrameCb: this._onSubscriberVideoDataCb,
+          onCaptionTextCb: this._onSubscriberCaptionTextCb,
           ...subscriberAudioKwargs,
         })
       ) {
@@ -1261,7 +1287,7 @@ export class VonageClient {
     };
 
     try {
-      await waitFor(() => process(), VIDEO_CONNECTOR_TIMEOUT);
+      await waitFor(() => process(), videoConnectorTimeout);
     } catch (e) {
       if (e instanceof TimeoutError) {
         logger.error(`Timeout subscribing to Vonage stream ${stream.id}`);
@@ -1290,10 +1316,9 @@ export class VonageClient {
           hasVideo: this._params.videoOutEnabled,
           enableCaptions: this._params.publisherEnableCaptions,
         },
-        onErrorCb: (publisher, description, code) =>
-          this._onPublisherErrorCb(publisher, description, code),
-        onStreamCreatedCb: (publisher) => this._onPublisherStreamCreatedCb(publisher),
-        onStreamDestroyedCb: (publisher) => this._onPublisherStreamDestroyedCb(publisher),
+        onErrorCb: this._onPublisherErrorCb,
+        onStreamCreatedCb: this._onPublisherStreamCreatedCb,
+        onStreamDestroyedCb: this._onPublisherStreamDestroyedCb,
       });
     } else {
       logger.info(`No audio or video to publish for session ${this._sessionId}`);

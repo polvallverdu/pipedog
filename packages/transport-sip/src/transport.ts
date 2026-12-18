@@ -298,7 +298,7 @@ export class SIPInputTransport extends BaseInputTransport {
   #receiveAudioTask: Task<unknown> | null = null;
   #receiveVideoTask: Task<unknown> | null = null;
   #resampler = new _CallResampler();
-  #streaming = false;
+  protected _streaming = false;
 
   /**
    * Initialize the input transport.
@@ -330,21 +330,21 @@ export class SIPInputTransport extends BaseInputTransport {
   /** Mark the transport ready, then start the audio reader. */
   override async start(frame: StartFrame): Promise<void> {
     await super.start(frame);
-    this.#streaming = this._params.audioInStreamOnStart;
+    this._streaming = this._params.audioInStreamOnStart;
     // Readiness must precede the reader: the input audio queue only exists after
     // setTransportReady().
     await this.setTransportReady(frame);
     if (this._params.audioInEnabled && this.#receiveAudioTask === null) {
-      this.#receiveAudioTask = this.createTask(() => this.#receiveAudio());
+      this.#receiveAudioTask = this.createTask(() => this._receiveAudio());
     }
     if (this._params.videoInEnabled && this.#receiveVideoTask === null) {
-      this.#receiveVideoTask = this.createTask(() => this.#receiveVideo());
+      this.#receiveVideoTask = this.createTask(() => this._receiveVideo());
     }
   }
 
   /** Begin pushing received audio, when not streaming from start. */
   protected override async _startAudioInStreaming(): Promise<void> {
-    this.#streaming = true;
+    this._streaming = true;
   }
 
   /** Stop the reader and release the shared connection. */
@@ -384,7 +384,7 @@ export class SIPInputTransport extends BaseInputTransport {
     }
   }
 
-  async #receiveVideo(): Promise<void> {
+  async _receiveVideo(): Promise<void> {
     // Poll at the configured frame pacing; the call delivers newest-frame semantics, so polling
     // faster than the sender's fps just returns null between frames.
     const pollSecs = 1 / (Number(this._params.videoOutFramerate) || 30);
@@ -404,14 +404,14 @@ export class SIPInputTransport extends BaseInputTransport {
     }
   }
 
-  async #receiveAudio(): Promise<void> {
+  protected async _receiveAudio(): Promise<void> {
     // Expected conditions (no call, audio not active, renegotiation) are absorbed by the
     // connection's media taps; anything escaping here is unexpected, and dying silently would
     // leave the pipeline deaf — surface it as a pipeline error instead.
     try {
       while (true) {
         await sleep(AUDIO_IN_POLL_SECS);
-        if (!this.#streaming) continue;
+        if (!this._streaming) continue;
         const info = this.#connection.audioInfo();
         if (info === null || !info.rxSampleRate) continue;
         const rxRate = info.rxSampleRate;
@@ -665,12 +665,12 @@ export interface SIPDialoutSettings {
  */
 export class SIPTransport extends BaseTransport {
   #connection: SIPConnection;
-  #params: SIPParams;
-  #input: SIPInputTransport | null = null;
-  #output: SIPOutputTransport | null = null;
+  protected _params: SIPParams;
+  protected _input: SIPInputTransport | null = null;
+  protected _output: SIPOutputTransport | null = null;
 
-  #dialInSessionId = "";
-  #dialOutSessionId = "";
+  protected _dialInSessionId = "";
+  protected _dialOutSessionId = "";
   #dialoutProgressed = false;
   #otherParticipantHasJoined = false;
   #left = false;
@@ -690,9 +690,9 @@ export class SIPTransport extends BaseTransport {
   ) {
     super({ inputName: options.inputName ?? null, outputName: options.outputName ?? null });
     this.#connection = connection;
-    this.#params = params ?? new SIPParams();
+    this._params = params ?? new SIPParams();
     for (const name of ["audioInChannels", "audioOutChannels"] as const) {
-      const value = this.#params[name];
+      const value = this._params[name];
       if (value !== 1 && value !== 2) {
         throw new Error(`SIPParams.${name} must be 1 or 2`);
       }
@@ -700,10 +700,10 @@ export class SIPTransport extends BaseTransport {
 
     // The call's video geometry must match what the base sender produces; align the (not yet
     // connected) connection with the params — a late mismatch throws in configureVideo.
-    if (this.#params.videoOutEnabled) {
+    if (this._params.videoOutEnabled) {
       connection.configureVideo(
-        [this.#params.videoOutWidth, this.#params.videoOutHeight],
-        Number(this.#params.videoOutFramerate),
+        [this._params.videoOutWidth, this._params.videoOutHeight],
+        Number(this._params.videoOutFramerate),
       );
     }
 
@@ -761,18 +761,18 @@ export class SIPTransport extends BaseTransport {
 
   /** The input frame processor, created on first use. */
   input(): FrameProcessor {
-    if (this.#input === null) {
-      this.#input = new SIPInputTransport(this, this.#connection, this.#params);
+    if (this._input === null) {
+      this._input = new SIPInputTransport(this, this.#connection, this._params);
     }
-    return this.#input;
+    return this._input;
   }
 
   /** The output frame processor, created on first use. */
   output(): FrameProcessor {
-    if (this.#output === null) {
-      this.#output = new SIPOutputTransport(this, this.#connection, this.#params);
+    if (this._output === null) {
+      this._output = new SIPOutputTransport(this, this.#connection, this._params);
     }
-    return this.#output;
+    return this._output;
   }
 
   //
@@ -797,10 +797,10 @@ export class SIPTransport extends BaseTransport {
     let uri = s.sipUri;
     const phone = s.phoneNumber;
     if (!uri && phone) {
-      if (!this.#params.trunk) {
+      if (!this._params.trunk) {
         return ["", "phoneNumber dial-out requires SIPParams.trunk"];
       }
-      uri = `sip:${phone}@${this.#params.trunk}`;
+      uri = `sip:${phone}@${this._params.trunk}`;
     }
     if (!uri) {
       return ["", "settings must include 'sipUri' or 'phoneNumber'"];
@@ -817,7 +817,7 @@ export class SIPTransport extends BaseTransport {
       logger.error(`${this} unable to start dialout: ${errorText(e)}`);
       return ["", errorText(e)];
     }
-    this.#dialOutSessionId = sessionId;
+    this._dialOutSessionId = sessionId;
     this.#dialoutProgressed = false;
     return [sessionId, null];
   }
@@ -884,7 +884,7 @@ export class SIPTransport extends BaseTransport {
     settings: { tones?: string; sessionId?: string; method?: string } | null,
   ): Promise<string | null> {
     const s = settings ?? {};
-    const sessionId = s.sessionId || this.#dialOutSessionId || this.#dialInSessionId;
+    const sessionId = s.sessionId || this._dialOutSessionId || this._dialInSessionId;
     if (!sessionId) {
       return "Can't send DTMF if 'sessionId' is not set";
     }
@@ -989,7 +989,7 @@ export class SIPTransport extends BaseTransport {
    */
   async sipAttendedTransfer(settings: SIPTransferSettings | null): Promise<string | null> {
     const s = settings ?? {};
-    const sessionId = s.sessionId || this.#dialOutSessionId || this.#dialInSessionId;
+    const sessionId = s.sessionId || this._dialOutSessionId || this._dialInSessionId;
     if (!sessionId) {
       return "Can't transfer SIP call if 'sessionId' is not set";
     }
@@ -1114,7 +1114,7 @@ export class SIPTransport extends BaseTransport {
 
   async #refer(settings: SIPTransferSettings | null): Promise<string | null> {
     const s = settings ?? {};
-    const sessionId = s.sessionId || this.#dialOutSessionId || this.#dialInSessionId;
+    const sessionId = s.sessionId || this._dialOutSessionId || this._dialInSessionId;
     if (!sessionId) {
       return "Can't transfer SIP call if 'sessionId' is not set";
     }
@@ -1180,9 +1180,9 @@ export class SIPTransport extends BaseTransport {
   }
 
   async #onIncoming(connection: SIPConnection, data: Record<string, any>): Promise<void> {
-    this.#dialInSessionId = data.sessionId || "";
-    if (!this.#params.autoAnswer) return;
-    const video = this.#params.videoInEnabled || this.#params.videoOutEnabled;
+    this._dialInSessionId = data.sessionId || "";
+    if (!this._params.autoAnswer) return;
+    const video = this._params.videoInEnabled || this._params.videoOutEnabled;
     try {
       await connection.answer({ video });
     } catch (e) {
@@ -1223,8 +1223,8 @@ export class SIPTransport extends BaseTransport {
     }
     await this._callEventHandler("on_participant_joined", participant);
     await this._callEventHandler("on_client_connected", participant);
-    if (this.#input) {
-      await this.#input.pushFrame(new ClientConnectedFrame());
+    if (this._input) {
+      await this._input.pushFrame(new ClientConnectedFrame());
     }
   }
 
@@ -1241,7 +1241,7 @@ export class SIPTransport extends BaseTransport {
     // it from a hangup — and a caller hangup racing the REFER is correctly not flagged.
     const transferred = Boolean(data.transferred);
     if (data.direction === "in") {
-      this.#dialInSessionId = "";
+      this._dialInSessionId = "";
       const stopped: Record<string, any> = {};
       for (const [k, v] of Object.entries(data)) {
         if (k !== "established" && k !== "direction" && k !== "transferred") stopped[k] = v;
@@ -1251,7 +1251,7 @@ export class SIPTransport extends BaseTransport {
       }
       await this._callEventHandler("on_dialin_stopped", stopped);
     } else {
-      this.#dialOutSessionId = "";
+      this._dialOutSessionId = "";
       // Fire unconditionally, mirroring on_dialin_stopped above: a dial-out that closes before
       // connect (never established) must still signal its end, or a bot that tears down on this
       // event would hang on the close.
@@ -1267,7 +1267,7 @@ export class SIPTransport extends BaseTransport {
   }
 
   async #onCallFailed(_connection: SIPConnection, data: Record<string, any>): Promise<void> {
-    this.#dialOutSessionId = "";
+    this._dialOutSessionId = "";
     const error = {
       sessionId: data.sessionId ?? null,
       errorMsg: data.message ?? "",
@@ -1299,8 +1299,8 @@ export class SIPTransport extends BaseTransport {
       logger.debug(`${this} dropping non-keypad DTMF digit: '${digitEvent.digit}'`);
       return;
     }
-    if (this.#input) {
-      await this.#input.pushFrame(new InputDTMFFrame({ button }));
+    if (this._input) {
+      await this._input.pushFrame(new InputDTMFFrame({ button }));
     }
   }
 

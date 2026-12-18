@@ -202,6 +202,12 @@ export interface WebsocketConnectOptions {
    * on other runtimes pass a `webSocketFactory` that can send them.
    */
   additionalHeaders?: Record<string, string> | null;
+  /**
+   * Maximum size, in bytes, of a received message (`max_size` in
+   * `websockets`). Informational: the standard `WebSocket` has no message
+   * limit, so it is not enforced.
+   */
+  maxSize?: number | null;
   /** Subprotocols to request. */
   subprotocols?: string[] | null;
   /**

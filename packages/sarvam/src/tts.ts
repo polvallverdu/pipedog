@@ -348,6 +348,8 @@ export class SarvamHttpTTSSettings extends TTSSettings {
     ...TTSSettings._aliases,
     speaker: "voice",
     target_language_code: "language",
+    // The option name as TypeScript callers write it.
+    targetLanguageCode: "language",
   };
 
   constructor(options: SarvamHttpTTSSettingsOptions = {}) {

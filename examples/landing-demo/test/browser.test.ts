@@ -16,7 +16,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
-import { type Fakes, fakeVars, startFakes } from "./fakes.ts";
+import { type Fakes, fakeVars, startFakes, wavWithShortPauses } from "./fakes.ts";
 import {
   EXAMPLE,
   printProblems,
@@ -108,7 +108,8 @@ beforeAll(async () => {
     join(EXAMPLE, "..", "test-mocks", "assets", "capital_question.wav"),
   );
   const micFile = join(mkdtempSync(join(tmpdir(), "landing-demo-mic-")), "mic.wav");
-  writeFileSync(micFile, withSilence(question, 20));
+  // Inner pauses shortened, so the VAD never hears the user stop mid-question (see withShortPauses).
+  writeFileSync(micFile, withSilence(wavWithShortPauses(question), 20));
   worker = await startWranglerDev({
     vars: [
       "ANTHROPIC_API_KEY:test-anthropic-key",

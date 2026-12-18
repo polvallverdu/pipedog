@@ -4,7 +4,7 @@
 //
 // Ported from pipecat: tests/cli/test_init_agent_ready.py
 
-// Tests for `pipedog init`: initializing a project (AGENTS.md + CLAUDE.md).
+// Tests for `pipedog init`: initializing a project (AGENTS.md).
 //
 // DIVERGENCE: the questions are scripted through a `Prompter` (upstream stubs questionary), the
 // directory prompt of a bare `init` runs only on a terminal (a piped `init` writes the guide into
@@ -28,7 +28,8 @@ describe("TestInitAgentReady", () => {
     expect(result.code, result.output).toEqual(0);
     expect(read(target, "AGENTS.md").trim()).not.toEqual("");
     expect(read(target, "AGENTS.md")).toContain("pipedog init");
-    expect(read(target, "CLAUDE.md").trim()).toEqual("@AGENTS.md");
+    // No CLAUDE.md pointer: Claude Code reads AGENTS.md natively.
+    expect(existsSync(join(target, "CLAUDE.md"))).toBe(false);
     // Developer guidance: prompt-writing help with a copyable example prompt.
     const gettingStarted = read(target, "GETTING_STARTED.md");
     expect(gettingStarted).toContain("first prompt");
@@ -119,12 +120,10 @@ describe("TestInitAgentReady", () => {
     const target = tmpDir();
     await cli(["init", target]);
     writeFileSync(join(target, "AGENTS.md"), "stale agents");
-    writeFileSync(join(target, "CLAUDE.md"), "# my own claude config");
     const result = await cli(["init", target, "--overwrite-guide"]);
     expect(result.code, result.output).toEqual(0);
-    // Both are replaced with the current templates.
+    // It is replaced with the current template.
     expect(read(target, "AGENTS.md")).toContain("pipedog init");
-    expect(read(target, "CLAUDE.md").trim()).toEqual("@AGENTS.md");
   });
 
   test("test_scaffold_flags_build_in_place", async () => {
@@ -203,7 +202,7 @@ describe("TestInitAgentReady", () => {
     const project = join(cwd, "pipedog-quickstart");
     // Coding-agent guide files...
     expect(existsSync(join(project, "AGENTS.md"))).toBe(true);
-    expect(read(project, "CLAUDE.md").trim()).toEqual("@AGENTS.md");
+    expect(existsSync(join(project, "CLAUDE.md"))).toBe(false);
     // ...plus a runnable bot in the same directory.
     expect(existsSync(join(project, "server", "bot.ts"))).toBe(true);
   });
@@ -241,13 +240,11 @@ describe("TestBuildMethodRouting", () => {
       "web",
       "none",
       "smallwebrtc",
-      false,
       "cascade",
       "deepgram_stt",
       "openai_llm",
       "cartesia_tts",
       "bun",
-      false,
       false,
       false,
     ]);
@@ -260,7 +257,7 @@ describe("TestBuildMethodRouting", () => {
     expect(existsSync(join(target, "GETTING_STARTED.md"))).toBe(false);
     // ...but the core coding-agent guide files are still written.
     expect(existsSync(join(target, "AGENTS.md"))).toBe(true);
-    expect(existsSync(join(target, "CLAUDE.md"))).toBe(true);
+    expect(existsSync(join(target, "CLAUDE.md"))).toBe(false);
   });
 
   test("test_agent_branch_does_not_scaffold", async () => {
@@ -321,7 +318,7 @@ describe("TestBundledGuide", () => {
   // The guide must ship and be release-clean (catches packaging + content regressions).
 
   test("test_bundled_files_exist", () => {
-    for (const file of ["AGENTS.md", "CLAUDE.md", "GETTING_STARTED.md"]) {
+    for (const file of ["AGENTS.md", "GETTING_STARTED.md"]) {
       expect(existsSync(join(AGENT_TEMPLATES, file))).toBe(true);
     }
   });
@@ -337,8 +334,9 @@ describe("TestBundledGuide", () => {
     expect(text).not.toContain("TODO(release)");
   });
 
-  test("test_claude_is_agents_import", () => {
-    expect(template("CLAUDE.md").trim()).toEqual("@AGENTS.md");
+  test("test_no_claude_pointer_is_bundled", () => {
+    // Claude Code reads AGENTS.md natively, so there is no CLAUDE.md import to ship.
+    expect(existsSync(join(AGENT_TEMPLATES, "CLAUDE.md"))).toBe(false);
   });
 
   test("test_getting_started_is_release_clean", () => {

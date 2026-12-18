@@ -621,11 +621,16 @@ export class FlowConfigNode {
   flow: string | null;
   returnTo: string | null;
   /** Whether `taskMessages` was given (pydantic's `model_fields_set`). */
-  protected _taskMessagesSet: boolean;
+  // Not enumerable: pydantic's equality ignores `model_fields_set`.
+  declare protected _taskMessagesSet: boolean;
 
   /** @throws ValidationError If the node's shape is invalid. */
   constructor(options: FlowConfigNodeOptions = {}) {
-    this._taskMessagesSet = options.taskMessages !== undefined;
+    Object.defineProperty(this, "_taskMessagesSet", {
+      value: options.taskMessages !== undefined,
+      enumerable: false,
+      writable: true,
+    });
     this.taskMessages = options.taskMessages ?? [];
     this.roleMessage = options.roleMessage ?? null;
     this.functions = options.functions ?? [];

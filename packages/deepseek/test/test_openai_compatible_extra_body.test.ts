@@ -23,8 +23,9 @@ import {
   OPENAI_NOT_GIVEN,
   type OpenAILLMInvocationParams,
 } from "@pipedog/core/adapters/llm/services/open_ai_adapter";
-import { NOT_GIVEN } from "@pipedog/core/utils/types";
-import { BaseOpenAILLMService } from "@pipedog/openai/base_llm";
+import { LLMUpdateSettingsFrame } from "@pipedog/core/frames/frames";
+import { runTest } from "@pipedog/core/tests/utils";
+import type { BaseOpenAILLMService } from "@pipedog/openai/base_llm";
 import { InceptionLLMService } from "../../inception/src/llm.ts";
 import { OpenRouterLLMService } from "../../openrouter/src/llm.ts";
 import { SarvamLLMService } from "../../sarvam/src/llm.ts";
@@ -66,25 +67,6 @@ function buildParams(
   return service.buildChatCompletionParams(invocation());
 }
 
-test("test_merge_extra_body_omits_unset_and_none", () => {
-  let params: Record<string, any> = {};
-  BaseOpenAILLMService._mergeExtraBody(params, { a: 1, b: null, c: NOT_GIVEN });
-  expect(params).toEqual({ extra_body: { a: 1 } });
-
-  params = {};
-  BaseOpenAILLMService._mergeExtraBody(params, { a: null });
-  expect("extra_body" in params).toBe(false);
-});
-
-test("test_merge_extra_body_user_wins_and_is_not_modified", () => {
-  const userExtraBody = { a: "user", u: 1 };
-  const params: Record<string, any> = { extra_body: userExtraBody };
-  BaseOpenAILLMService._mergeExtraBody(params, { a: "service", s: 2 });
-
-  expect(params.extra_body).toEqual({ a: "user", u: 1, s: 2 });
-  expect(userExtraBody).toEqual({ a: "user", u: 1 });
-});
-
 test("test_together_reasoning_unset_by_default", () => {
   const params = buildParams(TogetherLLMService);
   expect("extra_body" in params).toBe(false);
@@ -123,6 +105,18 @@ test("test_grok_settings_extra_reasoning_effort_wins", () => {
     new GrokLLMService.Settings({ reasoningEffort: "low", extra: { reasoning_effort: "high" } }),
   );
   expect(params.reasoning_effort).toBe("high");
+});
+
+test("test_grok_guidelines_unset_by_default", () => {
+  const params = buildParams(GrokLLMService);
+  expect("extra_body" in params).toBe(false);
+});
+
+test("test_grok_guidelines_in_extra_body", () => {
+  const guidelines = [{ type: "policy", category: "profanity", behavior: "decline" }];
+  const params = buildParams(GrokLLMService, new GrokLLMService.Settings({ guidelines }));
+  expect("guidelines" in params).toBe(false);
+  expect(params.extra_body).toEqual({ guidelines });
 });
 
 test("test_deepseek_disables_thinking_by_default", () => {
@@ -251,14 +245,23 @@ test("test_openrouter_provider_updates_at_runtime", async () => {
       }),
   );
 
-  const changed = await service._updateSettings(
-    OpenRouterLLMService.Settings.fromMapping({ provider: { sort: "latency" } }),
-  );
-  expect("provider" in changed).toBe(true);
+  await runTest(service, {
+    framesToSend: [
+      new LLMUpdateSettingsFrame({
+        delta: OpenRouterLLMService.Settings.fromMapping({ provider: { sort: "latency" } }),
+      }),
+    ],
+  });
   let params = service.buildChatCompletionParams(invocation());
   expect(params.extra_body).toEqual({ provider: { sort: "latency" } });
 
-  await service._updateSettings(new OpenRouterLLMService.Settings({ provider: null }));
+  await runTest(service, {
+    framesToSend: [
+      new LLMUpdateSettingsFrame({
+        delta: new OpenRouterLLMService.Settings({ provider: null }),
+      }),
+    ],
+  });
   params = service.buildChatCompletionParams(invocation());
   expect("extra_body" in params).toBe(false);
 });

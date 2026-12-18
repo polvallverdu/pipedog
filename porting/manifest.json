@@ -20993,8 +20993,8 @@
         "pipecat.services.sarvam.tts"
       ],
       "needsModules": 157,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "5 pass, 0 fail, 2 skip, 0 todo"
     },
     {
       "file": "tests/test_aic_filter.py",
@@ -21006,8 +21006,8 @@
         "pipecat.frames.frames"
       ],
       "needsModules": 126,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "45 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_aic_quail_vad.py",
@@ -21018,8 +21018,8 @@
         "pipecat.audio.vad.aic_quail_vad"
       ],
       "needsModules": 10,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "35 pass, 0 fail, 4 skip, 0 todo"
     },
     {
       "file": "tests/test_aic_tyto_observer.py",
@@ -21036,8 +21036,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 129,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "18 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_amazon_connect_helpers.py",
@@ -21048,8 +21048,8 @@
         "pipecat.serializers.amazon_connect"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_amazon_connect_serializer.py",
@@ -21063,8 +21063,8 @@
         "pipecat.services.llm_service"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "92 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_anthropic_llm_context_conversion.py",
@@ -21078,8 +21078,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 131,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "6 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_anthropic_sampling_settings.py",
@@ -21091,8 +21091,8 @@
         "pipecat.services.anthropic.llm"
       ],
       "needsModules": 130,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "4 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_anthropic_stop_reason.py",
@@ -21106,8 +21106,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 131,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "15 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_anthropic_thinking_defaults.py",
@@ -21121,8 +21121,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 131,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "26 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_app_resources.py",
@@ -21163,8 +21163,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "175 pass, 0 fail, 3 skip, 0 todo"
     },
     {
       "file": "tests/test_assemblyai_sync_stt.py",
@@ -21181,8 +21181,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "36 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_assemblyai_tts.py",
@@ -21198,8 +21198,8 @@
         "pipecat.transcriptions.language"
       ],
       "needsModules": 148,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "73 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_async_generator.py",
@@ -21363,8 +21363,8 @@
         "pipecat.services.aws.stt"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "5 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_aws_bedrock_llm_context_conversion.py",
@@ -21392,8 +21392,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "7 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_aws_credentials.py",
@@ -21422,8 +21422,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_aws_stt_language.py",
@@ -21452,8 +21452,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "18 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_azure_realtime.py",
@@ -21465,8 +21465,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "2 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_azure_stt.py",
@@ -21480,8 +21480,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_azure_tts.py",
@@ -21496,8 +21496,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "11 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_azure_tts_expression.py",
@@ -21512,8 +21512,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "14 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_azure_voice_live_adapter.py",
@@ -21527,8 +21527,8 @@
         "pipecat.processors.aggregators.llm_context"
       ],
       "needsModules": 128,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_azure_voice_live_events.py",
@@ -21540,8 +21540,8 @@
         "pipecat.services.azure.voice_live.events"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "9 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_azure_voice_live_frames.py",
@@ -21556,8 +21556,8 @@
         "pipecat.services.azure.voice_live.events"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "40 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_azure_voice_live_service.py",
@@ -21576,8 +21576,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "48 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_azure_voice_live_text_turns.py",
@@ -21591,8 +21591,8 @@
         "pipecat.services.azure.voice_live.events"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "11 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_azure_voice_live_tools.py",
@@ -21765,8 +21765,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 147,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "34 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_bot_capabilities.py",
@@ -21787,8 +21787,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "15 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_bot_speech_observer.py",
@@ -21872,8 +21872,8 @@
         "pipecat.bus.network.redis"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": ""
+      "status": "skipped",
+      "notes": "0 pass, 0 fail, 3 skip, 0 todo"
     },
     {
       "file": "tests/test_camb_tts_expression.py",
@@ -21891,8 +21891,8 @@
         "pipecat.utils.text.base_text_aggregator"
       ],
       "needsModules": 129,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "14 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_cartesia_stt.py",
@@ -21906,8 +21906,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "15 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_cartesia_tts.py",
@@ -21926,8 +21926,8 @@
         "pipecat.utils.string"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "86 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_cartesia_turns_stt.py",
@@ -21942,8 +21942,8 @@
         "pipecat.turns.user_turn_strategies"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "28 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_cartesia_turns_stt_reconnect.py",
@@ -21960,8 +21960,8 @@
         "pipecat.utils.network"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "11 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_cerebras_llm.py",
@@ -22036,8 +22036,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 128,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "45 pass, 0 fail, 5 skip, 0 todo"
     },
     {
       "file": "tests/test_classifiers_hume.py",
@@ -22121,8 +22121,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 129,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "9 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_classifiers_voice.py",
@@ -22137,8 +22137,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 129,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "32 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_classifiers_zoom_decisions.py",
@@ -22153,8 +22153,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 129,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "39 pass, 0 fail, 4 skip, 0 todo"
     },
     {
       "file": "tests/test_compile_phrase_pattern.py",
@@ -22231,8 +22231,8 @@
         "pipecat.transports.daily.utils"
       ],
       "needsModules": 1,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "11 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_daily_sip_clients.py",
@@ -22243,8 +22243,8 @@
         "pipecat.transports.daily.utils"
       ],
       "needsModules": 1,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "13 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_daily_transport.py",
@@ -22262,8 +22262,8 @@
         "pipecat.workers.runner"
       ],
       "needsModules": 129,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "52 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_daily_transport_service.py",
@@ -22287,8 +22287,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 150,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "4 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_deepgram_flux_sagemaker_stt.py",
@@ -22301,8 +22301,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 136,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "2 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_deepgram_flux_sagemaker_tts.py",
@@ -22315,8 +22315,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "5 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_deepgram_flux_stt.py",
@@ -22337,8 +22337,8 @@
         "pipecat.workers.runner"
       ],
       "needsModules": 137,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "53 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_deepgram_flux_stt_reconnect.py",
@@ -22355,8 +22355,8 @@
         "pipecat.utils.network"
       ],
       "needsModules": 136,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "13 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_deepgram_flux_tts.py",
@@ -22376,8 +22376,8 @@
         "pipecat.workers.runner"
       ],
       "needsModules": 164,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "27 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_deepgram_llm.py",
@@ -22393,8 +22393,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_deepgram_sagemaker_stt.py",
@@ -22406,8 +22406,8 @@
         "pipecat.services.deepgram.sagemaker.stt"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "8 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_deepgram_sagemaker_tts.py",
@@ -22423,8 +22423,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 151,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_deepgram_segmented_stt.py",
@@ -22441,8 +22441,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "39 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_deepgram_stt.py",
@@ -22459,8 +22459,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "24 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_deepgram_tts.py",
@@ -22476,8 +22476,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "6 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_default_vad.py",
@@ -22614,8 +22614,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 151,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "57 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_elevenlabs_stt.py",
@@ -22631,8 +22631,8 @@
         "pipecat.transcriptions.language"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "27 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_elevenlabs_tts.py",
@@ -22654,8 +22654,8 @@
         "pipecat.utils.string"
       ],
       "needsModules": 150,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "47 pass, 0 fail, 4 skip, 0 todo"
     },
     {
       "file": "tests/test_empty_user_turn.py",
@@ -22728,8 +22728,8 @@
         "pipecat.workers.runner"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_evals_conversation.py",
@@ -22797,8 +22797,8 @@
         "pipecat.evals.judge"
       ],
       "needsModules": 163,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "52 pass, 0 fail, 3 skip, 0 todo"
     },
     {
       "file": "tests/test_evals_judge_jev.py",
@@ -22811,8 +22811,8 @@
         "pipecat.evals.judge"
       ],
       "needsModules": 165,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "13 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_evals_scenario.py",
@@ -22823,8 +22823,8 @@
         "pipecat.evals.scenario"
       ],
       "needsModules": 167,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "89 pass, 0 fail, 5 skip, 0 todo"
     },
     {
       "file": "tests/test_evals_serializer.py",
@@ -22838,8 +22838,8 @@
         "pipecat.processors.frameworks.rtvi.observer"
       ],
       "needsModules": 128,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "34 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_evals_services.py",
@@ -22861,8 +22861,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 163,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "20 pass, 0 fail, 8 skip, 0 todo"
     },
     {
       "file": "tests/test_evals_session.py",
@@ -22904,8 +22904,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 207,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "228 pass, 0 fail, 7 skip, 0 todo"
     },
     {
       "file": "tests/test_evals_simulation.py",
@@ -22925,8 +22925,8 @@
         "pipecat.services.llm_service"
       ],
       "needsModules": 205,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "60 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_evals_simulation_judge.py",
@@ -22940,8 +22940,8 @@
         "pipecat.evals.simulation_judge"
       ],
       "needsModules": 170,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "7 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_evals_suite.py",
@@ -22954,8 +22954,8 @@
         "pipecat.evals.suite"
       ],
       "needsModules": 206,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "46 pass, 0 fail, 5 skip, 0 todo"
     },
     {
       "file": "tests/test_evals_transport.py",
@@ -22974,8 +22974,8 @@
         "pipecat.workers.runner"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "7 pass, 0 fail, 3 skip, 0 todo"
     },
     {
       "file": "tests/test_exotel_serializer.py",
@@ -22987,8 +22987,8 @@
         "pipecat.serializers.exotel"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "5 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_expression_formatter.py",
@@ -23006,8 +23006,8 @@
         "pipecat.utils.text.skip_tags_aggregator"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "70 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_expression_instructions.py",
@@ -23034,8 +23034,8 @@
         "pipecat.services.fal.stt"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_fastapi_websocket.py",
@@ -23049,8 +23049,8 @@
         "pipecat.transports.websocket.fastapi"
       ],
       "needsModules": 130,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "in_progress",
+      "notes": ""
     },
     {
       "file": "tests/test_file_resolver.py",
@@ -23071,8 +23071,8 @@
         "pipecat.utils.security.ssrf"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "39 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_file_storage.py",
@@ -23119,8 +23119,8 @@
         "pipecat.utils.types"
       ],
       "needsModules": 148,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "23 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_flows_actions.py",
@@ -23138,8 +23138,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "19 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_flows_adapters.py",
@@ -23162,8 +23162,8 @@
         "pipecat.flows"
       ],
       "needsModules": 139,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "67 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_flows_context_strategies.py",
@@ -23181,8 +23181,8 @@
         "pipecat.services.openai.llm"
       ],
       "needsModules": 164,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "12 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_flows_direct_functions.py",
@@ -23210,8 +23210,8 @@
         "pipecat.services.openai.llm"
       ],
       "needsModules": 145,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "74 pass, 0 fail, 4 skip, 0 todo"
     },
     {
       "file": "tests/test_flows_manager.py",
@@ -23232,8 +23232,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 158,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "51 pass, 0 fail, 3 skip, 0 todo"
     },
     {
       "file": "tests/test_frame_adapters.py",
@@ -23439,8 +23439,8 @@
         "pipecat.processors.aggregators.llm_context"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "26 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_gemini_live_connection_errors.py",
@@ -23454,8 +23454,8 @@
         "pipecat.services.google.gemini_live.llm"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "7 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_gemini_live_interaction_status.py",
@@ -23473,8 +23473,8 @@
         "pipecat.services.google.gemini_live.llm"
       ],
       "needsModules": 151,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "45 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_gemini_live_language.py",
@@ -23487,8 +23487,8 @@
         "pipecat.transcriptions.language"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "4 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_gemini_live_system_instruction.py",
@@ -23502,8 +23502,8 @@
         "pipecat.services.google.gemini_live.llm"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "4 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_gemini_live_tracing.py",
@@ -23531,8 +23531,8 @@
         "pipecat.services.google.gemini_live.llm"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "9 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_gemini_stt.py",
@@ -23547,8 +23547,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "17 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_gemini_tts.py",
@@ -23562,8 +23562,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "18 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_gemini_tts_expression.py",
@@ -23580,8 +23580,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "8 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_get_llm_invocation_params.py",
@@ -23612,8 +23612,8 @@
         "pipecat.utils.file_resolver"
       ],
       "needsModules": 156,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "225 pass, 0 fail, 2 skip, 0 todo"
     },
     {
       "file": "tests/test_gladia_stt.py",
@@ -23628,8 +23628,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "22 pass, 0 fail, 7 skip, 0 todo"
     },
     {
       "file": "tests/test_google_finish_reason.py",
@@ -23655,8 +23655,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "1 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_google_image.py",
@@ -23680,8 +23680,8 @@
         "pipecat.services.google.image"
       ],
       "needsModules": 128,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "4 pass, 0 fail, 1 skip, 2 todo"
     },
     {
       "file": "tests/test_google_interactions_llm.py",
@@ -23699,8 +23699,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "24 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_google_interactions_vertex_llm.py",
@@ -23712,8 +23712,8 @@
         "pipecat.services.google.interactions.vertex.llm"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "5 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_google_rtvi.py",
@@ -23728,8 +23728,8 @@
         "pipecat.services.google.rtvi"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "1 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_google_safety_settings.py",
@@ -23744,8 +23744,8 @@
         "pipecat.utils.types"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "6 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_google_stream_timeout.py",
@@ -23758,8 +23758,8 @@
         "pipecat.services.google.llm"
       ],
       "needsModules": 131,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "17 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_google_stt.py",
@@ -23774,8 +23774,8 @@
         "pipecat.transcriptions.language"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "23 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_google_stt_settings.py",
@@ -23790,8 +23790,8 @@
         "pipecat.transcriptions.language"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "4 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_google_thinking_defaults.py",
@@ -23806,8 +23806,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "37 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_google_token_usage.py",
@@ -23832,8 +23832,8 @@
         "pipecat.services.google.vertex.llm"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "12 pass, 0 fail, 2 skip, 0 todo"
     },
     {
       "file": "tests/test_gradium_server_logs.py",
@@ -23846,8 +23846,8 @@
         "pipecat.services.gradium.utils"
       ],
       "needsModules": 151,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "11 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_gradium_stt.py",
@@ -23863,8 +23863,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "33 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_gradium_tts.py",
@@ -23875,8 +23875,8 @@
         "pipecat.services.gradium.tts"
       ],
       "needsModules": 147,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_heygen_tts.py",
@@ -23893,8 +23893,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 147,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "23 pass, 0 fail, 3 skip, 0 todo"
     },
     {
       "file": "tests/test_heygen_video.py",
@@ -23910,8 +23910,8 @@
         "pipecat.transports.heygen.transport"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "6 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_idle_frame_processor.py",
@@ -23942,8 +23942,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_inworld_tts_auto_mode.py",
@@ -23957,8 +23957,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "5 pass, 0 fail, 2 skip, 0 todo"
     },
     {
       "file": "tests/test_inworld_tts_cancel.py",
@@ -23971,8 +23971,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "4 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_inworld_tts_contexts.py",
@@ -23985,8 +23985,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_inworld_tts_expression.py",
@@ -24002,8 +24002,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "14 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_inworld_tts_language.py",
@@ -24029,8 +24029,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_ivr_navigation.py",
@@ -24045,8 +24045,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 129,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "9 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_jambonz_serializer.py",
@@ -24059,8 +24059,8 @@
         "pipecat.serializers.jambonz"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "33 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_job_group.py",
@@ -24090,8 +24090,8 @@
         "pipecat.services.keenable.search"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "11 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_koala_filter.py",
@@ -24102,8 +24102,8 @@
         "pipecat.audio.filters.koala_filter"
       ],
       "needsModules": 126,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "2 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_kokoro_tts_download.py",
@@ -24114,8 +24114,8 @@
         "pipecat.services.kokoro.tts"
       ],
       "needsModules": 146,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_kokoro_tts_language.py",
@@ -24139,8 +24139,8 @@
         "pipecat.services.kokoro.tts"
       ],
       "needsModules": 146,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "4 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_krisp_ip_user_turn_start_strategy.py",
@@ -24183,8 +24183,8 @@
         "pipecat.audio.filters.krisp_viva_availability"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "5 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_krisp_viva_filter.py",
@@ -24197,8 +24197,8 @@
         "pipecat.frames.frames"
       ],
       "needsModules": 126,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "38 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_krisp_viva_vad.py",
@@ -24211,8 +24211,8 @@
         "pipecat.audio.vad.vad_analyzer"
       ],
       "needsModules": 11,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "26 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_langchain.py",
@@ -24231,8 +24231,8 @@
         "pipecat.turns.user_turn_strategies"
       ],
       "needsModules": 144,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "2 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_lemonslice_transport.py",
@@ -24245,8 +24245,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 131,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "2 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_livekit_dtmf.py",
@@ -24259,8 +24259,8 @@
         "pipecat.transports.livekit.transport"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "6 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_livekit_transport.py",
@@ -24276,8 +24276,8 @@
         "pipecat.transports.livekit.transport"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "78 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_llm_classifier.py",
@@ -24293,8 +24293,8 @@
         "pipecat.services.openai.llm"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "23 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_llm_context.py",
@@ -24362,8 +24362,8 @@
         "pipecat.turns.user_turn_completion"
       ],
       "needsModules": 137,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "20 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_llm_extensions.py",
@@ -24400,8 +24400,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 142,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "7 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_llm_response.py",
@@ -24509,8 +24509,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 153,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "0 pass, 0 fail, 28 skip, 1 todo"
     },
     {
       "file": "tests/test_llm_token_usage_totals.py",
@@ -24525,8 +24525,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "7 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_llm_ttfb_normalization.py",
@@ -24541,8 +24541,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "4 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_llm_turn_completion_llm_extension.py",
@@ -24659,8 +24659,8 @@
         "pipecat.audio.turn.smart_turn.local_smart_turn_v3"
       ],
       "needsModules": 8,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_log_config.py",
@@ -24714,8 +24714,8 @@
         "pipecat.services.mcp_service"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "60 pass, 0 fail, 5 skip, 0 todo"
     },
     {
       "file": "tests/test_mem0.py",
@@ -24727,8 +24727,8 @@
         "pipecat.services.mem0.memory"
       ],
       "needsModules": 126,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "2 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_messages.py",
@@ -24761,8 +24761,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "22 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_minimax_tts_expression.py",
@@ -24778,8 +24778,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 148,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "7 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_minimax_tts_language.py",
@@ -24791,8 +24791,8 @@
         "pipecat.transcriptions.language"
       ],
       "needsModules": 147,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "5 pass, 0 fail, 4 skip, 0 todo"
     },
     {
       "file": "tests/test_minimax_tts_pronunciation_dict.py",
@@ -24815,8 +24815,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 148,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "2 pass, 0 fail, 5 skip, 0 todo"
     },
     {
       "file": "tests/test_mistral_llm.py",
@@ -24828,8 +24828,8 @@
         "pipecat.services.mistral.llm"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_mistral_stt_context_bias.py",
@@ -24866,8 +24866,8 @@
         "pipecat.adapters.tts.services.mistral_adapter"
       ],
       "needsModules": 3,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "9 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_moonshine_stt.py",
@@ -24902,8 +24902,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 159,
-      "status": "todo",
-      "notes": "upstream changed 5558d26dca..8c3558bd69; re-port the diff."
+      "status": "ported",
+      "notes": "159 pass, 0 fail, 14 skip, 17 todo"
     },
     {
       "file": "tests/test_nova_sonic_usage_metrics.py",
@@ -24919,8 +24919,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "4 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_novita_llm.py",
@@ -24935,8 +24935,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "1 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_nvidia_llm.py",
@@ -24952,8 +24952,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_nvidia_omni_llm.py",
@@ -24972,8 +24972,8 @@
         "pipecat.utils.http"
       ],
       "needsModules": 136,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "70 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_nvidia_sagemaker_tts.py",
@@ -24986,8 +24986,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 148,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "1 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_nvidia_stt.py",
@@ -25004,8 +25004,8 @@
         "pipecat.utils.string"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "31 pass, 0 fail, 4 skip, 0 todo"
     },
     {
       "file": "tests/test_nvidia_tts.py",
@@ -25017,8 +25017,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 146,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "1 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_ollama_llm.py",
@@ -25030,8 +25030,8 @@
         "pipecat.services.ollama.llm"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_compatible_api_key.py",
@@ -25068,8 +25068,8 @@
         "pipecat.services.xai.llm"
       ],
       "needsModules": 170,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "61 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_compatible_extra_body.py",
@@ -25088,8 +25088,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 140,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "20 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_compatible_token_usage.py",
@@ -25111,8 +25111,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 142,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "42 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_http_client.py",
@@ -25125,8 +25125,8 @@
         "pipecat.services.openai.tts"
       ],
       "needsModules": 154,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "5 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_image_gen.py",
@@ -25138,8 +25138,8 @@
         "pipecat.services.openai.image"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "9 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_live_service.py",
@@ -25168,8 +25168,8 @@
         "pipecat.workers.runner"
       ],
       "needsModules": 159,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "52 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_llm_cleanup.py",
@@ -25182,8 +25182,8 @@
         "pipecat.services.openai.llm"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "1 pass, 0 fail, 3 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_llm_timeout.py",
@@ -25201,8 +25201,8 @@
         "pipecat.utils.http"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "22 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_realtime_audio_frames.py",
@@ -25215,8 +25215,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "5 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_realtime_events.py",
@@ -25228,8 +25228,8 @@
         "pipecat.services.openai.realtime.events"
       ],
       "needsModules": 128,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "4 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_realtime_reasoning.py",
@@ -25244,8 +25244,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_realtime_tts.py",
@@ -25260,8 +25260,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "14 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_realtime_usage_metrics.py",
@@ -25281,8 +25281,8 @@
         "pipecat.utils.tracing.tracing_context"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "7 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_realtime_user_audio.py",
@@ -25297,8 +25297,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_responses_cleanup.py",
@@ -25311,8 +25311,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "5 pass, 0 fail, 5 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_responses_http.py",
@@ -25329,8 +25329,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "32 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_responses_logging.py",
@@ -25360,8 +25360,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "72 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_stt.py",
@@ -25377,8 +25377,8 @@
         "pipecat.turns.user_turn_strategies"
       ],
       "needsModules": 136,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openai_tts.py",
@@ -25392,8 +25392,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "1 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_openclaw.py",
@@ -25410,8 +25410,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 130,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "28 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_pattern_pair_aggregator.py",
@@ -25460,8 +25460,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 136,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "25 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_pgmq_backends.py",
@@ -25475,8 +25475,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "9 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_pgmq_bus.py",
@@ -25494,8 +25494,8 @@
         "pipecat.workers.base_worker"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "20 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_pipecat_tone_reader.py",
@@ -25515,8 +25515,8 @@
         "pipecat.utils.models"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "13 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_pipecat_tone_tagger.py",
@@ -25541,8 +25541,8 @@
         "pipecat.utils.models"
       ],
       "needsModules": 142,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "39 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_pipecat_voice_reader.py",
@@ -25564,8 +25564,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 137,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "8 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_pipeline.py",
@@ -25639,8 +25639,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 147,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "8 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_plivo_tts.py",
@@ -25658,8 +25658,8 @@
         "pipecat.transcriptions.language"
       ],
       "needsModules": 148,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "46 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_pockettts_tts.py",
@@ -25764,8 +25764,8 @@
         "pipecat.serializers.protobuf"
       ],
       "needsModules": 128,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "6 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_provider_watch_scripts.py",
@@ -25791,8 +25791,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 137,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "6 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_realtime_intermediate_results.py",
@@ -25815,8 +25815,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 151,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "5 pass, 0 fail, 0 skip, 43 todo"
     },
     {
       "file": "tests/test_realtime_llm_service_tracing.py",
@@ -25833,8 +25833,8 @@
         "pipecat.utils.tracing.tracing_context"
       ],
       "needsModules": 141,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "4 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_realtime_service_tool_sync.py",
@@ -25871,8 +25871,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 146,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "5 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_realtime_tool_sync.py",
@@ -25886,8 +25886,8 @@
         "pipecat.services.openai.realtime.llm"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "2 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_redaction.py",
@@ -25917,8 +25917,8 @@
         "pipecat.workers.base_worker"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "8 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_registry.py",
@@ -25955,8 +25955,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 147,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "2 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_rime_realtime_parity.py",
@@ -25972,8 +25972,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "0 pass, 0 fail, 1 skip, 30 todo"
     },
     {
       "file": "tests/test_rime_realtime_playback.py",
@@ -26002,8 +26002,8 @@
         "pipecat.utils.async_tool_cancellation"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "6 pass, 0 fail, 4 skip, 72 todo"
     },
     {
       "file": "tests/test_rime_stt.py",
@@ -26018,8 +26018,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "11 pass, 0 fail, 2 skip, 0 todo"
     },
     {
       "file": "tests/test_rime_stt_protocol.py",
@@ -26033,8 +26033,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "0 pass, 0 fail, 0 skip, 19 todo"
     },
     {
       "file": "tests/test_rime_stt_stream.py",
@@ -26059,8 +26059,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 151,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "35 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_rime_tts.py",
@@ -26075,8 +26075,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 146,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "7 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_rime_v1_tts.py",
@@ -26092,8 +26092,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 147,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "64 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_rnnoise_cancellation.py",
@@ -26118,8 +26118,8 @@
         "pipecat.frames.frames"
       ],
       "needsModules": 126,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "5 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_rnnoise_resampling.py",
@@ -26132,8 +26132,8 @@
         "pipecat.frames.frames"
       ],
       "needsModules": 126,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "2 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_rtvi_client_serializer.py",
@@ -26145,8 +26145,8 @@
         "pipecat.serializers.rtvi_client"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_rtvi_client_transport.py",
@@ -26163,8 +26163,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "8 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_rtvi_conformance.py",
@@ -26188,8 +26188,8 @@
         "pipecat.utils.text.base_text_aggregator"
       ],
       "needsModules": 126,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "19 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_rtvi_observer_cleanup.py",
@@ -26381,8 +26381,8 @@
         "pipecat.processors.frameworks.rtvi.spec"
       ],
       "needsModules": 126,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "11 pass, 0 fail, 0 skip, 2 todo"
     },
     {
       "file": "tests/test_rtvi_ui.py",
@@ -26420,8 +26420,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "72 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_run_test.py",
@@ -26461,8 +26461,8 @@
         "pipecat.runner.run"
       ],
       "needsModules": 166,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "0 pass, 0 fail, 0 skip, 2 todo"
     },
     {
       "file": "tests/test_runner_default_transport_params.py",
@@ -26482,8 +26482,8 @@
         "pipecat.transports.websocket.fastapi"
       ],
       "needsModules": 158,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "20 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_runner_downloads.py",
@@ -26511,8 +26511,8 @@
         "pipecat.utils.security.allowed_origins"
       ],
       "needsModules": 167,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "in_progress",
+      "notes": "117 pass, 1 fail, 4 skip, 7 todo"
     },
     {
       "file": "tests/test_runner_sip.py",
@@ -26527,8 +26527,8 @@
         "pipecat.transports.sip.media_encryption"
       ],
       "needsModules": 166,
-      "status": "todo",
-      "notes": ""
+      "status": "in_progress",
+      "notes": "33 pass, 1 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_runner_utils.py",
@@ -26550,8 +26550,8 @@
         "pipecat.transports.websocket.fastapi"
       ],
       "needsModules": 158,
-      "status": "todo",
-      "notes": "upstream changed 5558d26dca..8c3558bd69; re-port the diff."
+      "status": "in_progress",
+      "notes": ""
     },
     {
       "file": "tests/test_s3_recording_storage.py",
@@ -26562,8 +26562,8 @@
         "pipecat.audio.recording.s3"
       ],
       "needsModules": 7,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "6 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_sagemaker_bidi_client.py",
@@ -26598,8 +26598,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "1 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_sarvam_llm.py",
@@ -26617,8 +26617,8 @@
         "pipecat.utils.types"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "in_progress",
+      "notes": ""
     },
     {
       "file": "tests/test_sarvam_stt.py",
@@ -26644,8 +26644,8 @@
         "pipecat.utils.network"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "158 pass, 0 fail, 3 skip, 0 todo"
     },
     {
       "file": "tests/test_sarvam_tts.py",
@@ -26661,8 +26661,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 148,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "36 pass, 0 fail, 3 skip, 0 todo"
     },
     {
       "file": "tests/test_segmented_stt.py",
@@ -26728,8 +26728,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "2 pass, 0 fail, 4 skip, 0 todo"
     },
     {
       "file": "tests/test_serializers.py",
@@ -26759,8 +26759,8 @@
         "pipecat.utils.types"
       ],
       "needsModules": 125,
-      "status": "in_progress",
-      "notes": "256 pass, 1 fail, 52 skip, 0 todo"
+      "status": "ported",
+      "notes": "256 pass, 0 fail, 52 skip, 1 todo"
     },
     {
       "file": "tests/test_service_language.py",
@@ -26855,8 +26855,8 @@
         "pipecat.utils.types"
       ],
       "needsModules": 150,
-      "status": "todo",
-      "notes": "Partial: the Inworld Realtime sections (13 pass) are in packages/inworld/test/test_settings.test.ts and the Grok Realtime sections (TestGrokRealtimeSettingsApplyUpdate, TestGrokRealtimeSettingsFromMapping, 10 pass) in packages/xai/test/test_settings.test.ts; the rest is still to be ported."
+      "status": "ported",
+      "notes": "98 pass, 0 fail, 5 skip, 0 todo"
     },
     {
       "file": "tests/test_shared.py",
@@ -26893,8 +26893,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 126,
-      "status": "in_progress",
-      "notes": "3 pass, 11 fail, 1 skip, 0 todo"
+      "status": "ported",
+      "notes": "14 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_simple_text_aggregator.py",
@@ -26944,8 +26944,8 @@
         "pipecat.transports.sip.media_encryption"
       ],
       "needsModules": 7,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "112 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_sip_transport.py",
@@ -26961,8 +26961,8 @@
         "pipecat.transports.sip.transport"
       ],
       "needsModules": 130,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "69 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_sip_video.py",
@@ -26975,8 +26975,8 @@
         "pipecat.transports.sip.transport"
       ],
       "needsModules": 129,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_skip_tags_aggregator.py",
@@ -27017,8 +27017,8 @@
         "pipecat.transcriptions.language"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "14 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_smallest_tts.py",
@@ -27032,8 +27032,8 @@
         "pipecat.transcriptions.language"
       ],
       "needsModules": 147,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "19 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_smallwebrtc_request_handler.py",
@@ -27060,8 +27060,8 @@
         "pipecat.transports.smallwebrtc.transport"
       ],
       "needsModules": 130,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "17 pass, 0 fail, 2 skip, 0 todo"
     },
     {
       "file": "tests/test_soniox_stream_reconnect.py",
@@ -27072,8 +27072,8 @@
         "pipecat.services.soniox.stream_reconnect"
       ],
       "needsModules": 1,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "29 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_soniox_stt.py",
@@ -27099,8 +27099,8 @@
         "pipecat.utils.time"
       ],
       "needsModules": 136,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "82 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_soniox_tts.py",
@@ -27118,8 +27118,8 @@
         "pipecat.utils.string"
       ],
       "needsModules": 149,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "20 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_soniox_tts_expression.py",
@@ -27132,8 +27132,8 @@
         "pipecat.services.soniox.tts"
       ],
       "needsModules": 148,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "7 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_soundfile_mixer.py",
@@ -27145,8 +27145,8 @@
         "pipecat.frames.frames"
       ],
       "needsModules": 126,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "13 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_soxr_clock.py",
@@ -27240,8 +27240,8 @@
         "pipecat.transcriptions.language"
       ],
       "needsModules": 147,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "39 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_speechmatics_stt.py",
@@ -27257,8 +27257,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "49 pass, 0 fail, 13 skip, 0 todo"
     },
     {
       "file": "tests/test_spoken_expression.py",
@@ -27362,8 +27362,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 138,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "8 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_sync_parallel_pipeline.py",
@@ -27425,8 +27425,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 130,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "21 pass, 0 fail, 2 skip, 0 todo"
     },
     {
       "file": "tests/test_tavus_video.py",
@@ -27444,8 +27444,8 @@
         "pipecat.utils.time"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "5 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_telephony_serializer_rates.py",
@@ -27467,8 +27467,8 @@
         "pipecat.utils.deprecation"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "7 pass, 0 fail, 5 skip, 0 todo"
     },
     {
       "file": "tests/test_telnyx_serializer.py",
@@ -27480,8 +27480,8 @@
         "pipecat.serializers.telnyx"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "5 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_text_segment_map.py",
@@ -27550,8 +27550,8 @@
         "pipecat.transcriptions.language"
       ],
       "needsModules": 147,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "7 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_traced_realtime_llm.py",
@@ -27632,8 +27632,8 @@
         "pipecat.turns.user_stop.llm_turn_completion.llm_extension"
       ],
       "needsModules": 139,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "14 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_ttfb_metrics.py",
@@ -27775,8 +27775,8 @@
         "pipecat.services.tts_service"
       ],
       "needsModules": 158,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_tts_pronunciations.py",
@@ -27797,8 +27797,8 @@
         "pipecat.utils.text.phonemes"
       ],
       "needsModules": 159,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "48 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_tts_reconnect.py",
@@ -27949,8 +27949,8 @@
         "pipecat.serializers.twilio"
       ],
       "needsModules": 127,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "12 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_twilio_serializer_base_url.py",
@@ -28039,8 +28039,8 @@
         "pipecat.workers.ui.ui_tools"
       ],
       "needsModules": 159,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "ported",
+      "notes": "77 pass, 0 fail, 2 skip, 0 todo"
     },
     {
       "file": "tests/test_ultravox_async_tool_results.py",
@@ -28081,8 +28081,8 @@
         "pipecat.expressive.processors.tone_tagger._labels"
       ],
       "needsModules": 14,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "51 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_user_bot_latency_observer.py",
@@ -28360,8 +28360,8 @@
         "pipecat.transports.video_in_sampler"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "59 pass, 0 fail, 4 skip, 0 todo"
     },
     {
       "file": "tests/test_voice_formatting.py",
@@ -28422,8 +28422,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 129,
-      "status": "todo",
-      "notes": ""
+      "status": "ported",
+      "notes": "114 pass, 0 fail, 1 skip, 0 todo"
     },
     {
       "file": "tests/test_wait_reassurance_llm_extension.py",
@@ -28475,8 +28475,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 130,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "4 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_websocket_connect_backoff.py",
@@ -28509,8 +28509,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "6 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_websocket_proxy.py",
@@ -28528,8 +28528,8 @@
         "pipecat.workers.runner"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "11 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_websocket_send_interval.py",
@@ -28543,8 +28543,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "3 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_websocket_server_transport.py",
@@ -28560,8 +28560,8 @@
         "pipecat.workers.runner"
       ],
       "needsModules": 128,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "5 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_websocket_service.py",
@@ -28621,8 +28621,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 135,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "6 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_websocket_transport.py",
@@ -28656,8 +28656,8 @@
         "pipecat.transports.whatsapp.client"
       ],
       "needsModules": 7,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "12 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_whisper_mlx_hallucination.py",
@@ -28669,8 +28669,8 @@
         "pipecat.services.whisper.stt"
       ],
       "needsModules": 132,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "2 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_whisper_stt_language.py",
@@ -28684,8 +28684,8 @@
         "pipecat.transcriptions.language"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "11 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_whisper_stt_transcribe.py",
@@ -28699,8 +28699,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "4 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_word_completion_tracker.py",
@@ -28796,8 +28796,8 @@
         "pipecat.utils.asyncio.task_manager"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "8 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_xai_realtime_voices.py",
@@ -28824,8 +28824,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 133,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_xai_tts.py",
@@ -28838,8 +28838,8 @@
         "pipecat.tests.utils"
       ],
       "needsModules": 147,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_xtts_tts_voice.py",
@@ -28850,8 +28850,8 @@
         "pipecat.services.xtts.tts"
       ],
       "needsModules": 146,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "skipped",
+      "notes": "0 pass, 0 fail, 3 skip, 0 todo"
     },
     {
       "file": "tests/test_zoom_ai_decisions.py",
@@ -28863,8 +28863,8 @@
         "pipecat.services.zoom_ai.decisions"
       ],
       "needsModules": 126,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "10 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_zoom_ai_realtime.py",
@@ -28887,8 +28887,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 137,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "51 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_zoom_ai_stt.py",
@@ -28908,8 +28908,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 134,
-      "status": "todo",
-      "notes": "upstream changed 8c3558bd69..595cbf52cc; re-port the diff."
+      "status": "tested",
+      "notes": "70 pass, 0 fail, 0 skip, 0 todo"
     },
     {
       "file": "tests/test_zoom_ai_tts.py",
@@ -28923,8 +28923,8 @@
         "pipecat.utils.errors"
       ],
       "needsModules": 148,
-      "status": "todo",
-      "notes": ""
+      "status": "tested",
+      "notes": "11 pass, 0 fail, 0 skip, 0 todo"
     }
   ]
 }

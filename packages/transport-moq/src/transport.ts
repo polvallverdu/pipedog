@@ -520,27 +520,20 @@ export const TRANSCRIPT_EPOCH_FIELD = "epoch";
 // the first value up to the cap, and the outage as a whole is bounded by
 // `MOQParams.connectionTimeout`. The cap is what the caller feels once
 // the relay is back — a dial is one QUIC handshake, so it stays low.
-const _RECONNECT_BACKOFF_INITIAL_S = 0.5;
-const _RECONNECT_BACKOFF_MAX_S = 2.0;
 // How many transcript records a redial replays before it yields to the
 // event loop (see `_rebuildPublishSide`).
-const _TRANSCRIPT_REPLAY_SLICE = 500;
 // A dropped connection ends the peer's subscriptions a beat before the
 // session itself reports closed. After the subscriptions end, wait this long
 // for the session before concluding the peer left a session that stayed up.
-const _SESSION_CLOSE_GRACE_S = 0.5;
 // A healthy session receives keepalive/ACK traffic every ~2.5-5s even when
 // nothing is being published, so an inbound byte counter frozen this long
 // means the network path is dead (see `_sessionStalled`). 3x the worst
 // observed gap — a false trigger rebuilds a healthy session — yet half of
 // QUIC's ~30s idle timeout.
-const _SESSION_STALL_POLL_S = 1.0;
-const _SESSION_STALL_S = 15.0;
 // After subscribing to the peer's tracks, how long to wait for the first
 // record or audio frame before treating the subscription as dead. A relay
 // keeps announcing a path whose route died and serves nothing on it, so an
 // announcement alone is not a sign of life; data is.
-const _PEER_DATA_GRACE_S = 5.0;
 // Idle gap in outbound audio writes past which the encoder epoch is
 // re-anchored. Re-anchoring drops the encoder's pending samples and
 // lookahead and publishes a discontinuity, so the threshold sits well
@@ -552,7 +545,19 @@ const _EPOCH_REANCHOR_MIN_GAP_S = 0.25;
 // published so the record reaches the wire before teardown cancels the
 // connection task (see `_publishSessionEnding`). Well under any
 // interactive perception threshold.
-const _SESSION_ENDING_SETTLE_S = 0.25;
+
+// The timing constants above, in one mutable object so tests can shorten them
+// (upstream patches the module attributes).
+export const _tuning = {
+  _RECONNECT_BACKOFF_INITIAL_S: 0.5,
+  _RECONNECT_BACKOFF_MAX_S: 2.0,
+  _TRANSCRIPT_REPLAY_SLICE: 500,
+  _SESSION_CLOSE_GRACE_S: 0.5,
+  _SESSION_STALL_POLL_S: 1.0,
+  _SESSION_STALL_S: 15.0,
+  _PEER_DATA_GRACE_S: 5.0,
+  _SESSION_ENDING_SETTLE_S: 0.25,
+};
 
 // Silence published on interruption to carry the epoch discontinuity
 // to the player (see `cutAudio`). One Opus frame's worth.
@@ -1293,7 +1298,7 @@ export class MOQTransportClient {
       while (replayed < this._transcriptLog.length) {
         this._transcriptOut.append(this._transcriptLog[replayed] as Record<string, unknown>);
         replayed += 1;
-        if (replayed % _TRANSCRIPT_REPLAY_SLICE === 0) {
+        if (replayed % _tuning._TRANSCRIPT_REPLAY_SLICE === 0) {
           await sleep(0);
         }
       }
@@ -1776,8 +1781,8 @@ export class MOQTransportClient {
 
       this._redialAttempt += 1;
       const delay = Math.min(
-        _RECONNECT_BACKOFF_INITIAL_S * 2 ** (this._redialAttempt - 1),
-        _RECONNECT_BACKOFF_MAX_S,
+        _tuning._RECONNECT_BACKOFF_INITIAL_S * 2 ** (this._redialAttempt - 1),
+        _tuning._RECONNECT_BACKOFF_MAX_S,
         remaining,
       );
       // The count opens at detection, not at the loss itself: a
@@ -1858,14 +1863,14 @@ export class MOQTransportClient {
         try {
           const [done] = await wait([closed, consume, stalled], { returnWhen: FIRST_COMPLETED });
           if (done.has(consume) && !done.has(closed) && !done.has(stalled)) {
-            await wait([closed], { timeout: _SESSION_CLOSE_GRACE_S });
+            await wait([closed], { timeout: _tuning._SESSION_CLOSE_GRACE_S });
           }
           if (closed.done()) {
             return false;
           }
           if (stalled.done()) {
             logger.warning(
-              `MOQ: no inbound traffic for ${_SESSION_STALL_S.toFixed(0)}s; ` +
+              `MOQ: no inbound traffic for ${_tuning._SESSION_STALL_S.toFixed(0)}s; ` +
                 "treating the session as dead",
             );
             return false;
@@ -1938,10 +1943,10 @@ export class MOQTransportClient {
       if (received !== last) {
         last = received;
         lastChanged = monotonic();
-      } else if (monotonic() - lastChanged >= _SESSION_STALL_S) {
+      } else if (monotonic() - lastChanged >= _tuning._SESSION_STALL_S) {
         return;
       }
-      await sleep(_SESSION_STALL_POLL_S);
+      await sleep(_tuning._SESSION_STALL_POLL_S);
     }
   }
 
@@ -2160,7 +2165,7 @@ export class MOQTransportClient {
       if (watchdog && !delivered) {
         logger.warning(
           `MOQ: peer broadcast ${_repr(this._peerBroadcastPath)} is announced but ` +
-            `served nothing within ${_PEER_DATA_GRACE_S.toFixed(0)}s`,
+            `served nothing within ${_tuning._PEER_DATA_GRACE_S.toFixed(0)}s`,
         );
         return false;
       }
@@ -2203,7 +2208,7 @@ export class MOQTransportClient {
       if (watchdog) {
         waiter = taskManager.createTask(() => dataEvent.wait(), `${this}::moq_peer_data`);
         await wait([pumps, waiter], {
-          timeout: _PEER_DATA_GRACE_S,
+          timeout: _tuning._PEER_DATA_GRACE_S,
           returnWhen: FIRST_COMPLETED,
         });
         if (!pumps.done() && !this._peerDataSeen) {
@@ -2536,7 +2541,8 @@ export class MOQTransportClient {
    */
   async disconnect(): Promise<void> {
     this._publishSessionEnding();
-    const settle = _SESSION_ENDING_SETTLE_S - (monotonic() - (this._sessionEndingSentAt ?? 0));
+    const settle =
+      _tuning._SESSION_ENDING_SETTLE_S - (monotonic() - (this._sessionEndingSentAt ?? 0));
     if (settle > 0) {
       await sleep(settle);
     }

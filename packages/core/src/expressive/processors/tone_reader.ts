@@ -14,7 +14,10 @@
  */
 
 import type { ClassifierQuestion } from "../../classifiers/base_classifier.ts";
-import { PipecatToneClassifier } from "../../classifiers/tone/classifier.ts";
+import {
+  PipecatToneClassifier,
+  type PipecatToneReaderModelOpener,
+} from "../../classifiers/tone/classifier.ts";
 import type { FrameProcessorOptions } from "../../processors/frame_processor.ts";
 import { PerceptionQuestion, PerceptionReader, PerceptionSource } from "./perception_reader.ts";
 
@@ -42,6 +45,8 @@ export interface PipecatToneSourceOptions {
   threads?: number;
   /** Seconds a transcription waits for its reading, 0.5 by default. */
   timeout?: number | null;
+  /** pipedog only: opens the model, see `PipecatToneClassifierOptions.openModel`. */
+  openModel?: PipecatToneReaderModelOpener;
 }
 
 /**
@@ -65,6 +70,7 @@ export class PipecatToneSource extends PerceptionSource {
       modelDir: options.modelDir ?? null,
       precision: options.precision ?? "fp16",
       threads: options.threads ?? 4,
+      openModel: options.openModel,
     });
     // Tone's questions come from its model once it's loaded: see `questions`.
     super({ classifier: tone, questions: {}, timeout: options.timeout ?? null });
@@ -130,8 +136,15 @@ export interface PipecatToneReaderOptions extends FrameProcessorOptions, Pipecat
  */
 export class PipecatToneReader extends PerceptionReader {
   constructor(options: PipecatToneReaderOptions = {}) {
-    const { revision, modelDir, precision, threads, timeout, ...rest } = options;
-    const tone = new PipecatToneSource({ revision, modelDir, precision, threads, timeout });
+    const { revision, modelDir, precision, threads, timeout, openModel, ...rest } = options;
+    const tone = new PipecatToneSource({
+      revision,
+      modelDir,
+      precision,
+      threads,
+      timeout,
+      openModel,
+    });
     super({ ...rest, sources: [tone] });
   }
 }

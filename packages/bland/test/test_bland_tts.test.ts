@@ -20,11 +20,13 @@
  */
 
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { CancelledError } from "@pipedog/asyncio";
+import { CancelledError, createTask, Event, waitFor } from "@pipedog/asyncio";
+import { SystemClock } from "@pipedog/core/clocks/system_clock";
 import {
   BotStoppedSpeakingFrame,
   ErrorFrame,
   type Frame,
+  InterruptionFrame,
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
   LLMTextFrame,
@@ -34,9 +36,10 @@ import {
   TTSStoppedFrame,
   TTSUpdateSettingsFrame,
 } from "@pipedog/core/frames/frames";
+import { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import { TextAggregationMode } from "@pipedog/core/services/tts_service";
-import { State } from "@pipedog/core/services/websocket_service";
 import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
+import { TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
 import { logger } from "@pipedog/core/utils/logger";
 import { BlandHttpTTSService, BlandTTSService } from "../src/tts.ts";
 
@@ -75,6 +78,10 @@ function audioOf(frames: Frame[]): Uint8Array {
   );
 }
 
+function frameProcessorSetup(taskManager: TaskManager): FrameProcessorSetup {
+  return new FrameProcessorSetup({ clock: new SystemClock(), pipelineWorker: null, taskManager });
+}
+
 const sinkCleanups: (() => void)[] = [];
 afterEach(() => {
   for (const cleanup of sinkCleanups.splice(0)) cleanup();
@@ -105,6 +112,7 @@ async function withWsServer<T>(
   captured: Captured,
   handlers: {
     onOpen?: (ws: Ws, state: ConnState) => void;
+    onClose?: (ws: Ws, state: ConnState) => void;
     onMessage: (ws: Ws, msg: Dict, state: ConnState) => void;
   },
   fn: (url: string) => Promise<T>,
@@ -121,6 +129,9 @@ async function withWsServer<T>(
     websocket: {
       open(ws) {
         handlers.onOpen?.(ws, ws.data);
+      },
+      close(ws) {
+        handlers.onClose?.(ws, ws.data);
       },
       message(ws, raw) {
         const msg = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
@@ -454,36 +465,36 @@ describe("TestBlandTTSService", () => {
     const audioFrames = downFrames.filter(
       (f): f is TTSAudioRawFrame => f instanceof TTSAudioRawFrame,
     );
-    // frames are tagged with the rate Bland actually rendered; the output
-    // transport resamples to the pipeline rate
-    expect(audioFrames.every((frame) => frame.sampleRate === 48000)).toBe(true);
+    // the audio Bland rendered at 48 kHz is resampled to the pipeline rate
+    expect(audioFrames.length).toBeGreaterThan(0);
+    expect(audioFrames.every((frame) => frame.sampleRate === 22050)).toBe(true);
   });
 
   test("test_bland_tts_interruption_cancels_without_reconnecting", async () => {
     // Barge-in sends cancel, so the session and its warm voice survive.
-    const tts = new BlandTTSService({ apiKey: "test-key", sampleRate: 24000 });
+    const captured: Captured = { messages: [] };
 
-    const websocket = { send: mock(async (_msg: string) => {}), close: mock(async () => {}) };
-    tts._websocket = websocket as never;
+    await withWsServer(captured, wsServerHandler(captured), async (url) => {
+      const tts = new BlandTTSService({ apiKey: "test-key", url, sampleRate: 24000 });
 
-    await tts.onAudioContextInterrupted("turn-17");
+      await runTest(tts, {
+        framesToSend: [
+          new LLMFullResponseStartFrame(),
+          new LLMTextFrame({ text: "Hello there" }),
+          new SleepFrame({ sleep: 0.2 }),
+          new InterruptionFrame(),
+          new SleepFrame({ sleep: 0.2 }),
+        ],
+      });
+    });
 
-    const sent = websocket.send.mock.calls.map((call) => JSON.parse(call[0]));
-    expect(sent).toEqual([{ type: "cancel", context_id: "turn-17" }]);
-    expect(websocket.close).not.toHaveBeenCalled();
-  });
-
-  test("test_bland_tts_interruption_cancels_the_turn", async () => {
-    // An interrupted turn is cancelled on the server without closing the session.
-    const tts = new BlandTTSService({ apiKey: "test-key", sampleRate: 24000 });
-
-    const websocket = { send: mock(async (_msg: string) => {}), close: mock(async () => {}) };
-    tts._websocket = websocket as never;
-
-    await tts.onAudioContextInterrupted("turn-17");
-
-    const sent = websocket.send.mock.calls.map((call) => JSON.parse(call[0]));
-    expect(sent).toEqual([{ type: "cancel", context_id: "turn-17" }]);
+    const [speak] = ofType(captured, "speak");
+    const cancels = ofType(captured, "cancel");
+    expect(cancels).toEqual([{ type: "cancel", context_id: speak!.context_id }]);
+    // Only the session teardown at the end closes the socket.
+    expect(captured.sessions).toBe(1);
+    const kinds = captured.messages.map((m) => m.type);
+    expect(kinds.indexOf("cancel")).toBeLessThan(kinds.indexOf("close"));
   });
 
   for (const code of ["insufficient_credits", "rate_limited"]) {
@@ -594,6 +605,9 @@ describe("TestBlandTTSService", () => {
       wsServerHandler(captured, { acknowledgeInit: false }),
       async (url) => {
         const tts = new BlandTTSService({ apiKey: "test-key", url, sampleRate: 24000 });
+        // upstream monkeypatches asyncio.wait_for to shorten its 10 s wait for `ready`;
+        // here that wait is the `_readyTimeout` field.
+        expect(tts["_readyTimeout"]).toBe(10.0);
         tts["_readyTimeout"] = 0.05;
         return await runTest(tts, { framesToSend: [] });
       },
@@ -605,22 +619,30 @@ describe("TestBlandTTSService", () => {
 
   test("test_bland_tts_cancelled_init_closes_provisional_connection", async () => {
     // Task cancellation during init must not leak the upgraded socket.
-    const tts = new BlandTTSService({ apiKey: "test-key" });
-    // Connecting reads the rate setup() resolves, and this test has no setup.
-    tts["_blandSampleRate"] = 48000;
-    const websocket = {
-      state: State.OPEN,
-      send: mock(async (_msg: string) => {}),
-      recv: mock(async () => {
-        throw new CancelledError();
-      }),
-      close: mock(async () => {}),
+    const initReceived = new Event();
+    const closed = new Event();
+    const captured: Captured = { messages: [] };
+
+    const handlers = {
+      onMessage(_ws: Ws, _msg: Dict) {
+        // Takes the init and never acknowledges it.
+        initReceived.set();
+      },
+      onClose() {
+        closed.set();
+      },
     };
-    tts._websocketConnect = mock(async () => websocket as never);
 
-    await expect(tts._connectWebsocket()).rejects.toBeInstanceOf(CancelledError);
+    await withWsServer(captured, handlers, async (url) => {
+      const tts = new BlandTTSService({ apiKey: "test-key", url, sampleRate: 24000 });
 
-    expect(websocket.close).toHaveBeenCalledTimes(1);
+      const setup = createTask(() => tts.setup(frameProcessorSetup(new TaskManager())));
+      await waitFor(() => initReceived.wait(), 5);
+      setup.cancel();
+      await expect(Promise.resolve(setup.promise)).rejects.toBeInstanceOf(CancelledError);
+
+      await waitFor(() => closed.wait(), 5);
+    });
   });
 
   for (const [name, Service] of [

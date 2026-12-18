@@ -352,10 +352,11 @@ export class FishAudioTTSService extends InterruptibleTTSService {
       if (model !== null) {
         headers.model = model;
       }
-      // DIVERGENCE: upstream passes max_size=16 MiB so large audio messages
-      // from latency="normal" fit; the standard WebSocket has no frame limit.
+      // 16 MiB so large audio messages from latency="normal" fit (the standard
+      // WebSocket enforces no limit itself).
       const websocket = await this._websocketConnect(this._baseUrl, {
         additionalHeaders: headers,
+        maxSize: 16 * 1024 * 1024,
       });
       this._websocket = websocket;
 

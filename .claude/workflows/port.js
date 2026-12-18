@@ -255,7 +255,7 @@ files concurrently, so re-read a file right before editing it and keep source ed
 Never weaken an assertion. A test that cannot pass because of an unported module -> test.todo naming it.
 Report counts from the final run.`,
         { label: `test:${t.file.replace('tests/', '')}`, phase: 'Tests', schema: TEST_SCHEMA, model: models.tests },
-      ),
+      ).then((r) => r && { ...r, upstream: t.file }),
     )
   ).filter(Boolean)
 }
@@ -263,7 +263,8 @@ Report counts from the final run.`,
 phase('Record')
 // Statuses come from actually running each test file, not from agents' reports. Clearing the
 // note first lets --sync-tests record a test whose upstream diff a porter just ported.
-const portedTests = testResults.filter((t) => t.status !== 'todo').map((t) => `bun tools/port/status.ts --set ${t.file.replace(/^.*?(?=packages\/)/, '')} in_progress ""`)
+// Keyed by the upstream file: the manifest's TS path can differ from where the test landed.
+const portedTests = testResults.filter((t) => t.status !== 'todo').map((t) => `bun tools/port/status.ts --set ${t.upstream} in_progress ""`)
 await record([...portedTests, 'bun tools/port/status.ts --sync-tests', 'bun tools/port/status.ts'], 'record:tests')
 
 return {

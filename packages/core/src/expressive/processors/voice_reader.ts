@@ -14,7 +14,10 @@
  */
 
 import type { ClassifierQuestion } from "../../classifiers/base_classifier.ts";
-import { PipecatVoiceClassifier } from "../../classifiers/voice/classifier.ts";
+import {
+  PipecatVoiceClassifier,
+  type PipecatVoiceReaderModelOpener,
+} from "../../classifiers/voice/classifier.ts";
 import type { FrameProcessorOptions } from "../../processors/frame_processor.ts";
 import { PerceptionQuestion, PerceptionReader, PerceptionSource } from "./perception_reader.ts";
 
@@ -72,6 +75,8 @@ export interface PipecatVoiceSourceOptions {
    * speaking, 2 by default.
    */
   timeout?: number | null;
+  /** pipedog only: opens the model, see `PipecatVoiceClassifierOptions.openModel`. */
+  openModel?: PipecatVoiceReaderModelOpener;
 }
 
 /**
@@ -102,6 +107,7 @@ export class PipecatVoiceSource extends PerceptionSource {
       modelDir: options.modelDir ?? null,
       precision: options.precision ?? "int8",
       threads: options.threads ?? 2,
+      openModel: options.openModel,
     });
     const asked: Record<string, ClassifierQuestion> = voice.questions;
     const question = (name: string) => asked[name] as ClassifierQuestion;
@@ -164,7 +170,8 @@ export interface PipecatVoiceReaderOptions
  */
 export class PipecatVoiceReader extends PerceptionReader {
   constructor(options: PipecatVoiceReaderOptions = {}) {
-    const { variant, revision, modelDir, precision, threads, sad, timeout, ...rest } = options;
+    const { variant, revision, modelDir, precision, threads, sad, timeout, openModel, ...rest } =
+      options;
     const voice = new PipecatVoiceSource({
       variant,
       revision,
@@ -173,6 +180,7 @@ export class PipecatVoiceReader extends PerceptionReader {
       threads,
       sad,
       timeout,
+      openModel,
     });
     super({ ...rest, sources: [voice] });
   }

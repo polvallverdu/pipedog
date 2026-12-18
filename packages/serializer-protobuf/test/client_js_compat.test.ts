@@ -62,7 +62,9 @@ describe("client to server (decoded by ProtobufFrameSerializer)", () => {
 
   for (const fixture of fixtures.clientToServer) {
     test(fixture.name, async () => {
-      const frame = await serializer.deserialize(fromHex(fixture.bytes));
+      const frames = await serializer.deserialize(fromHex(fixture.bytes));
+      expect(frames).toHaveLength(1);
+      const frame = frames[0];
       const want = fixture.expect as Record<string, any>;
       if (want.kind === "audio") {
         expect(frame).toBeInstanceOf(InputAudioRawFrame);
@@ -141,7 +143,7 @@ describe("server to client (bytes the client decoded)", () => {
   for (const [name, make] of frames) {
     test(name, async () => {
       const fixture = byName(fixtures.serverToClient, name);
-      const bytes = (await serializer.serialize(make())) as Uint8Array;
+      const bytes = (await serializer.serialize(make()))[0] as Uint8Array;
       expect(toHex(bytes)).toBe(fixture.bytes);
     });
   }

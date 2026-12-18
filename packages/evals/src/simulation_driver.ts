@@ -52,6 +52,16 @@ export const BOT_ENDED_WAIT_S = 5.0;
 // ends the run as the harness's error rather than the bot's.
 export const PERSONA_REPLY_TIMEOUT_S = 60.0;
 
+/**
+ * The two waits above as the driver reads them. Code reads them through this
+ * mutable object, as upstream's tests `patch("...simulation_driver.CLOSING_REPLY_WAIT_S")`
+ * (an ES module's exported constants cannot be reassigned).
+ */
+export const simulationDriverLimits = {
+  CLOSING_REPLY_WAIT_S,
+  PERSONA_REPLY_TIMEOUT_S,
+};
+
 /** Python's `round(x, 3)`. */
 function round3(x: number): number {
   return Math.round(x * 1000) / 1000;
@@ -196,7 +206,7 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
           this._endedBy = "error";
           failures.push(
             this._harnessFailure(
-              `the persona's LLM gave no reply within ${_formatG(PERSONA_REPLY_TIMEOUT_S)}s`,
+              `the persona's LLM gave no reply within ${_formatG(simulationDriverLimits.PERSONA_REPLY_TIMEOUT_S)}s`,
             ),
           );
           break;
@@ -332,7 +342,7 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
   /** When a lull ends the run: the persona's reply timeout while it owes one, else the silence cap. */
   protected _lullEnds(): number {
     if (this._stream.personaAskedAt !== null) {
-      return this._stream.personaAskedAt + PERSONA_REPLY_TIMEOUT_S;
+      return this._stream.personaAskedAt + simulationDriverLimits.PERSONA_REPLY_TIMEOUT_S;
     }
     return this._stream.lastActivity + this._simulation.maxSilenceS;
   }
@@ -342,7 +352,7 @@ export class EvalSimulationDriver extends BaseEvalDriver<EvalSimulationResult> {
     if (botHearsPersona || this._stream.botSpeaking) {
       return Number.POSITIVE_INFINITY;
     }
-    return monotonic() + CLOSING_REPLY_WAIT_S;
+    return monotonic() + simulationDriverLimits.CLOSING_REPLY_WAIT_S;
   }
 
   /** Emit one line of the conversation, or its end, as progress. */

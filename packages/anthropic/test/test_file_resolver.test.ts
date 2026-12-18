@@ -26,15 +26,6 @@ import { AnthropicLLMAdapter } from "../src/anthropic_adapter.ts";
 const encoder = new TextEncoder();
 const b = (s: string): Uint8Array => encoder.encode(s);
 
-/** Test access to FileResolver's protected members. */
-interface ResolverInternals {
-  _allowedUrlNetworks: IPNetwork[];
-  _reachabilityCache: Map<string, UrlReachability>;
-  _fetchUncached: Mock<(url: string) => Promise<Uint8Array>>;
-}
-const internals = (resolver: FileResolver): ResolverInternals =>
-  resolver as unknown as ResolverInternals;
-
 /**
  * Fake `fetch` response whose body streams in several chunks (upstream: a
  * mock aiohttp response).
@@ -178,7 +169,11 @@ describe("TestFileResolverFetch", () => {
       if (previous === undefined) delete process.env.PIPECAT_ALLOWED_FILE_URL_NETWORKS;
       else process.env.PIPECAT_ALLOWED_FILE_URL_NETWORKS = previous;
     }
-    expect(internals(resolver)._allowedUrlNetworks).toEqual([new IPNetwork("10.0.0.0/8")]);
+    await resolver.classify("https://internal.example.com/private.pdf");
+    expect(classifyMock).toHaveBeenCalledTimes(1);
+    expect(classifyMock).toHaveBeenCalledWith("https://internal.example.com/private.pdf", [
+      new IPNetwork("10.0.0.0/8"),
+    ]);
   });
 
   test("test_allowed_url_networks_argument_overrides_env_var", async () => {
@@ -191,7 +186,9 @@ describe("TestFileResolverFetch", () => {
       if (previous === undefined) delete process.env.PIPECAT_ALLOWED_FILE_URL_NETWORKS;
       else process.env.PIPECAT_ALLOWED_FILE_URL_NETWORKS = previous;
     }
-    expect(internals(resolver)._allowedUrlNetworks).toEqual([]);
+    await resolver.classify("https://internal.example.com/private.pdf");
+    expect(classifyMock).toHaveBeenCalledTimes(1);
+    expect(classifyMock).toHaveBeenCalledWith("https://internal.example.com/private.pdf", []);
   });
 
   test("test_http_redirect_is_refused", async () => {
@@ -264,17 +261,22 @@ describe("TestFileResolverFetch", () => {
     // An application that knows a URL's content changed can drop the cache.
     const rawV1 = b("version 1");
     const rawV2 = b("version 2");
-    const resolver = new FileResolver();
     const values = [rawV1, rawV2];
-    internals(resolver)._fetchUncached = mock(async (_url: string) => values.shift()!);
+    const storage = {
+      deleteAfterLoad: false,
+      save: mock(async () => ""),
+      load: mock(async (_url: string) => values.shift()!),
+      delete: mock(async (_url: string) => {}),
+    };
+    const resolver = new FileResolver({ fileStorage: storage as unknown as FileStorage });
 
-    expect(await resolver.fetch("https://example.com/live.pdf")).toEqual(rawV1);
-    expect(await resolver.fetch("https://example.com/live.pdf")).toEqual(rawV1);
+    expect(await resolver.fetch("s3://bucket/live.pdf")).toEqual(rawV1);
+    expect(await resolver.fetch("s3://bucket/live.pdf")).toEqual(rawV1);
 
-    resolver.forget("https://example.com/live.pdf");
+    resolver.forget("s3://bucket/live.pdf");
 
-    expect(await resolver.fetch("https://example.com/live.pdf")).toEqual(rawV2);
-    expect(resolver.cachedDataUrl("https://example.com/live.pdf")).toBeNull();
+    expect(await resolver.fetch("s3://bucket/live.pdf")).toEqual(rawV2);
+    expect(resolver.cachedDataUrl("s3://bucket/live.pdf")).toBeNull();
   });
 
   test("test_local_storage_upload_deleted_after_load", async () => {
@@ -397,18 +399,50 @@ describe("TestAdapterSupportsFileUrl", () => {
 describe("TestResolveFileItems", () => {
   const RAW = b("%PDF-1.4 fetched");
 
-  /**
-   * A real resolver with the network edge stubbed out: _fetchUncached is
-   * mocked, so fetch() still populates the caches.
-   */
+  let classifyMock: Mock<typeof ssrf.classifyUrlReachability>;
+  let fetchMock: ReturnType<typeof _mockFetch>;
+  let storage: {
+    deleteAfterLoad: boolean;
+    save: Mock<() => Promise<string>>;
+    load: Mock<(url: string) => Promise<Uint8Array>>;
+    delete: Mock<(url: string) => Promise<void>>;
+  };
+
+  beforeEach(() => {
+    // Every URL is public unless a test says otherwise, and every http(s)
+    // URL and storage URL holds RAW.
+    classifyMock = spyOn(ssrf, "classifyUrlReachability").mockImplementation(
+      async () => UrlReachability.PUBLIC,
+    );
+    fetchMock = _mockFetch(async () => _mockHttpResponse({ body: RAW }));
+    storage = {
+      deleteAfterLoad: false,
+      save: mock(async () => ""),
+      load: mock(async (_url: string) => RAW),
+      delete: mock(async (_url: string) => {}),
+    };
+  });
+
+  afterEach(() => {
+    classifyMock.mockRestore();
+    globalThis.fetch = originalFetch;
+  });
+
+  /** A real resolver whose downloads come from the stubbed network and storage. */
   function _resolver(): FileResolver {
-    const resolver = new FileResolver();
-    internals(resolver)._fetchUncached = mock(async (_url: string) => RAW);
-    return resolver;
+    return new FileResolver({ fileStorage: storage as unknown as FileStorage });
   }
 
-  function _seedReachability(resolver: FileResolver, url: string, verdict: UrlReachability) {
-    internals(resolver)._reachabilityCache.set(url, verdict);
+  /** The URLs downloaded, over http(s) or from storage. */
+  function _fetched(): string[] {
+    return [
+      ...fetchMock.mock.calls.map((c) => String(c[0])),
+      ...storage.load.mock.calls.map((c) => c[0]),
+    ];
+  }
+
+  function _seedReachability(verdict: UrlReachability) {
+    classifyMock.mockImplementation(async () => verdict);
   }
 
   function _fileUrlContext(url: string, mime = "application/pdf", filename = "doc.pdf") {
@@ -420,19 +454,17 @@ describe("TestResolveFileItems", () => {
     return structuredClone(context.getMessages());
   }
 
-  const fetchUncached = (resolver: FileResolver) => internals(resolver)._fetchUncached;
-
   test("test_supported_public_url_passes_through_untouched", async () => {
     const context = _fileUrlContext("https://example.com/a.png", "image/png");
     const before = _snapshot(context);
     const resolver = _resolver();
-    _seedReachability(resolver, "https://example.com/a.png", UrlReachability.PUBLIC);
+    _seedReachability(UrlReachability.PUBLIC);
 
     const adapter = new OpenAILLMAdapter();
     adapter.fileResolver = resolver;
     await adapter.prepareFileContent(context);
 
-    expect(fetchUncached(resolver)).not.toHaveBeenCalled();
+    expect(_fetched()).toEqual([]);
     expect(context.getMessages()).toEqual(before);
   });
 
@@ -447,8 +479,7 @@ describe("TestResolveFileItems", () => {
       convertDeveloperToUser: false,
     });
 
-    expect(fetchUncached(resolver)).toHaveBeenCalledTimes(1);
-    expect(fetchUncached(resolver)).toHaveBeenCalledWith("https://example.com/a.pdf");
+    expect(_fetched()).toEqual(["https://example.com/a.pdf"]);
     // The provider request carries the inlined bytes...
     const content = (params.messages[0] as unknown as { content: Record<string, unknown>[] })
       .content;
@@ -463,13 +494,13 @@ describe("TestResolveFileItems", () => {
   test("test_supported_url_on_private_allowed_network_is_fetched", async () => {
     const context = _fileUrlContext("https://internal.example.com/a.pdf");
     const resolver = _resolver();
-    _seedReachability(resolver, "https://internal.example.com/a.pdf", UrlReachability.ALLOWED);
+    _seedReachability(UrlReachability.ALLOWED);
 
     const adapter = new AnthropicLLMAdapter();
     adapter.fileResolver = resolver;
     await adapter.prepareFileContent(context);
 
-    expect(fetchUncached(resolver)).toHaveBeenCalledTimes(1);
+    expect(_fetched()).toEqual(["https://internal.example.com/a.pdf"]);
     expect(resolver.cachedDataUrl("https://internal.example.com/a.pdf")).not.toBeNull();
   });
 
@@ -477,19 +508,12 @@ describe("TestResolveFileItems", () => {
     const context = _fileUrlContext("s3://bucket/a.pdf");
     const resolver = _resolver();
 
-    const classifyMock = spyOn(ssrf, "classifyUrlReachability").mockImplementation(
-      async () => UrlReachability.PUBLIC,
-    );
-    try {
-      const adapter = new AWSBedrockLLMAdapter();
-      adapter.fileResolver = resolver;
-      await adapter.prepareFileContent(context);
+    const adapter = new AWSBedrockLLMAdapter();
+    adapter.fileResolver = resolver;
+    await adapter.prepareFileContent(context);
 
-      expect(classifyMock).not.toHaveBeenCalled();
-      expect(fetchUncached(resolver)).not.toHaveBeenCalled();
-    } finally {
-      classifyMock.mockRestore();
-    }
+    expect(classifyMock).not.toHaveBeenCalled();
+    expect(_fetched()).toEqual([]);
   });
 
   test("test_reachability_classified_once_per_url", async () => {
@@ -498,22 +522,15 @@ describe("TestResolveFileItems", () => {
     const context = _fileUrlContext("https://example.com/a.png", "image/png");
     const resolver = _resolver();
 
-    const classifyMock = spyOn(ssrf, "classifyUrlReachability").mockImplementation(
-      async () => UrlReachability.PUBLIC,
-    );
-    try {
-      const adapter = new OpenAILLMAdapter();
-      adapter.fileResolver = resolver;
-      await adapter.prepareFileContent(context);
-      await adapter.prepareFileContent(context);
-      const otherAdapter = new OpenAIResponsesLLMAdapter();
-      otherAdapter.fileResolver = resolver;
-      await otherAdapter.prepareFileContent(context);
+    const adapter = new OpenAILLMAdapter();
+    adapter.fileResolver = resolver;
+    await adapter.prepareFileContent(context);
+    await adapter.prepareFileContent(context);
+    const otherAdapter = new OpenAIResponsesLLMAdapter();
+    otherAdapter.fileResolver = resolver;
+    await otherAdapter.prepareFileContent(context);
 
-      expect(classifyMock).toHaveBeenCalledTimes(1);
-    } finally {
-      classifyMock.mockRestore();
-    }
+    expect(classifyMock).toHaveBeenCalledTimes(1);
   });
 
   test("test_switching_adapters_shares_the_download", async () => {
@@ -526,19 +543,18 @@ describe("TestResolveFileItems", () => {
     const vertex = new GeminiVertexLLMAdapter();
     vertex.fileResolver = resolver;
     await vertex.prepareFileContent(context);
-    expect(fetchUncached(resolver)).not.toHaveBeenCalled();
+    expect(_fetched()).toEqual([]);
 
     const anthropic = new AnthropicLLMAdapter();
     anthropic.fileResolver = resolver;
     await anthropic.prepareFileContent(context);
-    expect(fetchUncached(resolver)).toHaveBeenCalledTimes(1);
-    expect(fetchUncached(resolver)).toHaveBeenCalledWith("gs://bucket/a.pdf");
+    expect(_fetched()).toEqual(["gs://bucket/a.pdf"]);
 
     // A third provider (raw-bytes consumer) reuses the cached download.
     const bedrock = new AWSBedrockLLMAdapter();
     bedrock.fileResolver = resolver;
     await bedrock.prepareFileContent(context);
-    expect(fetchUncached(resolver)).toHaveBeenCalledTimes(1);
+    expect(_fetched()).toEqual(["gs://bucket/a.pdf"]);
     expect(resolver.cachedBytes("gs://bucket/a.pdf")).toEqual(RAW);
 
     expect(context.getMessages()).toEqual(before);
@@ -547,7 +563,7 @@ describe("TestResolveFileItems", () => {
   test("test_data_url_form_prepared_for_base64_consumers", async () => {
     const context = _fileUrlContext("https://example.com/a.pdf");
     const resolver = _resolver();
-    _seedReachability(resolver, "https://example.com/a.pdf", UrlReachability.ALLOWED);
+    _seedReachability(UrlReachability.ALLOWED);
 
     const adapter = new AnthropicLLMAdapter();
     adapter.fileResolver = resolver;
@@ -585,7 +601,7 @@ describe("TestResolveFileItems", () => {
     // must not blow it up just because that path doesn't run resolution.
     const context = _fileUrlContext("https://example.com/a.pdf");
     const resolver = _resolver();
-    _seedReachability(resolver, "https://example.com/a.pdf", UrlReachability.ALLOWED);
+    _seedReachability(UrlReachability.ALLOWED);
 
     const adapter = new AWSBedrockLLMAdapter();
     adapter.fileResolver = resolver;
@@ -598,8 +614,8 @@ describe("TestResolveFileItems", () => {
   test("test_fetch_failure_raises_conversion_error", async () => {
     const context = _fileUrlContext("https://example.com/a.pdf");
     const resolver = _resolver();
-    internals(resolver)._fetchUncached = mock(async (_url: string): Promise<Uint8Array> => {
-      throw new FileResolverError("nope");
+    fetchMock.mockImplementation(async () => {
+      throw new TypeError("nope");
     });
 
     const adapter = new OpenAILLMAdapter();
@@ -615,7 +631,7 @@ describe("TestResolveFileItems", () => {
     adapter.fileResolver = resolver;
     await adapter.getLlmInvocationParams(context);
 
-    expect(fetchUncached(resolver)).not.toHaveBeenCalled();
+    expect(_fetched()).toEqual([]);
   });
 
   test("test_text_only_context_is_untouched", async () => {
@@ -624,6 +640,6 @@ describe("TestResolveFileItems", () => {
     const adapter = new OpenAILLMAdapter();
     adapter.fileResolver = resolver;
     await adapter.prepareFileContent(context);
-    expect(fetchUncached(resolver)).not.toHaveBeenCalled();
+    expect(_fetched()).toEqual([]);
   });
 });

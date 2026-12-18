@@ -7,7 +7,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { EvalJudge, JudgeVerdict, RunVerdicts } from "../src/judge.ts";
 import { EvalTrace } from "../src/results.ts";
-import { EvalSimulationMetric, EvalSimulationScenario } from "../src/simulation.ts";
+import { EvalRubric, EvalSimulationMetric, EvalSimulationScenario } from "../src/simulation.ts";
 import { EvalSimulationJudge } from "../src/simulation_judge.ts";
 
 /** Records the conversation it is told, and passes every turn but the ones in `failing`. */
@@ -162,5 +162,82 @@ describe("TestSimulationJudge", () => {
     expect(trace.lines.join("\n")).toContain(
       "judge: politeness = 0.50 (below 1.00): turn 2: turn 2 politeness",
     );
+  });
+});
+
+describe("TestRubric", () => {
+  test("test_a_rubric_is_judged_like_a_simulation", async () => {
+    const judge = new _FakeJudge("yes", [2]);
+    const rubric = new EvalRubric({
+      name: "booking",
+      success: "the bot booked a table",
+      metrics: [
+        new EvalSimulationMetric({ name: "politeness", criterion: "stays polite", minScore: 1.0 }),
+      ],
+    });
+    const judgement = await new EvalSimulationJudge(rubric, { judge: asJudge(judge) }).judge(
+      MESSAGES,
+    );
+    expect(judgement.goal).not.toBeNull();
+    expect(judgement.goal.reason).toBe("because the bot booked a table");
+    const [politeness] = judgement.metrics;
+    expect([politeness!.score, politeness!.passed]).toEqual([0.5, false]);
+    expect(judgement.metrics.length).toBe(1);
+  });
+
+  test("test_a_rubric_builds_its_judge_from_its_config", async () => {
+    const configs: Record<string, unknown>[] = [];
+    const spy = spyOn(EvalJudge, "fromConfig").mockImplementation(async (config) => {
+      configs.push(config as Record<string, unknown>);
+      return asJudge(new _FakeJudge());
+    });
+    const judgeConfig = { service: "ollama", model: "judge" };
+    const rubric = new EvalRubric({
+      name: "booking",
+      success: "the bot booked a table",
+      judge: judgeConfig,
+    });
+    try {
+      await new EvalSimulationJudge(rubric).judge(MESSAGES);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(configs).toEqual([judgeConfig]);
+  });
+
+  test("test_from_dict_reads_a_rubric_file_s_keys", () => {
+    const rubric = EvalRubric.fromDict({
+      name: "booking",
+      judge: { eval: { service: "ollama", model: "judge" } },
+      success: " the bot booked a table ",
+      metrics: [{ name: "politeness", criterion: "stays polite", min_score: 1 }],
+    });
+    expect(rubric.name).toBe("booking");
+    expect(rubric.success).toBe("the bot booked a table");
+    expect(rubric.metrics).toEqual([
+      new EvalSimulationMetric({ name: "politeness", criterion: "stays polite", minScore: 1.0 }),
+    ]);
+    expect(rubric.judge).toEqual({ service: "ollama", model: "judge" });
+  });
+
+  test("test_an_invalid_rubric_is_rejected", () => {
+    const cases: Record<string, Record<string, unknown>> = {
+      "no name": { success: "booked" },
+      "no success": { name: "r" },
+      "empty success": { name: "r", success: "" },
+      "a measured metric": {
+        name: "r",
+        success: "booked",
+        metrics: [{ measure: "words", max_value: 5 }],
+      },
+      "a bad metric": {
+        name: "r",
+        success: "booked",
+        metrics: [{ name: "x", criterion: "c", min_score: 2 }],
+      },
+    };
+    for (const [, data] of Object.entries(cases)) {
+      expect(() => EvalRubric.fromDict(data)).toThrow(/^rubric: /);
+    }
   });
 });

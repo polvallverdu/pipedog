@@ -864,10 +864,13 @@ export class DeepgramSegmentedSTTSettings extends BaseDeepgramSTTSettings {
 export class ClientResponseError extends Error {
   override name = "ClientResponseError";
   status: number;
+  /** Stand-in for aiohttp's `request_info`: the URL the request was sent to. */
+  requestInfo: { url: string };
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, requestInfo: { url: string } = { url: "" }) {
     super(message);
     this.status = status;
+    this.requestInfo = requestInfo;
   }
 }
 
@@ -899,13 +902,19 @@ function isDroppedConnection(e: unknown): boolean {
   if (!(e instanceof TypeError)) {
     return false;
   }
-  const cause = (e as { cause?: { code?: string; message?: string } }).cause;
-  const code = cause?.code;
-  return (
-    code === "ECONNRESET" ||
-    code === "EPIPE" ||
-    code === "UND_ERR_SOCKET" ||
-    /other side closed|connection (was )?(closed|reset)/i.test(cause?.message ?? "")
+  // Node and Deno put the reason on `cause`; Bun sets `code` on the error itself.
+  const reasons = [(e as { cause?: unknown }).cause, e] as (
+    | { code?: string; message?: string }
+    | undefined
+  )[];
+  return reasons.some(
+    (reason) =>
+      reason?.code === "ECONNRESET" ||
+      reason?.code === "EPIPE" ||
+      reason?.code === "UND_ERR_SOCKET" ||
+      /other side closed|connection (was )?(closed|reset)|closed unexpectedly/i.test(
+        reason?.message ?? "",
+      ),
   );
 }
 
@@ -1109,7 +1118,7 @@ export class DeepgramSegmentedSTTService extends SegmentedSTTService {
       // The status rides on the exception so the framework can
       // classify the failure: a rejected key or setting leaves the
       // service unusable, a rate limit or a server error does not.
-      throw new ClientResponseError(await this._errorDetail(response), response.status);
+      throw new ClientResponseError(await this._errorDetail(response), response.status, { url });
     }
     return (await abortable(response.json())) as Dict;
   }
@@ -1225,9 +1234,9 @@ export class DeepgramSegmentedSTTService extends SegmentedSTTService {
         });
       } else if (e instanceof TimeoutError || (e as Error | null)?.name === "TimeoutError") {
         // A timeout's message can be the request URL, query included; the type
-        // says which kind it was.
+        // says which kind it was (`type(e).__name__` upstream).
         yield new ErrorFrame({
-          error: `${this} transcription error: TimeoutError`,
+          error: `${this} transcription error: ${(e as Error).name}`,
           exception: e,
         });
       } else {

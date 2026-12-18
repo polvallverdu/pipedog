@@ -19,12 +19,16 @@ import {
   ExpressionSound,
   ExpressionTerm,
 } from "@pipedog/core/expressive/expression";
-import { expressionInstructions } from "@pipedog/core/expressive/instructions";
+import {
+  expressionInstructions,
+  perceptionTurnCompletionInstructions,
+} from "@pipedog/core/expressive/instructions";
 import { PerceptionCapabilities, PerceptionTerm } from "@pipedog/core/expressive/perception";
 import { ExpressionGuidance, ExpressionPolicy } from "@pipedog/core/expressive/policy";
 import {
   ExpressionMetadataFrame,
   type Frame,
+  LLMUpdateSettingsFrame,
   PerceptionMetadataFrame,
   TTSMetadataFrame,
 } from "@pipedog/core/frames/frames";
@@ -32,7 +36,10 @@ import type { BasePipeline } from "@pipedog/core/pipeline/base_pipeline";
 import { LLMSwitcher } from "@pipedog/core/pipeline/llm_switcher";
 import { PipelineParams, PipelineWorker } from "@pipedog/core/pipeline/worker";
 import { FrameDirection } from "@pipedog/core/processors/frame_processor";
+import { LLMSettings } from "@pipedog/core/services/settings";
 import { runTest } from "@pipedog/core/tests/utils";
+import { LLMTurnCompletionLLMExtension } from "@pipedog/core/turns/user_stop/llm_turn_completion/llm_extension";
+import { UserTurnCompletionConfig } from "@pipedog/core/turns/user_turn_completion";
 import { LOG_LEVELS, logger } from "@pipedog/core/utils/logger";
 import { OpenAILLMService } from "../src/llm.ts";
 
@@ -253,6 +260,44 @@ test("test_perception_without_tts_expression_is_taught_without_presets_or_warnin
     `APP\n\n${expressionInstructions(null, null, { perception: TONE })}\n\nApologize once.`,
   );
   expect(warnings.filter((w) => w.includes("expression policy"))).toEqual([]);
+});
+
+test("test_an_llm_that_filters_incomplete_turns_is_told_a_reading_doesnt_decide_them", async () => {
+  const llm = _llm();
+
+  await runTest(llm, {
+    framesToSend: [
+      new LLMUpdateSettingsFrame({
+        delta: new LLMSettings({ extensions: [() => new LLMTurnCompletionLLMExtension()] }),
+      }),
+      new PerceptionMetadataFrame({ serviceName: "tone", perception: TONE }),
+    ],
+    pipelineParams: EXPRESSIVE,
+  });
+
+  const config = new UserTurnCompletionConfig();
+  const completion = config.completionInstructions;
+  const note = perceptionTurnCompletionInstructions(...config.markers);
+  expect(_systemInstruction(llm)).toBe(
+    `APP\n\n${expressionInstructions(null, null, { perception: TONE })}\n\n${completion}\n\n${note}`,
+  );
+});
+
+test("test_an_llm_that_filters_incomplete_turns_without_perception_gets_no_reading_note", async () => {
+  const llm = _llm();
+
+  await runTest(llm, {
+    framesToSend: [
+      new LLMUpdateSettingsFrame({
+        delta: new LLMSettings({ extensions: [() => new LLMTurnCompletionLLMExtension()] }),
+      }),
+    ],
+    pipelineParams: EXPRESSIVE,
+  });
+
+  expect(_systemInstruction(llm)).toBe(
+    `APP\n\n${new UserTurnCompletionConfig().completionInstructions}`,
+  );
 });
 
 test("test_perception_is_not_taught_without_expressive_conversation", async () => {

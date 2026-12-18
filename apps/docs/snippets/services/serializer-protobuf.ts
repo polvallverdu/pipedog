@@ -27,6 +27,6 @@ function createTransport(connection: WebsocketConnection): FastAPIWebsocketTrans
 // #region roundtrip
 // The transports call these for you; this shows the wire form of one frame.
 const serializer = new ProtobufFrameSerializer();
-const bytes = await serializer.serialize(new TextFrame({ text: "hello" }));
-const frame = bytes ? await serializer.deserialize(bytes) : null;
+const [bytes] = await serializer.serialize(new TextFrame({ text: "hello" }));
+const frames = bytes ? await serializer.deserialize(bytes) : [];
 // #endregion roundtrip

@@ -294,7 +294,7 @@ export class AICTytoObserver extends BaseObserver {
   #audioBuffer = new Uint8Array(0);
   #audioSecs = 0.0;
   #nextAnalysisSecs = _TYTO_WINDOW_SECS;
-  #windows: AICAudioQualityScores[] = [];
+  protected _windows: AICAudioQualityScores[] = [];
   #finished = false;
 
   /**
@@ -366,9 +366,7 @@ export class AICTytoObserver extends BaseObserver {
     }
 
     if (this.#audioFilter !== null) {
-      this.#audioFilter.setPreProcessTap((block, sampleRate) =>
-        this.#onFilterBlock(block, sampleRate),
-      );
+      this.#audioFilter.setPreProcessTap(this._onFilterBlock);
     }
   }
 
@@ -377,7 +375,7 @@ export class AICTytoObserver extends BaseObserver {
     // The worker stops the observer's frame queue at shutdown, so an
     // EndFrame or CancelFrame still in the queue never reaches
     // onPushFrame.
-    await this.#finish();
+    await this._finish();
 
     if (this.#audioFilter !== null) {
       this.#audioFilter.setPreProcessTap(null);
@@ -409,7 +407,7 @@ export class AICTytoObserver extends BaseObserver {
   override async onPushFrame(data: FramePushed): Promise<void> {
     const frame = data.frame;
     if (frame instanceof EndFrame || frame instanceof CancelFrame) {
-      await this.#finish();
+      await this._finish();
     } else if (frame instanceof InputAudioRawFrame && this.#audioFilter === null) {
       this.#handleAudio(frame);
     }
@@ -424,7 +422,7 @@ export class AICTytoObserver extends BaseObserver {
     // Scores of a window that is part silence padding do not describe the
     // call, so the first analysis waits for a full window.
     this.#nextAnalysisSecs = _TYTO_WINDOW_SECS;
-    this.#windows = [];
+    this._windows = [];
     this.#finished = false;
   }
 
@@ -513,7 +511,8 @@ export class AICTytoObserver extends BaseObserver {
   // enhancement. Buffers and counts the block. The filter does not call the
   // tap when it fails to initialize or after it fails while processing, so
   // the observer then analyzes nothing more.
-  #onFilterBlock(block: Float32Array, sampleRate: number): void {
+  // An arrow property: a stable reference, like a bound method, so the filter's tap can be compared.
+  protected _onFilterBlock = (block: Float32Array, sampleRate: number): void => {
     // null after cleanup.
     if (this.#collector === null) {
       return;
@@ -527,7 +526,7 @@ export class AICTytoObserver extends BaseObserver {
     this.#collector.buffer(block);
     this.#audioSecs += block.length / sampleRate;
     this.#startAnalysis();
-  }
+  };
 
   async #analyze(audioSecs: number): Promise<void> {
     if (this.#analyzer === null) {
@@ -566,11 +565,11 @@ export class AICTytoObserver extends BaseObserver {
       packetLoss: result.packetLoss,
       codecDegradation: result.codecDegradation,
     });
-    this.#windows.push(scores);
+    this._windows.push(scores);
     await this._callEventHandler("on_analysis_result", scores, audioSecs);
   }
 
-  async #finish(): Promise<void> {
+  protected async _finish(): Promise<void> {
     if (this.#finished) {
       return;
     }
@@ -578,17 +577,17 @@ export class AICTytoObserver extends BaseObserver {
 
     await this.#stopAnalysis();
 
-    if (this.#windows.length === 0) {
+    if (this._windows.length === 0) {
       logger.debug(`${this}: no audio quality window analyzed, no summary`);
       return;
     }
 
-    await this._callEventHandler("on_call_summary", this.#summarize());
+    await this._callEventHandler("on_call_summary", this._summarize());
   }
 
-  #summarize(): AICAudioQualitySummary {
-    const n = this.#windows.length;
-    const column = (f: ScoreField): number[] => this.#windows.map((w) => w[f]);
+  protected _summarize(): AICAudioQualitySummary {
+    const n = this._windows.length;
+    const column = (f: ScoreField): number[] => this._windows.map((w) => w[f]);
     const toScores = (fn: (values: number[]) => number): AICAudioQualityScores => {
       const o = {} as AICAudioQualityScoresOptions;
       for (const f of _SCORE_FIELDS) {

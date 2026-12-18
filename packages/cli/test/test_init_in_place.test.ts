@@ -25,14 +25,14 @@ describe("test_init_in_place", () => {
   });
 
   test("test_init_in_place_also_writes_agent_guide", async () => {
-    // Non-interactive `init` still initializes for agent-led dev: AGENTS.md + CLAUDE.md.
+    // Non-interactive `init` still initializes for agent-led dev: AGENTS.md.
     const target = tmpDir();
     const result = await cli(["init", target, ...SERVICE_FLAGS]);
     expect(result.code, result.output).toEqual(0);
 
     expect(existsSync(join(target, "server", "bot.ts"))).toBe(true);
     expect(existsSync(join(target, "AGENTS.md"))).toBe(true);
-    expect(read(target, "CLAUDE.md").trim()).toEqual("@AGENTS.md");
+    expect(existsSync(join(target, "CLAUDE.md"))).toBe(false);
     // The scaffold path skips GETTING_STARTED.md: the README is the start-here.
     expect(existsSync(join(target, "GETTING_STARTED.md"))).toBe(false);
   });

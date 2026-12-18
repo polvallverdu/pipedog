@@ -30,3 +30,43 @@ test("test_parse_response_done_with_only_status", () => {
   expect(done.response.usage).toBeNull();
   expect(done.response.statusDetails).toBeNull();
 });
+
+test("test_parse_session_updated_with_unmodeled_transcription_fields", () => {
+  // The server echoes transcription fields Pipecat may not model; parsing ignores them.
+  const transcription = {
+    model: "gpt-live-transcribe",
+    language: null,
+    languages: ["en", "es"],
+    prompt: null,
+    a_field_openai_adds_later: true,
+  };
+  const raw = pyJsonDumps({
+    event_id: "ev_1",
+    type: "session.updated",
+    session: { type: "realtime", audio: { input: { transcription } } },
+  });
+
+  const evt = events.parseServerEvent(raw);
+
+  expect(evt).toBeInstanceOf(events.SessionUpdatedEvent);
+  const parsed = (evt as events.SessionUpdatedEvent).session.audio!.input!.transcription as any;
+  expect(parsed.model).toBe("gpt-live-transcribe");
+  expect(parsed.languages).toEqual(["en", "es"]);
+});
+
+test("test_session_update_serializes_retention_ratio_truncation", () => {
+  const session = new events.SessionProperties({
+    truncation: new events.TruncationRetentionRatio({
+      retentionRatio: 0.8,
+      tokenLimits: new events.TruncationTokenLimits({ postInstructions: 8000 }),
+    }),
+  });
+
+  const dump = new events.SessionUpdateEvent({ session }).modelDump({ excludeNone: true });
+
+  expect(dump.session.truncation).toEqual({
+    type: "retention_ratio",
+    retention_ratio: 0.8,
+    token_limits: { post_instructions: 8000 },
+  });
+});

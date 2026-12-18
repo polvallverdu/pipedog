@@ -8,87 +8,191 @@
 
 import { describe, expect, test } from "bun:test";
 import { decode, encode } from "@msgpack/msgpack";
+import { abortable } from "@pipedog/asyncio";
 import { BaseExpressionAdapter } from "@pipedog/core/adapters/tts/base_expression_adapter";
+import {
+  ErrorFrame,
+  type Frame,
+  TTSAudioRawFrame,
+  TTSSpeakFrame,
+} from "@pipedog/core/frames/frames";
+import { State } from "@pipedog/core/services/websocket_service";
+import { runTest } from "@pipedog/core/tests/utils";
 import { NOT_GIVEN } from "@pipedog/core/utils/types";
 import { FishAudioS2ExpressionAdapter } from "../src/fish_adapter.ts";
 import { FishAudioTTSService } from "../src/tts.ts";
 
 // Tests reach into protected members.
 type Any = any;
+type Dict = Record<string, any>;
+
+/** A Fish Audio socket that records connects and sends, and answers a flush with audio. */
+class FakeFishWebsocket {
+  state = State.OPEN;
+  connects: [string, Any][] = [];
+  sent: Dict[] = [];
+  audioChunks: Uint8Array[];
+  #incoming: Uint8Array[] = [];
+  #waiters: ((v: Uint8Array | null) => void)[] = [];
+
+  constructor(audioChunks: Iterable<Uint8Array> = []) {
+    this.audioChunks = [...audioChunks];
+  }
+
+  #push(data: Uint8Array) {
+    const waiter = this.#waiters.shift();
+    if (waiter) waiter(data);
+    else this.#incoming.push(data);
+  }
+
+  async send(data: Uint8Array) {
+    const message = decode(data) as Dict;
+    this.sent.push(message);
+    if (message.event === "flush") {
+      for (const chunk of this.audioChunks) {
+        this.#push(encode({ event: "audio", audio: chunk }));
+      }
+      this.audioChunks = [];
+    }
+  }
+
+  async close() {
+    this.state = State.CLOSED;
+    // Ends a pending read, as closing a real socket does.
+    for (const waiter of this.#waiters.splice(0)) waiter(null);
+  }
+
+  async *[Symbol.asyncIterator]() {
+    while (this.state === State.OPEN) {
+      const next =
+        this.#incoming.shift() ??
+        (await abortable(new Promise<Uint8Array | null>((resolve) => this.#waiters.push(resolve))));
+      if (next === null) return;
+      yield next;
+    }
+  }
+}
+
+/** Route the service's connection to a fake socket and record the connect call. */
+function fishSocket() {
+  const websocket = new FakeFishWebsocket();
+  const route = (service: Any) => {
+    service._websocketConnect = async (uri: string, options: Any) => {
+      websocket.connects.push([uri, options]);
+      return websocket;
+    };
+    return service;
+  };
+  return { websocket, route };
+}
+
+/** Run the service with a TTSSpeakFrame per text, returning [down, up] frames. */
+async function _speak(service: Any, ...texts: string[]) {
+  return await withTimeout(
+    runTest(service, { framesToSend: texts.map((text) => new TTSSpeakFrame({ text })) }),
+    5000,
+  );
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("timeout")), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function _errors(frames: Frame[]): string[] {
+  return frames.filter((f): f is ErrorFrame => f instanceof ErrorFrame).map((f) => f.error);
+}
 
 describe("TestFishAudioTTS", () => {
-  test("test_one_silent_context_writes_off_the_service", () => {
-    const service: Any = new FishAudioTTSService({
-      apiKey: "key",
-      maxConsecutiveZeroAudioContexts: 1,
-    });
+  test("test_one_silent_context_writes_off_the_service", async () => {
+    const { route } = fishSocket();
+    const service: Any = route(
+      new FishAudioTTSService({
+        apiKey: "key",
+        maxConsecutiveZeroAudioContexts: 1,
+        stopFrameTimeoutS: 0.1,
+      }),
+    );
 
-    expect(service._maxConsecutiveZeroAudioContexts).toBe(1);
+    const [, up] = await _speak(service, "Hello.");
+
+    expect(_errors(up)).toEqual(["1 consecutive TTS contexts completed with no audio"]);
+    expect(service.isUsable).toBe(false);
   });
 
-  test("test_the_silent_context_limit_can_be_raised", () => {
-    const service: Any = new FishAudioTTSService({
-      apiKey: "key",
-      maxConsecutiveZeroAudioContexts: 4,
-    });
+  test("test_the_silent_context_limit_can_be_raised", async () => {
+    const { route } = fishSocket();
+    const service: Any = route(
+      new FishAudioTTSService({
+        apiKey: "key",
+        maxConsecutiveZeroAudioContexts: 4,
+        stopFrameTimeoutS: 0.1,
+      }),
+    );
 
-    expect(service._maxConsecutiveZeroAudioContexts).toBe(4);
+    const [, up] = await _speak(service, "Hello.");
+
+    expect(_errors(up).length).toBe(1);
+    expect(_errors(up)[0]).toContain("completed with no audio");
+    expect(service.isUsable).toBe(true);
   });
 
-  /** A websocket that records what is sent. */
-  function recordingSocket() {
-    const sent: Uint8Array[] = [];
-    return {
-      sent,
-      send: async (data: Uint8Array) => {
-        sent.push(data);
-      },
-      close: async () => {},
-      state: 1,
-    };
-  }
+  /** Connect to a fake socket and return the start message's request. */
+  async function startRequest(
+    sock: ReturnType<typeof fishSocket>,
+    settings?: InstanceType<typeof FishAudioTTSService.Settings>,
+  ) {
+    await runTest(sock.route(new FishAudioTTSService({ apiKey: "key", settings })), {
+      framesToSend: [],
+    });
 
-  /** Connect with a mocked socket and return the start message's request. */
-  async function startRequest(settings?: InstanceType<typeof FishAudioTTSService.Settings>) {
-    const service: Any = new FishAudioTTSService({ apiKey: "key", settings });
-    const websocket = recordingSocket();
-    service._websocketConnect = async () => websocket;
-
-    await service._connectWebsocket();
-
-    const message = decode(websocket.sent.at(-1)!) as Record<string, any>;
+    const message = sock.websocket.sent[0]!;
     expect(message.event).toBe("start");
-    return message.request as Record<string, any>;
+    return message.request as Dict;
   }
 
-  /** Connect with a mocked socket and return the handshake headers. */
-  async function connectHeaders(settings?: InstanceType<typeof FishAudioTTSService.Settings>) {
-    const service: Any = new FishAudioTTSService({ apiKey: "key", settings });
-    let headers: Record<string, string> = {};
-    service._websocketConnect = async (_url: string, options: Any) => {
-      headers = options.additionalHeaders;
-      return recordingSocket();
-    };
+  /** Connect to a fake socket and return the connect call's options. */
+  async function connectKwargs(
+    sock: ReturnType<typeof fishSocket>,
+    settings?: InstanceType<typeof FishAudioTTSService.Settings>,
+  ) {
+    await runTest(sock.route(new FishAudioTTSService({ apiKey: "key", settings })), {
+      framesToSend: [],
+    });
 
-    await service._connectWebsocket();
-
-    return headers;
+    return sock.websocket.connects[0]![1] as Dict;
   }
 
-  test("test_default_model_is_s2_1_pro", async () => {
-    const headers = await connectHeaders();
+  test("test_default_model_is_s3_pro", async () => {
+    const kwargs = await connectKwargs(fishSocket());
 
-    expect(headers.model).toBe("s2.1-pro");
+    expect(kwargs.additionalHeaders.model).toBe("s3-pro");
   });
 
   test("test_drama_3_model_is_sent_in_handshake", async () => {
-    const headers = await connectHeaders(new FishAudioTTSService.Settings({ model: "drama-3" }));
+    const kwargs = await connectKwargs(
+      fishSocket(),
+      new FishAudioTTSService.Settings({ model: "drama-3" }),
+    );
 
-    expect(headers.model).toBe("drama-3");
+    expect(kwargs.additionalHeaders.model).toBe("drama-3");
+  });
+
+  test("test_socket_accepts_audio_messages_over_1_mib", async () => {
+    const kwargs = await connectKwargs(fishSocket());
+
+    expect(kwargs.maxSize).toBe(16 * 1024 * 1024);
   });
 
   test("test_start_message_omits_unset_request_settings", async () => {
-    const request = await startRequest();
+    const request = await startRequest(fishSocket());
 
     for (const name of ["chunk_length", "min_chunk_length", "condition_on_previous_chunks"]) {
       expect(name in request).toBe(false);
@@ -98,6 +202,7 @@ describe("TestFishAudioTTS", () => {
 
   test("test_start_message_carries_set_request_settings", async () => {
     const request = await startRequest(
+      fishSocket(),
       new FishAudioTTSService.Settings({
         chunkLength: 150,
         minChunkLength: 20,
@@ -129,48 +234,31 @@ describe("TestFishAudioTTS", () => {
     expect(delta.prosodyNormalizeLoudness).toBe(false);
   });
 
-  /** A websocket stand-in that yields the given messages, then ends. */
-  class _Messages {
-    #messages: Uint8Array[];
-
-    constructor(messages: Iterable<Uint8Array>) {
-      this.#messages = [...messages];
-    }
-
-    async *[Symbol.asyncIterator]() {
-      while (this.#messages.length > 0) {
-        yield this.#messages.shift()!;
-      }
-    }
-  }
-
   test("test_short_audio_chunks_are_kept", async () => {
     // A decoded chunk is PCM, so a short one is real audio (an utterance's tail).
-    const service: Any = new FishAudioTTSService({ apiKey: "key" });
     const chunks = [
       new Uint8Array(320).map((_, i) => (i % 2 === 0 ? 1 : 0)),
       new Uint8Array(2048).map((_, i) => (i % 2 === 0 ? 2 : 0)),
     ];
-    service._websocket = new _Messages(
-      chunks.map((chunk) => encode({ event: "audio", audio: chunk })),
-    );
-    service.getActiveAudioContextId = () => "ctx";
-    service.stopTtfbMetrics = async () => {};
-    const appended: Uint8Array[] = [];
-    service.appendToAudioContext = async (_contextId: string, frame: Any) => {
-      appended.push(frame.audio);
-    };
+    const { websocket, route } = fishSocket();
+    websocket.audioChunks = [...chunks];
+    const service = route(new FishAudioTTSService({ apiKey: "key", stopFrameTimeoutS: 0.1 }));
 
-    await service._receiveMessages();
+    const [down] = await _speak(service, "Hello.");
 
-    expect(appended.map((a) => Array.from(a))).toEqual(chunks.map((c) => Array.from(c)));
+    expect(
+      down
+        .filter((f): f is TTSAudioRawFrame => f instanceof TTSAudioRawFrame)
+        .map((f) => Array.from(f.audio)),
+    ).toEqual(chunks.map((c) => Array.from(c)));
   });
 });
 
 describe("TestS2ExpressionAdapter", () => {
   test("test_capabilities", () => {
     const capabilities = new FishAudioS2ExpressionAdapter().capabilities();
-    expect(capabilities.allowsFreeText).toBeTruthy();
+    expect(capabilities.allowsFreeTextSounds).toBeTruthy();
+    expect(capabilities.allowsFreeTextDelivery).toBeTruthy();
     expect(capabilities.emphasis).toBeTruthy();
     expect(capabilities.sounds.map((term) => term.name)).toContain("laughing");
     // A delivery tag separates its names by spaces.
@@ -226,6 +314,8 @@ describe("TestS2ExpressionAdapter", () => {
 
 describe("test_expression_adapter_follows_the_model", () => {
   test.each([
+    ["s3-pro", FishAudioS2ExpressionAdapter],
+    ["s3-pro-free", FishAudioS2ExpressionAdapter],
     ["s2.1-pro", FishAudioS2ExpressionAdapter],
     ["s2-pro", FishAudioS2ExpressionAdapter],
     ["s1", BaseExpressionAdapter],

@@ -53,10 +53,11 @@ export async function runScriptedUser(
 
   const listening = (async () => {
     for await (const data of connection) {
-      const frame = await serializer.deserialize(data);
-      // The protobuf "audio" message is decoded as input audio on either end.
-      if (frame instanceof InputAudioRawFrame || frame instanceof OutputAudioRawFrame) {
-        spokenBytes += frame.audio.length;
+      for (const frame of await serializer.deserialize(data)) {
+        // The protobuf "audio" message is decoded as input audio on either end.
+        if (frame instanceof InputAudioRawFrame || frame instanceof OutputAudioRawFrame) {
+          spokenBytes += frame.audio.length;
+        }
       }
     }
   })();
@@ -66,10 +67,10 @@ export async function runScriptedUser(
     const audio = pcm16k.slice(at, at + chunkBytes);
     // The wire format carries audio as one message type either way; the server
     // reads these as input audio.
-    const message = await serializer.serialize(
+    const messages = await serializer.serialize(
       new OutputAudioRawFrame({ audio, sampleRate: SAMPLE_RATE, numChannels: 1 }),
     );
-    if (message !== null) await connection.send(message);
+    for (const message of messages) await connection.send(message);
     await new Promise((resolve) => setTimeout(resolve, FRAME_MS));
   }
 

@@ -132,13 +132,14 @@ test("test_sarvam_http_strips_the_wav_header_and_posts_the_documented_body", asy
     expect(headers[0]).toBe("test-key");
     expect(bodies[0]).toMatchObject({
       target_language_code: "en-IN",
-      speaker: "shubh",
-      model: "bulbul:v3",
+      speaker: "shubh_en_narration_gentle",
+      model: "bulbul:v4-flash",
       pace: 1,
       temperature: 0.6,
       enable_preprocessing: true,
     });
-    expect("pitch" in bodies[0]!).toBe(false);
+    // The default bulbul:v4-flash supports pitch and loudness, sent at their defaults.
+    expect(bodies[0]).toMatchObject({ pitch: 0, loudness: 1 });
   } finally {
     server.stop(true);
   }

@@ -13,7 +13,7 @@ const stt = new SpeechmaticsSTTService({
     language: Language.EN,
     turnDetectionMode: TurnDetectionMode.EXTERNAL,
     enableDiarization: true,
-    speakerActiveFormat: "@{speaker_id}: {text}",
+    speakerFormat: "@{speaker_id}: {text}",
   }),
 });
 // #endregion usage

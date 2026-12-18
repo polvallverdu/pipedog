@@ -2435,6 +2435,13 @@ export function runnerDownloadsFolder(): string | null {
   return RUNNER_DOWNLOADS_FOLDER;
 }
 
+/** Restores the module globals `main()` sets (upstream's tests patch them). */
+export function _resetRunnerGlobals(): void {
+  RUNNER_DOWNLOADS_FOLDER = null;
+  RUNNER_HOST = "localhost";
+  RUNNER_PORT = 7860;
+}
+
 /** Returns the host name of this runner. */
 export function runnerHost(): string {
   return RUNNER_HOST;

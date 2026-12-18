@@ -4,40 +4,240 @@
 //
 // Ported from pipecat: tests/test_cartesia_tts.py
 
-import { describe, expect, mock, test } from "bun:test";
+/**
+ * Porting notes:
+ * - `monkeypatch.setattr("...websocket_connect", ...)` is `mock.module` over the
+ *   websocket service module, as in `test_cartesia_stt`.
+ * - `CartesiaHttpTTSService(aiohttp_session=session)` is the `fetch` option; the mock
+ *   session is a recording `fetch` answering 200 with two zero bytes.
+ */
+
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import { Queue } from "@pipedog/asyncio";
 import { DeliveryScope } from "@pipedog/core/expressive/expression";
 import {
   AggregatedTextFrame,
   AggregatedTextProgressFrame,
   type Frame,
-  TextType,
+  LLMFullResponseEndFrame,
+  LLMFullResponseStartFrame,
+  LLMTextFrame,
+  TTSSpeakFrame,
   TTSTextFrame,
+  TTSUpdateSettingsFrame,
 } from "@pipedog/core/frames/frames";
-import { TTSSettings } from "@pipedog/core/services/settings";
+import { PipelineParams } from "@pipedog/core/pipeline/worker";
+import { TextAggregationMode } from "@pipedog/core/services/tts_service";
+import * as websocketServiceModule from "@pipedog/core/services/websocket_service";
+import { State } from "@pipedog/core/services/websocket_service";
+import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
 import { Language } from "@pipedog/core/transcriptions/language";
-import { AggregatedFrameSequencer } from "@pipedog/core/utils/context/aggregated_frame_sequencer";
-import { WordCompletionTracker } from "@pipedog/core/utils/context/word_completion_tracker";
-import type { WordTimestamp } from "@pipedog/core/utils/context/word_timestamp_tracker";
-import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { concatenateAggregatedText, TextPartForConcatenation } from "@pipedog/core/utils/string";
 
 import { CartesiaExpressionAdapter } from "../src/cartesia_adapter.ts";
 import {
-  _generationConfig,
   CartesiaHttpTTSService,
   CartesiaTTSService,
   GenerationConfig,
   languageToCartesiaLanguage,
 } from "../src/tts.ts";
 
-// Python's `CartesiaTTSService.__new__(CartesiaTTSService)`: an instance whose
-// constructor never ran, so the tests reach the protected members directly.
 type AnyService = any;
+type Dict = Record<string, any>;
 
-function _service(language: string): AnyService {
-  const service: AnyService = Object.create(CartesiaTTSService.prototype);
-  service._settings = new TTSSettings({ language });
-  return service;
+// Snapshot before any test mocks the module: mock.module also changes the namespace object.
+const originalWebsocketServiceModule = { ...websocketServiceModule };
+
+afterEach(() => {
+  mock.module("@pipedog/core/services/websocket_service", () => originalWebsocketServiceModule);
+});
+
+// 20 ms of 24 kHz silence, sent for every transcript.
+const AUDIO = new Uint8Array(480 * 2);
+
+function _timestamps(words: string[], starts?: number[] | null, ends?: number[] | null): Dict {
+  /** A ``word_timestamps`` payload; every word starts at 0 unless given. */
+  const stamps: Dict = { words, start: starts ?? words.map(() => 0.0) };
+  if (ends != null) {
+    stamps.end = ends;
+  }
+  return stamps;
+}
+
+/**
+ * A Cartesia connection that answers like the server.
+ *
+ * Each transcript gets a chunk of audio. The n-th context flush (an empty
+ * transcript with ``continue`` off) gets the n-th list of timestamp payloads
+ * in ``flushes``, then ``done``.
+ */
+class FakeCartesiaWebsocket {
+  state: State = State.OPEN;
+  #requests: Dict[];
+  #flushes: Dict[][];
+  #incoming = new Queue<string>();
+
+  constructor(requests: Dict[], flushes: Dict[][]) {
+    this.#requests = requests;
+    this.#flushes = flushes;
+  }
+
+  #feed(message: Dict): void {
+    this.#incoming.putNowait(JSON.stringify(message));
+  }
+
+  async send(data: string): Promise<void> {
+    const message = JSON.parse(data);
+    this.#requests.push(message);
+    const contextId = message.context_id;
+    if (message.transcript) {
+      const audio = Buffer.from(AUDIO).toString("base64");
+      this.#feed({ type: "chunk", context_id: contextId, data: audio });
+    } else if (message.continue === false) {
+      for (const stamps of this.#flushes.length ? this.#flushes.shift()! : []) {
+        this.#feed({ type: "timestamps", context_id: contextId, word_timestamps: stamps });
+      }
+      this.#feed({ type: "done", context_id: contextId });
+    }
+  }
+
+  async ping(): Promise<void> {}
+
+  async close(): Promise<void> {
+    this.state = State.CLOSED;
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<string> {
+    return {
+      next: async () => ({ done: false, value: await this.#incoming.get() }),
+    };
+  }
+}
+
+/** Stands in for Cartesia's websocket API and records the requests. */
+class FakeCartesia {
+  requests: Dict[] = [];
+  #flushes: Dict[][];
+
+  constructor(flushes?: Dict[][] | null) {
+    this.#flushes = [...(flushes ?? [])];
+    mock.module("@pipedog/core/services/websocket_service", () => ({
+      ...originalWebsocketServiceModule,
+      websocketConnect: this.connect,
+    }));
+  }
+
+  connect = async (_uri: string, _kwargs?: unknown): Promise<unknown> => {
+    return new FakeCartesiaWebsocket(this.requests, this.#flushes);
+  };
+
+  get transcripts(): Dict[] {
+    return this.requests.filter((r) => r.transcript);
+  }
+
+  get flushedContextIds(): string[] {
+    return this.requests.filter((r) => r.continue === false).map((r) => r.context_id);
+  }
+}
+
+async function _run(
+  service: AnyService,
+  frames: Frame[],
+  kwargs: Dict = {},
+): Promise<[Frame[], Frame[]]> {
+  return await Promise.race([
+    runTest(service, { framesToSend: frames, ...kwargs }),
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 10_000)),
+  ]);
+}
+
+/** Speak ``frames`` through a server answering with ``flushes``; return the words. */
+async function _spokenWords(
+  language: string,
+  frames: Frame[],
+  flushes: Dict[][],
+): Promise<TTSTextFrame[]> {
+  new FakeCartesia(flushes);
+  const service = new CartesiaTTSService({
+    apiKey: "test",
+    sampleRate: 24000,
+    settings: new CartesiaTTSService.Settings({ voice: "voice", language: language as Language }),
+  });
+  const [down] = await _run(service, [...frames, new SleepFrame({ sleep: 0.2 })]);
+  return down.filter((f): f is TTSTextFrame => f instanceof TTSTextFrame);
+}
+
+function _texts(words: TTSTextFrame[]): string[] {
+  return words.map((f) => f.text);
+}
+
+/** Each word's start, in seconds after the first word's. */
+function _startOffsets(words: TTSTextFrame[]): number[] {
+  const pts = words.map((f) => f.pts || 0);
+  return pts.map((p) => (p - pts[0]!) / 1e9);
+}
+
+function _contextText(words: TTSTextFrame[]): string {
+  return concatenateAggregatedText(
+    words
+      .filter((f) => f.appendToContext)
+      .map(
+        (f) =>
+          new TextPartForConcatenation({
+            text: f.rawText || f.text,
+            includesInterPartSpaces: f.includesInterFrameSpaces,
+          }),
+      ),
+  );
+}
+
+function _reply(...texts: string[]): Frame[] {
+  return [
+    new LLMFullResponseStartFrame(),
+    ...texts.map((t) => new LLMTextFrame({ text: t })),
+    new LLMFullResponseEndFrame(),
+  ];
+}
+
+function _approx(actual: number[], expected: number[]): void {
+  expect(actual.length).toEqual(expected.length);
+  actual.forEach((a, i) => {
+    expect(Math.abs(a - expected[i]!)).toBeLessThan(1e-6);
+  });
+}
+
+/** The request a service sends for "Hello" after ``frames``. */
+async function _requestPayload(
+  serviceCls: AnyService,
+  settings: AnyService,
+  frames?: Frame[] | null,
+): Promise<Dict> {
+  const server = new FakeCartesia();
+  const session = mock(
+    async (_url: string, _init?: RequestInit) =>
+      new Response(new Uint8Array([0, 0]), { status: 200 }),
+  );
+  let service: AnyService;
+  if (serviceCls === CartesiaTTSService) {
+    service = new CartesiaTTSService({ apiKey: "test", sampleRate: 24000, settings });
+  } else {
+    service = new CartesiaHttpTTSService({
+      apiKey: "test",
+      sampleRate: 24000,
+      fetch: session as unknown as typeof fetch,
+      settings,
+    });
+  }
+  await _run(service, [
+    ...(frames ?? []),
+    new TTSSpeakFrame({ text: "Hello" }),
+    new SleepFrame({ sleep: 0.1 }),
+  ]);
+  if (serviceCls === CartesiaTTSService) {
+    return server.transcripts[0]!;
+  }
+  const init = session.mock.calls.at(-1)?.[1] as RequestInit;
+  return JSON.parse(init.body as string);
 }
 
 for (const [language, expected] of [
@@ -58,29 +258,6 @@ for (const [language, expected] of [
   });
 }
 
-// Python's `MagicMock` aiohttp session: a fake `fetch` that answers 200 with two
-// zero bytes and records the posted JSON payload.
-function _fakeSession() {
-  return mock(
-    async (_url: string, _init: RequestInit) =>
-      new Response(new Uint8Array([0, 0]), { status: 200 }),
-  );
-}
-
-async function _requestPayload(service: AnyService, serviceCls: AnyService): Promise<AnyService> {
-  if (serviceCls === CartesiaTTSService) {
-    return pyJsonLoads(service._buildMsg({ text: "Hello", contextId: "ctx" }));
-  }
-  const session = _fakeSession();
-  service._session = session;
-  const _frames: unknown[] = [];
-  for await (const frame of service.runTts("Hello", "ctx")) {
-    _frames.push(frame);
-  }
-  const init = session.mock.calls.at(-1)?.[1] as RequestInit;
-  return pyJsonLoads(init.body as string);
-}
-
 for (const serviceCls of [CartesiaTTSService, CartesiaHttpTTSService] as AnyService[]) {
   for (const model of ["sonic-3.6", "sonic-3"]) {
     for (const [language, expected] of [
@@ -91,18 +268,16 @@ for (const serviceCls of [CartesiaTTSService, CartesiaHttpTTSService] as AnyServ
     ] as [Language | null, string | null][]) {
       for (const update of [false, true]) {
         test(`test_requests_send_the_mapped_language[${update}-${language}-${expected}-${model}-${serviceCls.name}]`, async () => {
-          const service: AnyService = new serviceCls({
-            apiKey: "test",
-            settings: new serviceCls.Settings({
-              model,
-              voice: "voice",
-              language: update ? "en" : language,
-            }),
+          const settings = new serviceCls.Settings({
+            model,
+            voice: "voice",
+            language: update ? "en" : language,
           });
-          if (update) {
-            await service._updateSettings(new service.constructor.Settings({ language }));
-          }
-          const payload = await _requestPayload(service, serviceCls);
+          const frames = update
+            ? [new TTSUpdateSettingsFrame({ delta: new serviceCls.Settings({ language }) })]
+            : [];
+
+          const payload = await _requestPayload(serviceCls, settings, frames);
 
           expect(payload.language ?? null).toEqual(expected);
           expect("locale" in payload).toBe(false);
@@ -118,15 +293,39 @@ for (const serviceCls of [CartesiaTTSService, CartesiaHttpTTSService] as AnyServ
     [null, null],
   ]) {
     test(`test_requests_send_the_accent_only_when_set[${accent}-${expected}-${serviceCls.name}]`, async () => {
-      const service: AnyService = new serviceCls({
-        apiKey: "test",
-        settings: new serviceCls.Settings({ voice: "voice", accent }),
-      });
-      const payload = await _requestPayload(service, serviceCls);
+      const settings = new serviceCls.Settings({ voice: "voice", accent });
 
-      expect(payload.accent ?? null).toEqual(expected);
+      const payload = await _requestPayload(serviceCls, settings);
+
+      expect("accent" in payload ? payload.accent : "unset").toEqual(expected || "unset");
     });
   }
+}
+
+for (const serviceCls of [CartesiaTTSService, CartesiaHttpTTSService] as AnyService[]) {
+  for (const [normalization, expected] of [
+    ["off", "off"],
+    [null, null],
+  ]) {
+    test(`test_requests_send_the_normalization_only_when_set[${normalization}-${expected}-${serviceCls.name}]`, async () => {
+      const settings = new serviceCls.Settings({ voice: "voice", normalization });
+
+      const payload = await _requestPayload(serviceCls, settings);
+
+      expect("normalization" in payload ? payload.normalization : "unset").toEqual(
+        expected || "unset",
+      );
+    });
+  }
+}
+
+function _tokenService(settings: Dict = {}): CartesiaTTSService {
+  return new CartesiaTTSService({
+    apiKey: "test",
+    sampleRate: 24000,
+    textAggregationMode: TextAggregationMode.TOKEN,
+    settings: new CartesiaTTSService.Settings({ model: "sonic-3.6", voice: "voice", ...settings }),
+  });
 }
 
 for (const [language, delta, expected, rotated] of [
@@ -135,179 +334,224 @@ for (const [language, delta, expected, rotated] of [
   ["en-US", { language: Language.DE_CH }, "de", true],
   ["en-US", { language: "en-US" }, "en-US", false],
 ] as [string, { language: string }, string, boolean][]) {
-  test(`test_locale_update_rotates_context[${language}-${pyJsonDumps(delta)}-${expected}-${rotated}]`, async () => {
-    const service: AnyService = new CartesiaTTSService({
-      apiKey: "test",
-      settings: new CartesiaTTSService.Settings({
-        model: "sonic-3.6",
-        voice: "voice",
-        language: language as Language,
-      }),
-    });
-    service._turnContextId = "old";
-    service.flushAudio = mock(async (_contextId: string | null = null) => {});
-    service.audioContextAvailable = (_contextId: string) => true;
+  test(`test_locale_update_rotates_context[${language}-${JSON.stringify(delta)}-${expected}-${rotated}]`, async () => {
+    const server = new FakeCartesia();
 
-    await service._updateSettings(new service.constructor.Settings({ ...delta }));
+    await _run(_tokenService({ language }), [
+      new LLMFullResponseStartFrame(),
+      new LLMTextFrame({ text: "Hello" }),
+      new TTSUpdateSettingsFrame({ delta: new CartesiaTTSService.Settings({ ...delta }) }),
+      new LLMTextFrame({ text: " there" }),
+      new LLMFullResponseEndFrame(),
+      new SleepFrame({ sleep: 0.1 }),
+    ]);
 
-    expect(service._turnContextId !== "old").toBe(rotated);
-    if (rotated) {
-      expect(service.flushAudio).toHaveBeenCalledTimes(1);
-      expect(service.flushAudio).toHaveBeenCalledWith("old");
-    } else {
-      expect(service.flushAudio).not.toHaveBeenCalled();
-    }
-    const payload = pyJsonLoads(
-      service._buildMsg({ text: "Hello", contextId: service._turnContextId }),
-    ) as AnyService;
-    expect(payload.language).toEqual(expected);
+    const [before, after] = server.transcripts as [Dict, Dict];
+    expect(after.context_id !== before.context_id).toBe(rotated);
+    // The old context is flushed when the change rotates it, otherwise at the end.
+    expect(server.flushedContextIds[0]).toEqual(before.context_id);
+    expect(server.flushedContextIds.length).toEqual(rotated ? 2 : 1);
+    expect(after.language).toEqual(expected);
   });
 }
 
-function _processWordTimestamps(
-  words: string[],
-  starts: number[],
-  language: string,
-): [string, number][] {
-  return _service(language)._normalizeWordTimestamps(words, starts);
-}
+/**
+ * A mid-reply voice/model/language change re-mints the turn context. The old
+ * context's still-pending sentence must be finalized first, or the already-heard
+ * prefix's word-timestamps land on no slot and drop out of the transcript.
+ */
+test("test_voice_change_finalizes_and_rescues_prefix", async () => {
+  // The word timestamp for the prefix arrives on the old context once it's flushed.
+  const server = new FakeCartesia([[_timestamps(["Hi"])]]);
 
-function _concatenateProcessedTimestamps(
-  timestampGroups: [string[], number[]][],
-  language: string,
-): string {
-  const service = _service(language);
-  const textParts: TextPartForConcatenation[] = [];
-  for (const [words, starts] of timestampGroups) {
-    const processedTimestamps: [string, number][] = service._normalizeWordTimestamps(words, starts);
-    const includesInterFrameSpaces: boolean = service._wordTimestampsIncludeInterFrameSpaces();
-    textParts.push(
-      ...processedTimestamps.map(
-        ([word, _timestamp]) =>
-          new TextPartForConcatenation({
-            text: word,
-            includesInterPartSpaces: includesInterFrameSpaces,
-          }),
-      ),
-    );
-  }
-  return concatenateAggregatedText(textParts);
-}
-
-test("test_cartesia_chinese_word_timestamps_keep_one_entry_per_character", () => {
-  expect(_processWordTimestamps(["你", "好", "。"], [0.0, 0.1, 0.2], "zh")).toEqual([
-    ["你", 0.0],
-    ["好", 0.1],
-    ["。", 0.2],
+  const [down] = await _run(_tokenService({ language: Language.EN }), [
+    new LLMFullResponseStartFrame(),
+    new LLMTextFrame({ text: "Hi" }),
+    new LLMTextFrame({ text: " there" }),
+    new TTSUpdateSettingsFrame({ delta: new CartesiaTTSService.Settings({ voice: "voiceB" }) }),
+    new SleepFrame({ sleep: 0.2 }),
+    new LLMFullResponseEndFrame(),
   ]);
-});
 
-test("test_cartesia_japanese_word_timestamps_keep_one_entry_per_character", () => {
+  const oldContextId = server.transcripts[0]!.context_id;
+  expect(server.flushedContextIds[0]).toEqual(oldContextId);
   expect(
-    _processWordTimestamps(
-      ["こ", "ん", "に", "ち", "は", "。"],
-      [0.0, 0.1, 0.2, 0.3, 0.4, 0.5],
-      "ja",
-    ),
-  ).toEqual([
-    ["こ", 0.0],
-    ["ん", 0.1],
-    ["に", 0.2],
-    ["ち", 0.3],
-    ["は", 0.4],
-    ["。", 0.5],
-  ]);
+    down.some((f) => f.constructor === AggregatedTextFrame && (f as TextLike).text === "Hi there"),
+  ).toBe(true);
+  const words = down.filter((f): f is TTSTextFrame => f instanceof TTSTextFrame);
+  expect(words.map((f) => [f.text, f.contextId]).slice(0, 1)).toEqual([["Hi", oldContextId]]);
+  const progress = down.filter((f) => f instanceof AggregatedTextProgressFrame);
+  expect(progress.map((f) => f.accumulatedText).slice(0, 1)).toEqual(["Hi"]);
 });
 
-test("test_cartesia_korean_word_timestamps_preserve_words_and_timestamps", () => {
-  expect(_processWordTimestamps(["안녕하세요", "반갑습니다"], [0.0, 0.2], "ko")).toEqual([
-    ["안녕하세요", 0.0],
-    ["반갑습니다", 0.2],
+type TextLike = { text: string };
+
+test("test_non_remint_change_does_not_finalize", async () => {
+  // A change that does not re-mint the context (e.g. pronunciation_dict_id)
+  // must NOT finalize, which would prematurely promote and mis-segment the
+  // ongoing reply.
+  const server = new FakeCartesia();
+
+  const [down] = await _run(_tokenService({ language: Language.EN }), [
+    new LLMFullResponseStartFrame(),
+    new LLMTextFrame({ text: "Hi" }),
+    new LLMTextFrame({ text: " there" }),
+    new TTSUpdateSettingsFrame({
+      delta: new CartesiaTTSService.Settings({ pronunciationDictId: "dict-1" }),
+    }),
+    new LLMTextFrame({ text: " friend." }),
+    new LLMFullResponseEndFrame(),
+    new SleepFrame({ sleep: 0.1 }),
   ]);
+
+  const contextIds = [...new Set(server.transcripts.map((r) => r.context_id))];
+  expect(contextIds.length).toEqual(1);
+  expect(server.flushedContextIds).toEqual(contextIds);
+  expect(server.transcripts.at(-1)!.pronunciation_dict_id).toEqual("dict-1");
+  const sentences = down
+    .filter((f) => f.constructor === AggregatedTextFrame)
+    .map((f) => (f as unknown as TextLike).text);
+  expect(sentences).toEqual(["Hi there friend."]);
 });
 
-test("test_cartesia_korean_word_timestamps_do_not_join_latin_and_hangul", () => {
-  expect(_processWordTimestamps(["AI", "어시스턴트입니다."], [3.7026982, 4.1999383], "ko")).toEqual(
+/**
+ * Word ends Cartesia reports go along with their words, tags stripped, so the
+ * next context's words start where these end.
+ */
+test("test_word_timestamps_keep_their_ends", async () => {
+  const words = await _spokenWords(
+    "en",
+    [new TTSSpeakFrame({ text: "Hello world" }), new TTSSpeakFrame({ text: "Bye" })],
     [
-      ["AI", 3.7026982],
-      ["어시스턴트입니다.", 4.1999383],
+      [_timestamps(["Hello", '<break time="1s"/>', "world"], [0.0, 0.4, 1.4], [0.4, 1.4, 1.8])],
+      [_timestamps(["Bye"], [0.0], [0.3])],
     ],
   );
+
+  expect(_texts(words)).toEqual(["Hello", "world", "Bye"]);
+  _approx(_startOffsets(words), [0.0, 1.4, 1.8]);
 });
 
-test("test_cartesia_japanese_timestamp_groups_reassemble_without_spaces", () => {
-  expect(
-    _concatenateProcessedTimestamps(
+test("test_cartesia_chinese_word_timestamps_keep_one_entry_per_character", async () => {
+  const words = await _spokenWords(
+    "zh",
+    [new TTSSpeakFrame({ text: "你好。" })],
+    [[_timestamps(["你", "好", "。"], [0.0, 0.1, 0.2])]],
+  );
+
+  // The final mark goes with the character before it.
+  expect(_texts(words)).toEqual(["你", "好。"]);
+  _approx(_startOffsets(words), [0.0, 0.1]);
+});
+
+test("test_cartesia_japanese_word_timestamps_keep_one_entry_per_character", async () => {
+  const words = await _spokenWords(
+    "ja",
+    [new TTSSpeakFrame({ text: "こんにちは。" })],
+    [[_timestamps(["こ", "ん", "に", "ち", "は", "。"], [0.0, 0.1, 0.2, 0.3, 0.4, 0.5])]],
+  );
+
+  expect(_texts(words)).toEqual(["こ", "ん", "に", "ち", "は。"]);
+  _approx(_startOffsets(words), [0.0, 0.1, 0.2, 0.3, 0.4]);
+});
+
+test("test_cartesia_korean_word_timestamps_preserve_words_and_timestamps", async () => {
+  const words = await _spokenWords(
+    "ko",
+    [new TTSSpeakFrame({ text: "안녕하세요 반갑습니다" })],
+    [[_timestamps(["안녕하세요", "반갑습니다"], [0.0, 0.2])]],
+  );
+
+  expect(_texts(words)).toEqual(["안녕하세요", "반갑습니다"]);
+  _approx(_startOffsets(words), [0.0, 0.2]);
+});
+
+test("test_cartesia_korean_word_timestamps_do_not_join_latin_and_hangul", async () => {
+  const words = await _spokenWords(
+    "ko",
+    [new TTSSpeakFrame({ text: "AI 어시스턴트입니다." })],
+    [[_timestamps(["AI", "어시스턴트입니다."], [3.7026982, 4.1999383])]],
+  );
+
+  expect(_texts(words)).toEqual(["AI", "어시스턴트입니다."]);
+  _approx(_startOffsets(words), [0.0, 4.1999383 - 3.7026982]);
+});
+
+test("test_cartesia_japanese_timestamp_groups_reassemble_without_spaces", async () => {
+  const words = await _spokenWords(
+    "ja",
+    [new TTSSpeakFrame({ text: "こんにちは、私はあなたの" })],
+    [
       [
-        [
-          ["こ", "ん", "に", "ち", "は", "、", "私"],
-          [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7],
-        ],
-        [
-          ["は", "あ", "な", "た", "の"],
-          [1.0, 1.1, 1.2, 1.3, 1.4],
-        ],
+        _timestamps(["こ", "ん", "に", "ち", "は", "、", "私"]),
+        _timestamps(["は", "あ", "な", "た", "の"]),
       ],
-      "ja",
-    ),
-  ).toEqual("こんにちは、私はあなたの");
+    ],
+  );
+
+  expect(_contextText(words)).toEqual("こんにちは、私はあなたの");
 });
 
-test("test_cartesia_chinese_timestamp_groups_reassemble_without_spaces", () => {
-  expect(
-    _concatenateProcessedTimestamps(
-      [
-        [
-          ["你", "好", "，", "我", "是"],
-          [0.1, 0.2, 0.3, 0.4, 0.5],
-        ],
-        [
-          ["你", "的", "智", "能"],
-          [1.0, 1.1, 1.2, 1.3],
-        ],
-      ],
-      "zh",
-    ),
-  ).toEqual("你好，我是你的智能");
+test("test_cartesia_chinese_timestamp_groups_reassemble_without_spaces", async () => {
+  const words = await _spokenWords(
+    "zh",
+    [new TTSSpeakFrame({ text: "你好，我是你的智能" })],
+    [[_timestamps(["你", "好", "，", "我", "是"]), _timestamps(["你", "的", "智", "能"])]],
+  );
+
+  expect(_contextText(words)).toEqual("你好，我是你的智能");
 });
 
-test("test_cartesia_korean_timestamp_groups_reassemble_with_spaces", () => {
-  expect(
-    _concatenateProcessedTimestamps(
-      [
-        [["저는"], [1.6]],
-        [["여러분의"], [1.8]],
-        [
-          ["AI", "어시스턴트입니다."],
-          [3.7, 4.2],
-        ],
-      ],
-      "ko",
-    ),
-  ).toEqual("저는 여러분의 AI 어시스턴트입니다.");
+test("test_cartesia_korean_timestamp_groups_reassemble_with_spaces", async () => {
+  const words = await _spokenWords(
+    "ko",
+    [new TTSSpeakFrame({ text: "저는 여러분의 AI 어시스턴트입니다." })],
+    [[_timestamps(["저는"]), _timestamps(["여러분의"]), _timestamps(["AI", "어시스턴트입니다."])]],
+  );
+
+  expect(_contextText(words)).toEqual("저는 여러분의 AI 어시스턴트입니다.");
 });
 
-test("test_cartesia_spell_tag_keeps_its_word_attached_to_following_punctuation", () => {
-  expect(_processWordTimestamps(["<spell>1234</spell>."], [0.0], "en")).toEqual([["1234.", 0.0]]);
+test("test_cartesia_spell_tag_keeps_its_word_attached_to_following_punctuation", async () => {
+  const words = await _spokenWords(
+    "en",
+    [new TTSSpeakFrame({ text: "Call <spell>1234</spell>." })],
+    [[_timestamps(["Call", "<spell>1234</spell>."])]],
+  );
+
+  expect(_texts(words)).toEqual(["Call", "1234."]);
 });
 
-test("test_cartesia_tag_between_two_words_keeps_them_separated", () => {
-  expect(_processWordTimestamps(["to<spell>1234</spell>"], [0.0], "en")).toEqual([
-    ["to 1234", 0.0],
-  ]);
+test("test_cartesia_tag_between_two_words_keeps_them_separated", async () => {
+  const words = await _spokenWords(
+    "en",
+    [new TTSSpeakFrame({ text: "Dial to <spell>1234</spell>" })],
+    [[_timestamps(["Dial", "to<spell>1234</spell>"])]],
+  );
+
+  expect(_texts(words)).toEqual(["Dial", "to 1234"]);
 });
 
-test("test_cartesia_tag_only_token_is_dropped", () => {
-  expect(_processWordTimestamps(['<break time="80ms"/>'], [0.0], "en")).toEqual([]);
+test("test_cartesia_tag_only_token_is_dropped", async () => {
+  const words = await _spokenWords(
+    "en",
+    [new TTSSpeakFrame({ text: "Hi there" })],
+    [[_timestamps(["Hi", "there", '<break time="80ms"/>'], [0.0, 0.2, 0.3])]],
+  );
+
+  expect(_texts(words)).toEqual(["Hi", "there"]);
 });
 
 /** It marks when the laughter sound is performed. */
-test("test_cartesia_laughter_token_is_kept", () => {
-  expect(_processWordTimestamps(["ancient.", "[laughter]", "Let"], [0.0, 0.5, 1.0], "en")).toEqual([
-    ["ancient.", 0.0],
-    ["[laughter]", 0.5],
-    ["Let", 1.0],
-  ]);
+test("test_cartesia_laughter_token_is_kept", async () => {
+  const words = await _spokenWords(
+    "en",
+    [new TTSSpeakFrame({ text: "ancient. [laughter] Let" })],
+    [[_timestamps(["ancient.", "[laughter]", "Let"], [0.0, 0.5, 1.0])]],
+  );
+
+  expect(_texts(words)).toEqual(["ancient.", "[laughter]", "Let"]);
+  _approx(_startOffsets(words), [0.0, 0.5, 1.0]);
 });
 
 describe("TestCartesiaExpressionAdapter", () => {
@@ -358,138 +602,48 @@ describe("TestCartesiaExpressionAdapter", () => {
   });
 });
 
-test("test_a_request_in_a_speed_delivery_states_its_speed", () => {
-  expect(_generationConfig(null, { speed: 0.7 })).toEqual({ speed: 0.7 });
-  expect(_generationConfig(new GenerationConfig({ volume: 1.2 }), { speed: 1.3 })).toEqual({
-    volume: 1.2,
-    speed: 1.3,
-  });
+for (const [generationConfig, text, expected] of [
+  [null, "<<slow>> Hello.", { speed: 0.7 }],
+  [new GenerationConfig({ volume: 1.2 }), "<<fast>> Hello.", { volume: 1.2, speed: 1.3 }],
   // Without a speed delivery, the configured speed is kept.
-  expect(_generationConfig(new GenerationConfig({ speed: 0.9 }), {})).toEqual({ speed: 0.9 });
-  expect(_generationConfig(null, {})).toBeNull();
-});
+  [new GenerationConfig({ speed: 0.9 }), "Hello.", { speed: 0.9 }],
+  [null, "Hello.", null],
+] as [GenerationConfig | null, string, Dict | null][]) {
+  test(`test_a_request_in_a_speed_delivery_states_its_speed[${text}-${JSON.stringify(expected)}]`, async () => {
+    const server = new FakeCartesia();
+    const service = new CartesiaTTSService({
+      apiKey: "test",
+      sampleRate: 24000,
+      settings: new CartesiaTTSService.Settings({ voice: "voice", generationConfig }),
+    });
+
+    await _run(service, [..._reply(text), new SleepFrame({ sleep: 0.1 })], {
+      pipelineParams: new PipelineParams({ enableExpressiveConversation: true }),
+    });
+
+    expect(server.transcripts.length).toEqual(1);
+    const [request] = server.transcripts;
+    expect(request!.generation_config ?? null).toEqual(expected);
+  });
+}
 
 /**
  * Every normalized token has to be recognised by the word tracker.
  *
  * A token the tracker cannot place force-completes the slot, which emits all the
- * text left unspoken — synthesis tags included — as one TTSTextFrame, ending the
+ * text left unspoken, synthesis tags included, as one TTSTextFrame, ending the
  * turn's word-level tracking.
  */
-test("test_cartesia_spell_token_matches_the_text_sent_for_synthesis", () => {
+test("test_cartesia_spell_token_matches_the_text_sent_for_synthesis", async () => {
   const text = "Hello, I love to <spell>1234</spell>.";
-  const tracker = new WordCompletionTracker(text, { llmText: text, userFacingText: text });
 
-  for (const [word] of _processWordTimestamps(
-    ["Hello,", "I", "love", "to", "<spell>1234</spell>."],
-    [0.0, 0.1, 0.2, 0.3, 0.4],
+  const words = await _spokenWords(
     "en",
-  )) {
-    expect(tracker.wordBelongsHere(word), `${JSON.stringify(word)} was not recognised`).toBe(true);
-    tracker.addWordAndCheckComplete(word);
-  }
+    [new TTSSpeakFrame({ text })],
+    [[_timestamps(["Hello,", "I", "love", "to", "<spell>1234</spell>."])]],
+  );
 
-  expect(tracker.isComplete).toBeTruthy();
-  expect(tracker.getAccumulatedUserFacingText()).toEqual(text);
-});
-
-/**
- * A mid-reply voice/model/language change re-mints the turn context. The old
- * context's still-pending sentence must be finalized first, or the already-heard
- * prefix's word-timestamps land on no slot and drop out of the transcript.
- */
-describe("TestCartesiaUpdateSettingsFinalizesOldContext", () => {
-  async function _serviceWithPendingPrefix(
-    oldCtx: string,
-  ): Promise<[AnyService, AnyService, Frame[]]> {
-    const service: AnyService = Object.create(CartesiaTTSService.prototype);
-    service._name = "CartesiaTTSService#0";
-    service._settings = new CartesiaTTSService.Settings({
-      model: "sonic-3.5",
-      voice: "voiceA",
-      language: Language.EN,
-      generationConfig: null,
-      pronunciationDictId: null,
-    });
-    // Applying a settings delta reports the service usable again.
-    service._isUsable = true;
-    service._expressionFormatter = null;
-    // Real streaming sequencer with a mid-sentence prefix pending on the turn ctx.
-    const seq: AnyService = new AggregatedFrameSequencer({ name: service._name, streaming: true });
-    service._aggregatedFrameSequencer = seq;
-    service._turnContextId = oldCtx;
-    for (const token of ["Hi", " there"]) {
-      const frame = new AggregatedTextFrame({
-        text: token,
-        textType: TextType.SENTENCE,
-        rawText: token,
-      });
-      await seq.registerSpoken(frame, oldCtx, token, true);
-    }
-    expect(seq._slots).toEqual([]); // nothing promoted — sentence has no boundary yet
-
-    // Stub I/O so _updateSettings exercises the finalize/flush/re-mint logic
-    // without a websocket. Capture frames the finalize pushes.
-    const pushed: Frame[] = [];
-
-    const fakePush = async (frames: Frame[], _contextId: string) => {
-      pushed.push(...frames);
-    };
-
-    const fakeFlush = async (contextId: string | null = null) => {
-      service._flushed = contextId;
-    };
-
-    service._flushed = null;
-    service._pushSequencerFrames = fakePush;
-    service.flushAudio = fakeFlush;
-    service.audioContextAvailable = (_contextId: string) => true;
-    service.createContextId = () => "ctx-new";
-    return [service, seq, pushed];
-  }
-
-  test("test_voice_change_finalizes_and_rescues_prefix", async () => {
-    const oldCtx = "ctx-old";
-    const [service, seq, pushed] = await _serviceWithPendingPrefix(oldCtx);
-
-    await service._updateSettings(new CartesiaTTSService.Settings({ voice: "voiceB" }));
-
-    // The old context's pending sentence was force-promoted into a real slot.
-    expect(seq._slots.map((s: AnyService) => s.frame.text)).toEqual(["Hi there"]);
-    expect(seq._slots[0].contextId).toEqual(oldCtx);
-    // The finalize pushed the promoted sentence anchor downstream.
-    expect(pushed.some((f) => f instanceof AggregatedTextFrame && f.text === "Hi there")).toBe(
-      true,
-    );
-    // The context was flushed and the turn context re-minted afterwards.
-    expect(service._flushed).toEqual(oldCtx);
-    expect(service._turnContextId).toEqual("ctx-new");
-
-    // A word-timestamp for the flushed prefix (arriving on the OLD context during
-    // playout) still finds the promoted slot and emits a progress frame.
-    const result: Frame[] = seq.processWord("Hi", 10, oldCtx);
-    expect(result.some((f) => f instanceof TTSTextFrame && f.text === "Hi")).toBe(true);
-    const progress = result.filter((f) => f instanceof AggregatedTextProgressFrame);
-    expect(progress.length).toEqual(1);
-    expect((progress[0] as AggregatedTextProgressFrame).accumulatedText).toEqual("Hi");
-  });
-
-  test("test_non_remint_change_does_not_finalize", async () => {
-    // A change that does not re-mint the context (e.g. pronunciation_dict_id)
-    // must NOT finalize — that would prematurely promote and mis-segment the
-    // ongoing reply.
-    const oldCtx = "ctx-old";
-    const [service, seq, pushed] = await _serviceWithPendingPrefix(oldCtx);
-
-    await service._updateSettings(
-      new CartesiaTTSService.Settings({ pronunciationDictId: "dict-1" }),
-    );
-
-    expect(seq._slots).toEqual([]); // still pending, not promoted
-    expect(pushed).toEqual([]);
-    expect(service._flushed).toBeNull();
-    expect(service._turnContextId).toEqual(oldCtx);
-  });
+  expect(_texts(words)).toEqual(["Hello,", "I", "love", "to", "1234."]);
 });
 
 /**
@@ -497,78 +651,104 @@ describe("TestCartesiaUpdateSettingsFinalizesOldContext", () => {
  * must reach the conversation context exactly once, whether it arrives with the
  * character before it or opens the next timestamps message.
  */
-describe("TestCartesiaCJKPunctuationTokens", () => {
-  async function _queuedWords(batches: string[][]): Promise<WordTimestamp[]> {
-    const service = _service("ja");
-    const queued: WordTimestamp[] = [];
+test("test_cjk_marks_attach_to_the_preceding_character", async () => {
+  const words = await _spokenWords(
+    "ja",
+    [new TTSSpeakFrame({ text: "です。歯科" })],
+    [[_timestamps(["で", "す", "。"]), _timestamps(["歯", "科"])]],
+  );
 
-    async function* messages() {
-      for (const words of batches) {
-        yield pyJsonDumps({
-          type: "timestamps",
-          context_id: "ctx1",
-          word_timestamps: { words, start: words.map(() => 0.0) },
-        });
-      }
-    }
+  expect(_texts(words)).toEqual(["で", "す。", "歯", "科"]);
+  expect(words.every((f) => f.includesInterFrameSpaces)).toBe(true);
+});
 
-    const append = async (_contextId: string, frame: WordTimestamp) => {
-      queued.push(frame);
-    };
+test("test_cjk_context_matches_llm_text", async () => {
+  const sentences = ["です。", "歯科ですか？"];
 
-    service._websocket = messages();
-    service.audioContextAvailable = (_contextId: string) => true;
-    service.appendToAudioContext = append;
-    await service._processMessages();
-    return queued;
-  }
+  const words = await _spokenWords("ja", _reply(...sentences), [
+    [
+      _timestamps(["で", "す", "。"]),
+      _timestamps(["歯", "科"]),
+      _timestamps(["で", "す"]),
+      _timestamps(["か"]),
+      _timestamps(["？"]),
+    ],
+  ]);
 
-  test("test_marks_attach_to_the_preceding_character", async () => {
-    const queued = await _queuedWords([
-      ["で", "す", "。"],
-      ["歯", "科"],
-    ]);
-    expect(queued.map((w) => w.word)).toEqual(["で", "す。", "歯", "科"]);
-    expect(queued.every((w) => w.includesInterFrameSpaces)).toBe(true);
+  expect(_contextText(words)).toEqual(sentences.join(""));
+});
+
+/**
+ * Cartesia reports Thai one character at a time, one message per word.
+ *
+ * Each vowel or tone mark and each punctuation mark is a token of its own, and
+ * the spaces between phrases are never reported. The batches below are
+ * Cartesia's output for these sentences.
+ */
+test("test_thai_marks_attach_to_the_preceding_character", async () => {
+  const words = await _spokenWords(
+    "th-TH",
+    [new TTSSpeakFrame({ text: "สวัสดีค่ะ!" })],
+    [[_timestamps(["ส", "ว", "ั", "ส", "ด", "ี"]), _timestamps(["ค", "่", "ะ", "!"])]],
+  );
+
+  expect(_texts(words)).toEqual(["ส", "วั", "ส", "ดี", "ค่", "ะ!"]);
+  expect(words.every((f) => f.includesInterFrameSpaces)).toBe(true);
+});
+
+test("test_thai_spaces_between_phrases_reach_the_transcript", async () => {
+  const sentence = "สวัสดีค่ะ คุณต้องการความช่วยเหลืออะไรคะ";
+
+  const words = await _spokenWords(
+    "th-TH",
+    [new TTSSpeakFrame({ text: sentence })],
+    [
+      [
+        _timestamps(["ส", "ว", "ั", "ส", "ด", "ี"]),
+        _timestamps(["ค", "่", "ะ"]),
+        _timestamps(["ค", "ุ", "ณ"]),
+        _timestamps(["ต", "้", "อ", "ง", "ก", "า", "ร"]),
+        _timestamps(["ค", "ว", "า", "ม", "ช", "่", "ว", "ย", "เ", "ห", "ล", "ื", "อ"]),
+        _timestamps(["อ", "ะ", "ไ", "ร"]),
+        _timestamps(["ค", "ะ"]),
+      ],
+    ],
+  );
+
+  expect(_contextText(words)).toEqual(sentence);
+  expect(words.map((f) => f.text).join("")).toEqual(sentence);
+});
+
+test("test_thai_numbers_and_latin_letters_keep_their_spaces", async () => {
+  const sentence = "ราคา 500 บาท VAT";
+
+  const words = await _spokenWords(
+    "th-TH",
+    [new TTSSpeakFrame({ text: sentence })],
+    [
+      [
+        _timestamps(["ร", "า", "ค", "า"]),
+        _timestamps(["500"]),
+        _timestamps(["บ", "า", "ท"]),
+        _timestamps(["V", "A", "T"]),
+      ],
+    ],
+  );
+
+  expect(_contextText(words)).toEqual(sentence);
+  expect(words.map((f) => f.text).join("")).toEqual(sentence);
+});
+
+test("test_spell_tag_aggregator_keeps_the_settings_language", async () => {
+  // French doesn't end a sentence at the abbreviation "env.", English does.
+  const server = new FakeCartesia();
+  const service = new CartesiaTTSService({
+    apiKey: "test-api-key",
+    sampleRate: 24000,
+    settings: new CartesiaTTSService.Settings({ voice: "voice", language: Language.FR }),
   });
 
-  test("test_context_matches_llm_text", async () => {
-    const sentences = ["です。", "歯科ですか？"];
-    const queued = await _queuedWords([
-      ["で", "す", "。"],
-      ["歯", "科"],
-      ["で", "す"],
-      ["か"],
-      ["？"],
-    ]);
+  await _run(service, [..._reply("C'est env. 5 km. "), new SleepFrame({ sleep: 0.1 })]);
 
-    const seq = new AggregatedFrameSequencer();
-    for (const sentence of sentences) {
-      const frame = new AggregatedTextFrame({
-        text: sentence,
-        textType: TextType.SENTENCE,
-        rawText: sentence,
-      });
-      await seq.registerSpoken(frame, "ctx1", sentence, true, { includesInterFrameSpaces: true });
-    }
-    const frames: Frame[] = [];
-    queued.forEach((w, i) => {
-      frames.push(
-        ...seq.processWord(w.word, (i + 1) * 10, w.contextId, w.includesInterFrameSpaces),
-      );
-    });
-
-    const contextText = concatenateAggregatedText(
-      frames
-        .filter((f): f is TTSTextFrame => f instanceof TTSTextFrame && f.appendToContext)
-        .map(
-          (f) =>
-            new TextPartForConcatenation({
-              text: f.rawText || f.text,
-              includesInterPartSpaces: f.includesInterFrameSpaces,
-            }),
-        ),
-    );
-    expect(contextText).toEqual(sentences.join(""));
-  });
+  expect(server.transcripts.map((r) => r.transcript.trim())).toEqual(["C'est env. 5 km."]);
 });

@@ -40,6 +40,7 @@ import {
 import type { ToolsSchema } from "@pipedog/core/adapters/llm/schemas/tools_schema";
 import { type FunctionCallRegistryItem, LLMService } from "@pipedog/core/services/llm_service";
 import { LLMSettings } from "@pipedog/core/services/settings";
+import { logger } from "@pipedog/core/utils/logger";
 import {
   _errorDetail,
   _isConnectionLost,
@@ -82,13 +83,20 @@ function _tool(
     properties,
     required,
     description = "A tool.",
-  }: { properties?: Record<string, unknown>; required?: string[]; description?: string } = {},
+    defs,
+  }: {
+    properties?: Record<string, unknown>;
+    required?: string[];
+    description?: string;
+    defs?: Record<string, unknown>;
+  } = {},
 ): MCPToolInfo {
-  return {
-    name,
-    description,
-    inputSchema: { properties: properties ?? {}, required: required ?? [] },
+  const inputSchema: MCPToolInfo["inputSchema"] = {
+    properties: properties ?? {},
+    required: required ?? [],
   };
+  if (defs && Object.keys(defs).length > 0) inputSchema.$defs = defs;
+  return { name, description, inputSchema };
 }
 
 /**
@@ -365,6 +373,75 @@ describe("TestTools", () => {
     await client.close();
   });
 
+  test("test_tools_inlines_schema_references", async () => {
+    const order = {
+      description: "An order.",
+      properties: { item: { type: "string" } },
+      required: ["item"],
+      type: "object",
+    };
+    const color = { enum: ["red", "green"], type: "string" };
+    const properties = {
+      order: { $ref: "#/$defs/Order", description: "The order." },
+      colors: { type: "array", items: { $ref: "#/$defs/Color" } },
+    };
+    const [client] = makeClient([
+      _tool("tool_a", { properties, defs: { Order: order, Color: color } }),
+    ]);
+    const toolsSchema = await client.tools();
+    const schema = toolsSchema.standardTools[0]!;
+    expect(schema.properties).toEqual({
+      order: { ...order, description: "The order." },
+      colors: { type: "array", items: color },
+    });
+    await client.close();
+  });
+
+  test("test_tools_accepts_any_value_where_a_schema_recurses", async () => {
+    const node = {
+      properties: { children: { type: "array", items: { $ref: "#/$defs/Node" } } },
+      type: "object",
+    };
+    const [client] = makeClient([
+      _tool("tool_a", { properties: { root: { $ref: "#/$defs/Node" } }, defs: { Node: node } }),
+    ]);
+    let sink = "";
+    const remove = logger.addSink((record) => {
+      if (record.level === "WARNING" || record.level === "ERROR") sink += `${record.message}\n`;
+    });
+    let toolsSchema: ToolsSchema;
+    try {
+      toolsSchema = await client.tools();
+    } finally {
+      remove();
+    }
+    const schema = toolsSchema.standardTools[0]!;
+    expect(schema.properties).toEqual({
+      root: { properties: { children: { type: "array", items: {} } }, type: "object" },
+    });
+    expect(sink).toContain("tool 'tool_a' has a recursive schema (#/$defs/Node)");
+    await client.close();
+  });
+
+  test("test_tools_skips_a_tool_whose_inlined_schema_is_too_large", async () => {
+    // Each definition refers to the next one twice, so inlining doubles at each level.
+    const defs: Record<string, unknown> = {};
+    for (let i = 0; i < 20; i++) {
+      defs[`D${i}`] = {
+        properties: { a: { $ref: `#/$defs/D${i + 1}` }, b: { $ref: `#/$defs/D${i + 1}` } },
+        type: "object",
+      };
+    }
+    defs.D20 = { type: "string" };
+    const [client] = makeClient([
+      _tool("tool_a", { properties: { x: { $ref: "#/$defs/D0" } }, defs }),
+      _tool("tool_b", { properties: { y: { type: "string" } } }),
+    ]);
+    const toolsSchema = await client.tools();
+    expect(toolsSchema.standardTools.map((t) => t.name)).toEqual(["tool_b"]);
+    await client.close();
+  });
+
   test("test_tools_is_idempotent_on_connection", async () => {
     const [client, server] = makeClient([_tool("tool_a")]);
     await client.tools();
@@ -401,6 +478,42 @@ describe("TestTools", () => {
     const toolsSchema = await client.tools();
     const resultCallback = await callViaHandler(toolsSchema, "tool_a", { x: "y" });
     assertAwaitedOnceWith(resultCallback, "TOOL_A-RESULT");
+    await client.close();
+  });
+
+  test("test_handler_delivers_a_non_string_filter_output", async () => {
+    // The filter contract allows any return type, so a filter that shapes the
+    // output still owns a successful call.
+    const [client] = makeClient([_tool("tool_a")], {
+      toolsOutputFilters: { tool_a: (text: string) => ({ result: text }) },
+    });
+    const toolsSchema = await client.tools();
+    const resultCallback = await callViaHandler(toolsSchema, "tool_a");
+    assertAwaitedOnceWith(resultCallback, { result: "tool_a-RESULT" });
+    await client.close();
+  });
+
+  test("test_handler_delivers_an_empty_filter_output", async () => {
+    // A filter that redacts everything away still owns a successful call, so
+    // the model reads the empty output, not a failure line.
+    const [client] = makeClient([_tool("tool_a")], {
+      toolsOutputFilters: { tool_a: () => "" },
+    });
+    const toolsSchema = await client.tools();
+    const resultCallback = await callViaHandler(toolsSchema, "tool_a");
+    assertAwaitedOnceWith(resultCallback, "");
+    await client.close();
+  });
+
+  test("test_a_filter_that_raises_reads_as_the_stock_line", async () => {
+    const [client] = makeClient([_tool("tool_a")], {
+      toolsOutputFilters: {
+        tool_a: (text: string) => (text as unknown as { missing: { x: string } }).missing.x,
+      },
+    });
+    const toolsSchema = await client.tools();
+    const resultCallback = await callViaHandler(toolsSchema, "tool_a");
+    assertAwaitedOnceWith(resultCallback, "Sorry, could not call the MCP tool");
     await client.close();
   });
 });
@@ -488,7 +601,7 @@ describe("TestCallErrors", () => {
     const toolsSchema = await client.tools();
     server.callErrors.push(new RuntimeError("upstream unavailable"));
     const resultCallback = await callViaHandler(toolsSchema, "tool_a");
-    assertAwaitedOnceWith(resultCallback, "Error calling mcp tool tool_a: upstream unavailable");
+    assertAwaitedOnceWith(resultCallback, "Error calling MCP tool tool_a: upstream unavailable");
     await client.close();
   });
 
@@ -498,7 +611,7 @@ describe("TestCallErrors", () => {
     server.callErrors.push(_connectionClosedError());
     const resultCallback = await callViaHandler(toolsSchema, "tool_a");
     // The SDK's "MCP error -32000: " prefix is left off, as upstream's error carries the bare message.
-    assertAwaitedOnceWith(resultCallback, "Error calling mcp tool tool_a: Connection closed");
+    assertAwaitedOnceWith(resultCallback, "Error calling MCP tool tool_a: Connection closed");
     await client.close();
   });
 
@@ -509,7 +622,7 @@ describe("TestCallErrors", () => {
     const toolsSchema = await client.tools();
     server.callErrors.push(new ClosedResourceError());
     const resultCallback = await callViaHandler(toolsSchema, "tool_a");
-    assertAwaitedOnceWith(resultCallback, "Error calling mcp tool tool_a: ClosedResourceError");
+    assertAwaitedOnceWith(resultCallback, "Error calling MCP tool tool_a: ClosedResourceError");
     await client.close();
   });
 
@@ -521,7 +634,7 @@ describe("TestCallErrors", () => {
       new AggregateError([new BrokenResourceError()], "unhandled errors in a TaskGroup"),
     );
     const resultCallback = await callViaHandler(toolsSchema, "tool_a");
-    assertAwaitedOnceWith(resultCallback, "Error calling mcp tool tool_a: BrokenResourceError");
+    assertAwaitedOnceWith(resultCallback, "Error calling MCP tool tool_a: BrokenResourceError");
     await client.close();
   });
 
@@ -544,7 +657,7 @@ describe("TestCallErrors", () => {
     const toolsSchema = await client.tools();
     server.callErrors.push(new ValueError("upstream unavailable"));
     const resultCallback = await callViaHandler(toolsSchema, "tool_a");
-    assertAwaitedOnceWith(resultCallback, "Error calling mcp tool tool_a: upstream unavailable");
+    assertAwaitedOnceWith(resultCallback, "Error calling MCP tool tool_a: upstream unavailable");
     expect(server.enters).toBe(1);
     expect(client.activeSession).toBe(server.sessions[server.sessions.length - 1]!);
     await client.close();
@@ -578,7 +691,7 @@ describe("TestCallErrors", () => {
     const resultCallback = await callViaHandler(toolsSchema, "tool_a");
     // The client stays closed. The call reports the connection it lost, which differs from the
     // setup error of a client that never started.
-    assertAwaitedOnceWith(resultCallback, "Error calling mcp tool tool_a: Connection closed");
+    assertAwaitedOnceWith(resultCallback, "Error calling MCP tool tool_a: Connection closed");
     expect(server.enters).toBe(1);
   });
 
@@ -595,7 +708,7 @@ describe("TestCallErrors", () => {
     const resultCallback = await callViaHandler(toolsSchema, "tool_a");
     await teardown!;
     // The teardown waits out the drop and finds the session already released.
-    assertAwaitedOnceWith(resultCallback, "Error calling mcp tool tool_a: Connection closed");
+    assertAwaitedOnceWith(resultCallback, "Error calling MCP tool tool_a: Connection closed");
     expect(server.exits).toBe(server.enters);
     expect(client.activeSession).toBeNull();
     expect(client.sessionTask).toBeNull();
@@ -627,7 +740,7 @@ describe("TestCallErrors", () => {
 
     // The model reads the cause of its own call. The transport failure on close goes to the log.
     // The client holds no session, so the next call connects.
-    assertAwaitedOnceWith(resultCallback, "Error calling mcp tool tool_a: Connection closed");
+    assertAwaitedOnceWith(resultCallback, "Error calling MCP tool tool_a: Connection closed");
     expect(client.activeSession).toBeNull();
     expect(client.sessionTask).toBeNull();
     server.transportExitError = null;
@@ -645,7 +758,7 @@ describe("TestCallErrors", () => {
     // The connect the next call runs fails, and reports why.
     server.failInitializes = 1;
     let resultCallback = await callViaHandler(toolsSchema, "tool_a");
-    assertAwaitedOnceWith(resultCallback, "Error calling mcp tool tool_a: connect failed");
+    assertAwaitedOnceWith(resultCallback, "Error calling MCP tool tool_a: connect failed");
 
     // The call after it connects and runs.
     resultCallback = await callViaHandler(toolsSchema, "tool_a");
@@ -658,7 +771,7 @@ describe("TestCallErrors", () => {
     server.emptyResults = true;
     const toolsSchema = await client.tools();
     const resultCallback = await callViaHandler(toolsSchema, "tool_a");
-    assertAwaitedOnceWith(resultCallback, "Sorry, could not call the mcp tool");
+    assertAwaitedOnceWith(resultCallback, "Sorry, could not call the MCP tool");
     await client.close();
   });
 
@@ -670,7 +783,7 @@ describe("TestCallErrors", () => {
     const resultCallback = await callViaHandler(toolsSchema, "tool_a");
     assertAwaitedOnceWith(
       resultCallback,
-      `Error calling mcp tool tool_a: ${"x".repeat(_MAX_ERROR_DETAIL)}...`,
+      `Error calling MCP tool tool_a: ${"x".repeat(_MAX_ERROR_DETAIL)}...`,
     );
     await client.close();
   });
@@ -680,7 +793,7 @@ describe("TestCallErrors", () => {
     server.nonTextResults = true;
     const toolsSchema = await client.tools();
     const resultCallback = await callViaHandler(toolsSchema, "tool_a");
-    assertAwaitedOnceWith(resultCallback, "Sorry, could not call the mcp tool");
+    assertAwaitedOnceWith(resultCallback, "Sorry, could not call the MCP tool");
     await client.close();
   });
 });
@@ -776,7 +889,7 @@ describe("TestRealSession", () => {
 
     resultCallback = await callViaHandler(toolsSchema, "tool_a", {});
     const delivered = resultCallback.mock.calls[0]![0] as string;
-    expect(delivered).toContain("Error calling mcp tool tool_a:");
+    expect(delivered).toContain("Error calling MCP tool tool_a:");
     expect(client.activeSession).toBeNull();
 
     // The call after it connects again, on a transport of its own.

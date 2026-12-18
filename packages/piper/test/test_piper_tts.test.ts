@@ -15,7 +15,10 @@
  *   of this package.
  */
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   AggregatedTextFrame,
   ErrorFrame,
@@ -27,6 +30,7 @@ import {
   TTSTextFrame,
 } from "@pipedog/core/frames/frames";
 import { runTest } from "@pipedog/core/tests/utils";
+import { PiperVoice } from "../src/piper_voice.ts";
 import { PiperHttpTTSService, PiperTTSService } from "../src/tts.ts";
 
 function repeat(pattern: number[], times: number): Uint8Array {
@@ -140,12 +144,7 @@ test("test_run_piper_tts_error", async () => {
 
     const framesToSend = [new TTSSpeakFrame({ text: "Error case.", appendToContext: false })];
 
-    const expectedDownFrames = [
-      AggregatedTextFrame,
-      TTSStartedFrame,
-      TTSStoppedFrame,
-      TTSTextFrame,
-    ];
+    const expectedDownFrames = [AggregatedTextFrame, TTSStartedFrame, TTSStoppedFrame];
 
     // The 404, then the context completing with no audio.
     const expectedUpFrames = [ErrorFrame, ErrorFrame];
@@ -164,6 +163,10 @@ test("test_run_piper_tts_error", async () => {
   });
 });
 
+// DIVERGENCE: Python-specific check that `piper_tts` is imported instead of the
+// deprecated `piper` alias; the engine is part of this package, there is no alias.
+test.skip("test_local_piper_imports_piper_tts_not_the_deprecated_piper_alias", () => {});
+
 describe("test_local_piper_rejects_a_missing_or_blank_voice_before_downloading", () => {
   for (const [id, voice] of [
     ["none", null],
@@ -173,6 +176,97 @@ describe("test_local_piper_rejects_a_missing_or_blank_voice_before_downloading",
       expect(
         () => new PiperTTSService({ settings: new PiperTTSService.Settings({ voice }) }),
       ).toThrow("Piper TTS voice must be specified");
+    });
+  }
+});
+
+const SYNTHESIS_SETTINGS = {
+  speakerId: 2,
+  lengthScale: 1.3,
+  noiseScale: 0.5,
+  noiseWScale: 0.6,
+};
+const SYNTHESIS_WIRE = {
+  speaker_id: 2,
+  length_scale: 1.3,
+  noise_scale: 0.5,
+  noise_w_scale: 0.6,
+};
+
+describe("test_http_piper_sends_synthesis_settings_only_when_set", () => {
+  for (const [id, synthesis, wire] of [
+    ["set", SYNTHESIS_SETTINGS, SYNTHESIS_WIRE],
+    ["unset", {}, {}],
+  ] as const) {
+    test(id, async () => {
+      const bodies: unknown[] = [];
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          if (request.method !== "POST" || new URL(request.url).pathname !== "/synthesize") {
+            return new Response("Method Not Allowed", { status: 405 });
+          }
+          bodies.push(await request.json());
+          return new Response(new Uint8Array(4800), { status: 200 });
+        },
+      });
+      try {
+        const ttsService = new PiperHttpTTSService({
+          baseUrl: `http://127.0.0.1:${server.port}/synthesize`,
+          sampleRate: 24000,
+          settings: new PiperHttpTTSService.Settings({ voice: "en_US-ryan-high", ...synthesis }),
+        });
+        await runTest(ttsService, {
+          framesToSend: [new TTSSpeakFrame({ text: "Hello.", appendToContext: false })],
+        });
+      } finally {
+        server.stop(true);
+      }
+
+      expect(bodies).toEqual([{ text: "Hello.", voice: "en_US-ryan-high", ...wire }]);
+    });
+  }
+});
+
+describe("test_local_piper_passes_synthesis_settings_to_the_voice", () => {
+  for (const [id, synthesis] of [
+    ["set", SYNTHESIS_SETTINGS],
+    ["unset", {}],
+  ] as const) {
+    test(id, async () => {
+      const tmpPath = mkdtempSync(join(tmpdir(), "piper-"));
+      const loadSpy = spyOn(PiperVoice, "load");
+      try {
+        // Not empty: the service treats a zero-byte model file as missing.
+        writeFileSync(join(tmpPath, "en_US-ryan-high.onnx"), "x");
+        const synthCalls: unknown[][] = [];
+        const voice = {
+          config: { sampleRate: 22050 },
+          synthesize: (...args: unknown[]) => {
+            synthCalls.push(args);
+            return (async function* () {})();
+          },
+        };
+        loadSpy.mockResolvedValue(voice as unknown as PiperVoice);
+
+        const ttsService = new PiperTTSService({
+          downloadDir: tmpPath,
+          settings: new PiperTTSService.Settings({ voice: "en_US-ryan-high", ...synthesis }),
+        });
+        await runTest(ttsService, {
+          framesToSend: [new TTSSpeakFrame({ text: "Hello.", appendToContext: false })],
+        });
+
+        expect(synthCalls.length).toBe(1);
+        const synConfig = synthCalls[0][1] as Record<string, unknown>;
+        for (const name of ["speakerId", "lengthScale", "noiseScale", "noiseWScale"] as const) {
+          expect(synConfig[name]).toBe((synthesis as Record<string, number>)[name] ?? null);
+        }
+      } finally {
+        loadSpy.mockRestore();
+        rmSync(tmpPath, { recursive: true, force: true });
+      }
     });
   }
 });

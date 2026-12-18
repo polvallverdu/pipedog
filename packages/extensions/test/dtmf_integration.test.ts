@@ -63,7 +63,8 @@ describe("IVR with telephony DTMF", () => {
         const wire = await serializer.serialize(
           new OutputAudioRawFrame({ audio, sampleRate: 8000, numChannels: 1 }),
         );
-        const message = JSON.parse(wire as string);
+        expect(wire).toHaveLength(1);
+        const message = JSON.parse(wire[0] as string);
         expect(message.event).toEqual("media");
         expect(message.streamSid).toEqual("MZ123");
         expect(message.media.payload.length).toBeGreaterThan(0);
@@ -80,11 +81,11 @@ describe("IVR with telephony DTMF", () => {
     await serializer.setup(setupFor(8000));
     const frames: InputDTMFFrame[] = [];
     for (const digit of ["1", "2", "#"]) {
-      const frame = await serializer.deserialize(
-        JSON.stringify({ event: "dtmf", dtmf: { digit } }),
-      );
-      expect(frame).toBeInstanceOf(InputDTMFFrame);
-      frames.push(frame as InputDTMFFrame);
+      // deserialize() returns a list of frames (upstream 595cbf52).
+      const out = await serializer.deserialize(JSON.stringify({ event: "dtmf", dtmf: { digit } }));
+      expect(out).toHaveLength(1);
+      expect(out[0]).toBeInstanceOf(InputDTMFFrame);
+      frames.push(out[0] as InputDTMFFrame);
     }
 
     const [down] = await runTest(new DTMFAggregator(), { framesToSend: frames });
@@ -103,11 +104,12 @@ describe("IVR with telephony DTMF", () => {
       params: new TelnyxFrameSerializerInputParams({ autoHangUp: false }),
     });
     await serializer.setup(setupFor(8000));
-    const frame = await serializer.deserialize(
+    const out = await serializer.deserialize(
       JSON.stringify({ event: "dtmf", dtmf: { digit: "5" } }),
     );
-    expect(frame).toBeInstanceOf(InputDTMFFrame);
-    expect((frame as InputDTMFFrame).button).toEqual("5");
+    expect(out).toHaveLength(1);
+    expect(out[0]).toBeInstanceOf(InputDTMFFrame);
+    expect((out[0] as InputDTMFFrame).button).toEqual("5");
   });
 
   test("a digit outside the keypad is ignored with a warning", async () => {

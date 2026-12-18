@@ -142,3 +142,27 @@ test("test_moderation_setting_is_forwarded", async () => {
 
   expect((generate.mock.calls.at(-1)![0] as Record<string, unknown>).moderation).toBe("low");
 });
+
+test("test_complexity_setting_is_forwarded", async () => {
+  // A configured complexity level reaches the Images API.
+  // DIVERGENCE: the JS SDK has no `extra_body`; the port sends `complexity` as an extra body
+  // field of the params object, which is what `extra_body={"complexity": "low"}` amounts to.
+  const b64 = bytesToBase64(pngBytes("RGB"));
+  const { service, generate } = makeService([{ b64_json: b64 }], { complexity: "low" });
+
+  await frames(service);
+
+  const kwargs = generate.mock.calls.at(-1)![0] as Record<string, unknown>;
+  expect(kwargs.complexity).toBe("low");
+});
+
+test("test_complexity_is_omitted_when_unset", async () => {
+  // An unset complexity leaves the request body untouched.
+  const b64 = bytesToBase64(pngBytes("RGB"));
+  const { service, generate } = makeService([{ b64_json: b64 }]);
+
+  await frames(service);
+
+  const kwargs = generate.mock.calls.at(-1)![0] as Record<string, unknown>;
+  expect("complexity" in kwargs).toBe(false);
+});

@@ -9,7 +9,7 @@ import { GladiaSTTService } from "@pipedog/gladia/stt";
 
 const stt = new GladiaSTTService({
   apiKey: process.env.GLADIA_API_KEY ?? "",
-  region: "eu-west",
+  url: "https://eu.api.gladia.io/v2/live",
   settings: new GladiaSTTService.Settings({
     languageConfig: new LanguageConfig({ languages: ["en", "fr"], codeSwitching: true }),
   }),

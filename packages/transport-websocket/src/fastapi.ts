@@ -340,7 +340,9 @@ export class FastAPIWebsocketClient {
         `${this} peer already disconnected while closing the websocket: ${errorName(e)} (code=${e.code})`,
       );
     } else if (e !== undefined) {
-      logger.error(`${this} exception while closing the websocket: ${errorName(e)} (${e})`);
+      logger.error(
+        `${this} exception while closing the websocket: ${errorName(e)} (${e instanceof Error ? e.message : String(e)})`,
+      );
     }
   }
 

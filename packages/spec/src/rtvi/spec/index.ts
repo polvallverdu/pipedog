@@ -48,8 +48,8 @@
  *   Likewise the docstring texts upstream reads at import time (the `data`
  *   entry of a server model, a standard UI command's summary) are tables.
  * - Dropped (deprecated upstream, and dropped from models.ts): the
- *   `llm-function-call` message (`LLMFunctionCallMessage`). Its type stays in
- *   its group so the group lists match upstream.
+ *   `llm-function-call` message (`LLMFunctionCallMessage`). Its type is
+ *   left out of its group too, so every grouped type is in `MESSAGES`.
  */
 
 import * as RTVI from "@pipedog/core/processors/frameworks/rtvi/models";
@@ -989,7 +989,6 @@ export const GROUPS: readonly RTVIMessageGroup[] = [
       "llm-function-call-started",
       "llm-function-call-in-progress",
       "llm-function-call-stopped",
-      "llm-function-call",
       "llm-function-call-result",
     ],
   }),

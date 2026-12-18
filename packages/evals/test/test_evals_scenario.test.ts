@@ -5,22 +5,21 @@
 // Ported from pipecat: tests/test_evals_scenario.py
 
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { LOG_LEVELS, logger } from "@pipedog/core/utils/logger";
 import * as scenarioModule from "../src/scenario.ts";
 import {
-  _loadMapping,
   EvalExpectation,
   EvalFunctionCall,
+  EvalRubric,
   EvalScenarioFile,
   EvalScriptScenario,
   EvalScriptTurn,
   EvalSendAfter,
   EvalSimulationScenario,
 } from "../src/scenario.ts";
-import { _parseScript } from "../src/script.ts";
 
 /** Write yaml_text to a temp file and return the path. */
 function _write(yamlText: string): string {
@@ -29,9 +28,40 @@ function _write(yamlText: string): string {
   return path;
 }
 
-/** Parse a file holding one scripted scenario's own keys at its top level. */
+/** textwrap.dedent: strip the whitespace prefix common to every non-blank line. */
+function _dedent(text: string): string {
+  const lines = text.split("\n");
+  let common: string | null = null;
+  for (const line of lines) {
+    if (line.trim() === "") continue;
+    const indent = /^[ \t]*/.exec(line)![0];
+    if (common === null) {
+      common = indent;
+      continue;
+    }
+    let i = 0;
+    while (i < common.length && i < indent.length && common[i] === indent[i]) i++;
+    common = common.slice(0, i);
+  }
+  const prefix = common ?? "";
+  return lines.map((line) => (line.trim() === "" ? "" : line.slice(prefix.length))).join("\n");
+}
+
+/**
+ * Load a file holding one scripted scenario's own keys at its top level.
+ *
+ * The keys become the one entry of a `scenarios:` list in a file named `t`,
+ * written beside the original so relative paths resolve the same.
+ */
 async function _script(path: string): Promise<EvalScriptScenario> {
-  return _parseScript(await _loadMapping(path), path);
+  const text = _dedent(readFileSync(path, "utf8")).replace(/^\n+|\n+$/g, "");
+  const lines = text.split("\n");
+  const entry = [`  - ${lines[0]}`, ...lines.slice(1).map((line) => `    ${line}`)].join("\n");
+  const group = join(dirname(path), `${basename(path, extname(path))}.group.yaml`);
+  writeFileSync(group, `name: t\nscenarios:\n${entry}\n`, "utf8");
+  const scenario = [...(await EvalScenarioFile.load(group))][0];
+  if (!(scenario instanceof EvalScriptScenario)) throw new Error("expected a scripted scenario");
+  return scenario;
 }
 
 /** The error an async call rejects with. */
@@ -130,6 +160,77 @@ describe("TestScenarioGroups", () => {
     );
   });
 
+  test("test_an_entry_with_success_and_no_persona_or_turns_is_a_rubric", async () => {
+    const scenarios = await EvalScenarioFile.load(
+      _write(
+        `
+                name: diner
+                judge: {eval: {service: ollama, model: judge}}
+                metrics:
+                  - name: politeness
+                    criterion: "stays polite"
+                scenarios:
+                  - name: simulated
+                    persona: "An impatient diner."
+                    goal: "Book a table."
+                    success: "the bot booked a table"
+                  - name: production
+                    success: "the bot booked the table the caller asked for"
+                `,
+      ),
+    );
+    expect(scenarios.get("diner/simulated")).toBeInstanceOf(EvalSimulationScenario);
+    const rubric = scenarios.get("diner/production");
+    if (!(rubric instanceof EvalRubric)) throw new Error("expected a rubric");
+    expect(rubric.success).toEqual("the bot booked the table the caller asked for");
+    // The file's defaults are merged in, as for any entry.
+    expect(rubric.metrics.map((m) => m.name)).toEqual(["politeness"]);
+    expect(rubric.judge).toEqual({ service: "ollama", model: "judge" });
+  });
+
+  test("test_a_rubric_leaves_out_the_measured_metrics_it_takes_from_the_file", async () => {
+    const scenarios = await EvalScenarioFile.load(
+      _write(
+        `
+                name: diner
+                metrics:
+                  - name: politeness
+                    criterion: "stays polite"
+                  - measure: words
+                    max_value: 40
+                scenarios:
+                  - name: simulated
+                    persona: "An impatient diner."
+                    goal: "Book a table."
+                    success: "the bot booked a table"
+                  - name: production
+                    success: "the bot booked the table the caller asked for"
+                `,
+      ),
+    );
+    const simulated = scenarios.get("diner/simulated");
+    if (!(simulated instanceof EvalSimulationScenario)) throw new Error("expected a simulation");
+    expect(simulated.metrics.map((m) => m.name)).toEqual(["politeness", "words"]);
+    const production = scenarios.get("diner/production") as EvalRubric;
+    expect(production.metrics.map((m) => m.name)).toEqual(["politeness"]);
+  });
+
+  test("test_a_rubric_refuses_a_measured_metric_it_lists_itself", async () => {
+    const path = _write(
+      `
+            name: diner
+            scenarios:
+              - name: production
+                success: "the bot booked a table"
+                metrics:
+                  - measure: words
+                    max_value: 40
+            `,
+    );
+    const e = await rejection(() => EvalScenarioFile.load(path));
+    expect(e.message).toMatch(/metric 'words' is measured/);
+  });
+
   test("test_a_file_knows_its_name_and_path_and_finds_a_scenario_by_name", async () => {
     const path = _write(GROUP);
     const file = await EvalScenarioFile.load(path);
@@ -152,6 +253,11 @@ describe("TestScenarioGroups", () => {
       EvalScenarioFile.load(_write("scenarios: [{name: a, turns: []}]\n")),
     );
     expect(e.message).toContain("missing or invalid 'name:'");
+  });
+
+  test("test_a_file_that_is_not_valid_yaml_is_rejected", async () => {
+    const e = await rejection(() => EvalScenarioFile.load(_write("name: broken\nscenarios: [\n")));
+    expect(e.message).toMatch(/not valid YAML/);
   });
 
   test("test_group_needs_entries", async () => {
@@ -222,7 +328,7 @@ describe("TestEvalsScenarioParser", () => {
                 `,
       ),
     );
-    expect(s.name).toEqual("minimal");
+    expect(s.name).toEqual("t/minimal");
     expect(s.turns.length).toEqual(1);
     expect(s.turns[0]!.user).toEqual("hello");
     expect(s.turns[0]!.expect[0]!.event).toEqual("user_started_speaking");
@@ -297,12 +403,25 @@ describe("TestEvalsScenarioParser", () => {
     expect(turn.parts).toEqual(["So last week I went to", 2000, "Spain."]);
   });
 
+  test("test_a_turn_can_pause_up_to_the_limit", async () => {
+    const s = await _script(
+      _write(
+        "name: a\n" +
+          "user: {modality: audio, speech: {service: kokoro, voice: v1}}\n" +
+          "turns: [{user: ['Hi', {pause_ms: 30000}, 'so', {pause_ms: 30000}]}]\n",
+      ),
+    );
+    expect(s.turns[0]!.parts).toEqual(["Hi", 30000, "so", 30000]);
+  });
+
   test("test_user_turn_pauses_are_validated", async () => {
     const audio = "user: {modality: audio, speech: {service: kokoro, voice: v1}}\n";
     const cases: Record<string, string> = {
       "pauses but no text": `${audio}turns: [{user: [{pause_ms: 500}]}]\n`,
       "items must be text": `${audio}turns: [{user: ['Hi', {pause_ms: 0}]}]\n`,
       "text modality": "turns: [{user: ['Hi', {pause_ms: 500}, 'there']}]\n",
+      "60001 ms in total": `${audio}turns: [{user: ['Hi', {pause_ms: 60001}]}]\n`,
+      "60500 ms in total": `${audio}turns: [{user: ['Hi', {pause_ms: 30000}, 'so', {pause_ms: 30500}]}]\n`,
     };
     for (const [message, body] of Object.entries(cases)) {
       const e = await rejection(() => _script(_write(`name: a\n${body}`)));
@@ -402,6 +521,48 @@ describe("TestEvalsScenarioParser", () => {
                             expect:
                               - event: llm_response
                                 text_matches: ${value}
+                        `,
+          ),
+        ),
+      ).rejects.toThrow();
+    }
+  });
+
+  test("test_allow_continue_false_parsed", async () => {
+    const s = await _script(
+      _write(
+        `
+                name: final
+                turns:
+                  - user: "x"
+                    expect:
+                      - event: llm_response
+                        eval: "says it is still working"
+                        allow_continue: false
+                      - event: llm_response
+                        eval: "gives the result"
+                `,
+      ),
+    );
+    expect(s.turns[0]!.expect[0]!.allowContinue).toBe(false);
+    expect(s.turns[0]!.expect[1]!.allowContinue).toBeNull();
+  });
+
+  test("test_allow_continue_needs_eval_and_a_boolean", async () => {
+    for (const extra of [
+      "allow_continue: false",
+      'eval: "x"\n                                allow_continue: no way',
+    ]) {
+      await expect(
+        _script(
+          _write(
+            `
+                        name: bad_allow_continue
+                        turns:
+                          - user: "x"
+                            expect:
+                              - event: llm_response
+                                ${extra}
                         `,
           ),
         ),
@@ -576,6 +737,52 @@ describe("TestEvalsScenarioParser", () => {
       );
       expect(e.message).toContain(message);
     }
+  });
+
+  test("test_metrics_expectation", async () => {
+    const path = (body: string) => _write(`name: bad\nturns:\n  - user: "x"\n    ${body}\n`);
+    const group = _write(
+      `
+                name: metrics
+                scenarios:
+                  - name: metrics
+                    turns:
+                      - user: "hello"
+                        expect:
+                          - event: metrics
+                          - event: metrics
+                            metric: ttfb
+                            processor: STT
+                            check_from: turn_start
+                `,
+    );
+    const s = (await EvalScenarioFile.load(group)).get("metrics/metrics") as EvalScriptScenario;
+    const [bare, filtered] = s.turns[0]!.expect as [EvalExpectation, EvalExpectation];
+    expect([bare.metric, bare.processor]).toEqual([null, null]);
+    expect([filtered.metric, filtered.processor]).toEqual(["ttfb", "STT"]);
+    for (const [bad, message] of [
+      ["expect: [{event: response, metric: ttfb}]", "only applies to the 'metrics' event"],
+      ["expect: [{event: response, processor: STT}]", "only applies to the 'metrics' event"],
+      ["expect: [{event: metrics, metric: 1}]", "'metric:' must be a non-empty string"],
+      ["expect: [{event: metrics, absent: true, metric: ttfb}]", "cannot be combined"],
+    ] as const) {
+      const e = await rejection(() => _script(path(bad)));
+      expect(e.message).toContain(message);
+    }
+  });
+
+  test("test_llm_marker_silent_kind_parsed", async () => {
+    const s = await _script(
+      _write(
+        `
+                name: silent_marker
+                turns:
+                  - user: "x"
+                    expect: [{event: llm_marker, marker: silent}]
+                `,
+      ),
+    );
+    expect(s.turns[0]!.expect[0]!.marker).toEqual("silent");
   });
 
   test("test_llm_marker_unknown_kind_rejected", async () => {

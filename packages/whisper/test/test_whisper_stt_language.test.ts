@@ -15,6 +15,8 @@
 
 import { afterAll, beforeAll, expect, mock, test } from "bun:test";
 import { resolve } from "node:path";
+import { ErrorFrame, STTUpdateSettingsFrame } from "@pipedog/core/frames/frames";
+import { runTest } from "@pipedog/core/tests/utils";
 import { Language } from "@pipedog/core/transcriptions/language";
 import * as engineModule from "../src/faster_whisper.ts";
 
@@ -70,29 +72,29 @@ test("test_english_only_model_rejects_another_language", () => {
 
 test("test_multilingual_model_accepts_the_language", () => {
   const service = _build(["en", "es", "zh"], { model: "large-v3-turbo", language: Language.ES });
-  expect(service._settings.language).toBe("es");
+  expect(service.settings.language).toBe("es");
 });
 
 test("test_english_only_model_without_a_language_is_fine", () => {
   // The default pairing — an English-only model left at its English default.
   const service = _build(["en"], { model: "distil-medium.en" });
-  expect(service._settings.language).toBe("en");
+  expect(service.settings.language).toBe("en");
 });
 
 test("test_no_language_means_auto_detect_on_a_multilingual_model", () => {
   // `language: null` hands language detection to Whisper rather than naming one.
   const service = _build(["en", "es", "zh"], { model: "small", language: null });
-  expect(service._settings.language).toBeNull();
+  expect(service.settings.language).toBeNull();
 });
 
 test("test_no_language_means_auto_detect_on_an_english_only_model", () => {
   const service = _build(["en"], { model: "distil-medium.en", language: null });
-  expect(service._settings.language).toBeNull();
+  expect(service.settings.language).toBeNull();
 });
 
 test("test_model_that_does_not_publish_languages_is_not_second_guessed", () => {
   const service = _build(null, { model: "custom", language: Language.ES });
-  expect(service._settings.language).toBe("es");
+  expect(service.settings.language).toBe("es");
 });
 
 test.each([
@@ -116,12 +118,15 @@ test("test_mlx_accepts_a_runtime_language_change", async () => {
   const { WhisperSTTServiceMLX } = stt;
 
   const service = new WhisperSTTServiceMLX();
-  service.pushError = mock(async () => {});
 
-  const changed = await service._updateSettings(
-    new WhisperSTTServiceMLX.Settings({ language: Language.FR }),
-  );
+  const [, receivedUp] = await runTest(service, {
+    framesToSend: [
+      new STTUpdateSettingsFrame({
+        delta: new WhisperSTTServiceMLX.Settings({ language: Language.FR }),
+      }),
+    ],
+  });
 
-  expect("language" in changed).toBe(true);
-  expect(service.pushError).not.toHaveBeenCalled();
+  expect(service.settings.language).toBe("fr");
+  expect(receivedUp.some((frame) => frame instanceof ErrorFrame)).toBe(false);
 });

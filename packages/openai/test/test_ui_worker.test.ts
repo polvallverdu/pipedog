@@ -16,7 +16,7 @@
 
 import { describe, expect, mock, test } from "bun:test";
 
-import { createTask, Event, sleep, type Task, waitFor } from "@pipedog/asyncio";
+import { Event, sleep } from "@pipedog/asyncio";
 import { DirectFunctionWrapper } from "@pipedog/core/adapters/llm/schemas/direct_function";
 import {
   BusJobCancelMessage,
@@ -40,16 +40,24 @@ import {
   YesNoResult,
 } from "@pipedog/core/classifiers/base_classifier";
 import { LLMClassifier } from "@pipedog/core/classifiers/llm/classifier";
+import { SystemClock } from "@pipedog/core/clocks/system_clock";
 import {
   type Frame,
+  FunctionCallFromLLM,
+  FunctionCallsStartedFrame,
+  InterruptionFrame,
   LLMContextFrame,
+  LLMFullResponseEndFrame,
+  LLMFullResponseStartFrame,
   LLMMessagesAppendFrame,
   LLMMessagesUpdateFrame,
+  LLMTextFrame,
+  StartFrame,
 } from "@pipedog/core/frames/frames";
+import { BotCapabilities } from "@pipedog/core/pipeline/capabilities";
 import { JobError, JobParams, JobStatus } from "@pipedog/core/pipeline/job_context";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
-import { AssistantTurnStoppedMessage } from "@pipedog/core/processors/aggregators/llm_response_universal";
-import { FrameDirection } from "@pipedog/core/processors/frame_processor";
+import { FrameDirection, FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import type { LLMService } from "@pipedog/core/services/llm_service";
 import { TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
 import {
@@ -58,6 +66,7 @@ import {
   UIWorker,
   uiEvent,
 } from "@pipedog/core/workers/ui/index";
+import { UIStateLLMExtension } from "@pipedog/core/workers/ui/llm_extension";
 import { screenTools } from "@pipedog/core/workers/ui/ui_tools";
 import { UnknownScreenActionError } from "@pipedog/core/workers/ui/ui_worker";
 import { OpenAILLMService } from "../src/llm.ts";
@@ -70,7 +79,7 @@ function magicMock(): any {
   const cache = new Map<PropertyKey, unknown>();
   const fn = mock((..._args: unknown[]) => magicMock());
   return new Proxy(fn, {
-    get(target, prop, receiver) {
+    get(target, prop) {
       if (prop === "then") {
         return undefined;
       }
@@ -78,7 +87,7 @@ function magicMock(): any {
         return () => "<MagicMock>";
       }
       if (prop in target) {
-        return Reflect.get(target, prop, receiver);
+        return Reflect.get(target, prop, target);
       }
       if (!cache.has(prop)) {
         cache.set(prop, magicMock());
@@ -121,17 +130,15 @@ type WorkerCtor = new (options: any) => UIWorker;
  * A UIWorker wired with a task manager and a `queueFrame` spy.
  *
  * `queueFrame` is replaced with a recorder so tests can assert the frames the
- * UI logic produces without running the pipeline. The respond handler sends
- * its own response, so `sendJobResponse` is mocked to let `_runLlmTurn` run
- * without an active job entry.
+ * UI logic produces without running the pipeline, and `sendJobResponse` with a
+ * mock so they can assert the job responses without a bus.
  */
 async function _makeWorker(
   cls: WorkerCtor = _StubUIWorker,
   kwargs: Record<string, unknown> = {},
 ): Promise<AnyWorker> {
   const worker = new cls({ name: "ui", llm: magicMock() as LLMService, ...kwargs }) as AnyWorker;
-  const tm = new TaskManager();
-  worker._taskManager = tm;
+  await worker.setup(new TaskManager());
 
   const recorded: Frame[] = [];
 
@@ -141,7 +148,7 @@ async function _makeWorker(
   ): Promise<void> => {
     recorded.push(frame);
   };
-  worker._recorded = recorded;
+  worker.recorded = recorded;
   worker.sendJobResponse = asyncMock();
   return worker;
 }
@@ -153,19 +160,30 @@ async function _settle(): Promise<void> {
   }
 }
 
-/**
- * Start a respond turn; it parks at `await this._pending` until resolved.
- *
- * The task is returned boxed: an async function returning a Task (a
- * thenable) would adopt it and wait for the turn to finish.
- */
-async function _start(
-  worker: AnyWorker,
-  message: BusJobRequestMessageT,
-): Promise<{ task: Task<void> }> {
-  const task = createTask(() => worker._runLlmTurn(message) as Promise<void>);
+/** Send the worker a job request, and let it run until it answers or waits to. */
+async function _request(worker: AnyWorker, message: BusJobRequestMessageT): Promise<void> {
+  await worker.onBusMessage(message);
   await _settle();
-  return { task };
+}
+
+/** Send the worker the client's snapshot of the screen. */
+async function _show(worker: AnyWorker, snapshot: unknown): Promise<void> {
+  await worker.onBusMessage(
+    new BusUIEventMessage({
+      source: "client",
+      target: "ui",
+      eventName: UI_SNAPSHOT_EVENT_NAME,
+      payload: snapshot,
+    }),
+  );
+}
+
+function frameProcessorSetup(taskManager: TaskManager): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    taskManager,
+  });
 }
 
 function _respondMsg(jobId: string, query = "hi"): BusJobRequestMessage {
@@ -186,13 +204,13 @@ async function _dispatch(worker: AnyWorker, message: BusUIEventMessage): Promise
 }
 
 function _appendFrames(worker: AnyWorker): LLMMessagesAppendFrame[] {
-  return (worker._recorded as Frame[]).filter(
+  return (worker.recorded as Frame[]).filter(
     (f): f is LLMMessagesAppendFrame => f instanceof LLMMessagesAppendFrame,
   );
 }
 
 function _updateFrames(worker: AnyWorker): LLMMessagesUpdateFrame[] {
-  return (worker._recorded as Frame[]).filter(
+  return (worker.recorded as Frame[]).filter(
     (f): f is LLMMessagesUpdateFrame => f instanceof LLMMessagesUpdateFrame,
   );
 }
@@ -318,8 +336,16 @@ describe("TestUIWorkerDispatch", () => {
   });
 
   test("test_default_construction_unaffected", async () => {
-    const worker = new _PlainWorker({ name: "ui", llm: magicMock() as LLMService }) as AnyWorker;
-    expect(worker._autoInjectUiState).toBe(true);
+    const worker = await _makeWorker(_PlainWorker);
+    const [extension] = worker.llm.addExtension.mock.calls[0];
+    await _show(worker, _SAMPLE_SNAPSHOT);
+
+    // The extension renders the snapshot into the context of a user turn.
+    const context = new LLMContext({ messages: [{ role: "user", content: "hi" }] });
+    await extension.processFrame(new LLMContextFrame({ context }), FrameDirection.DOWNSTREAM);
+    expect(context.messages[context.messages.length - 1].content.startsWith("<ui_state>")).toBe(
+      true,
+    );
     expect(worker.active).toBe(true);
   });
 });
@@ -466,7 +492,7 @@ describe("TestUIWorkerSnapshot", () => {
       }),
     );
 
-    expect(worker._latestSnapshot).toEqual(_SAMPLE_SNAPSHOT);
+    expect(worker.snapshot).toEqual(_SAMPLE_SNAPSHOT);
     expect(worker.captured).toEqual([]);
     expect(_appendFrames(worker)).toEqual([]);
   });
@@ -476,11 +502,12 @@ describe("TestUIWorkerSnapshot", () => {
     expect(worker.snapshot).toBeNull();
     expect(worker.selection).toBeNull();
 
-    worker._latestSnapshot = {
+    const snapshot = {
       ..._SAMPLE_SNAPSHOT,
       selection: { ref: "e2", text: "  the highlighted passage\n" },
     };
-    expect(worker.snapshot).toBe(worker._latestSnapshot);
+    await _show(worker, snapshot);
+    expect(worker.snapshot).toEqual(snapshot);
     expect(worker.selection).toEqual(
       new UISelection({ ref: "e2", text: "the highlighted passage" }),
     );
@@ -495,7 +522,7 @@ describe("TestUIWorkerSnapshot", () => {
       { text: "stuff" },
       { ref: "e2", text: " " },
     ]) {
-      worker._latestSnapshot = { ..._SAMPLE_SNAPSHOT, selection };
+      await _show(worker, { ..._SAMPLE_SNAPSHOT, selection });
       expect(worker.selection).toBeNull();
     }
   });
@@ -513,7 +540,7 @@ describe("TestUIWorkerSnapshot", () => {
       }),
     );
 
-    expect(worker._latestSnapshot).toBeNull();
+    expect(worker.snapshot).toBeNull();
   });
 
   test("test_render_ui_state_empty_without_snapshot", async () => {
@@ -523,7 +550,7 @@ describe("TestUIWorkerSnapshot", () => {
 
   test("test_render_ui_state_produces_indented_block", async () => {
     const worker = await _makeWorker();
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
 
     const rendered = worker.renderUiState();
 
@@ -544,7 +571,7 @@ describe("TestUIWorkerSnapshot", () => {
 
   test("test_inject_ui_state_queues_expected_frame", async () => {
     const worker = await _makeWorker();
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
 
     await worker.injectUiState();
 
@@ -567,7 +594,7 @@ describe("TestUIWorkerSnapshot", () => {
 
   test("test_render_emits_grid_dims", async () => {
     const worker = await _makeWorker();
-    worker._latestSnapshot = {
+    await _show(worker, {
       root: {
         ref: "e1",
         role: "generic",
@@ -583,7 +610,7 @@ describe("TestUIWorkerSnapshot", () => {
         ],
       },
       captured_at: 1700000000000,
-    };
+    });
 
     const rendered = worker.renderUiState();
     expect(rendered).toContain('- grid "Trending artists" [cols=8] [rows=2] [ref=e2]');
@@ -591,7 +618,7 @@ describe("TestUIWorkerSnapshot", () => {
 
   test("test_render_preserves_offscreen_tag", async () => {
     const worker = await _makeWorker();
-    worker._latestSnapshot = {
+    await _show(worker, {
       root: {
         ref: "e1",
         role: "generic",
@@ -601,7 +628,7 @@ describe("TestUIWorkerSnapshot", () => {
         ],
       },
       captured_at: 1700000000000,
-    };
+    });
 
     const rendered = worker.renderUiState();
     expect(rendered).toContain('- button "Visible" [ref=e2]');
@@ -610,11 +637,11 @@ describe("TestUIWorkerSnapshot", () => {
 
   test("test_render_emits_selection_block_when_present", async () => {
     const worker = await _makeWorker();
-    worker._latestSnapshot = {
+    await _show(worker, {
       root: { ref: "e1", role: "generic", children: [{ ref: "e2", role: "main" }] },
       captured_at: 1700000000000,
       selection: { ref: "e2", text: "the highlighted passage" },
-    };
+    });
 
     const rendered: string = worker.renderUiState();
     expect(rendered).toContain('<selection ref="e2">');
@@ -629,10 +656,10 @@ describe("TestUIWorkerSnapshot", () => {
 
   test("test_render_omits_selection_when_missing", async () => {
     const worker = await _makeWorker();
-    worker._latestSnapshot = {
+    await _show(worker, {
       root: { ref: "e1", role: "generic" },
       captured_at: 1700000000000,
-    };
+    });
 
     const rendered = worker.renderUiState();
     expect(rendered).not.toContain("<selection");
@@ -640,38 +667,36 @@ describe("TestUIWorkerSnapshot", () => {
 
   test("test_render_skips_selection_with_missing_ref_or_text", async () => {
     const worker = await _makeWorker();
-    worker._latestSnapshot = {
+    await _show(worker, {
       root: { ref: "e1", role: "generic" },
       captured_at: 1,
       selection: { ref: "e2" },
-    };
+    });
     expect(worker.renderUiState()).not.toContain("<selection");
 
-    worker._latestSnapshot = {
+    await _show(worker, {
       root: { ref: "e1", role: "generic" },
       captured_at: 1,
       selection: { text: "stuff" },
-    };
+    });
     expect(worker.renderUiState()).not.toContain("<selection");
   });
 });
 
 /**
- * The <ui_state> snapshot is injected just before inference via the LLM's
- * on_before_process_frame hook (e.g. during a respond job).
+ * The <ui_state> snapshot is injected just before inference by the
+ * UIStateLLMExtension the worker installs on its LLM (e.g. during a respond job).
  */
 describe("TestUIWorkerSnapshotInjection", () => {
   const _worker = (cls: WorkerCtor = _PlainWorker, kwargs: Record<string, unknown> = {}) => {
-    // A real LLM service so the on_before_process_frame event actually fires.
     const llm = new OpenAILLMService({ apiKey: "sk-test" });
     return new cls({ name: "ui", llm, ...kwargs }) as AnyWorker;
   };
 
   const _fire = async (worker: AnyWorker, context: LLMContext): Promise<void> => {
-    await (worker.llm as any)._callEventHandler(
-      "on_before_process_frame",
-      new LLMContextFrame({ context }),
-    );
+    // Hand the extension the context frame, as the LLM does before its inference.
+    const extension = worker.llm.getExtension(UIStateLLMExtension);
+    await extension.processFrame(new LLMContextFrame({ context }), FrameDirection.DOWNSTREAM);
   };
 
   const _developerMessages = (context: LLMContext): any[] =>
@@ -681,7 +706,7 @@ describe("TestUIWorkerSnapshotInjection", () => {
 
   test("test_injects_ui_state_on_user_turn", async () => {
     const worker = _worker();
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
     const ctx = new LLMContext({ messages: [{ role: "user", content: "hi" }] });
     await _fire(worker, ctx);
     const devs = _developerMessages(ctx);
@@ -693,7 +718,7 @@ describe("TestUIWorkerSnapshotInjection", () => {
     // The follow-up inference after a tool result must not stack a second
     // <ui_state> within the same turn.
     const worker = _worker();
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
     const ctx = new LLMContext({
       messages: [
         { role: "user", content: "hi" },
@@ -708,7 +733,7 @@ describe("TestUIWorkerSnapshotInjection", () => {
 
   test("test_no_injection_when_disabled", async () => {
     const worker = _worker(_PlainWorker, { autoInjectUiState: false });
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
     const ctx = new LLMContext({ messages: [{ role: "user", content: "hi" }] });
     await _fire(worker, ctx);
     expect(ctx.messages.length).toEqual(1);
@@ -733,7 +758,7 @@ describe("TestUIWorkerSnapshotInjection", () => {
     }
 
     const worker = _worker(_CustomState);
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
     const ctx = new LLMContext({ messages: [{ role: "user", content: "hi" }] });
     await _fire(worker, ctx);
     const devs = _developerMessages(ctx);
@@ -751,7 +776,7 @@ describe("TestUIWorkerSnapshotInjection", () => {
     }
 
     const worker = _worker(_NoState);
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
     const ctx = new LLMContext({ messages: [{ role: "user", content: "hi" }] });
     await _fire(worker, ctx);
     expect(ctx.messages.length).toEqual(1);
@@ -761,7 +786,7 @@ describe("TestUIWorkerSnapshotInjection", () => {
     // After injecting, the tail is the developer message, so a re-fire on the
     // same context is a no-op (no accumulation within a turn).
     const worker = _worker();
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
     const ctx = new LLMContext({ messages: [{ role: "user", content: "hi" }] });
     await _fire(worker, ctx);
     await _fire(worker, ctx);
@@ -772,13 +797,14 @@ describe("TestUIWorkerSnapshotInjection", () => {
 describe("TestUIWorkerKeepHistory", () => {
   test("test_default_resets_context_per_job", async () => {
     const worker = await _makeWorker();
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
 
-    const { task: t } = await _start(
+    await _request(
       worker,
       new BusJobRequestMessage({
         source: "voice",
         target: "ui",
+        jobName: "respond",
         jobId: "t1",
         payload: { query: "hi" },
       }),
@@ -790,24 +816,25 @@ describe("TestUIWorkerKeepHistory", () => {
     expect(updates[0].runLlm).toBeFalsy();
 
     await worker.respondToJob();
-    await t;
+    await _settle();
   });
 
   test("test_reset_runs_before_inject", async () => {
     const worker = await _makeWorker();
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
 
-    const { task: t } = await _start(
+    await _request(
       worker,
       new BusJobRequestMessage({
         source: "voice",
         target: "ui",
+        jobName: "respond",
         jobId: "t1",
         payload: { query: "hi" },
       }),
     );
 
-    const frameTypes = (worker._recorded as Frame[]).map((f) => f.constructor.name);
+    const frameTypes = (worker.recorded as Frame[]).map((f) => f.constructor.name);
     const updateIdx = frameTypes.indexOf("LLMMessagesUpdateFrame");
     const appendIdx = frameTypes.indexOf("LLMMessagesAppendFrame");
     expect(updateIdx).toBeGreaterThanOrEqual(0);
@@ -815,38 +842,45 @@ describe("TestUIWorkerKeepHistory", () => {
     expect(updateIdx).toBeLessThan(appendIdx);
 
     await worker.respondToJob();
-    await t;
+    await _settle();
   });
 
   test("test_keep_history_true_skips_reset", async () => {
     const worker = await _makeWorker(_StubUIWorker, { keepHistory: true });
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
 
-    const { task: t } = await _start(
+    await _request(
       worker,
       new BusJobRequestMessage({
         source: "voice",
         target: "ui",
+        jobName: "respond",
         jobId: "t1",
         payload: { query: "hi" },
       }),
     );
 
-    // Injection moved to the on_before_process_frame hook, so _run_llm_turn
-    // itself queues only the query append.
+    // The snapshot is injected at inference time, so the job queues only
+    // the query.
     expect(_updateFrames(worker)).toEqual([]);
     const appends = _appendFrames(worker);
     expect(appends.length).toEqual(1);
     expect(_msg(appends[0]).content).toEqual("hi");
 
     await worker.respondToJob();
-    await t;
+    await _settle();
   });
 
   test("test_reset_context_method_emits_update_frame", async () => {
-    const worker = await _makeWorker(_StubUIWorker, { keepHistory: true });
+    class _StartingOver extends _PlainWorker {
+      async startOver(): Promise<void> {
+        await this._resetContext();
+      }
+    }
 
-    await worker._resetContext();
+    const worker = await _makeWorker(_StartingOver, { keepHistory: true });
+
+    await worker.startOver();
 
     const updates = _updateFrames(worker);
     expect(updates.length).toEqual(1);
@@ -862,14 +896,15 @@ describe("TestUIWorkerRespondToJob", () => {
     const message = new BusJobRequestMessage({
       source: "voice",
       target: "ui",
+      jobName: "respond",
       jobId: "t1",
       payload: { query: "hi" },
     });
-    const { task: t } = await _start(worker, message);
+    await _request(worker, message);
     expect(worker.currentJob).toBe(message);
 
     await worker.respondToJob();
-    await t;
+    await _settle();
   });
 
   test("test_respond_to_job_responds_with_answer", async () => {
@@ -880,10 +915,10 @@ describe("TestUIWorkerRespondToJob", () => {
       jobName: "respond",
       jobId: "t1",
     });
-    const { task: t } = await _start(worker, message);
+    await _request(worker, message);
 
     await worker.respondToJob("hello");
-    await t;
+    await _settle();
 
     expect(worker.sendJobResponse).toHaveBeenCalledTimes(1);
     const call = worker.sendJobResponse.mock.calls[0];
@@ -906,10 +941,10 @@ describe("TestUIWorkerRespondToJob", () => {
       jobName: "respond",
       jobId: "t1",
     });
-    const { task: t } = await _start(worker, message);
+    await _request(worker, message);
 
     await worker.respondToJob();
-    await t;
+    await _settle();
 
     const calls = worker.sendJobResponse.mock.calls;
     expect(calls[calls.length - 1][1]).toBeNull();
@@ -928,20 +963,17 @@ describe("TestUIWorkerRespondToJob", () => {
     const msgA = _respondMsg("a");
     const msgB = _respondMsg("b");
 
-    await worker._handleJobRequest(msgA);
-    await _settle();
+    await _request(worker, msgA);
     expect(worker.currentJob).toBe(msgA);
-    expect(worker._jobLocks.get("respond").locked()).toBe(true);
 
-    await worker._handleJobCancel(
+    await worker.onBusMessage(
       new BusJobCancelMessage({ source: "voice", target: "ui", jobId: "a" }),
     );
     await _settle();
     expect(worker.currentJob).toBeNull();
-    expect(worker._jobLocks.get("respond").locked()).toBe(false);
 
-    await worker._handleJobRequest(msgB);
-    await _settle();
+    // B runs at once: a cancelled job releases the respond lock.
+    await _request(worker, msgB);
     expect(worker.currentJob).toBe(msgB);
 
     await worker.respondToJob("B done");
@@ -952,18 +984,25 @@ describe("TestUIWorkerRespondToJob", () => {
     const worker = await _makeWorker();
     const msgA = _respondMsg("a");
 
-    await worker._handleJobRequest(msgA);
-    await _settle();
+    const msgB = _respondMsg("b");
 
-    await worker._handleJobCancel(
+    await _request(worker, msgA);
+
+    await worker.onBusMessage(
       new BusJobCancelMessage({ source: "voice", target: "ui", jobId: "unrelated" }),
     );
     await _settle();
 
     expect(worker.currentJob).toBe(msgA);
-    expect(worker._jobLocks.get("respond").locked()).toBe(true);
+    // A still holds the respond lock, so B waits for it.
+    await _request(worker, msgB);
+    expect(worker.currentJob).toBe(msgA);
 
     await worker.respondToJob("A done");
+    await _settle();
+    expect(worker.currentJob).toBe(msgB);
+
+    await worker.respondToJob("B done");
     await _settle();
   });
 
@@ -972,12 +1011,10 @@ describe("TestUIWorkerRespondToJob", () => {
     const msgA = _respondMsg("a");
     const msgB = _respondMsg("b");
 
-    await worker._handleJobRequest(msgA);
-    await _settle();
+    await _request(worker, msgA);
     expect(worker.currentJob).toBe(msgA);
 
-    await worker._handleJobRequest(msgB);
-    await _settle();
+    await _request(worker, msgB);
     expect(worker.currentJob).toBe(msgA);
 
     await worker.respondToJob("A done");
@@ -993,13 +1030,14 @@ describe("TestUIWorkerRespondToJob", () => {
 describe("TestUIWorkerRespondJob", () => {
   test("test_respond_handler_runs_after_setup", async () => {
     const worker = await _makeWorker();
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
 
-    const { task: t } = await _start(
+    await _request(
       worker,
       new BusJobRequestMessage({
         source: "voice",
         target: "ui",
+        jobName: "respond",
         jobId: "t1",
         payload: { query: "hello" },
       }),
@@ -1014,78 +1052,105 @@ describe("TestUIWorkerRespondJob", () => {
     expect(worker.currentJob.jobId).toEqual("t1");
 
     await worker.respondToJob("done");
-    await t;
+    await _settle();
     expect(worker.currentJob).toBeNull();
     expect(worker.sendJobResponse).toHaveBeenCalledTimes(1);
   });
 
-  const _stopAssistantTurn = async (
-    worker: AnyWorker,
-    content: string,
-    options: { interrupted?: boolean } = {},
-  ): Promise<void> => {
-    const message = new AssistantTurnStoppedMessage({
-      content,
-      interrupted: options.interrupted ?? false,
-      timestamp: "",
-    });
-    await (worker.assistantAggregator as any)._callEventHandler(
-      "on_assistant_turn_stopped",
-      message,
-    );
+  /** Start the worker's assistant aggregator, which the LLM's replies go through. */
+  const _startAggregator = async (worker: AnyWorker): Promise<() => Promise<void>> => {
+    const aggregator = worker.assistantAggregator;
+    await aggregator.setup(frameProcessorSetup(new TaskManager()));
+    await aggregator.queueFrame(new StartFrame());
     await _settle();
+    return () => aggregator.cleanup();
+  };
+
+  /** Have the LLM reply with `frames`, ending its response unless `end` is false. */
+  const _reply = async (worker: AnyWorker, frames: Frame[], end = true): Promise<void> => {
+    const all: Frame[] = [new LLMFullResponseStartFrame(), ...frames];
+    if (end) {
+      all.push(new LLMFullResponseEndFrame());
+    }
+    for (const frame of all) {
+      await worker.assistantAggregator.queueFrame(frame);
+      await _settle();
+    }
   };
 
   test("test_the_llm_reply_answers_the_job", async () => {
     const worker = await _makeWorker();
-    const { task: t } = await _start(
+    await _request(
       worker,
       new BusJobRequestMessage({
         source: "voice",
         target: "ui",
+        jobName: "respond",
         jobId: "t1",
         payload: { query: "hi" },
       }),
     );
 
-    await _stopAssistantTurn(worker, "Three stories and a sidebar.");
-    await waitFor(() => t, 2);
+    const cleanup = await _startAggregator(worker);
+    try {
+      await _reply(worker, [new LLMTextFrame({ text: "Three stories and a sidebar." })]);
 
-    expect(worker.sendJobResponse).toHaveBeenCalledTimes(1);
-    expect(worker.sendJobResponse).toHaveBeenCalledWith(
-      "t1",
-      { answer: "Three stories and a sidebar." },
-      { status: JobStatus.COMPLETED },
-    );
-    expect(worker.currentJob).toBeNull();
+      expect(worker.sendJobResponse).toHaveBeenCalledTimes(1);
+      expect(worker.sendJobResponse).toHaveBeenCalledWith(
+        "t1",
+        { answer: "Three stories and a sidebar." },
+        { status: JobStatus.COMPLETED },
+      );
+      expect(worker.currentJob).toBeNull();
+    } finally {
+      await cleanup();
+    }
   });
 
   test("test_a_reply_that_comes_with_tool_calls_does_not_answer", async () => {
     const worker = await _makeWorker();
-    const { task: t } = await _start(
+    await _request(
       worker,
       new BusJobRequestMessage({
         source: "voice",
         target: "ui",
+        jobName: "respond",
         jobId: "t1",
         payload: { query: "hi" },
       }),
     );
 
-    await _stopAssistantTurn(worker, "", { interrupted: true });
-    await _stopAssistantTurn(worker, "");
-    (worker.assistantAggregator as any)._functionCallsInProgress.set("c1", null);
-    await _stopAssistantTurn(worker, "Let me check.");
-    expect(worker.currentJob.jobId).toEqual("t1");
+    const cleanup = await _startAggregator(worker);
+    try {
+      // An empty reply, an interrupted one and a preamble to a tool call.
+      await _reply(worker, []);
+      expect(worker.sendJobResponse).not.toHaveBeenCalled();
+      await _reply(worker, [new LLMTextFrame({ text: "It has" }), new InterruptionFrame()], false);
+      expect(worker.sendJobResponse).not.toHaveBeenCalled();
+      const call = new FunctionCallFromLLM({
+        functionName: "look",
+        toolCallId: "c1",
+        arguments: {},
+        context: new LLMContext(),
+      });
+      await _reply(worker, [
+        new LLMTextFrame({ text: "Let me check." }),
+        new FunctionCallsStartedFrame({ functionCalls: [call] }),
+      ]);
+      expect(worker.sendJobResponse).not.toHaveBeenCalled();
+      expect(worker.currentJob.jobId).toEqual("t1");
 
-    await worker.respondToJob("done");
-    await t;
-    expect(worker.sendJobResponse).toHaveBeenCalledTimes(1);
-    expect(worker.sendJobResponse).toHaveBeenCalledWith(
-      "t1",
-      { answer: "done" },
-      { status: JobStatus.COMPLETED },
-    );
+      await worker.respondToJob("done");
+      await _settle();
+      expect(worker.sendJobResponse).toHaveBeenCalledTimes(1);
+      expect(worker.sendJobResponse).toHaveBeenCalledWith(
+        "t1",
+        { answer: "done" },
+        { status: JobStatus.COMPLETED },
+      );
+    } finally {
+      await cleanup();
+    }
   });
 
   test("test_render_query_override", async () => {
@@ -1096,11 +1161,12 @@ describe("TestUIWorkerRespondJob", () => {
     }
 
     const worker = await _makeWorker(_Custom);
-    const { task: t } = await _start(
+    await _request(
       worker,
       new BusJobRequestMessage({
         source: "voice",
         target: "ui",
+        jobName: "respond",
         jobId: "t1",
         payload: { q: "hi" },
       }),
@@ -1110,7 +1176,7 @@ describe("TestUIWorkerRespondJob", () => {
     expect(_msg(queryFrames[0]).content).toEqual("Q: hi");
 
     await worker.respondToJob();
-    await t;
+    await _settle();
   });
 
   test("test_handler_failure_clears_state", async () => {
@@ -1124,57 +1190,67 @@ describe("TestUIWorkerRespondJob", () => {
 
     const worker = await _makeWorker(_Boom);
 
-    await expect(
-      worker._runLlmTurn(
-        new BusJobRequestMessage({
-          source: "voice",
-          target: "ui",
-          jobId: "t1",
-          payload: { query: "x" },
-        }),
-      ),
-    ).rejects.toThrow(RuntimeError);
+    await _request(
+      worker,
+      new BusJobRequestMessage({
+        source: "voice",
+        target: "ui",
+        jobName: "respond",
+        jobId: "t1",
+        payload: { query: "x" },
+      }),
+    );
 
     expect(worker.currentJob).toBeNull();
-    expect(worker._pending).toBeNull();
+    expect(worker.sendJobResponse).toHaveBeenCalledWith(
+      "t1",
+      { error: "boom" },
+      { status: JobStatus.ERROR },
+    );
   });
 });
 
+/** The guide reaches the LLM's system instruction through the worker's extension. */
 describe("TestUIWorkerPromptGuide", () => {
+  const _guide = (worker: AnyWorker): string | null => {
+    const [extension] = worker.llm.addExtension.mock.calls[0];
+    return extension.systemInstruction;
+  };
+
   test("test_default_appends_ui_state_prompt_guide", async () => {
-    // bun's matchers need the mock itself, not a MagicMock proxy child.
-    const llm = magicMock();
-    llm.appendSystemInstruction = mock();
-    const worker = new UIWorker({ name: "ui", llm: llm as LLMService }) as AnyWorker;
-    const append = (worker.llm as any).appendSystemInstruction;
-    expect(append).toHaveBeenCalledTimes(1);
-    expect(append).toHaveBeenCalledWith(UI_STATE_PROMPT_GUIDE);
+    const worker = new UIWorker({ name: "ui", llm: magicMock() as LLMService }) as AnyWorker;
+    expect(_guide(worker)).toEqual(UI_STATE_PROMPT_GUIDE);
   });
 
   test("test_custom_prompt_guide_overrides", async () => {
-    // bun's matchers need the mock itself, not a MagicMock proxy child.
-    const llm = magicMock();
-    llm.appendSystemInstruction = mock();
     const worker = new UIWorker({
       name: "ui",
-      llm: llm as LLMService,
+      llm: magicMock() as LLMService,
       promptGuide: "MY GUIDE",
     }) as AnyWorker;
-    const append = (worker.llm as any).appendSystemInstruction;
-    expect(append).toHaveBeenCalledTimes(1);
-    expect(append).toHaveBeenCalledWith("MY GUIDE");
+    expect(_guide(worker)).toEqual("MY GUIDE");
   });
 
   test("test_none_disables_injection", async () => {
-    // bun's matchers need the mock itself, not a MagicMock proxy child.
-    const llm = magicMock();
-    llm.appendSystemInstruction = mock();
     const worker = new UIWorker({
       name: "ui",
-      llm: llm as LLMService,
+      llm: magicMock() as LLMService,
       promptGuide: null,
     }) as AnyWorker;
-    expect((worker.llm as any).appendSystemInstruction).not.toHaveBeenCalled();
+    expect(_guide(worker)).toBeNull();
+  });
+});
+
+describe("TestUIWorkerPipelineWorkerArguments", () => {
+  test("test_pipeline_worker_arguments_reach_the_worker", () => {
+    const worker = new UIWorker({
+      name: "ui",
+      llm: magicMock() as LLMService,
+      capabilities: new BotCapabilities({ videoOut: true }),
+      enableTurnTracking: false,
+    });
+    expect(worker.capabilities.videoOut).toBe(true);
+    expect(worker.turnTrackingObserver).toBeNull();
   });
 });
 
@@ -1202,7 +1278,7 @@ class _FakeClassifier extends BaseClassifier {
   protected async _ask(
     state: ClassifierValue,
     questions: Readonly<Record<string, ClassifierQuestion>>,
-    _images: readonly unknown[] = [],
+    _inputs: readonly unknown[] = [],
   ): Promise<[Record<string, ClassifierResult>, null]> {
     const results: Record<string, ClassifierResult> = {};
     for (const [name, question] of Object.entries(questions)) {
@@ -1249,7 +1325,7 @@ describe("TestUIWorkerClassifier", () => {
   test("test_should_respond_asks_with_the_event_and_the_screen", async () => {
     const classifier = new _FakeClassifier(0.9);
     const worker = await _makeWorker(_StubUIWorker, { classifier });
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
     const event = new BusUIEventMessage({
       source: "music",
       target: "ui",
@@ -1297,7 +1373,7 @@ describe("TestUIWorkerClassifier", () => {
     const classifier = new _FakeClassifier(0.9);
     classifier.choiceLabel = "e6";
     const worker = await _makeWorker(_StubUIWorker, { classifier });
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
 
     const ref = await worker.whichElement("the Taylor Swift one");
 
@@ -1315,7 +1391,7 @@ describe("TestUIWorkerClassifier", () => {
     const classifier = new _FakeClassifier(0.2);
     classifier.choiceLabel = "e5";
     const worker = await _makeWorker(_StubUIWorker, { classifier });
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    await _show(worker, _SAMPLE_SNAPSHOT);
     expect(await worker.whichElement("that one")).toBeNull();
   });
 
@@ -1341,11 +1417,14 @@ describe("TestUIWorkerScreenJobs", () => {
   const _worker = async (
     probability = 0.9,
     choice = "e6",
+    snapshot: unknown = _SAMPLE_SNAPSHOT,
   ): Promise<[AnyWorker, _FakeClassifier]> => {
     const classifier = new _FakeClassifier(probability);
     classifier.choiceLabel = choice;
     const worker = await _makeWorker(_StubUIWorker, { classifier });
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
+    if (snapshot !== null) {
+      await _show(worker, snapshot);
+    }
     worker.sendBusMessage = asyncMock();
     return [worker, classifier];
   };
@@ -1363,7 +1442,7 @@ describe("TestUIWorkerScreenJobs", () => {
 
   test("test_find_answers_with_the_element_and_its_confidence", async () => {
     const [worker] = await _worker();
-    await worker._screenJob(_job("screen", { action: "find", target: "the Taylor Swift one" }));
+    await _request(worker, _job("screen", { action: "find", target: "the Taylor Swift one" }));
     const [response, status] = _response(worker);
     expect(status).toEqual(JobStatus.COMPLETED);
     expect(response).toEqual({ label: "Taylor Swift", confidence: 0.9 });
@@ -1371,11 +1450,11 @@ describe("TestUIWorkerScreenJobs", () => {
 
   test("test_selection_answers_with_the_selected_text", async () => {
     const [worker, classifier] = await _worker();
-    worker._latestSnapshot = {
+    await _show(worker, {
       ..._SAMPLE_SNAPSHOT,
       selection: { ref: "e2", text: "the highlighted passage" },
-    };
-    await worker._screenJob(_job("screen", { action: "selection" }));
+    });
+    await _request(worker, _job("screen", { action: "selection" }));
     const [response, status] = _response(worker);
     expect(status).toEqual(JobStatus.COMPLETED);
     expect(response).toEqual({ text: "the highlighted passage" });
@@ -1384,22 +1463,21 @@ describe("TestUIWorkerScreenJobs", () => {
 
   test("test_selection_answers_no_text_when_nothing_is_selected", async () => {
     const [worker] = await _worker();
-    await worker._screenJob(_job("screen", { action: "selection" }));
+    await _request(worker, _job("screen", { action: "selection" }));
     const [response] = _response(worker);
     expect(response).toEqual({ text: null });
   });
 
   test("test_find_below_the_threshold_answers_no_label", async () => {
     const [worker] = await _worker(0.3);
-    await worker._screenJob(_job("screen", { action: "find", target: "the blue one" }));
+    await _request(worker, _job("screen", { action: "find", target: "the blue one" }));
     const [response] = _response(worker);
     expect(response).toEqual({ label: null, confidence: 0.3 });
   });
 
   test("test_find_without_named_elements_answers_nothing", async () => {
-    const [worker, classifier] = await _worker();
-    worker._latestSnapshot = null;
-    await worker._screenJob(_job("screen", { action: "find", target: "anything" }));
+    const [worker, classifier] = await _worker(0.9, "e6", null);
+    await _request(worker, _job("screen", { action: "find", target: "anything" }));
     const [response] = _response(worker);
     expect(response).toEqual({ label: null, confidence: 0.0 });
     expect(classifier.asked).toEqual([]);
@@ -1407,7 +1485,7 @@ describe("TestUIWorkerScreenJobs", () => {
 
   test("test_check_answers_yes_or_no_about_the_screen", async () => {
     const [worker, classifier] = await _worker(0.8);
-    await worker._screenJob(_job("screen", { action: "check", target: "is an artist focused?" }));
+    await _request(worker, _job("screen", { action: "check", target: "is an artist focused?" }));
     const [response] = _response(worker);
     expect(response).toEqual({ yes: true, probability: 0.8 });
     const [state, question] = classifier.asked[0];
@@ -1417,7 +1495,7 @@ describe("TestUIWorkerScreenJobs", () => {
 
   test("test_select_asks_one_question_per_element_in_one_call", async () => {
     const [worker, classifier] = await _worker(0.7);
-    await worker._screenJob(_job("screen", { action: "select", target: "musicians" }));
+    await _request(worker, _job("screen", { action: "select", target: "musicians" }));
     const [response] = _response(worker);
     expect(response).toEqual({
       matches: [
@@ -1434,7 +1512,7 @@ describe("TestUIWorkerScreenJobs", () => {
 
   test("test_act_finds_the_element_and_sends_the_command", async () => {
     const [worker] = await _worker(0.9, "e5");
-    await worker._screenJob(_job("screen", { action: "click", target: "Bad Bunny" }));
+    await _request(worker, _job("screen", { action: "click", target: "Bad Bunny" }));
     const [response] = _response(worker);
     expect(response).toEqual({ done: true, label: "Bad Bunny" });
     const sent = _lastSent(worker) as BusUICommandMessage;
@@ -1445,7 +1523,7 @@ describe("TestUIWorkerScreenJobs", () => {
 
   test("test_act_below_the_threshold_does_nothing", async () => {
     const [worker] = await _worker(0.2, "e5");
-    await worker._screenJob(_job("screen", { action: "click", target: "that" }));
+    await _request(worker, _job("screen", { action: "click", target: "that" }));
     const [response] = _response(worker);
     expect(response).toEqual({ done: false, label: null });
     expect(worker.sendBusMessage).not.toHaveBeenCalled();
@@ -1453,7 +1531,7 @@ describe("TestUIWorkerScreenJobs", () => {
 
   test("test_act_writes_a_value_into_an_input", async () => {
     const [worker] = await _worker(0.9, "e6");
-    await worker._screenJob(_job("screen", { action: "fill", target: "Taylor", value: "hi" }));
+    await _request(worker, _job("screen", { action: "fill", target: "Taylor", value: "hi" }));
     const sent = _lastSent(worker) as BusUICommandMessage;
     expect(sent.commandName).toEqual("set_input_value");
     const payload = sent.payload as any;
@@ -1467,7 +1545,7 @@ describe("TestUIWorkerScreenJobs", () => {
 
   test("test_elements_lists_names_roles_and_state_without_refs", async () => {
     const [worker] = await _worker();
-    await worker._screenJob(_job("screen", { action: "list", target: "button" }));
+    await _request(worker, _job("screen", { action: "list", target: "button" }));
     const [response] = _response(worker);
     expect(response).toEqual({
       elements: [
@@ -1479,7 +1557,7 @@ describe("TestUIWorkerScreenJobs", () => {
 
   test("test_elements_carry_an_input_value", async () => {
     const [worker] = await _worker();
-    worker._latestSnapshot = {
+    await _show(worker, {
       root: {
         ref: "e1",
         role: "form",
@@ -1488,8 +1566,8 @@ describe("TestUIWorkerScreenJobs", () => {
           { ref: "e3", role: "textbox", name: "Phone" },
         ],
       },
-    };
-    await worker._screenJob(_job("screen", { action: "list", target: "textbox" }));
+    });
+    await _request(worker, _job("screen", { action: "list", target: "textbox" }));
     const [response] = _response(worker);
     expect(response).toEqual({
       elements: [
@@ -1501,7 +1579,7 @@ describe("TestUIWorkerScreenJobs", () => {
 
   test("test_an_unknown_action_answers_with_an_error_status", async () => {
     const [worker] = await _worker();
-    await worker._screenJob(_job("screen", { action: "explode", target: "the button" }));
+    await _request(worker, _job("screen", { action: "explode", target: "the button" }));
     const [response, status] = _response(worker);
     expect(status).toEqual(JobStatus.ERROR);
     expect(response.error).toContain("explode");
@@ -1515,8 +1593,8 @@ describe("TestUIWorkerScreenJobs", () => {
     }
 
     const worker = await _makeWorker(_StubUIWorker, { classifier: new _Broken(0.9) });
-    worker._latestSnapshot = _SAMPLE_SNAPSHOT;
-    await worker._screenJob(_job("screen", { action: "check", target: "?" }));
+    await _show(worker, _SAMPLE_SNAPSHOT);
+    await _request(worker, _job("screen", { action: "check", target: "?" }));
     const [response, status] = _response(worker);
     expect(status).toEqual(JobStatus.ERROR);
     expect(response).toEqual({ error: "down" });

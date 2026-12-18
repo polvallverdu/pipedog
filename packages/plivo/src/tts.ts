@@ -15,7 +15,8 @@
  *   `aiohttp_session`; its timeout is the caller's (pass a `fetch` that applies one).
  * - DIVERGENCE: the WebSocket handshake's API ID header and refusal body are not available from
  *   the runtime's `WebSocket`, so the "Plivo API ID" debug line and the body of a refused
- *   handshake are not logged.
+ *   handshake are logged only when the connection has a `response` and the `InvalidStatus`
+ *   a `response.body` (a custom connect, or a test fake).
  */
 
 import { abortable, currentSignal, rethrowIfCancelled, type Task } from "@pipedog/asyncio";
@@ -31,6 +32,7 @@ import {
 } from "@pipedog/core/services/tts_service";
 import {
   ConnectionClosed,
+  InvalidStatus,
   State,
   type WebsocketClientConnection,
 } from "@pipedog/core/services/websocket_service";
@@ -359,11 +361,23 @@ export class PlivoTTSService extends WebsocketTTSService {
         additionalHeaders: this._headers,
       });
       this._openedContexts.clear();
+      // A connection whose runtime exposes the handshake's response names the API ID.
+      const handshake = (this._websocket as { response?: { headers?: Headers } }).response;
+      if (handshake) {
+        logger.debug(`${this}: Plivo API ID ${handshake.headers?.get("api-id") ?? "None"}`);
+      }
       await this._callEventHandler("on_connected");
     } catch (e) {
       rethrowIfCancelled(e);
       this._websocket = null;
-      const error = errorMessage(e);
+      let error = errorMessage(e);
+      if (e instanceof InvalidStatus) {
+        // A refused handshake carries its reason in its body, when the runtime exposes it.
+        const body = (e.response as { body?: Uint8Array | null }).body;
+        if (body?.length) {
+          error += `: ${new TextDecoder().decode(body)}`;
+        }
+      }
       await this.pushError(`Error connecting to Plivo: ${error}`, { exception: e });
       await this._callEventHandler("on_connection_error", error);
     }

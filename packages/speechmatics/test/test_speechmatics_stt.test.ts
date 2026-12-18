@@ -7,38 +7,67 @@
 /**
  * Unit tests for the Speechmatics STT service.
  *
- * These run fully offline: no network, no live STT session. They cover the
- * non-trivial, decision-carrying logic in `stt.ts`: model resolution, settings
- * precedence, turn-mode gating, the segment to frame mapping, the
- * `sendMessage` contract, and the reconnect loop. Each test locks one
- * behavior; changing that behavior in the source should break the test.
+ * These run fully offline: the SDK's `AgentSttClient` is replaced by a fake that
+ * records what the service configures and sends, and lets a test deliver server
+ * messages. They cover model reconciliation, settings precedence, turn-mode
+ * gating, the segment to frame mapping, the `sendMessage` contract, connection
+ * errors and the reconnect loop.
  *
  * Porting notes:
  * - Tests of deprecated upstream behavior (`operating_point`, `InputParams`,
- *   `_apply_legacy_params`, `_check_deprecated_args`) are skipped: those APIs
- *   are not ported.
- * - Upstream monkeypatches the SDK client class and `asyncio.sleep`; here the
- *   service's `_createClient` and `_sleep` seams are replaced on the instance.
+ *   the legacy constructor keyword arguments, `speaker_active_format`) are
+ *   skipped: those APIs are not ported.
+ * - Upstream monkeypatches the SDK client class and `exponential_backoff_time`;
+ *   here the service's `_createClient` seam is replaced on the instance and the
+ *   `exponentialBackoffTime` import is mocked.
  */
 
-import { beforeEach, describe, expect, mock, test } from "bun:test";
-import { InterimTranscriptionFrame, TranscriptionFrame } from "@pipedog/core/frames/frames";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { Event, sleep, timeout } from "@pipedog/asyncio";
+import { SystemClock } from "@pipedog/core/clocks/system_clock";
+import {
+  CancelFrame,
+  DataFrame,
+  ErrorFrame,
+  type Frame,
+  InterimTranscriptionFrame,
+  STTUpdateSettingsFrame,
+  StartFrame,
+  TranscriptionFrame,
+  UserAudioRawFrame,
+} from "@pipedog/core/frames/frames";
+import {
+  FrameDirection,
+  FrameProcessor,
+  FrameProcessorSetup,
+} from "@pipedog/core/processors/frame_processor";
 import { Language } from "@pipedog/core/transcriptions/language";
 import { ExternalUserTurnStrategies } from "@pipedog/core/turns/user_turn_strategies";
+import { TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
+import * as network from "@pipedog/core/utils/network";
 
-import { Model, Segment } from "../src/agent_stt.ts";
 import {
-  _DEFAULT_TURN_DETECTION_MODE,
-  _isAuthRejection,
-  _resolveModel,
-  SpeechmaticsSTTService,
-  TurnDetectionMode,
-} from "../src/stt.ts";
+  TurnDetectionMode as AgentTurnDetectionMode,
+  AuthenticationError,
+  Model,
+  ServerMessageType,
+} from "../src/agent_stt.ts";
+
+// Make the reconnect backoff controllable: the mock stands in for the module the
+// service imports `exponentialBackoffTime` from, and delegates to `backoffImpl`.
+let backoffImpl: (attempt: number) => number = network.exponentialBackoffTime;
+mock.module("@pipedog/core/utils/network", () => ({
+  ...network,
+  exponentialBackoffTime: (attempt: number) => backoffImpl(attempt),
+}));
+
+const stt = await import("../src/stt.ts");
+const { SpeechmaticsSTTService, TurnDetectionMode } = stt;
+type SpeechmaticsSTTService = InstanceType<typeof stt.SpeechmaticsSTTService>;
 
 type Any = any;
 
-// Keep credential resolution deterministic: no ambient Speechmatics env vars
-// leak into construction, so `apiKey` is the only source under test.
+// Keep credential resolution deterministic: `apiKey` is the only source.
 beforeEach(() => {
   delete process.env.SPEECHMATICS_API_KEY;
   delete process.env.SPEECHMATICS_RT_URL;
@@ -50,183 +79,409 @@ function _service(options: Record<string, unknown> = {}): SpeechmaticsSTTService
     sampleRate: 16000,
     ...options,
   });
-  // setup() resolves the sample rate; these tests never run it, so mirror what it does.
-  (service as Any)._sampleRate = 16000;
+  // Stands in for upstream's monkeypatch of the SDK client class.
+  (service as Any)._createClient = (kwargs: Any) => clients.create(kwargs);
   return service;
 }
 
+function _settings(
+  options: Record<string, unknown> = {},
+): InstanceType<typeof SpeechmaticsSTTService.Settings> {
+  return new SpeechmaticsSTTService.Settings(options);
+}
+
 // ---------------------------------------------------------------------------
-// _resolveModel: model resolution
+// Fake SDK client and a harness that runs the service between two captures
 // ---------------------------------------------------------------------------
 
-describe("resolve_model", () => {
-  test("test_resolve_model_prefers_model_over_none_operating_point", () => {
-    // `model` is the canonical field. Upstream also takes an `operating_point`
-    // alias; it is deprecated and not ported, so `model` is the only input.
-    expect(_resolveModel("linden-1")).toBe("linden-1");
+type Handler = (message: Any) => void;
+
+/** Stands in for one `AgentSttClient`: records its use, delivers messages. */
+class FakeAgentClient {
+  outcome: unknown;
+  kwargs: Any;
+  handlers = new Map<string, Handler[]>();
+  sent: Any[] = [];
+  audio: Uint8Array[] = [];
+  sendError: Error | null = null;
+  disconnected = false;
+  isReadyForAudio = true;
+  sessionError: string | null = null;
+  sessionInfo: Any = null;
+
+  constructor(outcome: unknown, kwargs: Any) {
+    this.outcome = outcome;
+    this.kwargs = kwargs;
+  }
+
+  on(event: string, handler: Handler): void {
+    const list = this.handlers.get(event) ?? [];
+    list.push(handler);
+    this.handlers.set(event, list);
+  }
+
+  async connect(): Promise<void> {
+    if (this.outcome instanceof Event) {
+      await this.outcome.wait();
+    } else if (this.outcome instanceof Error) {
+      throw this.outcome;
+    }
+  }
+
+  async sendMessage(payload: Any): Promise<void> {
+    if (this.sendError) throw this.sendError;
+    this.sent.push(payload);
+  }
+
+  async sendAudio(audio: Uint8Array): Promise<void> {
+    this.audio.push(audio);
+  }
+
+  finalize(): void {}
+
+  async disconnect(): Promise<void> {
+    this.disconnected = true;
+  }
+
+  /** Deliver a server message to the handlers the service registered for it. */
+  emit(message: Any): void {
+    for (const handler of this.handlers.get(message.message) ?? []) handler(message);
+  }
+}
+
+/**
+ * Replaces the `AgentSttClient` class; each connect takes the next outcome.
+ *
+ * An outcome is null to connect, an Error to raise, or an `Event` to wait on before
+ * connecting. Once the outcomes run out, every connect succeeds.
+ */
+class FakeAgentClients {
+  clients: FakeAgentClient[] = [];
+  outcomes: unknown[] = [];
+
+  create(kwargs: Any): FakeAgentClient {
+    const outcome = this.outcomes.length > 0 ? this.outcomes.shift() : null;
+    const client = new FakeAgentClient(outcome, kwargs);
+    this.clients.push(client);
+    return client;
+  }
+
+  get last(): FakeAgentClient {
+    return this.clients[this.clients.length - 1] as FakeAgentClient;
+  }
+}
+
+let clients: FakeAgentClients;
+/** The attempt each reconnect backoff follows. */
+let backoffs: number[];
+
+beforeEach(() => {
+  clients = new FakeAgentClients();
+  backoffs = [];
+  // Make the reconnect backoff immediate and record the attempt each sleep follows.
+  backoffImpl = (attempt) => {
+    backoffs.push(attempt);
+    return 0;
+  };
+});
+
+afterEach(() => {
+  backoffImpl = network.exponentialBackoffTime;
+});
+
+/** Sent after other frames; once it is out, the service has handled them. */
+class SyncFrame extends DataFrame {}
+
+/** Records every frame it sees, optionally holding one transcript until released. */
+class Capture extends FrameProcessor {
+  frames: Frame[] = [];
+  changed = new Event();
+  hold: string | null;
+  released = new Event();
+
+  constructor(options: { hold?: string | null } = {}) {
+    super({ enableDirectMode: true });
+    this.hold = options.hold ?? null;
+  }
+
+  override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+    await super.processFrame(frame, direction);
+    this.frames.push(frame);
+    this.changed.set();
+    if (frame instanceof TranscriptionFrame && frame.text === this.hold) {
+      await this.released.wait();
+    }
+    await this.pushFrame(frame, direction);
+  }
+
+  of<T extends Frame>(cls: abstract new (...args: Any[]) => T): T[] {
+    return this.frames.filter((f): f is T => f instanceof cls);
+  }
+
+  async waitFor<T extends Frame>(cls: abstract new (...args: Any[]) => T, count = 1): Promise<T[]> {
+    return await timeout(2, async () => {
+      while (this.of(cls).length < count) {
+        this.changed.clear();
+        await this.changed.wait();
+      }
+      return this.of(cls);
+    });
+  }
+}
+
+/** Local port of upstream tests/frame_processor_helpers.py `frame_processor_setup`. */
+function frameProcessorSetup(taskManager: TaskManager): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    taskManager,
+  });
+}
+
+/** Run the service between two captures; the body gets (upstream, downstream) captures. */
+async function started<T>(
+  service: SpeechmaticsSTTService,
+  body: (before: Capture, after: Capture) => Promise<T>,
+  afterCapture?: Capture,
+): Promise<T> {
+  const manager = new TaskManager();
+  const before = new Capture();
+  const after = afterCapture ?? new Capture();
+  before.link(service);
+  service.link(after);
+  const processors = [before, service, after];
+  for (const processor of processors) {
+    await processor.setup(frameProcessorSetup(manager));
+  }
+  await before.processFrame(new StartFrame(), FrameDirection.DOWNSTREAM);
+  await after.waitFor(StartFrame);
+  try {
+    return await body(before, after);
+  } finally {
+    for (const processor of processors) {
+      await processor.cleanup();
+    }
+    for (const task of [...manager.currentTasks()]) {
+      await manager.cancelTask(task);
+    }
+  }
+}
+
+/** Send frames through the service and wait until it has handled them. */
+async function send(before: Capture, after: Capture, ...frames: Frame[]): Promise<void> {
+  const count = after.of(SyncFrame).length + 1;
+  for (const frame of [...frames, new SyncFrame()]) {
+    await before.processFrame(frame, FrameDirection.DOWNSTREAM);
+  }
+  await after.waitFor(SyncFrame, count);
+}
+
+async function until(predicate: () => unknown): Promise<void> {
+  await timeout(2, async () => {
+    while (!predicate()) {
+      await sleep(0.01);
+    }
+  });
+}
+
+/** Give background work a chance to do anything it shouldn't. */
+async function settle(): Promise<void> {
+  await sleep(0.05);
+}
+
+function segment(text: string, speaker: string | null = null, final = true): Any {
+  const message = final ? ServerMessageType.ADD_SEGMENT : ServerMessageType.ADD_PARTIAL_SEGMENT;
+  const body: Any = { transcript: text };
+  if (speaker) body.speaker = speaker;
+  return { message, segment: body, metadata: {} };
+}
+
+/** Start a service and return the transcription config its client was built with. */
+async function configFor(options: Record<string, unknown> = {}): Promise<Any> {
+  return await started(_service(options), async () => clients.last.kwargs.transcriptionConfig);
+}
+
+// ---------------------------------------------------------------------------
+// Model / operating_point reconciliation
+// ---------------------------------------------------------------------------
+
+describe("model_reconciliation", () => {
+  test("test_model_is_used_when_operating_point_is_unset", () => {
+    // `model` is the canonical field; it must win when `operating_point` is unset.
+    const service = _service({ settings: _settings({ model: "linden-2" }) });
+    expect((service.settings as Any).model).toBe("linden-2");
   });
 
-  test.skip("test_resolve_model_conflicting_values_raise", () => {
+  test.skip("test_conflicting_model_and_operating_point_raise", () => {
     // DIVERGENCE: `operating_point` is deprecated upstream (1.10.0) and not ported,
     // so there are no two values to conflict.
   });
 
-  test.skip("test_resolve_model_operating_point_only_warns_and_is_used", () => {
+  test.skip("test_operating_point_alone_warns_and_is_resolved_into_model", () => {
     // DIVERGENCE: `operating_point` is deprecated upstream (1.10.0) and not ported.
   });
 
-  test("test_resolve_model_defaults_when_neither_given", () => {
-    // With nothing specified, the SDK default model must be chosen, not null,
-    // which would later fail assertGiven in _buildConfig.
-    expect(_resolveModel(null)).toBe(Model.LINDEN_1);
+  test("test_model_defaults_when_neither_given", () => {
+    // With nothing specified the SDK default model is chosen, never null.
+    expect((_service().settings as Any).model).toBe(Model.LINDEN_1);
   });
 
-  test("test_resolve_model_returns_wire_string_for_enum_input", () => {
-    // A `Model` member must be reduced to its wire string, since the SDK
-    // config is compared/serialized by string value.
-    const resolved = _resolveModel(Model.LINDEN_1);
-    expect(resolved).toBe("linden-1");
-    expect(typeof resolved).toBe("string");
+  test("test_model_enum_is_reduced_to_its_wire_string", () => {
+    // A `Model` member is reduced to its wire string, which the config is built from.
+    const service = _service({ settings: _settings({ model: Model.LINDEN_1 }) });
+    expect((service.settings as Any).model).toBe("linden-1");
+    expect(typeof (service.settings as Any).model).toBe("string");
   });
 });
 
 // ---------------------------------------------------------------------------
-// _apply_legacy_params: deprecated InputParams -> canonical Settings migration
+// Deprecated InputParams and constructor kwargs
 // ---------------------------------------------------------------------------
 
-describe("apply_legacy_params", () => {
-  test.skip("test_apply_legacy_params_copies_shared_fields", () => {
-    // DIVERGENCE: `InputParams` and `_apply_legacy_params` are deprecated upstream and not ported.
+describe("deprecated_params_and_kwargs", () => {
+  test.skip("test_legacy_params_copy_shared_fields", () => {
+    // DIVERGENCE: `InputParams` and the `params` argument are deprecated upstream and not ported.
   });
 
-  test.skip("test_apply_legacy_params_returns_encoding_without_setting_it_on_settings", () => {
-    // DIVERGENCE: `InputParams` and `_apply_legacy_params` are deprecated upstream and not ported.
+  test.skip("test_legacy_params_encoding_reaches_the_client_not_the_settings", () => {
+    // DIVERGENCE: `InputParams` and the `params` argument are deprecated upstream and not ported.
   });
 
-  test.skip("test_apply_legacy_params_speaker_format_default_depends_on_diarization", () => {
-    // DIVERGENCE: `InputParams` and `_apply_legacy_params` are deprecated upstream and not ported.
+  test.skip("test_legacy_params_speaker_format_is_copied_as_is", () => {
+    // DIVERGENCE: `InputParams` and the `params` argument are deprecated upstream and not ported.
+  });
+
+  test.skip("test_renamed_deprecated_kwarg_migrates", () => {
+    // DIVERGENCE: the legacy constructor keyword arguments are deprecated upstream and not ported.
+  });
+
+  test.skip("test_deprecated_kwarg_is_consumed_before_the_base_class", () => {
+    // DIVERGENCE: the legacy constructor keyword arguments are deprecated upstream and not ported.
+  });
+
+  test.skip("test_deprecated_kwarg_without_replacement_warns_and_is_dropped", () => {
+    // DIVERGENCE: the legacy constructor keyword arguments are deprecated upstream and not ported.
+  });
+
+  test("test_unknown_kwargs_are_forwarded_to_the_parent", () => {
+    // Kwargs that aren't deprecated ones reach the base classes.
+    expect(_service({ name: "custom-stt" }).name).toBe("custom-stt");
   });
 });
 
 // ---------------------------------------------------------------------------
-// _check_deprecated_args: legacy kwarg handling
-// ---------------------------------------------------------------------------
-
-describe("check_deprecated_args", () => {
-  test.skip("test_check_deprecated_args_migrates_renamed_kwarg", () => {
-    // DIVERGENCE: the legacy constructor keyword arguments are deprecated upstream and not ported.
-  });
-
-  test.skip("test_check_deprecated_args_pops_recognized_kwargs", () => {
-    // DIVERGENCE: the legacy constructor keyword arguments are deprecated upstream and not ported.
-  });
-
-  test.skip("test_check_deprecated_args_no_replacement_kwarg_does_not_crash", () => {
-    // DIVERGENCE: the legacy constructor keyword arguments are deprecated upstream and not ported.
-  });
-
-  test.skip("test_check_deprecated_args_ignores_unknown_kwargs", () => {
-    // DIVERGENCE: the legacy constructor keyword arguments are deprecated upstream and not ported.
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Construction: validation, defaults, precedence, model resolution
+// Construction: validation, defaults, precedence
 // ---------------------------------------------------------------------------
 
 describe("construction", () => {
   test("test_missing_api_key_raises", () => {
-    // No key (and none in the environment) must fail loudly at construction rather
-    // than defer to an opaque auth failure at connect time.
+    // No key (and none in the environment) fails at construction.
     expect(() => new SpeechmaticsSTTService({ apiKey: null, sampleRate: 16000 })).toThrow();
   });
 
   test("test_default_turn_detection_mode", () => {
-    // The default drives turn-frame emission and endpointing behavior downstream, so it
-    // is pinned here rather than left to whatever the settings class happens to hold.
-    expect((_service() as Any)._settings.turnDetectionMode).toBe(_DEFAULT_TURN_DETECTION_MODE);
-    expect(_DEFAULT_TURN_DETECTION_MODE).toBe(TurnDetectionMode.EXTERNAL);
+    // The default drives turn-frame emission and endpointing behavior downstream.
+    expect((_service().settings as Any).turnDetectionMode).toBe(TurnDetectionMode.EXTERNAL);
   });
 
   test.skip("test_settings_take_precedence_over_deprecated_params", () => {
     // DIVERGENCE: the deprecated `params` argument is not ported.
   });
+});
 
-  test.skip("test_operating_point_resolved_into_model", () => {
-    // DIVERGENCE: `operating_point` is deprecated upstream (1.10.0) and not ported.
-  });
+// ---------------------------------------------------------------------------
+// The transcription config sent to the client
+// ---------------------------------------------------------------------------
 
-  test("test_diarization_config_built_when_enabled", () => {
-    // Enabling diarization with a knob must produce a wire diarization config carrying
-    // that knob: the path that actually turns on speaker attribution.
-    const service = _service({
-      settings: new SpeechmaticsSTTService.Settings({ enableDiarization: true, maxSpeakers: 2 }),
+describe("transcription_config", () => {
+  test("test_diarization_config_built_when_enabled", async () => {
+    // Enabling diarization with a knob sends a diarization config carrying it.
+    const config = await configFor({
+      settings: _settings({ enableDiarization: true, maxSpeakers: 2 }),
     });
-    expect((service as Any)._config.diarization).toBe("speaker");
-    expect((service as Any)._config.speakerDiarizationConfig.maxSpeakers).toBe(2);
+    expect(config.diarization).toBe("speaker");
+    expect(config.speakerDiarizationConfig.maxSpeakers).toBe(2);
   });
 
-  test("test_punctuation_overrides_reach_the_wire_config", () => {
-    // Agent STT accepts punctuation_overrides as in the RT API, so a configured value
-    // must be sent.
+  test("test_no_diarization_leaves_config_empty", async () => {
+    // With diarization off, neither the flag nor a speaker config is sent.
+    const config = await configFor();
+    expect(config.diarization).toBeNull();
+    expect(config.speakerDiarizationConfig).toBeNull();
+  });
+
+  test("test_punctuation_overrides_reach_the_wire_config", async () => {
+    // A configured punctuation_overrides value is sent.
     const overrides = { permitted_marks: [".", ","] };
-    const service = _service({
-      settings: new SpeechmaticsSTTService.Settings({ punctuationOverrides: overrides }),
-    });
-    expect((service as Any)._config.punctuationOverrides).toEqual(overrides);
-    expect((service as Any)._config.toDict().punctuation_overrides).toEqual(overrides);
-    expect((_service() as Any)._config.punctuationOverrides).toBeNull();
+    const config = await configFor({ settings: _settings({ punctuationOverrides: overrides }) });
+    expect(config.punctuationOverrides).toEqual(overrides);
+    expect((await configFor()).punctuationOverrides).toBeNull();
   });
 
-  test("test_emit_sentences_reaches_the_wire_config_only_when_set", () => {
-    // Unset means the service default (turn-level segments), so the key stays off the wire.
-    expect("emit_sentences" in (_service() as Any)._config.toDict()).toBe(false);
+  test("test_emit_sentences_reaches_the_wire_config_only_when_set", async () => {
+    // Unset means the service default (turn-level segments), so the key stays off.
+    expect("emit_sentences" in (await configFor()).toDict()).toBe(false);
 
-    const service = _service({
-      settings: new SpeechmaticsSTTService.Settings({ emitSentences: true }),
-    });
-    expect((service as Any)._config.toDict().emit_sentences).toBe(true);
+    const config = await configFor({ settings: _settings({ emitSentences: true }) });
+    expect(config.toDict().emit_sentences).toBe(true);
   });
 
-  test("test_no_diarization_leaves_config_empty", () => {
-    // With diarization off, neither the diarization flag nor a speaker config may be
-    // sent: otherwise the engine would attempt attribution it was not asked for.
-    const service = _service();
-    expect((service as Any)._config.diarization).toBeNull();
-    expect((service as Any)._config.speakerDiarizationConfig).toBeNull();
+  test("test_regional_variant_sets_the_output_locale", async () => {
+    // A regional English variant maps to its Speechmatics output locale.
+    const config = await configFor({ settings: _settings({ language: Language.EN_GB }) });
+    expect(config.language).toBe("en");
+    expect(config.outputLocale).toBe("en-GB");
+  });
+
+  test("test_base_language_sends_no_output_locale", async () => {
+    // A base language yields no output locale, so the engine gets none.
+    const config = await configFor({ settings: _settings({ language: Language.EN }) });
+    expect(config.outputLocale).toBeNull();
+  });
+
+  test("test_unsupported_regional_variant_constructs_and_falls_back", async () => {
+    // An English variant with no output locale is built at construction, before the
+    // processor has a name, and falls back to the base language.
+    const config = await configFor({ settings: _settings({ language: Language.EN_IN }) });
+    expect(config.language).toBe("en");
+    expect(config.outputLocale).toBeNull();
   });
 });
 
 // ---------------------------------------------------------------------------
-// Turn-mode gating: the single source of "does the service own turns?"
+// Turn-mode gating
 // ---------------------------------------------------------------------------
 
 describe("turn_mode_gating", () => {
-  test("test_service_closes_turns_true_for_vad", () => {
-    // VAD mode means the service endpoints and emits turn frames; the gate must say so.
-    const service = _service({
-      settings: new SpeechmaticsSTTService.Settings({ turnDetectionMode: TurnDetectionMode.VAD }),
+  test("test_vad_mode_subscribes_to_service_turn_events", async () => {
+    // VAD mode means the service endpoints, so it listens for its turn events.
+    const service = _service({ settings: _settings({ turnDetectionMode: TurnDetectionMode.VAD }) });
+    await started(service, async () => {
+      const client = clients.last;
+      expect(client.kwargs.turnConfig.turnDetectionMode).toBe(AgentTurnDetectionMode.VAD);
+      expect(client.handlers.has(ServerMessageType.START_OF_TURN)).toBe(true);
+      expect(client.handlers.has(ServerMessageType.END_OF_TURN)).toBe(true);
     });
-    expect((service as Any)._serviceClosesTurns).toBe(true);
   });
 
-  test("test_service_closes_turns_false_for_external", () => {
-    // EXTERNAL mode hands endpointing to the caller; the gate must be false so turn
-    // frames, turn-event subscriptions, and processing metrics stay off.
+  test("test_external_mode_does_not_subscribe_to_service_turn_events", async () => {
+    // EXTERNAL mode hands endpointing to the pipeline, so turn events stay off.
     const service = _service({
-      settings: new SpeechmaticsSTTService.Settings({
-        turnDetectionMode: TurnDetectionMode.EXTERNAL,
-      }),
+      settings: _settings({ turnDetectionMode: TurnDetectionMode.EXTERNAL }),
     });
-    expect((service as Any)._serviceClosesTurns).toBe(false);
+    await started(service, async () => {
+      const client = clients.last;
+      expect(client.kwargs.turnConfig.turnDetectionMode).toBe(AgentTurnDetectionMode.EXTERNAL);
+      expect(client.handlers.has(ServerMessageType.START_OF_TURN)).toBe(false);
+      expect(client.handlers.has(ServerMessageType.END_OF_TURN)).toBe(false);
+    });
   });
 
   test("test_metadata_frame_routes_should_interrupt_to_external_strategies", () => {
-    // When the service closes turns it proposes the boundaries, and the strategies it
-    // recommends own the interruption, so `shouldInterrupt` must reach them.
+    // When the service closes turns, the strategies it recommends own the interruption.
     const frame = _service({
       shouldInterrupt: false,
-      settings: new SpeechmaticsSTTService.Settings({ turnDetectionMode: TurnDetectionMode.VAD }),
+      settings: _settings({ turnDetectionMode: TurnDetectionMode.VAD }),
     }).serviceMetadataFrame();
     expect(frame.userTurnStrategies).toBeInstanceOf(ExternalUserTurnStrategies);
     expect((frame.userTurnStrategies as ExternalUserTurnStrategies).enableInterruptions).toBe(
@@ -237,9 +492,7 @@ describe("turn_mode_gating", () => {
   test("test_metadata_frame_recommends_no_strategies_in_external_mode", () => {
     // In EXTERNAL mode Pipecat owns endpointing, so no strategies are recommended.
     const frame = _service({
-      settings: new SpeechmaticsSTTService.Settings({
-        turnDetectionMode: TurnDetectionMode.EXTERNAL,
-      }),
+      settings: _settings({ turnDetectionMode: TurnDetectionMode.EXTERNAL }),
     }).serviceMetadataFrame();
     expect(frame.userTurnStrategies).toBeNull();
   });
@@ -251,267 +504,309 @@ describe("turn_mode_gating", () => {
 
 describe("send_message", () => {
   test("test_send_message_without_connection_raises", async () => {
-    // The documented contract: sending with no live session raises. Without this the
-    // call silently no-ops (or defers a null-deref into a background task).
-    const service = _service(); // never connected, so _client is null
-    await expect(service.sendMessage("SomeMessage")).rejects.toThrow();
+    // Sending with no live session raises instead of silently doing nothing.
+    await expect(_service().sendMessage("SomeMessage")).rejects.toThrow("not connected");
+  });
+
+  test("test_send_message_sends_the_payload", async () => {
+    const service = _service();
+    await started(service, async () => {
+      await service.sendMessage("GetSpeakers", { final: true });
+
+      expect(clients.last.sent).toEqual([{ message: "GetSpeakers", final: true }]);
+    });
   });
 
   test("test_send_message_propagates_send_failure", async () => {
-    // A failure from a live client must reach the caller: sendMessage awaits the
-    // underlying send, so its errors propagate instead of being swallowed in a task.
-    const failingClient = {
-      async sendMessage(_payload: unknown) {
-        throw new Error("bad payload");
-      },
-    };
-
+    // A failure from the live client reaches the caller instead of being swallowed.
     const service = _service();
-    (service as Any)._client = failingClient;
+    await started(service, async () => {
+      clients.last.sendError = new Error("bad payload");
 
-    await expect(service.sendMessage("SomeMessage")).rejects.toThrow();
+      await expect(service.sendMessage("SomeMessage")).rejects.toThrow();
+    });
   });
 });
 
 // ---------------------------------------------------------------------------
-// _segmentToFrame: pure Segment -> Pipecat frame mapping
+// Segments to transcription frames
 // ---------------------------------------------------------------------------
 
-describe("segment_to_frame", () => {
-  test("test_segment_to_frame_final_vs_interim_type", () => {
-    // `finalized` selects the frame type; downstream aggregators treat final and
-    // interim transcripts differently, so the mapping must honor it.
+describe("segments_to_frames", () => {
+  test("test_final_and_partial_segments_map_to_frame_types", async () => {
+    // Final and interim transcripts are told apart by frame type downstream.
+    await started(_service(), async (_before, after) => {
+      clients.last.emit(segment("hello", "S1", false));
+      clients.last.emit(segment("hello", "S1"));
+
+      const [interim] = await after.waitFor(InterimTranscriptionFrame);
+      const [final] = await after.waitFor(TranscriptionFrame);
+      expect(after.of(InterimTranscriptionFrame)).toHaveLength(1);
+      expect(after.of(TranscriptionFrame)).toHaveLength(1);
+      expect((interim as InterimTranscriptionFrame).text).toBe("hello");
+      expect((final as TranscriptionFrame).text).toBe("hello");
+    });
+  });
+
+  test("test_segment_carries_speaker_and_keeps_user_id", async () => {
+    // The speaker goes in speaker; user_id stays the transport participant.
+    const service = _service({ settings: _settings({ enableDiarization: true }) });
+    const frame = await started(service, async (before, after) => {
+      const audio = new UserAudioRawFrame({
+        audio: new Uint8Array(320),
+        sampleRate: 16000,
+        numChannels: 1,
+        userId: "session-user",
+      });
+      await send(before, after, audio);
+      clients.last.emit(segment("hi", "S1"));
+
+      return (await after.waitFor(TranscriptionFrame))[0] as TranscriptionFrame;
+    });
+
+    expect(frame.text).toBe("hi");
+    expect(frame.speaker?.label).toBe("S1");
+    expect(frame.userId).toBe("session-user");
+  });
+
+  test("test_segment_without_speaker_has_no_label", async () => {
+    const service = _service({ settings: _settings({ speakerFormat: "{speaker}: {text}" }) });
+    const frame = await started(service, async (_before, after) => {
+      clients.last.emit(segment("hi", null, false));
+
+      return (await after.waitFor(InterimTranscriptionFrame))[0] as InterimTranscriptionFrame;
+    });
+
+    expect(frame.text).toBe("hi");
+    expect(frame.speaker).toBeNull();
+  });
+
+  test("test_segment_applies_speaker_format", async () => {
+    const service = _service({ settings: _settings({ speakerFormat: "{speaker}: {text}" }) });
+    const frame = await started(service, async (_before, after) => {
+      clients.last.emit(segment("hi", "S1"));
+
+      return (await after.waitFor(TranscriptionFrame))[0] as TranscriptionFrame;
+    });
+
+    expect(frame.text).toBe("S1: hi");
+  });
+
+  test.skip("test_deprecated_speaker_active_format_still_formats_and_warns", () => {
+    // DIVERGENCE: `speaker_active_format` is deprecated upstream and not ported.
+  });
+
+  test("test_update_speaker_format_applies_without_reconnect", async () => {
     const service = _service();
-    const segment = new Segment({ transcript: "hello", speaker: "S1" });
+    await started(service, async (before, after) => {
+      await send(
+        before,
+        after,
+        new STTUpdateSettingsFrame({ delta: _settings({ speakerFormat: "{speaker}: {text}" }) }),
+      );
+      clients.last.emit(segment("hi", "S1"));
 
-    const final = service._segmentToFrame(segment, { finalized: true });
-    const interim = service._segmentToFrame(segment, { finalized: false });
-    expect(final).toBeInstanceOf(TranscriptionFrame);
-    expect(interim).toBeInstanceOf(InterimTranscriptionFrame);
+      const [frame] = await after.waitFor(TranscriptionFrame);
+
+      expect((frame as TranscriptionFrame).text).toBe("S1: hi");
+      expect(clients.clients).toHaveLength(1);
+      expect(clients.last.disconnected).toBe(false);
+    });
   });
 
-  test("test_segment_to_frame_applies_speaker_format", () => {
-    // The configured speakerActiveFormat must shape the emitted text and the speaker
-    // must become the frame's userId: that is how per-speaker context reaches the LLM.
-    const service = _service({
-      settings: new SpeechmaticsSTTService.Settings({
-        speakerActiveFormat: "@{speaker_id}: {text}",
-      }),
-    });
-    const frame = service._segmentToFrame(new Segment({ transcript: "hi", speaker: "S1" }), {
-      finalized: true,
-    });
-
-    expect(frame.text).toBe("@S1: hi");
-    expect(frame.userId).toBe("S1");
+  test.skip("test_update_deprecated_speaker_active_format_warns_without_reconnect", () => {
+    // DIVERGENCE: `speaker_active_format` is deprecated upstream and not ported.
   });
 });
 
 // ---------------------------------------------------------------------------
-// _localeToSpeechmaticsLocale: regional output locale mapping
+// Connect, reconnect and server errors. The reconnect runs inside
+// STTService's reconnect cycle, which buffers and replays audio for the whole call.
 // ---------------------------------------------------------------------------
 
-describe("locale", () => {
-  test("test_locale_maps_regional_variant", () => {
-    // A regional English variant must map to its Speechmatics output locale code.
-    expect(_service()._localeToSpeechmaticsLocale("en", Language.EN_GB)).toBe("en-GB");
-  });
-
-  test("test_locale_none_without_regional_variant", () => {
-    // A base language with no regional variant must yield no output locale, so the
-    // engine is not handed a spurious locale.
-    expect(_service()._localeToSpeechmaticsLocale("en", Language.EN)).toBeNull();
-  });
-
-  test("test_unsupported_regional_variant_constructs_and_falls_back", () => {
-    // An English variant with no Speechmatics output locale is built from the
-    // constructor, so the fallback path must not touch anything not yet set up.
-    const service = _service({
-      settings: new SpeechmaticsSTTService.Settings({ language: Language.EN_IN }),
-    });
-    expect((service as Any)._config.language).toBe("en");
-    expect((service as Any)._config.outputLocale).toBeNull();
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Reconnect: the self-healing for connect/send failures. It runs inside
-// STTService._reconnect(), which buffers and replays audio for the whole call.
-// ---------------------------------------------------------------------------
-
-/** Drive `_doReconnect` through `outcomes`, one per attempt, without sleeping. */
-function _stubReconnectAttempts(
-  service: SpeechmaticsSTTService,
-  outcomes: boolean[],
-): { n: number; sleep: ReturnType<typeof mock> } {
-  const sleepMock = mock(async (_seconds: number) => {});
-  (service as Any)._sleep = sleepMock;
-  (service as Any)._disconnect = mock(async () => {});
-  const attempts = { n: 0, sleep: sleepMock };
-
-  (service as Any)._openConnection = async (_options?: { reportError?: boolean }) => {
-    attempts.n += 1;
-    return outcomes[attempts.n - 1];
-  };
-  return attempts;
+function _errorTexts(before: Capture): string[] {
+  return before.of(ErrorFrame).map((frame) => frame.error);
 }
 
-describe("reconnect", () => {
-  test("test_do_reconnect_retries_until_success", async () => {
-    // A transient drop must be retried: the core guarantee that one failure does not
-    // permanently deafen the session.
+describe("connect_reconnect_and_errors", () => {
+  test("test_reconnect_retries_until_success", async () => {
+    // A transient drop is retried, so one failure doesn't deafen the session.
+    const drop = new Error("WebSocket connection error: timed out");
+    clients.outcomes = [drop, drop, drop, null];
     const service = _service();
-    const attempts = _stubReconnectAttempts(service, [false, false, true]);
 
-    await (service as Any)._doReconnect();
+    await started(service, async (before) => {
+      await until(() => clients.clients.length === 4);
+      await settle();
 
-    expect(attempts.n).toBe(3);
+      expect(clients.clients).toHaveLength(4);
+      expect(service.isUsable).toBe(true);
+      expect(before.of(ErrorFrame)).toHaveLength(1); // only the initial connect is reported
+    });
   });
 
-  test("test_do_reconnect_reports_permanent_error_once_attempts_are_exhausted", async () => {
-    // Retries are bounded, and exhausting them must be reported as a permanent error so
-    // the service is marked unusable instead of silently dropping audio into no client.
+  test("test_reconnect_reports_a_permanent_error_once_attempts_are_exhausted", async () => {
+    // Exhausting the bounded retries is reported as permanent, leaving the service
+    // unusable instead of silently dropping audio into no client.
+    const drop = new Error("WebSocket connection error: timed out");
+    clients.outcomes = new Array(1 + SpeechmaticsSTTService.RECONNECT_MAX_ATTEMPTS).fill(drop);
     const service = _service();
-    const pushError = mock(async (..._args: unknown[]) => {});
-    (service as Any).pushError = pushError;
-    const attempts = _stubReconnectAttempts(
-      service,
-      new Array(service.RECONNECT_MAX_ATTEMPTS).fill(false),
-    );
 
-    await (service as Any)._doReconnect();
+    await started(service, async (before) => {
+      await before.waitFor(ErrorFrame, 2);
+      await settle();
 
-    expect(attempts.n).toBe(service.RECONNECT_MAX_ATTEMPTS);
-    expect(pushError).toHaveBeenCalledTimes(1);
-    expect((pushError.mock.calls[0] as Any)[1].forceTreatAsPermanent).toBe(true);
-    expect((service as Any)._closed).toBe(true);
+      expect(clients.clients).toHaveLength(1 + SpeechmaticsSTTService.RECONNECT_MAX_ATTEMPTS);
+      expect(_errorTexts(before).at(-1)).toContain("failed to reconnect");
+      expect(service.isUsable).toBe(false);
+    });
   });
 
-  test("test_do_reconnect_stops_when_session_is_rejected", async () => {
-    // A rejected session (`_closed`) will not clear on retry, so the loop must stop at
-    // once rather than spinning against a permanent error.
-    const service = _service();
-    const attempts = _stubReconnectAttempts(service, [false, true]);
-    const openConnection = (service as Any)._openConnection;
+  test("test_reconnect_does_not_back_off_after_the_final_attempt", async () => {
+    // The backoff sleeps between attempts, never after the last one.
+    const drop = new Error("WebSocket connection error: timed out");
+    clients.outcomes = new Array(1 + SpeechmaticsSTTService.RECONNECT_MAX_ATTEMPTS).fill(drop);
 
-    (service as Any)._openConnection = async (options?: { reportError?: boolean }) => {
-      (service as Any)._closed = true; // what _failPermanently does
-      return await openConnection(options);
+    await started(_service(), async (before) => {
+      await before.waitFor(ErrorFrame, 2);
+
+      const expected = Array.from(
+        { length: SpeechmaticsSTTService.RECONNECT_MAX_ATTEMPTS - 1 },
+        (_, i) => i + 1,
+      );
+      expect(backoffs).toEqual(expected);
+    });
+  });
+
+  test("test_reconnect_stops_when_the_session_is_rejected", async () => {
+    // A rejected session won't clear on retry, so the loop stops at once.
+    clients.outcomes = [null, new AuthenticationError("bad key")];
+    const service = _service();
+
+    await started(service, async (before) => {
+      clients.last.emit({ message: "Error", type: "session_timeout" });
+      await until(() => _errorTexts(before).some((t) => t.includes("rejected the session")));
+      await settle();
+
+      expect(clients.clients).toHaveLength(2);
+      expect(service.isUsable).toBe(false);
+    });
+  });
+
+  test("test_cancel_during_the_reconnect_backoff_stops_reconnecting", async () => {
+    // A cancel that lands while a reconnect waits out its backoff leaves the service
+    // closed: no session is opened after it.
+    const slowBackoffs: number[] = [];
+    backoffImpl = (attempt) => {
+      slowBackoffs.push(attempt);
+      return 0.2;
     };
+    clients.outcomes = [null, new Error("timed out")];
 
-    await (service as Any)._doReconnect();
+    await started(_service(), async (before) => {
+      clients.last.emit({ message: "Error", type: "session_timeout" });
+      await until(() => slowBackoffs.length > 0);
+      await before.processFrame(new CancelFrame(), FrameDirection.DOWNSTREAM);
+      // Past the backoff, when the next attempt would have connected.
+      await sleep(0.3);
 
-    expect(attempts.n).toBe(1);
+      expect(clients.clients).toHaveLength(2);
+    });
   });
 
-  test("test_do_reconnect_makes_no_attempt_once_closed", async () => {
-    // A cancel that lands during the backoff sleep closes the service; the next loop
-    // iteration must not reopen a connection (and its message task) after that.
+  test("test_initial_rejection_is_not_retried", async () => {
+    // A rejected session on the initial connect is permanent: no reconnect cycle runs,
+    // so the session isn't torn down for one either.
+    clients.outcomes = [new AuthenticationError("bad key")];
     const service = _service();
-    const attempts = _stubReconnectAttempts(service, [true]);
-    (service as Any)._closed = true;
+    const disconnects: unknown[] = [];
 
-    await (service as Any)._doReconnect();
+    service.addEventHandler("on_disconnected", async (svc: unknown) => {
+      disconnects.push(svc);
+    });
 
-    expect(attempts.n).toBe(0);
+    await started(service, async (before) => {
+      await settle();
+
+      expect(clients.clients).toHaveLength(1);
+      expect(disconnects).toEqual([]);
+      expect(_errorTexts(before)[0]).toContain("rejected the session");
+      expect(service.isUsable).toBe(false);
+    });
   });
 
-  test("test_do_reconnect_does_not_sleep_after_final_attempt", async () => {
-    // The backoff sleeps between attempts, never after the last one, so exhaustion is
-    // reported as soon as it is known.
-    const service = _service();
-    (service as Any).pushError = mock(async () => {});
-    const attempts = _stubReconnectAttempts(
-      service,
-      new Array(service.RECONNECT_MAX_ATTEMPTS).fill(false),
-    );
+  test("test_initial_transient_failure_retries_in_the_background", async () => {
+    // A transient failure on the initial connect retries without holding up the start:
+    // the StartFrame gets through while the retry is still connecting.
+    const retryConnecting = new Event();
+    clients.outcomes = [new Error("timed out"), retryConnecting];
 
-    await (service as Any)._doReconnect();
-
-    expect(attempts.sleep).toHaveBeenCalledTimes(service.RECONNECT_MAX_ATTEMPTS - 1);
-  });
-
-  test("test_connect_does_not_reconnect_after_rejection", async () => {
-    // A rejected session on the initial connect is permanent; _connect must not
-    // request the reconnect loop, which would attempt (and fail) the handshake again.
-    const service = _service();
-    const scheduleReconnect = mock(() => {});
-    (service as Any)._scheduleReconnect = scheduleReconnect;
-
-    (service as Any)._openConnection = async (_options?: unknown) => {
-      (service as Any)._closed = true; // what _failPermanently does
-      return false;
-    };
-
-    await (service as Any)._connect();
-
-    expect(scheduleReconnect).not.toHaveBeenCalled();
-  });
-
-  test("test_connect_retries_a_transient_failure_in_the_background", async () => {
-    // A transient failure on the initial connect must enter the reconnect loop without
-    // blocking start(), or the StartFrame would wait out the whole backoff sequence.
-    const service = _service();
-    const scheduleReconnect = mock(() => {});
-    (service as Any)._scheduleReconnect = scheduleReconnect;
-    (service as Any)._openConnection = mock(async () => false);
-
-    await (service as Any)._connect();
-
-    expect(scheduleReconnect).toHaveBeenCalledTimes(1);
+    await started(_service(), async () => {
+      await until(() => clients.clients.length === 2);
+    });
   });
 
   test("test_server_error_rejecting_the_request_is_permanent", async () => {
-    // A server Error that rejects the request (bad config, no authorisation) would fail
-    // a fresh session the same way, so it must be reported as permanent, not reconnected.
+    // A server Error that rejects the request would fail a fresh session the same way,
+    // so it is reported as permanent and not reconnected.
     const service = _service();
-    const pushError = mock(async (..._args: unknown[]) => {});
-    (service as Any).pushError = pushError;
-    const scheduleReconnect = mock(() => {});
-    (service as Any)._scheduleReconnect = scheduleReconnect;
+    await started(service, async (before) => {
+      clients.last.emit({ message: "Error", type: "not_authorised", reason: "no" });
+      await before.waitFor(ErrorFrame);
+      await settle();
 
-    await (service as Any)._handleError({ message: "Error", type: "not_authorised", reason: "no" });
-
-    expect((pushError.mock.calls[0] as Any)[1].forceTreatAsPermanent).toBe(true);
-    expect((service as Any)._closed).toBe(true);
-    expect(scheduleReconnect).not.toHaveBeenCalled();
+      expect(_errorTexts(before)[0]).toContain("not_authorised");
+      expect(service.isUsable).toBe(false);
+      expect(clients.clients).toHaveLength(1);
+    });
   });
 
   test("test_server_error_ending_the_session_reconnects", async () => {
-    // A server Error that only ends the session (a timeout, an internal error) must be
-    // reported as recoverable and followed by a background reconnect.
+    // A server Error that only ends the session is recoverable: it is reported and a
+    // new session is opened in the background.
     const service = _service();
-    const pushError = mock(async (..._args: unknown[]) => {});
-    (service as Any).pushError = pushError;
-    const scheduleReconnect = mock(() => {});
-    (service as Any)._scheduleReconnect = scheduleReconnect;
+    await started(service, async (before) => {
+      const first = clients.last;
+      first.emit({ message: "Error", type: "session_timeout" });
+      await before.waitFor(ErrorFrame);
+      await until(() => clients.clients.length === 2);
 
-    await (service as Any)._handleError({ message: "Error", type: "session_timeout" });
-
-    expect((pushError.mock.calls[0] as Any)[1]?.forceTreatAsPermanent).not.toBe(true);
-    expect((service as Any)._closed).toBe(false);
-    expect(scheduleReconnect).toHaveBeenCalledTimes(1);
+      expect(first.disconnected).toBe(true);
+      expect(service.isUsable).toBe(true);
+    });
   });
 
-  test("test_disconnect_drains_message_queue", async () => {
-    // Messages buffered from one session must not survive into the next. The consumer
-    // task is cancelled on disconnect, so anything left queued would be replayed by the
-    // fresh consumer started on reconnect (the queue is reused). Disconnect must clear it.
-    const service = _service();
-    // Simulate messages the client buffered but the (now-cancelled) consumer never drained.
-    (service as Any)._sttMsgQueue.putNowait({ message: "AddSegment", stale: true });
-    (service as Any)._sttMsgQueue.putNowait({ message: "EndOfTurn", stale: true });
-    expect((service as Any)._sttMsgQueue.qsize()).toBe(2);
+  test("test_reconnect_drops_messages_left_from_the_old_session", async () => {
+    // Messages the old session's consumer never handled aren't replayed into the next
+    // session by the consumer the reconnect starts.
+    const heldAfter = new Capture({ hold: "held" });
+    await started(
+      _service(),
+      async (before, after) => {
+        const old = clients.last;
+        old.emit(segment("held"));
+        await after.waitFor(TranscriptionFrame);
+        old.emit(segment("stale 1"));
+        old.emit(segment("stale 2"));
 
-    await (service as Any)._disconnect(); // no client/tasks set: exercises the drain path only
+        await send(
+          before,
+          after,
+          new STTUpdateSettingsFrame({ delta: _settings({ domain: "finance" }) }),
+        );
+        after.released.set();
+        await settle();
 
-    expect((service as Any)._sttMsgQueue.empty()).toBe(true);
+        expect(clients.clients).toHaveLength(2);
+        expect(after.of(TranscriptionFrame).map((frame) => frame.text)).toEqual(["held"]);
+      },
+      heldAfter,
+    );
   });
 });
 
 // ---------------------------------------------------------------------------
-// _isAuthRejection: classifying a rejected credential out of the generic
-// ConnectionError so a bad key is fatal, not retried forever.
+// Connection errors: a rejected credential is permanent, a drop is retried.
 // ---------------------------------------------------------------------------
 
 class _FakeResponse {
@@ -521,11 +816,15 @@ class _FakeResponse {
   }
 }
 
-/** Shape of websockets>=13 InvalidStatus: status on `.response.status_code`. */
+/**
+ * Shape of websockets>=13 InvalidStatus: status on `.response.status_code`.
+ *
+ * The status is left out of the message, so only the attribute can reveal it.
+ */
 class _NewStyleInvalidStatus extends Error {
   response: _FakeResponse;
   constructor(statusCode: number) {
-    super(`server rejected WebSocket connection: HTTP ${statusCode}`);
+    super("server rejected WebSocket connection");
     this.response = new _FakeResponse(statusCode);
   }
 }
@@ -534,202 +833,158 @@ class _NewStyleInvalidStatus extends Error {
 class _LegacyInvalidStatusCode extends Error {
   status_code: number;
   constructor(statusCode: number) {
-    super(`server rejected WebSocket connection: HTTP ${statusCode}`);
+    super("server rejected WebSocket connection");
     this.status_code = statusCode;
   }
 }
 
-describe("is_auth_rejection", () => {
-  for (const status of [401, 403]) {
-    test(`test_is_auth_rejection_new_style_status[${status}]`, () => {
-      // A websockets>=13 handshake rejection exposes the status on `.response.status_code`.
-      expect(_isAuthRejection(new _NewStyleInvalidStatus(status))).toBe(true);
-    });
-  }
-
-  for (const status of [401, 403]) {
-    test(`test_is_auth_rejection_legacy_status[${status}]`, () => {
-      // The legacy websockets handshake rejection exposes it on `.status_code`.
-      expect(_isAuthRejection(new _LegacyInvalidStatusCode(status))).toBe(true);
-    });
-  }
-
-  test("test_is_auth_rejection_reads_chained_cause", () => {
-    // The SDK re-wraps the handshake error in a ConnectionError; the status must still be
-    // found through the exception chain (cause), not just the top exception.
-    const wrapped = new Error("WebSocket connection error", {
-      cause: new _NewStyleInvalidStatus(401),
-    });
-    expect(_isAuthRejection(wrapped)).toBe(true);
-  });
-
-  test("test_is_auth_rejection_message_fallback", () => {
-    // When only the status text survives (no structured attribute), the message is used.
-    expect(
-      _isAuthRejection(
-        new Error("WebSocket connection error: server rejected connection: HTTP 403"),
-      ),
-    ).toBe(true);
-  });
-
-  test("test_is_auth_rejection_false_for_transient_drop", () => {
-    // A plain network drop carries no auth status and must stay retryable (not fatal).
-    expect(_isAuthRejection(new Error("WebSocket connection error: timed out"))).toBe(false);
-  });
-
-  test("test_is_auth_rejection_false_for_other_http_status", () => {
-    // A non-auth handshake status (e.g. 500) is not an auth rejection.
-    expect(_isAuthRejection(new _NewStyleInvalidStatus(500))).toBe(false);
-  });
-});
-
-/** Minimal AgentSttClient stand-in whose connect() raises a chosen error. */
-function _stubClient(error: Error) {
-  return () => ({
-    on() {},
-    async connect() {
-      throw error;
-    },
-  });
-}
-
+/** A connection error wrapping a handshake rejection, the way the SDK raises it. */
 function _connectionErrorWithStatus(status: number): Error {
   return new Error("WebSocket connection error", { cause: new _NewStyleInvalidStatus(status) });
 }
 
-describe("open_connection", () => {
-  test("test_open_connection_auth_rejection_is_permanent", async () => {
-    // A 401 handshake rejection must stop the session (permanent error, no reconnect),
-    // not fall into the retryable branch that reconnects forever.
-    const service = _service();
-    const pushError = mock(async (..._args: unknown[]) => {});
-    (service as Any).pushError = pushError;
-    (service as Any)._createClient = _stubClient(_connectionErrorWithStatus(401));
-
-    const ok = await service._openConnection({ reportError: true });
-
-    expect(ok).toBe(false);
-    expect((service as Any)._closed).toBe(true); // _failPermanently ran -> no reconnect
-    expect(pushError).toHaveBeenCalledTimes(1);
-    expect((pushError.mock.calls[0] as Any)[1].forceTreatAsPermanent).toBe(true);
-  });
-
-  test("test_open_connection_unsupported_sample_rate_is_permanent", async () => {
-    // A pipeline rate the service does not accept fails every attempt the same way, so it
-    // must stop the session with a permanent error before a client is built, not raise the
-    // client's error out of start().
-    const service = _service();
-    (service as Any)._sampleRate = 24000;
-    const pushError = mock(async (..._args: unknown[]) => {});
-    (service as Any).pushError = pushError;
-    const createClient = mock(() => ({}));
-    (service as Any)._createClient = createClient;
-
-    const ok = await service._openConnection({ reportError: true });
-
-    expect(ok).toBe(false);
-    expect((service as Any)._closed).toBe(true);
-    expect(createClient).not.toHaveBeenCalled();
-    expect((pushError.mock.calls[0] as Any)[1].forceTreatAsPermanent).toBe(true);
-  });
-
-  for (const rate of [8000, 16000]) {
-    test(`test_open_connection_supported_sample_rate_connects[${rate}]`, async () => {
-      // Both rates the service accepts must reach the client's AudioFormat unchanged.
+describe("connection_errors", () => {
+  const authCases: [string, () => Error][] = [
+    ["new-401", () => new _NewStyleInvalidStatus(401)],
+    ["new-403", () => new _NewStyleInvalidStatus(403)],
+    ["legacy-401", () => new _LegacyInvalidStatusCode(401)],
+    ["legacy-403", () => new _LegacyInvalidStatusCode(403)],
+    ["chained", () => _connectionErrorWithStatus(401)],
+    [
+      "message",
+      () => new Error("WebSocket connection error: server rejected connection: HTTP 403"),
+    ],
+  ];
+  for (const [id, makeError] of authCases) {
+    test(`test_auth_rejection_is_permanent[${id}]`, async () => {
+      // A 401/403 handshake rejection, found on the error, its chain or its message,
+      // stops the session instead of reconnecting forever.
+      clients.outcomes = [makeError()];
       const service = _service();
-      (service as Any)._sampleRate = rate;
-      const createClient = mock((_options: Any) => ({ on() {}, connect: async () => {} }));
-      (service as Any)._createClient = createClient;
-      (service as Any).createTask = mock(() => null);
 
-      const ok = await service._openConnection({ reportError: true });
+      await started(service, async (before) => {
+        await before.waitFor(ErrorFrame);
+        await settle();
 
-      expect(ok).toBe(true);
-      expect((createClient.mock.calls[0] as Any)[0].audioFormat.sampleRate).toBe(rate);
+        const rejections = before.of(ErrorFrame);
+        expect(rejections).toHaveLength(1);
+        const rejection = rejections[0] as ErrorFrame;
+        expect(rejection.error).toContain("rejected the credentials");
+        // `fatal` is deprecated upstream and not ported; permanence is `isUsable`.
+        expect((rejection as Any).fatal).toBeFalsy();
+        expect(service.isUsable).toBe(false);
+        expect(clients.clients).toHaveLength(1);
+      });
     });
   }
 
-  test("test_open_connection_transient_drop_stays_retryable", async () => {
-    // A plain connection drop must remain retryable (surfaced, but not fatal) so the
-    // reconnect loop can heal it.
-    const service = _service();
-    const pushError = mock(async (..._args: unknown[]) => {});
-    (service as Any).pushError = pushError;
-    (service as Any)._createClient = _stubClient(
-      new Error("WebSocket connection error: timed out"),
-    );
+  const retryableCases: [string, () => Error][] = [
+    ["drop", () => new Error("WebSocket connection error: timed out")],
+    ["http-500", () => new _NewStyleInvalidStatus(500)],
+  ];
+  for (const [id, makeError] of retryableCases) {
+    test(`test_connection_failure_without_auth_status_stays_retryable[${id}]`, async () => {
+      // A drop or a non-auth handshake status is reported but retried.
+      clients.outcomes = [makeError()];
+      const service = _service();
 
-    const ok = await service._openConnection({ reportError: true });
+      await started(service, async (before) => {
+        await until(() => clients.clients.length === 2);
 
-    expect(ok).toBe(false);
-    expect((service as Any)._closed).toBe(false); // still retryable
-    expect(pushError).toHaveBeenCalledTimes(1);
-    expect((pushError.mock.calls[0] as Any)[1]?.forceTreatAsPermanent).not.toBe(true);
+        const failures = before.of(ErrorFrame);
+        expect(failures).toHaveLength(1);
+        expect((failures[0] as ErrorFrame).error).toContain("Error connecting");
+        expect(service.isUsable).toBe(true);
+      });
+    });
+  }
+
+  test("test_unsupported_sample_rate_is_permanent", async () => {
+    // A rate the service doesn't accept fails every attempt the same way, so it stops
+    // the session with a permanent error before a client is built.
+    const service = _service({ sampleRate: 24000 });
+
+    await started(service, async (before) => {
+      await before.waitFor(ErrorFrame);
+
+      expect(clients.clients).toEqual([]);
+      expect(_errorTexts(before)[0]).toContain("24000");
+      expect(service.isUsable).toBe(false);
+    });
   });
+
+  for (const rate of [8000, 16000]) {
+    test(`test_supported_sample_rate_reaches_the_audio_format[${rate}]`, async () => {
+      // Both rates the service accepts reach the client's AudioFormat unchanged.
+      await started(_service({ sampleRate: rate }), async () => {
+        expect(clients.last.kwargs.audioFormat.sampleRate).toBe(rate);
+      });
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------
-// _updateSettings: runtime model re-resolution
+// Runtime settings updates: model / operating_point re-resolution
 //
-// `_buildConfig` reads only `model`, so a runtime settings update must rebuild
-// the config before the reconnect it triggers, or the reconnect would reopen
-// the *same* configuration: an audio gap that changes nothing, silently.
+// A runtime update must fold `operating_point` (and `model`) back into `model`, or
+// the reconnect it triggers rebuilds the same config.
 // ---------------------------------------------------------------------------
 
-/** Neutralize the connection side effects so _updateSettings exercises only the settings/config logic. */
-function _stubReconnect(service: SpeechmaticsSTTService): void {
-  (service as Any)._disconnect = mock(async () => {});
-  (service as Any)._requestReconnect = mock(async () => {});
-  (service as Any).setUsable = mock(async () => {});
+/** Start the service, apply a settings update and return the latest client. */
+async function _update(service: SpeechmaticsSTTService, delta: Any): Promise<FakeAgentClient> {
+  return await started(service, async (before, after) => {
+    await send(before, after, new STTUpdateSettingsFrame({ delta }));
+    return clients.last;
+  });
 }
 
 describe("update_settings", () => {
-  test.skip("test_update_settings_operating_point_reresolves_into_model", () => {
+  test.skip("test_update_operating_point_reresolves_into_model", () => {
     // DIVERGENCE: `operating_point` is deprecated upstream (1.10.0) and not ported.
   });
 
-  test.skip("test_update_settings_operating_point_does_not_clash_with_resolved_model", () => {
+  test.skip("test_update_operating_point_does_not_clash_with_resolved_model", () => {
     // DIVERGENCE: `operating_point` is deprecated upstream (1.10.0) and not ported.
   });
 
-  test("test_update_settings_model_reresolves_into_model", async () => {
-    // Changing `model` directly at runtime must take effect in the rebuilt config.
+  test("test_update_model_reresolves_into_model", async () => {
+    // A runtime `model` change takes effect in the config reconnected with.
     const service = _service();
-    _stubReconnect(service);
 
-    await (service as Any)._updateSettings(
-      new SpeechmaticsSTTService.Settings({ model: "linden-2" }),
-    );
+    const client = await _update(service, _settings({ model: "linden-2" }));
 
-    expect((service as Any)._settings.model).toBe("linden-2");
-    expect((service as Any)._config.model).toBe("linden-2");
+    expect((service.settings as Any).model).toBe("linden-2");
+    expect(client.kwargs.transcriptionConfig.model).toBe("linden-2");
   });
 
-  test("test_update_settings_reopens_a_closed_service", async () => {
-    // A rejected session leaves the service closed; a settings update that needs a
-    // reconnect must clear that so the new settings get a chance to connect.
+  test("test_update_reopens_a_rejected_service", async () => {
+    // A settings update that needs a reconnect gives a rejected service another chance.
+    clients.outcomes = [new AuthenticationError("bad key")];
     const service = _service();
-    _stubReconnect(service);
-    (service as Any)._closed = true;
 
-    await (service as Any)._updateSettings(
-      new SpeechmaticsSTTService.Settings({ language: Language.ES }),
-    );
+    await started(service, async (before, after) => {
+      await before.waitFor(ErrorFrame);
+      expect(service.isUsable).toBe(false);
 
-    expect((service as Any)._closed).toBe(false);
-    expect((service as Any)._requestReconnect).toHaveBeenCalledTimes(1);
+      await send(
+        before,
+        after,
+        new STTUpdateSettingsFrame({ delta: _settings({ language: Language.ES }) }),
+      );
+
+      expect(clients.clients).toHaveLength(2);
+      expect(clients.last.kwargs.transcriptionConfig.language).toBe("es");
+      expect(service.isUsable).toBe(true);
+    });
   });
 
-  test("test_update_settings_unrelated_field_leaves_model_untouched", async () => {
-    // An update that does not touch `model` must not re-resolve it.
-    const service = _service(); // model resolved to linden-1
-    _stubReconnect(service);
+  test("test_update_unrelated_field_leaves_model_untouched", async () => {
+    // An update touching neither `model` nor `operating_point` doesn't re-resolve.
+    const service = _service();
 
-    await (service as Any)._updateSettings(
-      new SpeechmaticsSTTService.Settings({ domain: "finance" }),
-    );
+    await _update(service, _settings({ domain: "finance" }));
 
-    expect((service as Any)._settings.model).toBe("linden-1");
-    expect((service as Any)._settings.domain).toBe("finance");
+    expect((service.settings as Any).model).toBe("linden-1");
+    expect((service.settings as Any).domain).toBe("finance");
   });
 });

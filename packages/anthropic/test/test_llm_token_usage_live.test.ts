@@ -144,7 +144,7 @@ async function _openai(): Promise<LLMService> {
   const { OpenAILLMService } = await import("../../openai/src/llm.ts");
   return new OpenAILLMService({
     apiKey: process.env.OPENAI_API_KEY as string,
-    settings: new OpenAILLMService.Settings({ model: "gpt-5-mini" }),
+    settings: new OpenAILLMService.Settings({ model: "gpt-6.1-terra" }),
   }) as unknown as LLMService;
 }
 
@@ -221,6 +221,16 @@ function _google(model: string): Make {
       settings: new GoogleLLMService.Settings({ model }),
     }) as unknown as LLMService;
   };
+}
+
+async function _googleInteractions(): Promise<LLMService> {
+  const { GoogleInteractionsLLMService } = await import("../../google/src/interactions/llm.ts");
+  return new GoogleInteractionsLLMService({
+    apiKey: process.env.GOOGLE_API_KEY as string,
+    settings: new GoogleInteractionsLLMService.Settings({
+      thinking: new GoogleInteractionsLLMService.ThinkingConfig({ thinkingLevel: "low" }),
+    }),
+  }) as unknown as LLMService;
 }
 
 async function _geminiLive(): Promise<LLMService> {
@@ -318,6 +328,12 @@ const CASES: _Case[] = [
     checksProviderTotal: true,
   }),
   new _Case({
+    id: "google_interactions",
+    env: ["GOOGLE_API_KEY"],
+    make: _googleInteractions,
+    expectsReasoning: true,
+  }),
+  new _Case({
     id: "gemini_live",
     env: ["GOOGLE_API_KEY"],
     make: _geminiLive,
@@ -328,14 +344,19 @@ const CASES: _Case[] = [
   ...Object.keys(_COMPAT_CLASSES).map((name) => _compat(name, `${name.toUpperCase()}_API_KEY`)),
 ];
 
-/** Record the totals Google reports as GoogleLLMService streams a response. */
-function _recordGoogleTotals(service: LLMService): number[] {
-  const totals: number[] = [];
-  const s = service as any;
-  const streamContent = s._streamContent.bind(s);
+/**
+ * Have the Google client built by `make` record the totals each streamed chunk reports.
+ *
+ * Upstream patches `google.genai.Client` while the service is built; ES module
+ * exports cannot be patched, so the client the service built is wrapped instead.
+ */
+async function _recordingGoogleTotals(make: Make, totals: number[]): Promise<LLMService> {
+  const service = await make();
+  const models = (service as any)._client.models;
+  const streamContent = models.generateContentStream.bind(models);
 
-  s._streamContent = async (context: LLMContext, ...rest: unknown[]) => {
-    const stream = await streamContent(context, ...rest);
+  models.generateContentStream = async (...args: unknown[]) => {
+    const stream = await streamContent(...args);
 
     async function* chunks() {
       for await (const chunk of stream) {
@@ -348,7 +369,7 @@ function _recordGoogleTotals(service: LLMService): number[] {
 
     return chunks();
   };
-  return totals;
+  return service;
 }
 
 /**
@@ -358,8 +379,10 @@ function _recordGoogleTotals(service: LLMService): number[] {
  *   when the case checks them.
  */
 async function _reportedUsage(c: _Case): Promise<[LLMTokenUsage[], number[]]> {
-  const service = await c.make();
-  const providerTotals = c.checksProviderTotal ? _recordGoogleTotals(service) : [];
+  const providerTotals: number[] = [];
+  const service = c.checksProviderTotal
+    ? await _recordingGoogleTotals(c.make, providerTotals)
+    : await c.make();
   const context = new LLMContext({ messages: [{ role: "user", content: c.prompt }] as any });
   if (Object.keys(c.tools).length > 0) {
     context.setTools(new ToolsSchema({ standardTools: [], customTools: c.tools }));

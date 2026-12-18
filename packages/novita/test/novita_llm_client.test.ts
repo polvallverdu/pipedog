@@ -41,9 +41,9 @@ describe("NovitaLLMService client", () => {
     expect(service._client.baseURL).toBe("https://api.novita.ai/openai");
   });
 
-  test("defaults to moonshotai/kimi-k2.5", () => {
+  test("defaults to deepseek/deepseek-v4.1-flash", () => {
     const service: any = new NovitaLLMService({ apiKey: "provider-key" });
-    expect(service._settings.model).toBe("moonshotai/kimi-k2.5");
+    expect(service._settings.model).toBe("deepseek/deepseek-v4.1-flash");
   });
 
   test("sends developer messages as is", () => {
@@ -78,7 +78,7 @@ describe("NovitaLLMService with a local OpenAI-compatible server", () => {
 
     const request = server.chatRequests.at(-1)!;
     expect(request.authorization).toBe("Bearer provider-key");
-    expect(request.body.model).toBe("moonshotai/kimi-k2.5");
+    expect(request.body.model).toBe("deepseek/deepseek-v4.1-flash");
     expect(request.body.stream).toBe(true);
     expect(request.body.messages.at(-1)).toEqual({ role: "user", content: "Hello" });
   });

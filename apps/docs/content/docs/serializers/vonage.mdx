@@ -54,9 +54,8 @@ import { VonageFrameSerializer } from "@pipedog/serializer-vonage/vonage";
 
 | Param | Type | Default | Description |
 |---|---|---|---|
-| `vonageSampleRate` | `number` | `16000` | Sample rate of the Vonage stream, in Hz (8000, 16000 or 24000). |
-| `sampleRate` | `number \| null` | `null` | Override for the pipeline input rate. `null` uses the pipeline's. |
-| `resamplerClearAfterSecs` | `number \| null` | `0.2` | Seconds of silence after which the stream resamplers clear their history. `null` never clears. |
+| `audioInSampleRate` | `number` | `16000` | Sample rate of the audio Vonage sends, in Hz (8000, 16000 or 24000). |
+| `audioOutSampleRate` | `number` | `16000` | Sample rate of the audio sent to Vonage, in Hz. |
 | `ignoreRtviMessages` | `boolean` | `true` | Drop RTVI messages instead of sending them to Vonage. |
 
 ### Usage

@@ -39,16 +39,15 @@ async function startedMixer(
   return mixer;
 }
 
-const sounds = (mixer: SoundfileMixer): Record<string, Int16Array> => (mixer as any)._sounds;
-
 describe("test_soundfile_mixer", () => {
   test("test_start_loads_files_matching_sample_rate", async () => {
     const path = writeWav("a.wav", [1, 2, 3]);
 
-    const mixer = await startedMixer({ a: path }, "a");
+    const mixer = await startedMixer({ a: path }, "a", { volume: 1.0 });
 
-    expect(Object.keys(sounds(mixer))).toEqual(["a"]);
-    expect(Array.from(sounds(mixer).a as Int16Array)).toEqual([1, 2, 3]);
+    const mixed = await mixer.mix(pcm([0, 0, 0]));
+
+    expect(samplesOf(mixed)).toEqual([1, 2, 3]);
   });
 
   test("test_start_skips_file_with_wrong_sample_rate", async () => {
@@ -56,7 +55,6 @@ describe("test_soundfile_mixer", () => {
 
     const mixer = await startedMixer({ a: path }, "a");
 
-    expect(sounds(mixer)).toEqual({});
     // With nothing loaded, mixing passes the input through untouched.
     const audio = pcm([10, 20, 30]);
     expect(await mixer.mix(audio)).toEqual(audio);
@@ -65,7 +63,6 @@ describe("test_soundfile_mixer", () => {
   test("test_start_ignores_missing_file", async () => {
     const mixer = await startedMixer({ a: join(tmp, "missing.wav") }, "a");
 
-    expect(sounds(mixer)).toEqual({});
     // With nothing loaded, mixing passes the input through untouched.
     const audio = pcm([10, 20, 30]);
     expect(await mixer.mix(audio)).toEqual(audio);
@@ -80,14 +77,20 @@ describe("test_soundfile_mixer", () => {
     expect(samplesOf(mixed)).toEqual([600, 700, 800]);
   });
 
-  test("test_mix_clips_to_int16_range", async () => {
-    const path = writeWav("a.wav", [30000, -30000]);
-    const mixer = await startedMixer({ a: path }, "a", { volume: 1.0 });
+  // Upstream parametrizes volume over [1, 1.0] (int vs float); both are the same number here.
+  for (const [id, volume] of [
+    ["1", 1],
+    ["1.0", 1.0],
+  ] as const) {
+    test(`test_mix_clips_to_int16_range[${id}]`, async () => {
+      const path = writeWav("a.wav", [30000, -30000]);
+      const mixer = await startedMixer({ a: path }, "a", { volume });
 
-    const mixed = await mixer.mix(pcm([30000, -30000]));
+      const mixed = await mixer.mix(pcm([30000, -30000]));
 
-    expect(samplesOf(mixed)).toEqual([32767, -32768]);
-  });
+      expect(samplesOf(mixed)).toEqual([32767, -32768]);
+    });
+  }
 
   test("test_mix_consumes_sound_sequentially", async () => {
     const path = writeWav("a.wav", [1, 2, 3, 4]);

@@ -15,7 +15,10 @@ import type { WebsocketConnection } from "@pipedog/transport-websocket/socket";
 async function runSession(connection: WebsocketConnection): Promise<void> {
   const serializer = new VonageFrameSerializer({
     // The rate you gave the Audio Connector (audio/l16;rate=16000).
-    params: new VonageFrameSerializer.InputParams({ vonageSampleRate: 16000 }),
+    params: new VonageFrameSerializer.InputParams({
+      audioInSampleRate: 16000,
+      audioOutSampleRate: 16000,
+    }),
   });
 
   const transport = new FastAPIWebsocketTransport(

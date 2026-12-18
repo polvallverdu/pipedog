@@ -15,21 +15,20 @@
  * - `patch.object(tts_service, "_connect", AsyncMock())` → instance mocks.
  */
 
-import { expect, mock, test } from "bun:test";
+import { expect, test } from "bun:test";
 import {
   AggregatedTextFrame,
   ErrorFrame,
   type Frame,
+  InterruptionFrame,
   TTSAudioRawFrame,
   TTSSpeakFrame,
   TTSStartedFrame,
   TTSStoppedFrame,
   TTSTextFrame,
 } from "@pipedog/core/frames/frames";
-import { State } from "@pipedog/core/services/websocket_service";
 import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
 import {
-  _xaiWordTimes,
   XAIHttpTTSService,
   XAITTSService,
   XAITTSSettings,
@@ -100,6 +99,7 @@ interface Captured {
   requestPath: string | null;
   authHeader: string | null;
   messages: Dict[];
+  connections: number;
 }
 
 type WsHandler = (ws: { send(data: string): void }, msg: Dict) => void;
@@ -109,7 +109,7 @@ async function withWsServer<T>(
   handler: WsHandler,
   fn: (baseUrl: string, captured: Captured) => Promise<T>,
 ): Promise<T> {
-  const captured: Captured = { requestPath: null, authHeader: null, messages: [] };
+  const captured: Captured = { requestPath: null, authHeader: null, messages: [], connections: 0 };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -121,6 +121,9 @@ async function withWsServer<T>(
       return new Response("upgrade failed", { status: 400 });
     },
     websocket: {
+      open() {
+        captured.connections += 1;
+      },
       message(ws, raw) {
         const msg = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
         captured.messages.push(msg);
@@ -242,22 +245,31 @@ test("test_run_xai_websocket_tts_success", async () => {
 
 test("test_xai_websocket_interruption_sends_text_clear", async () => {
   // On barge-in the WS service cancels via text.clear and keeps the socket open.
-  const ttsService: any = new XAITTSService({ apiKey: "test-key", sampleRate: 24000 });
+  const audioBytes = bytesOf([0, 1, 2, 3], 1024);
 
-  const websocket = { state: State.OPEN, send: mock(async (_data: string) => {}) };
-  ttsService._websocket = websocket;
+  await withWsServer(
+    (ws, msg) => {
+      if (msg.type === "text.done") {
+        // Audio with no audio.done leaves the utterance in progress.
+        ws.send(JSON.stringify({ type: "audio.delta", delta: b64(audioBytes) }));
+      }
+    },
+    async (baseUrl, captured) => {
+      const ttsService = new XAITTSService({ apiKey: "test-key", baseUrl, sampleRate: 24000 });
 
-  const connectSpy = mock(async () => {});
-  const disconnectSpy = mock(async () => {});
-  ttsService._connect = connectSpy;
-  ttsService._disconnect = disconnectSpy;
+      await runTest(ttsService, {
+        framesToSend: [
+          new TTSSpeakFrame({ text: "Hello from xAI." }),
+          sleepAfterSpeak(0.3),
+          new InterruptionFrame(),
+          sleepAfterSpeak(0.3),
+        ],
+      });
 
-  await ttsService.onAudioContextInterrupted("ctx-1");
-
-  const sent = websocket.send.mock.calls.map((call) => JSON.parse(call[0] as string));
-  expect(sent).toContainEqual({ type: "text.clear" });
-  expect(connectSpy).not.toHaveBeenCalled();
-  expect(disconnectSpy).not.toHaveBeenCalled();
+      expect(captured.messages).toContainEqual({ type: "text.clear" });
+      expect(captured.connections).toBe(1);
+    },
+  );
 });
 
 test("test_xai_websocket_settings_in_url", async () => {
@@ -354,17 +366,52 @@ test("test_xai_websocket_audio_clear_handled", async () => {
   );
 });
 
-test("test_xai_word_times_splits_and_carries_partials", () => {
+async function spokenWords(text: string, timestampDeltas: Dict[]): Promise<TTSTextFrame[]> {
+  // Speak through a server that sends these timestamp payloads, and return the words.
+  const audioBytes = bytesOf([0, 1, 2, 3], 1024);
+
+  return await withWsServer(
+    (ws, msg) => {
+      if (msg.type === "text.done") {
+        ws.send(JSON.stringify({ type: "audio.delta", delta: b64(audioBytes) }));
+        for (const timestamps of timestampDeltas) {
+          ws.send(JSON.stringify({ type: "audio.delta", delta: "", audio_timestamps: timestamps }));
+        }
+        ws.send(JSON.stringify({ type: "audio.done", trace_id: "t" }));
+      }
+    },
+    async (baseUrl) => {
+      const ttsService = new XAITTSService({ apiKey: "test-key", baseUrl, sampleRate: 24000 });
+
+      const [downFrames] = await runTest(ttsService, {
+        framesToSend: [new TTSSpeakFrame({ text }), sleepAfterSpeak(0.3)],
+      });
+
+      return downFrames.filter((frame): frame is TTSTextFrame => frame instanceof TTSTextFrame);
+    },
+  );
+}
+
+function startOffsets(words: TTSTextFrame[]): number[] {
+  // Each word's start, in seconds after the first word's.
+  const pts = words.map((frame) => frame.pts);
+  expect(pts.every((p) => p !== null && p !== undefined)).toBe(true);
+  return (pts as number[]).map((p) => (p - (pts[0] as number)) / 1e9);
+}
+
+function expectApprox(actual: number[], expected: number[]): void {
+  expect(actual.length).toBe(expected.length);
+  expected.forEach((e, i) => {
+    expect(actual[i]).toBeCloseTo(e, 5);
+  });
+}
+
+test("test_xai_word_times_splits_and_carries_partials", async () => {
   // Character timings convert to absolute word starts, carrying partials across chunks.
-  // Chunk 1: "Hi there" — "there" has no terminating space, so it is partial.
+  // Chunk 1: "Hi there", where "there" has no terminating space, so it is partial.
   const chars = ["H", "i", " ", "t", "h", "e", "r", "e"];
   const times = chars.map((_, i) => [i * 0.1, (i + 1) * 0.1]);
-  const [wordTimes, partial, partialStart] = _xaiWordTimes(chars, times);
-  expect(wordTimes).toEqual([["Hi", 0.0]]);
-  expect(partial).toBe("there");
-  expect(partialStart).toBeCloseTo(0.3);
-
-  // Chunk 2: "! ok" — finishes "there!" then starts a new partial "ok". xAI
+  // Chunk 2: "! ok" finishes "there!" then starts "ok", which audio.done ends. xAI
   // times are absolute across the utterance, so they are used as-is (no offset).
   const chars2 = ["!", " ", "o", "k"];
   const times2 = [
@@ -373,25 +420,27 @@ test("test_xai_word_times_splits_and_carries_partials", () => {
     [2.1, 2.15],
     [2.15, 2.2],
   ];
-  const [wordTimes2, partial2, partial2Start] = _xaiWordTimes(
-    chars2,
-    times2,
-    partial,
-    partialStart,
-  );
-  expect(wordTimes2.length).toBe(1);
-  expect(wordTimes2[0]![0]).toBe("there!");
-  expect(wordTimes2[0]![1]).toBeCloseTo(0.3);
-  expect(partial2).toBe("ok");
-  expect(partial2Start).toBeCloseTo(2.1);
+
+  const words = await spokenWords("Hi there! ok", [
+    { graph_chars: chars, graph_times: times },
+    { graph_chars: chars2, graph_times: times2 },
+  ]);
+
+  expect(words.map((frame) => frame.text)).toEqual(["Hi", "there!", "ok"]);
+  expectApprox(startOffsets(words), [0.0, 0.3, 2.1]);
 });
 
-test("test_xai_word_times_length_mismatch_is_safe", () => {
+test("test_xai_word_times_length_mismatch_is_safe", async () => {
   // A chars/times length mismatch yields no words and preserves the partial.
-  const [wordTimes, partial, partialStart] = _xaiWordTimes(["a", "b"], [[0.0, 0.1]], "x", 1.0);
-  expect(wordTimes).toEqual([]);
-  expect(partial).toBe("x");
-  expect(partialStart).toBe(1.0);
+  const range = (a: number, b: number) => Array.from({ length: b - a }, (_, i) => a + i);
+  const words = await spokenWords("Hi there", [
+    { graph_chars: [..."Hi th"], graph_times: range(0, 5).map((i) => [i * 0.1, 0.0]) },
+    { graph_chars: ["a", "b"], graph_times: [[0.0, 0.1]] },
+    { graph_chars: [..."ere"], graph_times: range(5, 8).map((i) => [i * 0.1, 0.0]) },
+  ]);
+
+  expect(words.map((frame) => frame.text)).toEqual(["Hi", "there"]);
+  expectApprox(startOffsets(words), [0.0, 0.3]);
 });
 
 function textOf(frames: Frame[]): string {

@@ -293,33 +293,34 @@ export interface AICFilterOptions {
  * frames using float32 samples normalized to the range -1 to +1.
  */
 export class AICFilter extends BaseAudioFilter {
-  #licenseKey: string;
-  #modelId: string | null;
-  #modelPath: string | null;
-  #modelDownloadDir: string;
-  #enhancementLevel: number | null;
-  #bypass = false;
-  #sdk: AicSdk;
+  protected _licenseKey: string;
+  protected _modelId: string | null;
+  protected _modelPath: string | null;
+  protected _modelDownloadDir: string;
+  protected _enhancementLevel: number | null;
+  protected _bypass = false;
+  protected _sdk: AicSdk;
 
-  #sampleRate = 0;
-  #aicReady = false;
-  #framesPerBlock = 0;
-  #audioBuffer: Uint8Array = new Uint8Array(0);
+  protected _sampleRate = 0;
+  protected _aicReady = false;
+  protected _framesPerBlock = 0;
+  protected _audioBuffer: Uint8Array = new Uint8Array(0);
 
   // Audio format constants
-  readonly #bytesPerSample = 2; // int16 = 2 bytes
+  protected readonly _bytesPerSample = 2; // int16 = 2 bytes
   // 2^15, for normalizing int16 (-32768 to 32767) to float32 (-1.0 to 1.0)
-  readonly #scale = 32768.0;
+  protected readonly _scale = 32768.0;
 
   // AIC SDK objects; models are shared via AICModelManager
-  #modelCacheKey: string | null = null;
-  #processor: AicProcessor | null = null;
-  #processorCtx: AicProcessorContext | null = null;
-  #preProcessTap: ((block: Float32Array, sampleRate: number) => void) | null = null;
+  protected _modelCacheKey: string | null = null;
+  protected _model: AicModel | null = null;
+  protected _processor: AicProcessor | null = null;
+  protected _processorCtx: AicProcessorContext | null = null;
+  protected _preProcessTap: ((block: Float32Array, sampleRate: number) => void) | null = null;
 
   // Pre-allocated buffers (resized in start() once framesPerBlock is known)
-  #inF32: Float32Array | null = null;
-  #outI16: Int16Array | null = null;
+  protected _inF32: Float32Array | null = null;
+  protected _outI16: Int16Array | null = null;
 
   /**
    * Initialize the AIC filter.
@@ -331,10 +332,10 @@ export class AICFilter extends BaseAudioFilter {
     super();
     const { licenseKey, modelId = null, modelPath = null, modelDownloadDir = null } = options;
     const enhancementLevel = options.enhancementLevel ?? null;
-    this.#sdk = options.sdk ?? AICModelManager.sdk;
+    this._sdk = options.sdk ?? AICModelManager.sdk;
 
     // Set SDK ID for telemetry identification.
-    this.#sdk.setSdkId(_AIC_SDK_PIPECAT_ID);
+    this._sdk.setSdkId(_AIC_SDK_PIPECAT_ID);
 
     if (modelId == null && modelPath == null) {
       throw new Error(
@@ -347,26 +348,26 @@ export class AICFilter extends BaseAudioFilter {
       throw new Error("'enhancement_level' must be between 0.0 and 1.0.");
     }
 
-    this.#licenseKey = licenseKey;
-    this.#modelId = modelId;
-    this.#modelPath = modelPath;
-    this.#modelDownloadDir = modelDownloadDir ?? defaultModelDownloadDir();
-    this.#enhancementLevel = enhancementLevel;
+    this._licenseKey = licenseKey;
+    this._modelId = modelId;
+    this._modelPath = modelPath;
+    this._modelDownloadDir = modelDownloadDir ?? defaultModelDownloadDir();
+    this._enhancementLevel = enhancementLevel;
   }
 
   /** Apply enhancementLevel if configured and supported by the active model. */
   protected _applyEnhancementLevel(): void {
-    if (this.#processorCtx === null || this.#enhancementLevel === null) {
+    if (this._processorCtx === null || this._enhancementLevel === null) {
       return;
     }
 
     try {
-      this.#processorCtx.setParameter(ProcessorParameter.EnhancementLevel, this.#enhancementLevel);
+      this._processorCtx.setParameter(ProcessorParameter.EnhancementLevel, this._enhancementLevel);
     } catch (e) {
       rethrowIfCancelled(e);
       if (e instanceof ParameterOutOfRangeError) {
         logger.warning(`AIC EnhancementLevel set_parameter out-of-range: ${e.message}`);
-        this.#enhancementLevel = null;
+        this._enhancementLevel = null;
       } else {
         throw e;
       }
@@ -375,11 +376,11 @@ export class AICFilter extends BaseAudioFilter {
 
   /** Apply bypass parameter to the active processor. */
   protected _applyBypass(): void {
-    if (this.#processorCtx === null) {
+    if (this._processorCtx === null) {
       return;
     }
 
-    this.#processorCtx.setParameter(ProcessorParameter.Bypass, this.#bypass ? 1.0 : 0.0);
+    this._processorCtx.setParameter(ProcessorParameter.Bypass, this._bypass ? 1.0 : 0.0);
   }
 
   /**
@@ -398,7 +399,7 @@ export class AICFilter extends BaseAudioFilter {
    * @param tap The callable to call for each block, or null to remove the tap.
    */
   setPreProcessTap(tap: ((block: Float32Array, sampleRate: number) => void) | null): void {
-    this.#preProcessTap = tap;
+    this._preProcessTap = tap;
   }
 
   /**
@@ -411,34 +412,35 @@ export class AICFilter extends BaseAudioFilter {
    * @param sampleRate The sample rate of the input transport in Hz.
    */
   async start(sampleRate: number): Promise<void> {
-    this.#sampleRate = sampleRate;
+    this._sampleRate = sampleRate;
 
     // Acquire shared read-only model from singleton manager
     const [model, cacheKey] = await AICModelManager.acquire({
-      modelPath: this.#modelPath,
-      modelId: this.#modelId,
-      modelDownloadDir: this.#modelDownloadDir,
-      sdk: this.#sdk,
+      modelPath: this._modelPath,
+      modelId: this._modelId,
+      modelDownloadDir: this._modelDownloadDir,
+      sdk: this._sdk,
     });
-    this.#modelCacheKey = cacheKey;
+    this._model = model;
+    this._modelCacheKey = cacheKey;
 
     // Get optimal block size for this sample rate
-    this.#framesPerBlock = model.getOptimalBlockSize(this.#sampleRate);
+    this._framesPerBlock = model.getOptimalBlockSize(this._sampleRate);
 
     // Allocate processing buffers now that we know the block size
-    this.#inF32 = new Float32Array(this.#framesPerBlock);
-    this.#outI16 = new Int16Array(this.#framesPerBlock);
+    this._inF32 = new Float32Array(this._framesPerBlock);
+    this._outI16 = new Int16Array(this._framesPerBlock);
 
     // Create configuration
-    const config = this.#sdk.processorConfigOptimal(model, { sampleRate: this.#sampleRate });
+    const config = this._sdk.processorConfigOptimal(model, { sampleRate: this._sampleRate });
 
     // Create async processor. If this raises, #aicReady stays false and
     // filter() passes audio through.
-    this.#processor = this.#sdk.createProcessor(model, this.#licenseKey, config);
-    this.#aicReady = true;
+    this._processor = this._sdk.createProcessor(model, this._licenseKey, config);
+    this._aicReady = true;
 
     // Get context for parameter control
-    this.#processorCtx = this.#processor.getContext();
+    this._processorCtx = this._processor.getContext();
 
     // Apply initial control parameters
     this._applyBypass();
@@ -447,30 +449,30 @@ export class AICFilter extends BaseAudioFilter {
     // Log processor information
     logger.debug("ai-coustics filter started:");
     logger.debug(`  Model ID: ${model.getId()}`);
-    logger.debug(`  Sample rate: ${this.#sampleRate} Hz`);
-    logger.debug(`  Frames per chunk: ${this.#framesPerBlock}`);
-    if (this.#enhancementLevel !== null) {
-      logger.debug(`  Enhancement level: ${pyFloat(this.#enhancementLevel)}`);
+    logger.debug(`  Sample rate: ${this._sampleRate} Hz`);
+    logger.debug(`  Frames per chunk: ${this._framesPerBlock}`);
+    if (this._enhancementLevel !== null) {
+      logger.debug(`  Enhancement level: ${pyFloat(this._enhancementLevel)}`);
     } else {
       logger.debug("  Enhancement level not configured; using the model's default behavior.");
     }
     logger.debug(`  Optimal sample rate: ${model.getOptimalSampleRate()} Hz`);
     logger.debug(
-      `  Optimal block size for ${this.#sampleRate} Hz: ` +
-        `${model.getOptimalBlockSize(this.#sampleRate)}`,
+      `  Optimal block size for ${this._sampleRate} Hz: ` +
+        `${model.getOptimalBlockSize(this._sampleRate)}`,
     );
-    const delay = this.#processorCtx.getAudioDelay();
+    const delay = this._processorCtx.getAudioDelay();
     logger.debug(
-      `  Audio delay: ${delay} samples ` + `(${((delay / this.#sampleRate) * 1000).toFixed(2)}ms)`,
+      `  Audio delay: ${delay} samples ` + `(${((delay / this._sampleRate) * 1000).toFixed(2)}ms)`,
     );
   }
 
   /** Terminate the AIC sessions and release the models when stopping. */
   async stop(): Promise<void> {
     // Terminate independently so one failure doesn't strand the other session.
-    if (this.#processor !== null) {
+    if (this._processor !== null) {
       try {
-        await this.#processor.terminateSessionAsync();
+        await this._processor.terminateSessionAsync();
       } catch (e) {
         rethrowIfCancelled(e);
         // teardown is best-effort
@@ -478,14 +480,15 @@ export class AICFilter extends BaseAudioFilter {
       }
     }
 
-    this.#processor = null;
-    this.#processorCtx = null;
-    this.#aicReady = false;
-    this.#audioBuffer = new Uint8Array(0);
+    this._processor = null;
+    this._processorCtx = null;
+    this._model = null;
+    this._aicReady = false;
+    this._audioBuffer = new Uint8Array(0);
 
-    if (this.#modelCacheKey !== null) {
-      AICModelManager.release(this.#modelCacheKey);
-      this.#modelCacheKey = null;
+    if (this._modelCacheKey !== null) {
+      AICModelManager.release(this._modelCacheKey);
+      this._modelCacheKey = null;
     }
   }
 
@@ -496,8 +499,8 @@ export class AICFilter extends BaseAudioFilter {
    */
   async processFrame(frame: FilterControlFrame): Promise<void> {
     if (frame instanceof FilterEnableFrame) {
-      this.#bypass = !frame.enable;
-      if (this.#processorCtx !== null) {
+      this._bypass = !frame.enable;
+      if (this._processorCtx !== null) {
         try {
           this._applyBypass();
           this._applyEnhancementLevel();
@@ -522,46 +525,46 @@ export class AICFilter extends BaseAudioFilter {
    * @returns Enhanced audio data as bytes (int16 PCM).
    */
   async filter(audio: Uint8Array): Promise<Uint8Array> {
-    if (!this.#aicReady) {
+    if (!this._aicReady) {
       return audio;
     }
 
     // #aicReady is only set once start() has set all three
-    const processor = this.#processor as AicProcessor;
-    const inF32 = this.#inF32 as Float32Array;
-    const outI16 = this.#outI16 as Int16Array;
+    const processor = this._processor as AicProcessor;
+    const inF32 = this._inF32 as Float32Array;
+    const outI16 = this._outI16 as Int16Array;
 
-    const merged = new Uint8Array(this.#audioBuffer.length + audio.length);
-    merged.set(this.#audioBuffer, 0);
-    merged.set(audio, this.#audioBuffer.length);
-    this.#audioBuffer = merged;
+    const merged = new Uint8Array(this._audioBuffer.length + audio.length);
+    merged.set(this._audioBuffer, 0);
+    merged.set(audio, this._audioBuffer.length);
+    this._audioBuffer = merged;
 
-    const availableFrames = Math.floor(this.#audioBuffer.length / this.#bytesPerSample);
-    const numBlocks = Math.floor(availableFrames / this.#framesPerBlock);
+    const availableFrames = Math.floor(this._audioBuffer.length / this._bytesPerSample);
+    const numBlocks = Math.floor(availableFrames / this._framesPerBlock);
 
     if (numBlocks === 0) {
       return new Uint8Array(0);
     }
 
-    const blockSize = this.#framesPerBlock * this.#bytesPerSample;
+    const blockSize = this._framesPerBlock * this._bytesPerSample;
     const totalSize = numBlocks * blockSize;
     // Copy so the Int16Array view is aligned.
-    const blocksData = this.#audioBuffer.slice(0, totalSize);
-    this.#audioBuffer = this.#audioBuffer.slice(totalSize);
+    const blocksData = this._audioBuffer.slice(0, totalSize);
+    this._audioBuffer = this._audioBuffer.slice(totalSize);
 
     const out = new Uint8Array(totalSize);
 
     for (let i = 0; i < numBlocks; i++) {
       const start = i * blockSize;
-      const blockI16 = new Int16Array(blocksData.buffer, start, this.#framesPerBlock);
+      const blockI16 = new Int16Array(blocksData.buffer, start, this._framesPerBlock);
 
       // Reuse input buffer, divide in place
       for (let j = 0; j < inF32.length; j++) {
-        inF32[j] = (blockI16[j] as number) / this.#scale;
+        inF32[j] = (blockI16[j] as number) / this._scale;
       }
 
-      if (this.#preProcessTap !== null) {
-        this.#preProcessTap(inF32, this.#sampleRate);
+      if (this._preProcessTap !== null) {
+        this._preProcessTap(inF32, this._sampleRate);
       }
 
       let outF32: Float32Array;
@@ -571,16 +574,16 @@ export class AICFilter extends BaseAudioFilter {
         rethrowIfCancelled(e);
         // e.g. ProcessingNotAllowedError on a license check. The caller
         // reports the error; later audio passes through.
-        this.#aicReady = false;
-        this.#audioBuffer = new Uint8Array(0);
+        this._aicReady = false;
+        this._audioBuffer = new Uint8Array(0);
         throw e;
       }
 
       // Convert float32 output back to int16 (scale, clip, truncate toward zero)
       for (let j = 0; j < outI16.length; j++) {
-        let v = Math.fround((outF32[j] as number) * this.#scale);
-        if (v < -this.#scale) v = -this.#scale;
-        else if (v > this.#scale - 1) v = this.#scale - 1;
+        let v = Math.fround((outF32[j] as number) * this._scale);
+        if (v < -this._scale) v = -this._scale;
+        else if (v > this._scale - 1) v = this._scale - 1;
         outI16[j] = Math.trunc(v);
       }
 

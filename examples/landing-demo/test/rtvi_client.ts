@@ -59,18 +59,20 @@ export async function connectBrowser(
   let nextId = 0;
 
   const send = async (message: RtviMessage) => {
-    const data = await serializer.serialize(new OutputTransportMessageFrame({ message }));
-    if (data !== null) await connection.send(data);
+    for (const data of await serializer.serialize(new OutputTransportMessageFrame({ message }))) {
+      await connection.send(data);
+    }
   };
 
   const closed = (async () => {
     try {
       for await (const data of connection) {
-        const frame = await serializer.deserialize(data);
-        if (frame instanceof InputTransportMessageFrame) {
-          messages.push(frame.message as RtviMessage);
-        } else if (frame instanceof InputAudioRawFrame || frame instanceof OutputAudioRawFrame) {
-          audioBytes += frame.audio.length;
+        for (const frame of await serializer.deserialize(data)) {
+          if (frame instanceof InputTransportMessageFrame) {
+            messages.push(frame.message as RtviMessage);
+          } else if (frame instanceof InputAudioRawFrame || frame instanceof OutputAudioRawFrame) {
+            audioBytes += frame.audio.length;
+          }
         }
       }
     } catch {
@@ -111,10 +113,11 @@ export async function connectBrowser(
         spoken();
         spoken = null;
       }
-      const data = await serializer.serialize(
+      const payloads = await serializer.serialize(
         new OutputAudioRawFrame({ audio, sampleRate: SAMPLE_RATE, numChannels: 1 }),
       );
-      if (data !== null && open) {
+      for (const data of payloads) {
+        if (!open) break;
         try {
           await connection.send(data);
         } catch {

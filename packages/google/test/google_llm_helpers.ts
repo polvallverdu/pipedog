@@ -6,7 +6,7 @@
 
 /** A stand-in for the google-genai client the Google LLM services send requests to. */
 
-import { spyOn } from "bun:test";
+import { type Mock, mock, spyOn } from "bun:test";
 
 import { GenerateContentResponse } from "@google/genai";
 import { type Frame, LLMContextFrame } from "@pipedog/core/frames/frames";
@@ -14,6 +14,13 @@ import { PipelineParams } from "@pipedog/core/pipeline/worker";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
 import { runTest } from "@pipedog/core/tests/utils";
 import { GoogleLLMService, type GoogleLLMServiceOptions } from "../src/llm.ts";
+import { GoogleVertexLLMService, type GoogleVertexLLMServiceOptions } from "../src/vertex/llm.ts";
+
+/** A service account's JSON, as the Vertex services take it. */
+export const SERVICE_ACCOUNT_JSON = JSON.stringify({
+  type: "service_account",
+  project_id: "test-project",
+});
 
 /** A stream that yields the given chunks and then ends. */
 export function chunks(
@@ -99,6 +106,44 @@ export function googleLlmService(
   );
   try {
     return new GoogleLLMService({ apiKey: "test-key", ...options });
+  } finally {
+    createClient.mockRestore();
+  }
+}
+
+/**
+ * A GoogleVertexLLMService that sends its requests to the given fake.
+ *
+ * @returns The service and the mock standing in for the client class: each
+ *   client the service creates records its constructor options as a call.
+ */
+export function googleVertexLlmService(
+  models: FakeGenaiModels | null = null,
+  options: Partial<GoogleVertexLLMServiceOptions> = {},
+): [GoogleVertexLLMService, Mock<(options: Record<string, any>) => void>] {
+  const client = fakeGenaiClient(models ?? new FakeGenaiModels());
+  const clientClass = mock((_options: Record<string, any>) => {});
+  const createClient = spyOn(GoogleVertexLLMService.prototype, "createClient").mockImplementation(
+    function (this: any) {
+      // The parent constructor calls this before the Vertex options are stored.
+      if (this._location === undefined) {
+        return;
+      }
+      clientClass({
+        vertexai: true,
+        project: this._projectId,
+        location: this._location,
+      });
+      this._client = client;
+    },
+  );
+  try {
+    const service = new GoogleVertexLLMService({
+      projectId: "test-project",
+      credentials: SERVICE_ACCOUNT_JSON,
+      ...options,
+    });
+    return [service, clientClass];
   } finally {
     createClient.mockRestore();
   }

@@ -9,7 +9,7 @@ import {
   FilterUpdateSettingsFrame,
   type Frame,
   InterruptionFrame,
-  type OutputAudioRawFrame,
+  OutputAudioRawFrame,
   type StartFrame,
   TTSAudioRawFrame,
   VADUserStartedSpeakingFrame,
@@ -104,8 +104,8 @@ class RecordingOutputTransport extends BaseOutputTransport {
     await this.setTransportReady(frame);
   }
 
-  override async writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
-    this.written.push(frame.audio);
+  override async writeFrame(frame: Frame): Promise<boolean> {
+    if (frame instanceof OutputAudioRawFrame) this.written.push(frame.audio);
     return true;
   }
 }

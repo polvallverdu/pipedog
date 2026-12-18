@@ -46,11 +46,14 @@
 
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { OPENAI_NOT_GIVEN } from "@pipedog/core/adapters/llm/services/open_ai_adapter";
+import { LLMContextFrame } from "@pipedog/core/frames/frames";
 import { LLMContext, NOT_GIVEN } from "@pipedog/core/processors/aggregators/llm_context";
+import { runTest } from "@pipedog/core/tests/utils";
 import { LOG_LEVELS, logger } from "@pipedog/core/utils/logger";
 import { AWSBedrockLLMService } from "../../aws/src/llm.ts";
 import { DeepSeekLLMService } from "../../deepseek/src/llm.ts";
-import { GoogleLLMService } from "../../google/src/llm.ts";
+import { GoogleInteractionsLLMService } from "../../google/src/interactions/llm.ts";
+import { GoogleLLMService, GoogleThinkingConfig } from "../../google/src/llm.ts";
 import { OpenAILLMService } from "../../openai/src/llm.ts";
 import {
   OpenAIResponsesHttpLLMService,
@@ -461,7 +464,6 @@ test("test_aws_bedrock_streaming_captures_all_tool_calls", async () => {
     }),
   }) as Internals;
 
-  const mockContext = new LLMContext();
   const mockAdapter = _mockAdapter({
     messages: [{ role: "user", content: [{ text: "What's the weather?" }] }],
     system: [],
@@ -513,13 +515,9 @@ test("test_aws_bedrock_streaming_captures_all_tool_calls", async () => {
     captured.push(...calls);
   });
 
-  patchBedrockClient(service, {});
-  const streamSpy = spyOn(service, "_createConverseStream").mockResolvedValue({
-    stream: fakeStream(),
-  });
-  restores.push(() => streamSpy.mockRestore());
+  patchBedrockClient(service, { converseStream: mock(async () => ({ stream: fakeStream() })) });
 
-  await service._processContext(mockContext);
+  await runTest(service, { framesToSend: [new LLMContextFrame({ context: new LLMContext() })] });
 
   expect(captured.length).toBe(2);
   expect(captured.map((c) => c.arguments.city).sort()).toEqual(["NY", "SF"]);
@@ -1204,4 +1202,108 @@ test("test_google_run_inference_response_schema_ignored_on_legacy_model", async 
   // An unset GenerateContentConfig field is absent (Python: None).
   expect(config.responseMimeType ?? null).toBeNull();
   expect(config.responseJsonSchema ?? null).toBeNull();
+});
+
+/** A GoogleLLMService with thought summaries on, whose client replies with `parts`. */
+function _googleThinkingService(...parts: Internals[]): [Internals, Internals] {
+  const generateContent = mock(async () => ({
+    candidates: [{ content: { role: "model", parts }, finishReason: "STOP" }],
+  }));
+  const service = new GoogleLLMService({
+    apiKey: "test-key",
+    settings: new GoogleLLMService.Settings({
+      model: "gemini-2.5-flash",
+      thinking: new GoogleThinkingConfig({ thinkingBudget: 512, includeThoughts: true }),
+    }),
+  }) as Internals;
+  service._client = googleClient(generateContent);
+  return [service, generateContent];
+}
+
+test("test_google_run_inference_skips_thought_parts", async () => {
+  // With thought summaries on, the reply is the answer, not the thought summary before it.
+  const [service, generateContent] = _googleThinkingService(
+    {
+      text: "**Summarizing the call**\nI'm weighing what the user asked...",
+      thought: true,
+    },
+    { text: "The caller wants to reschedule to Friday at 3pm." },
+  );
+
+  const result = await service.runInference(
+    new LLMContext({ messages: [{ role: "user", content: "Summarize the call." }] }),
+  );
+
+  const config = (generateContent.mock.calls[0] as Internals)[0].config;
+  expect(config.thinkingConfig.includeThoughts).toBe(true);
+  expect(result).toBe("The caller wants to reschedule to Friday at 3pm.");
+});
+
+test("test_google_run_inference_joins_answer_parts", async () => {
+  // An answer split across several text parts comes back whole, thoughts left out.
+  const [service] = _googleThinkingService(
+    { text: "Thinking it over.", thought: true },
+    { text: "Friday " },
+    { text: "at 3pm." },
+  );
+
+  const result = await service.runInference(
+    new LLMContext({ messages: [{ role: "user", content: "When?" }] }),
+  );
+
+  expect(result).toBe("Friday at 3pm.");
+});
+
+test("test_google_run_inference_only_thought_parts_returns_none", async () => {
+  // A reply that holds only a thought summary has no answer text.
+  const [service] = _googleThinkingService({ text: "Thinking it over.", thought: true });
+
+  const result = await service.runInference(
+    new LLMContext({ messages: [{ role: "user", content: "When?" }] }),
+  );
+
+  expect(result).toBeNull();
+});
+
+/** A GoogleInteractionsLLMService whose client returns one interaction replying `text`. */
+function _googleInteractionsService(text = "Hello!"): [Internals, Internals] {
+  const interaction = {
+    status: "completed",
+    steps: [
+      { type: "thought", content: null },
+      { type: "model_output", content: [{ text }] },
+    ],
+  };
+  const create = mock(async () => interaction);
+  const service = new GoogleInteractionsLLMService({ apiKey: "test-key" }) as Internals;
+  service._client = { interactions: { create }, aclose: mock(async () => {}) };
+  return [service, create];
+}
+
+test("test_google_interactions_run_inference_with_llm_context", async () => {
+  // run_inference returns the interaction's text from a one-shot, unstored request.
+  const [service, create] = _googleInteractionsService("Hello! How can I help?");
+  const context = new LLMContext({ messages: [{ role: "user", content: "Hello, world!" }] });
+
+  const result = await service.runInference(context);
+
+  expect(result).toBe("Hello! How can I help?");
+  const request = (create.mock.calls[0] as Internals)[0];
+  expect("stream" in request).toBe(false);
+  expect(request.store).toBe(false);
+  expect(request.input).toEqual([
+    { type: "user_input", content: [{ type: "text", text: "Hello, world!" }] },
+  ]);
+});
+
+test("test_google_interactions_run_inference_client_exception", async () => {
+  // Exceptions from the Interactions API client are propagated.
+  const [service, create] = _googleInteractionsService();
+  create.mockImplementation(async () => {
+    throw new Error("Interactions API Error");
+  });
+
+  await expect(
+    service.runInference(new LLMContext({ messages: [{ role: "user", content: "Hi" }] })),
+  ).rejects.toThrow("Interactions API Error");
 });

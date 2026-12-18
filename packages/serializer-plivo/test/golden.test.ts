@@ -6,9 +6,14 @@
  * PlivoFrameSerializer produced for the same inputs
  * (tools/golden/telephony.py).
  *
- * Without resampling (pipeline at 8 kHz) the audio must be byte-identical. With
- * resampling (libsoxr upstream, `@pipedog/resampler-wasm` here) it is compared
- * after alignment, by signal-to-noise ratio.
+ * With the pipeline at 8 kHz no resampling happens.
+ * Audio that is not resampled is byte-identical. Where it is
+ * resampled, upstream runs its native Sinc resampler (pipecat-resampler) and we
+ * run the TypeScript port of it (`@pipedog/core/audio/resamplers/sinc_filter`).
+ * They agree to within a least-significant bit per sample and a one-sample
+ * difference in where the 20 ms chunks fall, so the resampled audio is
+ * compared after alignment, by signal-to-noise ratio (70 dB; it measures
+ * 83 dB and above).
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -30,6 +35,16 @@ import { PlivoFrameSerializer } from "../src/plivo.ts";
 import golden from "./fixtures/golden.json";
 
 type Any = any;
+
+/** The single payload or frame of a serialize()/deserialize() list, or null when it is empty. */
+function one<T>(items: T[]): T | null {
+  expect(items.length).toBeLessThanOrEqual(1);
+  return items[0] ?? null;
+}
+const ser = async (s: { serialize(f: Any): Promise<Any[]> }, f: Any): Promise<Any> =>
+  one(await s.serialize(f));
+const deser = async (s: { deserialize(d: Any): Promise<Any[]> }, d: Any): Promise<Any> =>
+  one(await s.deserialize(d));
 
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
 const toHex = (bytes: Uint8Array) =>
@@ -99,7 +114,8 @@ describe("plivo golden vectors: audio", () => {
       const messages: (string | null)[] = [];
       for (let i = 0; i < src.length; i += 320) {
         messages.push(
-          (await encoder.serialize(
+          (await ser(
+            encoder,
             new OutputAudioRawFrame({
               audio: src.slice(i, i + 320),
               sampleRate: 8000,
@@ -119,9 +135,7 @@ describe("plivo golden vectors: audio", () => {
       const ours: (string | null)[] = [];
       for (const message of c.mediaMessages as string[]) {
         const media = { event: "media", media: { payload: JSON.parse(message).media.payload } };
-        const frame = (await serializer.deserialize(
-          JSON.stringify(media),
-        )) as InputAudioRawFrame | null;
+        const frame = (await deser(serializer, JSON.stringify(media))) as InputAudioRawFrame | null;
         ours.push(frame ? toHex(frame.audio) : null);
         if (frame) {
           expect(frame.sampleRate).toEqual(c.rate);
@@ -137,7 +151,7 @@ describe("plivo golden vectors: audio", () => {
           (c.deserialized as (string | null)[]).filter((x) => x).map((x) => fromHex(x as string)),
         ),
       );
-      expect(alignedSnr(ref, int16(concat(chunks)))).toBeGreaterThan(45);
+      expect(alignedSnr(ref, int16(concat(chunks)))).toBeGreaterThan(70);
     });
 
     test(`${name}: serialize pipeline audio`, async () => {
@@ -147,7 +161,8 @@ describe("plivo golden vectors: audio", () => {
       const ours: (string | null)[] = [];
       for (let i = 0; i < pcm.length; i += step) {
         ours.push(
-          (await serializer.serialize(
+          (await ser(
+            serializer,
             new OutputAudioRawFrame({
               audio: pcm.slice(i, i + step),
               sampleRate: c.rate,
@@ -168,15 +183,14 @@ describe("plivo golden vectors: audio", () => {
               expect(Object.keys(JSON.parse(m))).toEqual(["event", "media", "streamId"]);
               const decoder = await makeSerializer(8000);
               const media = { event: "media", media: { payload: JSON.parse(m).media.payload } };
-              return ((await decoder.deserialize(JSON.stringify(media))) as InputAudioRawFrame)
-                .audio;
+              return ((await deser(decoder, JSON.stringify(media))) as InputAudioRawFrame).audio;
             }),
         );
       const snr = alignedSnr(
         int16(concat(await decode(c.serialized))),
         int16(concat(await decode(ours))),
       );
-      expect(snr).toBeGreaterThan(35);
+      expect(snr).toBeGreaterThan(70);
     });
   }
 });
@@ -189,12 +203,10 @@ describe("plivo golden vectors: events and messages", () => {
     try {
       for (const e of golden.events as Any[]) {
         if (e.error) {
-          await expect(serializer.deserialize(e.input)).rejects.toThrow(
-            "object has no attribute 'get'",
-          );
+          await expect(deser(serializer, e.input)).rejects.toThrow("object has no attribute 'get'");
           continue;
         }
-        const frame = await serializer.deserialize(e.input);
+        const frame = await deser(serializer, e.input);
         if (e.frame === null) {
           expect(frame).toBeNull();
         } else {
@@ -218,9 +230,9 @@ describe("plivo golden vectors: events and messages", () => {
         frame = new OutputTransportMessageFrame({ message: input.message });
       else frame = new OutputTransportMessageUrgentFrame({ message: input.message });
       if (out !== null && typeof out === "object") {
-        await expect(serializer.serialize(frame)).rejects.toThrow("object has no attribute 'get'");
+        await expect(ser(serializer, frame)).rejects.toThrow("object has no attribute 'get'");
       } else {
-        expect(await serializer.serialize(frame)).toEqual(out);
+        expect(await ser(serializer, frame)).toEqual(out);
       }
     });
   }
@@ -276,8 +288,8 @@ describe("plivo golden vectors: hang-up REST call", () => {
           authId: "MA_AUTH",
           authToken: "tok:en",
         });
-        expect(await serializer.serialize(new EndFrame())).toEqual(h.serializeEnd);
-        expect(await serializer.serialize(new CancelFrame())).toEqual(h.serializeCancelAfter);
+        expect(await ser(serializer, new EndFrame())).toEqual(h.serializeEnd);
+        expect(await ser(serializer, new CancelFrame())).toEqual(h.serializeCancelAfter);
       } finally {
         remove();
       }

@@ -242,6 +242,25 @@ export class Account {
     this.audioCodecs = options.audioCodecs ?? null;
     this.extraParams = options.extraParams ?? null;
   }
+
+  /** Whether calls on this account must be encrypted with SRTP. */
+  get requiresSrtp(): boolean {
+    return this.mediaEncryption === "srtp";
+  }
+
+  /** The account as the stack's address-of-record line, parameters included. */
+  aor(): string {
+    const params: string[] = [`transport=${this.transport}`, `dtmfmode=${this.dtmfMode}`];
+    if (this.authUser !== null) params.push(`auth_user=${this.authUser}`);
+    if (this.password) params.push(`auth_pass=${this.password}`);
+    if (this.regInterval !== 0) params.push(`regint=${this.regInterval}`);
+    else params.push("regint=0");
+    if (this.registrar !== null) params.push(`outbound="${this.registrar}"`);
+    if (this.audioCodecs !== null) params.push(`audio_codecs=${this.audioCodecs.join(",")}`);
+    if (this.mediaEncryption !== "none") params.push("mediaenc=srtp");
+    if (this.extraParams !== null) params.push(...this.extraParams);
+    return `<sip:${this.user}@${this.domain}>;${params.join(";")}`;
+  }
 }
 
 export interface ConfigOptions {

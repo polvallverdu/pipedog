@@ -13,8 +13,12 @@
  * streams open with such an event.
  *
  * PORTING NOTES:
- * - `patch.object(service, name, fake)` → the fake is assigned on the instance
- *   and the original restored afterwards.
+ * - `stream_call` (an `AsyncMock` on the client) → a bun `mock` standing in for
+ *   the client's streaming method; `return_value = generator()` →
+ *   `mockResolvedValue(generator())`. `patch("google.genai.Client", ...)` →
+ *   assigning the fake client to the service's `_client`.
+ * - `service.stop_ttfb_metrics = fake` → assigning `stopTtfbMetrics` on the
+ *   instance.
  * - Google chunks are built as plain objects with the JS SDK's camelCase
  *   field names (`candidates`, `usageMetadata`, `promptTokenCount`) instead of
  *   the google-genai pydantic models; the service only reads those fields.
@@ -22,37 +26,24 @@
  *   which this package does not depend on.
  */
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
+import { LLMContextFrame } from "@pipedog/core/frames/frames";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
+import { runTest } from "@pipedog/core/tests/utils";
 import { GoogleLLMService } from "../../google/src/llm.ts";
 import { AnthropicLLMService } from "../src/llm.ts";
 
 type Internals = any;
-type PatchStream = (service: Internals, generator: () => AsyncGenerator<unknown>) => () => void;
-
-/** Assign `value` to `obj[name]`, returning a function that restores it. */
-function patchObject(obj: Internals, name: string, value: unknown): () => void {
-  const had = Object.hasOwn(obj, name);
-  const original = obj[name];
-  obj[name] = value;
-  return () => {
-    if (had) {
-      obj[name] = original;
-    } else {
-      delete obj[name];
-    }
-  };
-}
 
 /**
- * Stream canned chunks and report which one ended TTFB.
+ * Have `streamCall` stream canned chunks and report which one ended TTFB.
  *
  * @returns Index of the chunk being processed when TTFB stopped, or null if it
  *   never stopped.
  */
 async function _stopIndex(
   service: Internals,
-  patchStream: PatchStream,
+  streamCall: ReturnType<typeof mock>,
   chunks: unknown[],
 ): Promise<number | null> {
   const state: { index: number; stoppedAt: number | null } = { index: -1, stoppedAt: null };
@@ -70,36 +61,23 @@ async function _stopIndex(
     }
   }
 
-  async function captureFrame(_frame: unknown, _direction?: unknown): Promise<void> {}
-
-  const restores = [
-    patchObject(service, "pushFrame", captureFrame),
-    patchObject(service, "stopTtfbMetrics", fakeStopTtfb),
-    patchStream(service, generator),
-  ];
-  try {
-    await service._processContext(new LLMContext());
-  } finally {
-    for (const restore of restores.reverse()) {
-      restore();
-    }
-  }
+  streamCall.mockResolvedValue(generator());
+  service.stopTtfbMetrics = fakeStopTtfb;
+  await runTest(service, {
+    framesToSend: [new LLMContextFrame({ context: new LLMContext() })],
+  });
 
   return state.stoppedAt;
 }
 
 // -- Google -----------------------------------------------------------------
 
-/** Patch GoogleLLMService's stream with a canned chunk generator. */
-function _googlePatchStream(
-  service: Internals,
-  generator: () => AsyncGenerator<unknown>,
-): () => void {
-  async function fakeStream(_context: unknown, ..._rest: unknown[]) {
-    return generator();
-  }
-
-  return patchObject(service, "_streamContent", fakeStream);
+/** A GoogleLLMService and the client it streams from. */
+function _googleService(): [GoogleLLMService, ReturnType<typeof mock>] {
+  const generateContentStream = mock();
+  const service = new GoogleLLMService({ apiKey: "test-key" });
+  (service as Internals)._client = { models: { generateContentStream } };
+  return [service, generateContentStream];
 }
 
 /** A chunk carrying only usage metadata, with no candidates. */
@@ -119,8 +97,8 @@ function _googleTextChunk(text: string): Record<string, unknown> {
 
 describe("test_llm_ttfb_normalization", () => {
   test("test_google_usage_only_chunk_does_not_stop_ttfb", async () => {
-    const service = new GoogleLLMService({ apiKey: "test-key" });
-    const stoppedAt = await _stopIndex(service, _googlePatchStream, [
+    const [service, client] = _googleService();
+    const stoppedAt = await _stopIndex(service, client, [
       _googleUsageChunk(),
       _googleTextChunk("Hello"),
     ]);
@@ -128,16 +106,16 @@ describe("test_llm_ttfb_normalization", () => {
   });
 
   test("test_google_stops_ttfb_on_first_output_chunk", async () => {
-    const service = new GoogleLLMService({ apiKey: "test-key" });
-    const stoppedAt = await _stopIndex(service, _googlePatchStream, [_googleTextChunk("Hello")]);
+    const [service, client] = _googleService();
+    const stoppedAt = await _stopIndex(service, client, [_googleTextChunk("Hello")]);
     expect(stoppedAt).toBe(0);
   });
 
   // -- Anthropic --------------------------------------------------------------
 
   test("test_anthropic_message_start_does_not_stop_ttfb", async () => {
-    const service = new AnthropicLLMService({ apiKey: "test-key" });
-    const stoppedAt = await _stopIndex(service, _anthropicPatchStream, [
+    const [service, client] = _anthropicService();
+    const stoppedAt = await _stopIndex(service, client, [
       _messageStart(),
       _contentBlockStart("text"),
       _textDelta("Hello"),
@@ -147,8 +125,8 @@ describe("test_llm_ttfb_normalization", () => {
 
   /** Reasoning is output, so it ends TTFB just as answer text would. */
   test("test_anthropic_stops_ttfb_on_thinking_before_any_answer_text", async () => {
-    const service = new AnthropicLLMService({ apiKey: "test-key" });
-    const stoppedAt = await _stopIndex(service, _anthropicPatchStream, [
+    const [service, client] = _anthropicService();
+    const stoppedAt = await _stopIndex(service, client, [
       _messageStart(),
       _contentBlockStart("thinking"),
       _thinkingDelta("Considering..."),
@@ -159,16 +137,11 @@ describe("test_llm_ttfb_normalization", () => {
   });
 });
 
-/** Patch AnthropicLLMService's stream with a canned event generator. */
-function _anthropicPatchStream(
-  service: Internals,
-  generator: () => AsyncGenerator<unknown>,
-): () => void {
-  async function fakeStream(_apiCall: unknown, _params: unknown) {
-    return generator();
-  }
-
-  return patchObject(service, "_createMessageStream", fakeStream);
+/** An AnthropicLLMService and the client it streams from. */
+function _anthropicService(): [AnthropicLLMService, ReturnType<typeof mock>] {
+  const create = mock();
+  const client = { beta: { messages: { create } } };
+  return [new AnthropicLLMService({ apiKey: "test-key", client: client as Internals }), create];
 }
 
 /** The event opening an Anthropic stream, which carries no model output. */

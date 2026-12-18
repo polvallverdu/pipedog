@@ -17,10 +17,16 @@ import { TimeoutError } from "@pipedog/asyncio";
 import { FunctionSchema } from "@pipedog/core/adapters/llm/schemas/function_schema";
 import { ToolsSchema } from "@pipedog/core/adapters/llm/schemas/tools_schema";
 import {
+  EndFrame,
   InputAudioRawFrame,
+  LLMContextFrame,
   LLMServiceMetadataFrame,
   LLMSetToolsFrame,
+  LLMUpdateSettingsFrame,
+  MetricsFrame,
+  TTSAudioRawFrame,
 } from "@pipedog/core/frames/frames";
+import { LLMUsageMetricsData } from "@pipedog/core/metrics/metrics";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
 import { ConnectionClosedError } from "@pipedog/core/services/websocket_service";
 import { runTest } from "@pipedog/core/tests/utils";
@@ -31,20 +37,30 @@ import {
   AzureVoiceLiveLLMService,
   type AzureVoiceLiveLLMServiceOptions,
 } from "../src/voice_live/llm.ts";
+import {
+  audioDelta,
+  connected,
+  SESSION_CREATED,
+  SESSION_UPDATED,
+  sessionProperties,
+  VoiceLive,
+  voiceLiveService,
+} from "./azure_voice_live_helpers.ts";
 
 // The protected members these tests reach into, as upstream does.
 type Internals = any;
 
-function _service(options: Partial<AzureVoiceLiveLLMServiceOptions> = {}): Internals {
-  return new AzureVoiceLiveLLMService({
-    apiKey: "test-key",
-    endpoint: "https://my-resource.services.ai.azure.com",
-    ...options,
-  });
+function _service(
+  options: Partial<AzureVoiceLiveLLMServiceOptions> & {
+    session?: events.SessionProperties | null;
+  } = {},
+): AzureVoiceLiveLLMService {
+  const { session = null, ...rest } = options;
+  return voiceLiveService(session, rest);
 }
 
-/** Capture WARNING-and-above messages while `fn` runs. */
-async function _captureWarnings(fn: () => unknown): Promise<string> {
+/** Collect the warnings logged while `fn` runs. */
+async function _warnings(fn: () => unknown): Promise<string> {
   let sink = "";
   const remove = logger.addSink((record) => {
     if (["WARNING", "ERROR", "CRITICAL"].includes(record.level)) {
@@ -58,8 +74,6 @@ async function _captureWarnings(fn: () => unknown): Promise<string> {
   }
   return sink;
 }
-
-async function _noop(..._args: unknown[]): Promise<void> {}
 
 const ENDPOINTS: [string, string][] = [
   [
@@ -121,8 +135,8 @@ test("test_token_provider_is_accepted_without_an_api_key", () => {
 test("test_the_default_session_speaks_with_an_azure_voice", () => {
   const service = _service();
 
-  expect(service._settings.model).toBe("gpt-4o-mini");
-  const voice = service._settings.sessionProperties.voice;
+  expect(service.settings.model).toBe("gpt-4o-mini");
+  const voice: Internals = sessionProperties(service).voice;
   expect(voice).toBeInstanceOf(events.AzureStandardVoice);
   expect(voice.name).toBe("en-US-Ava:DragonHDLatestNeural");
 });
@@ -133,7 +147,7 @@ test("test_azure_realtime_is_left_to_pick_its_own_voice", () => {
     settings: new AzureVoiceLiveLLMService.Settings({ model: "azure-realtime" }),
   });
 
-  expect(service._settings.sessionProperties.voice).toBeNull();
+  expect(sessionProperties(service).voice).toBeNull();
 });
 
 const MANUAL_CASES: [string, events.SessionPropertiesOptions, boolean][] = [
@@ -153,40 +167,34 @@ test.each(MANUAL_CASES)(
     // The service and the wire have to agree on who is detecting turns.
     //
     // An unset `turn_detection` is omitted from the session update, leaving
-    // Voice Live's own VAD running, so it is not manual mode.
-    const service = _service({
-      settings: new AzureVoiceLiveLLMService.Settings({
-        sessionProperties: new events.SessionProperties(sessionOptions),
-      }),
-    });
-    const session = service._settings.sessionProperties;
+    // Voice Live's own VAD running, so it is not manual mode. In manual mode the
+    // service proposes no turns, so it recommends no turn strategies.
+    const service = _service({ session: new events.SessionProperties(sessionOptions) });
+    const session = sessionProperties(service);
     const dump = new events.SessionUpdateEvent({ session: session.modelCopy() }).modelDump({
       excludeNone: true,
     });
     const wireDisablesDetection = "turn_detection" in dump.session && !dump.session.turn_detection;
 
-    expect(service._isManualTurnDetection()).toBe(manual);
+    expect(service.serviceMetadataFrame().userTurnStrategies === null).toBe(manual);
     expect(wireDisablesDetection).toBe(manual);
   },
 );
 
 test("test_a_model_update_is_reported_as_unsupported", async () => {
   // The model is fixed by the connection URL, so an update can't take effect.
-  const service = _service();
-  const sent: unknown[] = [];
+  await connected(_service(), {}, async (live) => {
+    const sink = await _warnings(() =>
+      live.send(
+        new LLMUpdateSettingsFrame({
+          delta: AzureVoiceLiveLLMService.Settings.fromMapping({ model: "gpt-realtime" }),
+        }),
+      ),
+    );
 
-  service.sendClientEvent = async (event: unknown) => {
-    sent.push(event);
-  };
-
-  const sink = await _captureWarnings(() =>
-    service._updateSettings(
-      AzureVoiceLiveLLMService.Settings.fromMapping({ model: "gpt-realtime" }),
-    ),
-  );
-
-  expect(sink).toContain("model");
-  expect(sent).toEqual([]);
+    expect(sink).toContain("model");
+    expect(live.socket.sent).toEqual([]);
+  });
 });
 
 const MODALITY_CASES: [string, events.Modality[], boolean][] = [
@@ -198,37 +206,35 @@ test.each(MODALITY_CASES)(
   "test_a_text_only_session_update_leaves_out_the_voice[%s]",
   async (_id, modalities, sendsVoice) => {
     // Voice Live rejects a repeated update naming a voice when audio is off.
-    const service = _service();
-    service._settings.sessionProperties.modalities = modalities;
-    const sent: events.ClientEvent[] = [];
+    const service = _service({
+      session: new events.SessionProperties({
+        modalities,
+        voice: new events.AzureStandardVoice({ name: "en-US-Ava:DragonHDLatestNeural" }),
+        inputAudioTranscription: null,
+      }),
+    });
+    await connected(service, { sessionReady: false }, async (live) => {
+      await live.socket.feed(SESSION_CREATED);
 
-    service.sendClientEvent = async (event: events.ClientEvent) => {
-      sent.push(event);
-    };
-
-    await service._sendSessionUpdate();
-
-    expect("voice" in sent[0]!.modelDump({ excludeNone: true }).session).toBe(sendsVoice);
-    expect(service._settings.sessionProperties.voice).not.toBeNull();
+      const [update] = live.socket.ofType("session.update");
+      expect(update).toBeDefined();
+      expect("voice" in update!.session).toBe(sendsVoice);
+      expect(sessionProperties(service).voice).not.toBeNull();
+    });
   },
 );
 
 test("test_a_model_given_in_settings_selects_the_connection_model", async () => {
   // The connection URL picks the model, so a model set only in settings must reach it.
-  const uris: string[] = [];
-
   const service = _service({
     settings: new AzureVoiceLiveLLMService.Settings({ model: "gpt-realtime" }),
   });
-  service._websocketConnect = async (uri: string) => {
-    uris.push(uri);
-    throw new Error("no network in tests");
-  };
-  service.pushError = _noop;
 
-  await service._connect();
-
-  expect(uris[0]).toContain("model=gpt-realtime");
+  await connected(service, { sessionReady: false }, async (live) => {
+    expect(live.connections.length).toBe(1);
+    const [uri] = live.connections[0]!;
+    expect(uri).toContain("model=gpt-realtime");
+  });
 });
 
 const OUTPUT_RATE_CASES: [number, string][] = [
@@ -239,64 +245,96 @@ const OUTPUT_RATE_CASES: [number, string][] = [
 
 test.each(OUTPUT_RATE_CASES)(
   "test_output_sample_rate_selects_the_matching_format[%d]",
-  (outputRate, expectedFormat) => {
+  async (outputRate, expectedFormat) => {
     // Voice Live picks the output rate through the format, not a rate field.
     const service = _service();
 
-    service._ensureAudioConfig(16000, outputRate);
+    await connected(
+      service,
+      { audioInSampleRate: 16000, audioOutSampleRate: outputRate },
+      async (live) => {
+        await live.socket.feed(audioDelta());
 
-    expect(service._settings.sessionProperties.outputAudioFormat).toBe(expectedFormat);
-    expect(service._getOutputSampleRate()).toBe(outputRate);
+        expect(sessionProperties(service).outputAudioFormat).toBe(expectedFormat);
+        const audios = live.ofTypes(TTSAudioRawFrame);
+        expect(audios.length).toBe(1);
+        expect(audios[0]!.sampleRate).toBe(outputRate);
+      },
+    );
   },
 );
 
 test("test_a_g711_output_format_is_replaced_with_a_warning", async () => {
   // Output frames carry PCM, so the transport's rate decides the format.
   const service = _service({
-    settings: new AzureVoiceLiveLLMService.Settings({
-      sessionProperties: new events.SessionProperties({ outputAudioFormat: "g711_ulaw" }),
-    }),
+    session: new events.SessionProperties({ outputAudioFormat: "g711_ulaw" }),
   });
 
-  const sink = await _captureWarnings(() => service._ensureAudioConfig(8000, 8000));
+  const sink = await _warnings(() =>
+    connected(
+      service,
+      { sessionReady: false, audioInSampleRate: 8000, audioOutSampleRate: 8000 },
+      async () => {},
+    ),
+  );
 
   expect(sink).toContain("g711_ulaw");
-  expect(service._settings.sessionProperties.outputAudioFormat).toBe("pcm16_8000hz");
+  expect(sessionProperties(service).outputAudioFormat).toBe("pcm16_8000hz");
 });
 
-test("test_unsupported_output_sample_rate_falls_back_to_24khz", () => {
+test("test_unsupported_output_sample_rate_falls_back_to_24khz", async () => {
   const service = _service();
 
-  service._ensureAudioConfig(16000, 44100);
+  await connected(
+    service,
+    { audioInSampleRate: 16000, audioOutSampleRate: 44100 },
+    async (live) => {
+      await live.socket.feed(audioDelta());
 
-  expect(service._settings.sessionProperties.outputAudioFormat).toBe("pcm16");
-  expect(service._getOutputSampleRate()).toBe(24000);
+      expect(sessionProperties(service).outputAudioFormat).toBe("pcm16");
+      const audios = live.ofTypes(TTSAudioRawFrame);
+      expect(audios.length).toBe(1);
+      expect(audios[0]!.sampleRate).toBe(24000);
+    },
+  );
 });
 
-test("test_input_sample_rate_is_sent_as_configured", () => {
+test("test_input_sample_rate_is_sent_as_configured", async () => {
   const service = _service();
 
-  service._ensureAudioConfig(8000, 24000);
+  await connected(
+    service,
+    { sessionReady: false, audioInSampleRate: 8000, audioOutSampleRate: 24000 },
+    async (live) => {
+      await live.socket.feed(SESSION_CREATED);
 
-  expect(service._settings.sessionProperties.inputAudioFormat).toBe("pcm16");
-  expect(service._settings.sessionProperties.inputAudioSamplingRate).toBe(8000);
+      const updates = live.socket.ofType("session.update");
+      expect(updates.length).toBe(1);
+      expect(updates[0]!.session.input_audio_format).toBe("pcm16");
+      expect(updates[0]!.session.input_audio_sampling_rate).toBe(8000);
+    },
+  );
 });
 
 test("test_a_g711_input_format_is_replaced_with_a_warning", async () => {
   // Input frames carry PCM, whatever format the session properties name.
   const service = _service({
-    settings: new AzureVoiceLiveLLMService.Settings({
-      sessionProperties: new events.SessionProperties({
-        inputAudioFormat: "g711_ulaw",
-        inputAudioTranscription: null,
-      }),
+    session: new events.SessionProperties({
+      inputAudioFormat: "g711_ulaw",
+      inputAudioTranscription: null,
     }),
   });
 
-  const sink = await _captureWarnings(() => service._ensureAudioConfig(8000, 8000));
+  const sink = await _warnings(() =>
+    connected(
+      service,
+      { sessionReady: false, audioInSampleRate: 8000, audioOutSampleRate: 8000 },
+      async () => {},
+    ),
+  );
 
   expect(sink).toContain("g711_ulaw");
-  expect(service._settings.sessionProperties.inputAudioFormat).toBe("pcm16");
+  expect(sessionProperties(service).inputAudioFormat).toBe("pcm16");
 });
 
 const TRANSCRIPTION_CASES: [string, (() => events.SessionProperties) | null, boolean][] = [
@@ -326,33 +364,28 @@ const TRANSCRIPTION_CASES: [string, (() => events.SessionProperties) | null, boo
 
 test.each(TRANSCRIPTION_CASES)(
   "test_session_properties_without_transcription_warn[%s]",
-  async (_id, sessionProperties, warns) => {
+  async (_id, session, warns) => {
     // The caller's turns reach the context only as transcripts.
-    const settings =
-      sessionProperties !== null
-        ? new AzureVoiceLiveLLMService.Settings({ sessionProperties: sessionProperties() })
-        : null;
-
-    const sink = await _captureWarnings(() => _service({ settings }));
+    const sink = await _warnings(() => _service({ session: session ? session() : null }));
 
     expect(sink.includes("input_audio_transcription")).toBe(warns);
   },
 );
 
 test("test_a_session_update_without_transcription_warns", async () => {
-  const service = _service();
+  await connected(_service(), {}, async (live) => {
+    const sink = await _warnings(() =>
+      live.send(
+        new LLMUpdateSettingsFrame({
+          delta: new AzureVoiceLiveLLMService.Settings({
+            sessionProperties: new events.SessionProperties({ modalities: ["text", "audio"] }),
+          }),
+        }),
+      ),
+    );
 
-  service.sendClientEvent = _noop;
-
-  const sink = await _captureWarnings(() =>
-    service._updateSettings(
-      new AzureVoiceLiveLLMService.Settings({
-        sessionProperties: new events.SessionProperties({ modalities: ["text", "audio"] }),
-      }),
-    ),
-  );
-
-  expect(sink).toContain("input_audio_transcription");
+    expect(sink).toContain("input_audio_transcription");
+  });
 });
 
 test("test_settings_from_mapping_routes_session_keys", () => {
@@ -364,60 +397,22 @@ test("test_settings_from_mapping_routes_session_keys", () => {
   });
 
   expect(settings.model).toBe("gpt-realtime");
+  expect(settings.sessionProperties).toBeInstanceOf(events.SessionProperties);
   expect(settings.sessionProperties.modalities).toEqual(["audio"]);
   expect(Object.keys(settings.extra).length).toBe(0);
 });
 
-test("test_a_failed_disconnect_still_clears_the_disconnecting_flag", async () => {
-  // Sends are dropped while the flag is set, so a stuck flag mutes the service.
-  const service = _service();
-  service.pushError = _noop;
+test("test_a_failed_disconnect_still_lets_the_service_send", async () => {
+  // Sends are dropped while disconnecting, so a disconnect that fails must not mute the service.
+  await connected(_service(), {}, async (live) => {
+    live.socket.closeError = new Error("close failed");
+    await live.send(new EndFrame());
 
-  service._websocket = {
-    async close() {
-      throw new Error("close failed");
-    },
-  };
-  await service._disconnect();
+    await live.service.sendClientEvent(new events.InputAudioBufferClearEvent());
 
-  expect(service._disconnecting).toBe(false);
+    expect(live.socket.kinds()).toEqual(["input_audio_buffer.clear"]);
+  });
 });
-
-/** A connection whose event stream has ended, optionally with an error. */
-class _EndedWebSocket {
-  private readonly _error: Error | null;
-
-  constructor(error: Error | null = null) {
-    this._error = error;
-  }
-
-  [Symbol.asyncIterator](): AsyncIterator<string> {
-    return {
-      next: async () => {
-        if (this._error) {
-          throw this._error;
-        }
-        return { done: true, value: undefined };
-      },
-    };
-  }
-
-  async send(_message: string): Promise<void> {
-    throw new ConnectionClosedError(null, "");
-  }
-}
-
-function _recordErrors(service: Internals): boolean[] {
-  const reported: boolean[] = [];
-
-  service.pushError = async (
-    _errorMsg: string,
-    options: { forceTreatAsPermanent?: boolean } = {},
-  ) => {
-    reported.push(options.forceTreatAsPermanent ?? false);
-  };
-  return reported;
-}
 
 const CLOSE_CASES: [string, () => Error | null][] = [
   ["clean-close", () => null],
@@ -428,96 +423,82 @@ test.each(CLOSE_CASES)(
   "test_a_lost_connection_is_reported_once_as_permanent[%s]",
   async (_id, error) => {
     // Without its connection the service can't respond; the unusable policy decides next.
-    const service = _service();
-    const reported = _recordErrors(service);
-    service._websocket = new _EndedWebSocket(error());
+    await connected(_service(), {}, async (live) => {
+      live.socket.end(error());
+      await live.waitFor(() => live.errors.length > 0);
 
-    await service._runReceiveLoop();
-    await service.sendClientEvent(new events.InputAudioBufferClearEvent());
+      await live.service.sendClientEvent(new events.InputAudioBufferClearEvent());
 
-    expect(reported).toEqual([true]);
-    expect(service._websocket).toBeNull();
+      expect(live.errors.length).toBe(1);
+      expect(live.service.isUsable).toBe(false);
+      // The lost connection is dropped, so nothing more is sent on it.
+      expect(live.socket.sent).toEqual([]);
+    });
   },
 );
 
 test("test_a_failed_connect_is_reported_as_permanent", async () => {
   // Without a connection the service can't respond; the unusable policy decides next.
   const service = _service();
-  service._websocketConnect = async () => {
-    throw new TimeoutError("timed out during opening handshake");
-  };
-  const reported = _recordErrors(service);
 
-  await service._connect();
-
-  expect(reported).toEqual([true]);
-  expect(service._websocket).toBeNull();
+  await connected(
+    service,
+    { connectError: new TimeoutError("timed out during opening handshake") },
+    async (live) => {
+      expect(live.errors.length).toBe(1);
+      expect(service.isUsable).toBe(false);
+    },
+  );
 });
 
 test("test_closing_the_connection_itself_reports_nothing", async () => {
-  const service = _service();
-  const reported = _recordErrors(service);
-  service._websocket = new _EndedWebSocket();
-  service._disconnecting = true;
+  await connected(_service(), {}, async (live) => {
+    await live.send(new EndFrame());
 
-  await service._runReceiveLoop();
-
-  expect(reported).toEqual([]);
+    expect(live.errors).toEqual([]);
+    expect(live.service.isUsable).toBe(true);
+  });
 });
 
 test("test_sending_on_a_closed_connection_reports_nothing", async () => {
   // The receive loop reports the lost connection; each send would report it again.
-  const service = _service();
-  const reported = _recordErrors(service);
-  service._websocket = new _EndedWebSocket();
+  await connected(_service(), {}, async (live) => {
+    live.socket.sendError = new ConnectionClosedError(null, "");
 
-  await service.sendClientEvent(new events.InputAudioBufferClearEvent());
+    await live.service.sendClientEvent(new events.InputAudioBufferClearEvent());
 
-  expect(reported).toEqual([]);
+    expect(live.errors).toEqual([]);
+  });
 });
 
 test("test_reset_conversation_before_any_context_is_a_no_op", async () => {
-  const service = _service();
-  const reconnected: boolean[] = [];
-  service._connect = async () => {
-    reconnected.push(true);
-  };
-  service._disconnect = _noop;
+  await connected(_service(), {}, async (live) => {
+    await live.service.resetConversation();
 
-  await service.resetConversation();
-
-  expect(reconnected).toEqual([]);
+    expect(live.connections.length).toBe(1);
+    expect(live.socket.sent).toEqual([]);
+  });
 });
 
 test("test_reset_conversation_sends_the_history_to_the_new_session", async () => {
-  // Conversation setup only runs when _handle_context has no context yet.
-  const service = _service();
-  service._connect = _noop;
-  service._disconnect = _noop;
-  service._apiSessionReady = true;
+  await connected(_service(), {}, async (live) => {
+    await live.startConversation(
+      new LLMContext({ messages: [{ role: "user", content: "remember this" }] }),
+    );
 
-  const created: string[] = [];
-  service.sendClientEvent = async (e: events.ClientEvent) => {
-    created.push(e.constructor.name);
-  };
+    await live.service.resetConversation();
+    expect(live.connections.length).toBe(2);
+    await live.socket.feed(SESSION_UPDATED);
 
-  const context = new LLMContext({ messages: [{ role: "user", content: "remember this" }] });
-  await service._handleContext(context);
-  service._llmNeedsConversationSetup = false;
-  // The first response finishes before the reset.
-  service._responseInFlight = false;
-  created.length = 0;
-
-  await service.resetConversation();
-
-  expect(service._llmNeedsConversationSetup).toBe(false);
-  expect(created).toContain("ConversationItemCreateEvent");
+    expect(live.socket.userTexts()).toEqual(["remember this"]);
+    expect(live.socket.ofType("response.create").length).toBe(1);
+  });
 });
 
 test("test_session_properties_in_an_update_set_the_top_level_fields", () => {
   // `session_properties` replaces the stored one, and its values reach the top level.
-  const service = _service();
-  const settings = service._settings;
+  const settings: Internals = _service().settings;
+  expect(settings).toBeInstanceOf(AzureVoiceLiveLLMService.Settings);
 
   const changed = settings.applyUpdate(
     new AzureVoiceLiveLLMService.Settings({
@@ -534,8 +515,8 @@ test("test_session_properties_in_an_update_set_the_top_level_fields", () => {
 });
 
 test("test_top_level_fields_win_over_session_properties_in_the_same_update", () => {
-  const service = _service();
-  const settings = service._settings;
+  const settings: Internals = _service().settings;
+  expect(settings).toBeInstanceOf(AzureVoiceLiveLLMService.Settings);
 
   settings.applyUpdate(
     new AzureVoiceLiveLLMService.Settings({
@@ -545,26 +526,24 @@ test("test_top_level_fields_win_over_session_properties_in_the_same_update", () 
   );
 
   expect(settings.systemInstruction).toBe("Top level.");
+  expect(settings.sessionProperties).toBeInstanceOf(events.SessionProperties);
   expect(settings.sessionProperties.instructions).toBe("Top level.");
 });
 
 test("test_a_response_asked_for_before_the_session_is_ready_waits_for_it", async () => {
   // Voice Live applies the first session.update before it can answer.
-  const service = _service();
-  service.startProcessingMetrics = _noop;
-  service.startTtfbMetrics = _noop;
-  const sent: string[] = [];
+  await connected(_service(), { sessionReady: false }, async (live) => {
+    await live.send(
+      new LLMContextFrame({
+        context: new LLMContext({ messages: [{ role: "user", content: "Hello" }] }),
+      }),
+    );
+    expect(live.socket.ofType("response.create")).toEqual([]);
 
-  service.sendClientEvent = async (event: events.ClientEvent) => {
-    sent.push(event.constructor.name);
-  };
+    await live.socket.feed(SESSION_UPDATED);
 
-  await service._handleContext(new LLMContext({ messages: [{ role: "user", content: "Hello" }] }));
-  expect(sent).not.toContain("ResponseCreateEvent");
-
-  await service._handleEvtSessionUpdated(null);
-
-  expect(sent.filter((s) => s === "ResponseCreateEvent").length).toBe(1);
+    expect(live.socket.ofType("response.create").length).toBe(1);
+  });
 });
 
 test.each([
@@ -573,11 +552,9 @@ test.each([
 ])(
   "test_connect_authenticates_with_the_configured_credential[%s]",
   async (_id, useTokenProvider) => {
-    const headers: unknown[] = [];
-
     const tokenProvider = async () => "entra-token";
 
-    let service: Internals;
+    let service: AzureVoiceLiveLLMService;
     if (useTokenProvider) {
       service = new AzureVoiceLiveLLMService({
         endpoint: "https://my-resource.services.ai.azure.com",
@@ -586,22 +563,17 @@ test.each([
     } else {
       service = _service();
     }
-    service._websocketConnect = async (
-      _uri: string,
-      options: { additionalHeaders?: Record<string, string> },
-    ) => {
-      headers.push(options.additionalHeaders);
-      throw new Error("no network in tests");
-    };
-    service.pushError = _noop;
 
-    await service._connect();
+    await connected(service, { sessionReady: false }, async (live) => {
+      expect(live.connections.length).toBe(1);
+      const [, headers] = live.connections[0]!;
 
-    if (useTokenProvider) {
-      expect(headers).toEqual([{ Authorization: "Bearer entra-token" }]);
-    } else {
-      expect(headers).toEqual([{ "api-key": "test-key" }]);
-    }
+      if (useTokenProvider) {
+        expect(headers).toEqual({ Authorization: "Bearer entra-token" });
+      } else {
+        expect(headers).toEqual({ "api-key": "test-key" });
+      }
+    });
   },
 );
 
@@ -609,14 +581,7 @@ test("test_frames_reach_voice_live_and_pass_through", async () => {
   // Audio is streamed and a tools update is sent as a session update; every frame
   // continues downstream.
   const service = _service();
-  service._connect = _noop;
-  service._disconnect = _noop;
-  service._llmNeedsConversationSetup = false;
-  const sent: string[] = [];
-
-  service.sendClientEvent = async (event: events.ClientEvent) => {
-    sent.push(event.constructor.name);
-  };
+  const live = new VoiceLive(service);
 
   const tools = new ToolsSchema({
     standardTools: [
@@ -634,11 +599,46 @@ test("test_frames_reach_voice_live_and_pass_through", async () => {
     numChannels: 1,
   });
 
+  (service as Internals)._websocketConnect = live.connect;
   await runTest(service, {
     framesToSend: [audio, new LLMSetToolsFrame({ tools })],
     expectedDownFrames: [LLMServiceMetadataFrame, InputAudioRawFrame, LLMSetToolsFrame],
   });
 
-  expect(sent).toContain("InputAudioBufferAppendEvent");
-  expect(sent).toContain("SessionUpdateEvent");
+  expect(live.socket.kinds()).toContain("input_audio_buffer.append");
+  expect(live.socket.kinds()).toContain("session.update");
+});
+
+test("test_response_done_reports_cached_and_audio_tokens", async () => {
+  await connected(_service(), { enableUsageMetrics: true }, async (live) => {
+    await live.socket.feed({
+      type: "response.done",
+      event_id: "ev_done",
+      response: {
+        id: "resp_1",
+        status: "completed",
+        usage: {
+          total_tokens: 1500,
+          input_tokens: 1200,
+          output_tokens: 300,
+          input_token_details: { cached_tokens: 1000, text_tokens: 400, audio_tokens: 800 },
+          output_token_details: { text_tokens: 60, audio_tokens: 240 },
+        },
+      },
+    });
+
+    const usages = live
+      .ofTypes(MetricsFrame)
+      .flatMap((frame) => frame.data)
+      .filter((data): data is LLMUsageMetricsData => data instanceof LLMUsageMetricsData)
+      .map((data) => data.value);
+    expect(usages.length).toBe(1);
+    const tokens = usages[0]!;
+    expect([tokens.promptTokens, tokens.completionTokens, tokens.totalTokens]).toEqual([
+      1200, 300, 1500,
+    ]);
+    expect(tokens.cacheReadInputTokens).toBe(1000);
+    expect(tokens.inputAudioTokens).toBe(800);
+    expect(tokens.outputAudioTokens).toBe(240);
+  });
 });

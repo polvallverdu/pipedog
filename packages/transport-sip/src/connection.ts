@@ -509,7 +509,7 @@ function _cancelRegistration(entry: [UserAgent, Task<unknown>] | null | undefine
  * inbound calls on a shared account are routed to an idle connection (or rejected when none is
  * free).
  */
-class _SharedRuntime {
+export class _SharedRuntime {
   #lock = new Lock();
   #runtime: Runtime | null = null;
   #settings: _RuntimeSettings | null = null;
@@ -713,7 +713,12 @@ async function _rejectQuietly(call: Call): Promise<void> {
   }
 }
 
-const _SHARED = new _SharedRuntime();
+let _SHARED = new _SharedRuntime();
+
+/** Replace the process-wide shared runtime (tests start each case from a fresh one). */
+export function _setSharedRuntime(shared: _SharedRuntime): void {
+  _SHARED = shared;
+}
 
 export interface SIPConnectionOptions extends BaseObjectOptions {
   /** The user part of `sip:user@domain`. */
@@ -971,20 +976,20 @@ export interface SIPConnectionOptions extends BaseObjectOptions {
  * });
  */
 export class SIPConnection extends BaseObject {
-  readonly #account: Account;
+  protected readonly _account: Account;
   /**
    * The account-defining arguments, kept so `consultConnection()` can build a sibling on the same
    * account (regInterval is overridden there).
    */
   readonly _accountKwargs: Record<string, unknown>;
-  #settings: _RuntimeSettings;
+  protected _settings: _RuntimeSettings;
   // Per-connection: a consult/transfer leg opts out of inbound routing so a call never lands on it
   // while it is briefly idle between connect and dial.
   readonly _routeInbound: boolean;
   #ua: UserAgent | null = null;
-  #connected = false;
-  #call: Call | null = null;
-  #callIncoming = false;
+  protected _connected = false;
+  protected _call: Call | null = null;
+  protected _callIncoming = false;
   // Claims the connection while dial() awaits the stack, so takeIncoming() can't hand an inbound
   // INVITE to it mid-dial.
   #dialing = false;
@@ -993,7 +998,7 @@ export class SIPConnection extends BaseObject {
   // "Connect" for the transport means media is up — the call is answered AND audio RTP flows — not
   // merely the SIP handshake. These track that, per call (reset in #attachCall).
   #callEstablished = false;
-  #answered = false;
+  protected _answered = false;
   #audioRtp = false;
   #finalStats: CallStats | null = null;
   #establishTask: Task<unknown> | null = null;
@@ -1019,9 +1024,9 @@ export class SIPConnection extends BaseObject {
     const audioCodecs = options.audioCodecs ?? null;
     const extraParams = options.extraParams ?? null;
     const mediaEncryption = SIPMediaEncryption.parse(
-      options.mediaEncryption ?? SIPMediaEncryption.NONE,
+      options.mediaEncryption === undefined ? SIPMediaEncryption.NONE : options.mediaEncryption,
     );
-    this.#account = new Account({
+    this._account = new Account({
       user: options.user,
       domain: options.domain,
       password,
@@ -1053,7 +1058,7 @@ export class SIPConnection extends BaseObject {
       options.jitterBufferMode ?? null,
       options.jitterBufferMs ?? null,
     );
-    this.#settings = new _RuntimeSettings({
+    this._settings = new _RuntimeSettings({
       netInterface: options.netInterface ?? null,
       sipPort: _validateSipPort(options.sipPort),
       rtpTimeout: options.rtpTimeout ?? 30,
@@ -1089,22 +1094,22 @@ export class SIPConnection extends BaseObject {
 
   /** The connection's address-of-record, `sip:user@domain`. */
   get aor(): string {
-    return `sip:${this.#account.user}@${this.#account.domain}`;
+    return `sip:${this._account.user}@${this._account.domain}`;
   }
 
   /** Whether the connection is attached to the running SIP stack. */
   get isConnected(): boolean {
-    return this.#connected;
+    return this._connected;
   }
 
   /** Whether a call currently occupies this connection. */
   get hasActiveCall(): boolean {
-    return this.#call !== null;
+    return this._call !== null;
   }
 
   /** The active call's id, or null. Stable for the call's lifetime. */
   get sessionId(): string | null {
-    return this.#call !== null ? String(this.#call.handle) : null;
+    return this._call !== null ? String(this._call.handle) : null;
   }
 
   /**
@@ -1130,16 +1135,16 @@ export class SIPConnection extends BaseObject {
    */
   configureVideo(size: [number, number] | number[], fps: number): void {
     const next: [number, number] = [size[0] as number, size[1] as number];
-    if (pyEqual([...this.#settings.videoSize], next) && fps === this.#settings.videoFps) return;
-    if (this.#connected) {
+    if (pyEqual([...this._settings.videoSize], next) && fps === this._settings.videoFps) return;
+    if (this._connected) {
       throw new Error(
         "video geometry is fixed once connected: the stack runs " +
-          `${pyRepr([...this.#settings.videoSize])}@${this.#settings.videoFps}, ` +
+          `${pyRepr([...this._settings.videoSize])}@${this._settings.videoFps}, ` +
           `requested ${pyRepr(next)}@${fps}. Construct SIPConnection(videoSize=..., ` +
           "videoFps=...) to match the transport params.",
       );
     }
-    this.#settings = this.#settings.replace({ videoSize: next, videoFps: fps });
+    this._settings = this._settings.replace({ videoSize: next, videoFps: fps });
   }
 
   /**
@@ -1154,20 +1159,20 @@ export class SIPConnection extends BaseObject {
    * connection to retry.
    */
   async connect(): Promise<void> {
-    await _SHARED.acquire(this.#settings);
+    await _SHARED.acquire(this._settings);
     // bindUa refuses (account mismatch, UA creation failure) before counting this connection as a
     // user, so it is undone with release() alone; from registration onward the binding exists and
     // unbind() must undo it too.
     let ua: UserAgent;
     try {
-      ua = await _SHARED.bindUa(this.#account, this);
+      ua = await _SHARED.bindUa(this._account, this);
     } catch (e) {
       await _SHARED.release();
       throw e;
     }
     this.#ua = ua;
     try {
-      if (this.#account.regInterval !== 0) {
+      if (this._account.regInterval !== 0) {
         await _SHARED.registerUa(this.aor, ua);
         await this._callEventHandler("registered", this.aor);
       }
@@ -1177,7 +1182,7 @@ export class SIPConnection extends BaseObject {
       this.#ua = null;
       throw e;
     }
-    this.#connected = true;
+    this._connected = true;
     await this._callEventHandler("connected");
   }
 
@@ -1188,14 +1193,14 @@ export class SIPConnection extends BaseObject {
    * the stack. Safe to call from both transport halves: the work runs once, on the last release.
    */
   async disconnect(): Promise<void> {
-    this.#connected = false;
+    this._connected = false;
     // A still-ringing dial's establishment watcher must not fire call_failed after teardown. (On a
     // natural close the watcher finishes by itself and delivers call_failed first.)
     if (this.#establishTask !== null) {
       this.#establishTask.cancel();
       this.#establishTask = null;
     }
-    const call = this.#call;
+    const call = this._call;
     if (call !== null) {
       try {
         await call.hangup();
@@ -1242,10 +1247,10 @@ export class SIPConnection extends BaseObject {
   ): Promise<string> {
     const headers = options.headers ?? null;
     const video = options.video ?? false;
-    if (!this.#connected || this.#ua === null) {
+    if (!this._connected || this.#ua === null) {
       throw new Error("SIPConnection is not connected");
     }
-    if (this.#call !== null || this.#dialing) {
+    if (this._call !== null || this.#dialing) {
       throw new Error("SIPConnection already has an active call");
     }
     this.#dialing = true;
@@ -1269,7 +1274,7 @@ export class SIPConnection extends BaseObject {
    * @returns True when this connection claimed the call.
    */
   takeIncoming(call: Call): boolean {
-    if (!this.#connected || this.#call !== null || this.#dialing) return false;
+    if (!this._connected || this._call !== null || this.#dialing) return false;
     this.#attachCall(call, true);
     this.#emit("incoming", this.#callPayload());
     return true;
@@ -1290,7 +1295,7 @@ export class SIPConnection extends BaseObject {
     await call.answer({ video: options.video ?? false, headers: options.headers ?? null });
     // Inbound "answered": we have sent the 200 OK (the outbound analog is the CALL_ANSWERED
     // event). Connect still waits for audio RTP.
-    this.#answered = true;
+    this._answered = true;
     this.#maybeEmitConnected();
   }
 
@@ -1380,7 +1385,7 @@ export class SIPConnection extends BaseObject {
    */
   async setHangupHeaders(headers: Record<string, string> | null): Promise<void> {
     const call = this.#requireCall();
-    if (!this.#answered) {
+    if (!this._answered) {
       throw new Error("SIPConnection: hang-up headers need an answered call");
     }
     await call.setHangupHeaders(_validateHeaders(headers));
@@ -1433,7 +1438,7 @@ export class SIPConnection extends BaseObject {
    */
   async attendedTransfer(consult: SIPConnection): Promise<void> {
     const call = this.#requireCall();
-    const consultCall = consult.#call;
+    const consultCall = consult._call;
     if (consultCall === null) {
       throw new Error("consult SIPConnection has no active call");
     }
@@ -1502,7 +1507,7 @@ export class SIPConnection extends BaseObject {
     });
     // The sibling must present the SAME runtime-wide settings, or acquiring the already-running
     // runtime raises on a mismatch; share them verbatim.
-    sibling.#settings = this.#settings;
+    sibling._settings = this._settings;
     return sibling;
   }
 
@@ -1514,7 +1519,7 @@ export class SIPConnection extends BaseObject {
    * renegotiation surfaces as the `media_restarted` event and an empty read.
    */
   readAudio(maxBytes: number): Uint8Array {
-    const call = this.#call;
+    const call = this._call;
     if (call === null) return new Uint8Array(0);
     try {
       return call.audio.read(maxBytes);
@@ -1537,7 +1542,7 @@ export class SIPConnection extends BaseObject {
    * in progress (which also fires `media_restarted`).
    */
   writeAudio(pcm: Uint8Array): number {
-    const call = this.#call;
+    const call = this._call;
     if (call === null) return 0;
     try {
       return call.audio.write(pcm);
@@ -1558,7 +1563,7 @@ export class SIPConnection extends BaseObject {
    * can still reach the wire. Quiet with no call or no audio — flushing nothing is not an error.
    */
   flushTx(): void {
-    const call = this.#call;
+    const call = this._call;
     if (call === null) return;
     try {
       call.audio.flushTx();
@@ -1583,7 +1588,7 @@ export class SIPConnection extends BaseObject {
    *   calls without a video stream.
    */
   async setVideoDirection(direction: string): Promise<void> {
-    const call = this.#call;
+    const call = this._call;
     if (call === null) throw new Error("SIPConnection has no active call");
     await call.setVideoDirection(direction);
   }
@@ -1595,7 +1600,7 @@ export class SIPConnection extends BaseObject {
    * levels.
    */
   audioInfo(): AudioInfo | null {
-    const call = this.#call;
+    const call = this._call;
     if (call === null) return null;
     try {
       return call.audio.info();
@@ -1616,7 +1621,7 @@ export class SIPConnection extends BaseObject {
    * not active on the call.
    */
   readVideoFrame(): VideoFrame | null {
-    const call = this.#call;
+    const call = this._call;
     if (call === null) return null;
     try {
       return call.video.readFrame();
@@ -1637,7 +1642,7 @@ export class SIPConnection extends BaseObject {
    * renegotiation gap.
    */
   writeVideoFrame(i420: Uint8Array): boolean {
-    const call = this.#call;
+    const call = this._call;
     if (call === null) return false;
     try {
       return call.video.writeFrame(i420);
@@ -1653,7 +1658,7 @@ export class SIPConnection extends BaseObject {
 
   /** Ask the far end for a keyframe; a no-op without active video. */
   async requestKeyframe(): Promise<void> {
-    const call = this.#call;
+    const call = this._call;
     if (call === null) return;
     try {
       await call.video.requestKeyframe();
@@ -1665,8 +1670,8 @@ export class SIPConnection extends BaseObject {
   }
 
   #requireCall(): Call {
-    if (this.#call === null) throw new Error("SIPConnection has no active call");
-    return this.#call;
+    if (this._call === null) throw new Error("SIPConnection has no active call");
+    return this._call;
   }
 
   /**
@@ -1675,7 +1680,7 @@ export class SIPConnection extends BaseObject {
    * Fixed at construction — a SIP account property, not a per-send choice.
    */
   get dtmfMode(): string {
-    return this.#account.dtmfMode;
+    return this._account.dtmfMode;
   }
 
   /**
@@ -1685,22 +1690,22 @@ export class SIPConnection extends BaseObject {
    * established; false before that, on an unencrypted call, and without a call.
    */
   get mediaEncrypted(): boolean {
-    return this.#call !== null && Boolean(this.#call.mediaEncrypted);
+    return this._call !== null && Boolean(this._call.mediaEncrypted);
   }
 
   /** `"in"` or `"out"` for the active call, null without one. */
   get callDirection(): "in" | "out" | null {
-    if (this.#call === null) return null;
-    return this.#callIncoming ? "in" : "out";
+    if (this._call === null) return null;
+    return this._callIncoming ? "in" : "out";
   }
 
   #callPayload(extra: Record<string, unknown> = {}): Record<string, unknown> {
-    const call = this.#call;
+    const call = this._call;
     const payload: Record<string, unknown> = { sessionId: call ? String(call.handle) : null };
     if (call !== null) {
       payload.sipCallId = call.callId;
-      payload.direction = this.#callIncoming ? "in" : "out";
-      if (this.#callIncoming) {
+      payload.direction = this._callIncoming ? "in" : "out";
+      if (this._callIncoming) {
         payload.sipFrom = call.peer;
         payload.sipTo = this.aor;
         payload.displayName = null;
@@ -1715,10 +1720,10 @@ export class SIPConnection extends BaseObject {
   }
 
   #attachCall(call: Call, incoming: boolean): void {
-    this.#call = call;
-    this.#callIncoming = incoming;
+    this._call = call;
+    this._callIncoming = incoming;
     this.#callEstablished = false;
-    this.#answered = false;
+    this._answered = false;
     this.#audioRtp = false;
     this.#hangupRequested = false;
 
@@ -1759,13 +1764,13 @@ export class SIPConnection extends BaseObject {
   }
 
   #detachCall(): void {
-    const call = this.#call;
+    const call = this._call;
     if (call === null) return;
     if (this.#callListener !== null) call.off(this.#callListener);
     if (this.#dtmfListener !== null) call.offDtmf(this.#dtmfListener);
     if (this.#infoListener !== null) call.offInfo(this.#infoListener);
     if (this.#warningListener !== null) call.offAudioWarning(this.#warningListener);
-    this.#call = null;
+    this._call = null;
     this.#callListener = null;
     this.#dtmfListener = null;
     this.#infoListener = null;
@@ -1774,14 +1779,14 @@ export class SIPConnection extends BaseObject {
 
   /** Relay one stack event for the active call; runs synchronously. */
   #onCallEvent(call: Call, event: StackEvent): void {
-    if (this.#call !== call) return;
+    if (this._call !== call) return;
     if (event.event === Event.CALL_RINGING || event.event === Event.CALL_PROGRESS) {
       this.#emit("call_progress", this.#callPayload());
     } else if (event.event === Event.CALL_ANSWERED) {
       // Outbound: the peer answered (200 OK). Inbound sets this in answer() instead —
       // CALL_ANSWERED is the outbound analog.
       logger.debug("SIP: call answered (CALL_ANSWERED)");
-      this.#answered = true;
+      this._answered = true;
       this.#maybeEmitConnected();
     } else if (event.event === Event.CALL_RTPESTAB) {
       // RTP established, fired once per stream with the media name — a voice bot's media path is
@@ -1813,7 +1818,7 @@ export class SIPConnection extends BaseObject {
         reason = RTP_TIMEOUT_CLOSE_REASON;
         logger.warning(
           "SIP: closing the call: it received no audio for " +
-            `${this.#settings.rtpTimeout} s (rtp_timeout). The far end is gone, ` +
+            `${this._settings.rtpTimeout} s (rtp_timeout). The far end is gone, ` +
             "or its hang-up never arrived.",
         );
       }
@@ -1839,7 +1844,7 @@ export class SIPConnection extends BaseObject {
    * still signals connect — so its paired disconnect fires on close.
    */
   #maybeEmitConnected(): void {
-    if (this.#callEstablished || !(this.#answered && this.#audioRtp)) return;
+    if (this.#callEstablished || !(this._answered && this.#audioRtp)) return;
     this.#callEstablished = true;
     logger.debug("SIP: media connected (answered + audio RTP)");
     this.#emit("call_established", this.#callPayload());

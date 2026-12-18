@@ -702,8 +702,21 @@ export function _applyTransportOverrides(params: any, overrides?: TransportOverr
   if (!overrides || Object.keys(overrides).length === 0) {
     return params;
   }
+  const defaults = new TransportParams() as unknown as Record<string, unknown>;
   for (const [name, value] of Object.entries(overrides)) {
-    if (value !== undefined) params[name] = value;
+    if (value === undefined) continue;
+    // Upstream's pydantic model rejects a value of the wrong type.
+    const expected = defaults[name];
+    if (expected != null && typeof expected !== "object" && typeof value !== typeof expected) {
+      throw new TransportParamsError(
+        `Invalid transport setting ${name}: expected ${typeof expected}, got ${JSON.stringify(value)}.`,
+      );
+    }
+    params[name] = value;
+  }
+  // The class's own validator, as upstream re-runs it on the rebuilt model.
+  if (Object.keys(params.videoInSources ?? {}).length > 0 && !params.videoInEnabled) {
+    throw new TransportParamsError("video_in_sources requires video_in_enabled=True");
   }
   return params;
 }

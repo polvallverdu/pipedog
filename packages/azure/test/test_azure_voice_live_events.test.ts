@@ -199,6 +199,7 @@ test("test_every_supported_azure_transcription_model_is_accepted", () => {
     "mai-transcribe-1.5",
     "mai-transcribe-2",
     "mai-transcribe-2-streaming",
+    "mai-transcribe-2.5",
     "mai-transcribe-medical",
   ] as const) {
     expect(new events.InputAudioTranscription({ model }).model).toBe(model);

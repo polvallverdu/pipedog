@@ -9,13 +9,16 @@
 import { expect, test } from "bun:test";
 import {
   type Frame,
+  LLMContextFrame,
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
   LLMTextFrame,
 } from "@pipedog/core/frames/frames";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
+import { runTest } from "@pipedog/core/tests/utils";
 import { LOG_LEVELS, logger } from "@pipedog/core/utils/logger";
 import { AnthropicLLMService } from "../src/llm.ts";
+import { FakeAnthropicClient } from "./anthropic_llm_helpers.ts";
 
 function _usage() {
   return {
@@ -57,35 +60,22 @@ async function _capturedWarnings<T>(
   }
 }
 
-function _newService(): AnthropicLLMService {
-  return new AnthropicLLMService({
-    apiKey: "test-key",
-    settings: new AnthropicLLMService.Settings({ model: "claude-sonnet-5-5" }),
-  });
-}
-
 /**
  * Run a context through the service against a canned stream.
  *
  * @returns The pushed frames and any warnings logged while streaming.
  */
 async function _stream(...events: unknown[]): Promise<[Frame[], string[]]> {
-  const service = _newService() as any;
-  const frames: Frame[] = [];
+  const service = new AnthropicLLMService({
+    apiKey: "test-key",
+    settings: new AnthropicLLMService.Settings({ model: "claude-sonnet-5-5" }),
+    client: new FakeAnthropicClient({ events }) as any,
+  });
 
-  service.pushFrame = async (frame: Frame, _direction?: unknown) => {
-    frames.push(frame);
-  };
-  service._createMessageStream = async (_apiCall: unknown, _params: unknown) => {
-    async function* generator() {
-      for (const event of events) {
-        yield event;
-      }
-    }
-    return generator();
-  };
+  const [[frames], warnings] = await _capturedWarnings(() =>
+    runTest(service, { framesToSend: [new LLMContextFrame({ context: new LLMContext() })] }),
+  );
 
-  const [, warnings] = await _capturedWarnings(() => service._processContext(new LLMContext()));
   return [frames, warnings];
 }
 
@@ -107,8 +97,10 @@ test("test_refusal_logs_the_reason_and_category", async () => {
 
   expect(warnings.length).toBe(1);
   expect(warnings[0]).toContain("refusal (reasoning_extraction)");
-  expect(frames[0]).toBeInstanceOf(LLMFullResponseStartFrame);
-  expect(frames[frames.length - 1]).toBeInstanceOf(LLMFullResponseEndFrame);
+  const response = [LLMFullResponseStartFrame, LLMTextFrame, LLMFullResponseEndFrame];
+  expect(
+    frames.filter((f) => response.some((c) => f instanceof c)).map((f) => f.constructor),
+  ).toEqual([LLMFullResponseStartFrame, LLMFullResponseEndFrame]);
 });
 
 test("test_refusal_without_a_category_logs_the_reason", async () => {
@@ -154,12 +146,14 @@ async function _runInference(
   stopReason: string,
   category: string | null = null,
 ): Promise<[string | null, string[]]> {
-  const service = _newService() as any;
   const details = category ? { type: "refusal", category } : null;
   const content = text !== null ? [{ type: "text", text }] : [];
   const message = { content, stop_reason: stopReason, stop_details: details };
-
-  service._client.beta.messages.create = async (_params: unknown, _options?: unknown) => message;
+  const service = new AnthropicLLMService({
+    apiKey: "test-key",
+    settings: new AnthropicLLMService.Settings({ model: "claude-sonnet-5-5" }),
+    client: new FakeAnthropicClient({ message }) as any,
+  });
 
   return await _capturedWarnings(() => service.runInference(new LLMContext()));
 }

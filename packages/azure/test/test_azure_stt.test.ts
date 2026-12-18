@@ -8,14 +8,16 @@
 
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 
-import { type Frame, TranscriptionFrame } from "@pipedog/core/frames/frames";
-
+import { InputAudioRawFrame, TranscriptionFrame } from "@pipedog/core/frames/frames";
+import { BaseObserver, type FramePushed } from "@pipedog/core/observers/base_observer";
+import { runTest, WaitUntilFrame } from "@pipedog/core/tests/utils";
+import { buildTextMessage, parseSpeechMessage } from "../src/speech_protocol.ts";
 import {
   type AzureProfanity,
   AzureSpeechConfig,
   AzureSTTService,
+  ProfanityOption,
   PropertyId,
-  ResultReason,
 } from "../src/stt.ts";
 
 afterEach(() => {
@@ -24,55 +26,50 @@ afterEach(() => {
 
 /**
  * The `profanity` setting surfaces `AzureSpeechConfig.setProfanity` as a
- * runtime-updatable `AzureSTTSettings` field so callers don't have to reach
- * into the private `_speechConfig` to disable Azure's profanity masking.
+ * runtime-updatable `AzureSTTSettings` field.
  */
 describe("TestAzureSTTProfanitySetting", () => {
-  function _service(profanity: AzureProfanity) {
-    return new AzureSTTService({
+  function _setProfanityCalls(profanity: AzureProfanity): unknown[][] {
+    const mockSet = spyOn(AzureSpeechConfig.prototype, "setProfanity");
+    new AzureSTTService({
       apiKey: "fake",
       region: "eastus",
       settings: new AzureSTTService.Settings({ profanity }),
     });
+    return mockSet.mock.calls as unknown[][];
   }
 
   test("test_profanity_omitted_is_no_op", () => {
-    // Omitted = keep Azure default (Masked). Constructor should not crash and
-    // `_speechConfig` should still be set up.
+    // Omitted keeps the Azure default (Masked).
+    const mockSet = spyOn(AzureSpeechConfig.prototype, "setProfanity");
     const service = new AzureSTTService({ apiKey: "fake", region: "eastus" });
-    expect(service._speechConfig).not.toBeNull();
+    expect(mockSet).not.toHaveBeenCalled();
+    expect(service.settings.profanity).toBeNull();
   });
 
   test("test_profanity_raw_accepted", () => {
-    expect(_service("raw")._speechConfig).not.toBeNull();
+    expect(_setProfanityCalls("raw")).toEqual([[ProfanityOption.Raw]]);
   });
 
   test("test_profanity_masked_accepted", () => {
-    expect(_service("masked")._speechConfig).not.toBeNull();
+    expect(_setProfanityCalls("masked")).toEqual([[ProfanityOption.Masked]]);
   });
 
   test("test_profanity_removed_accepted", () => {
-    expect(_service("removed")._speechConfig).not.toBeNull();
+    expect(_setProfanityCalls("removed")).toEqual([[ProfanityOption.Removed]]);
   });
 
   test("test_profanity_invalid_value_rejected", () => {
     // Out-of-range value fails fast at init instead of silently falling back
     // to the default.
-    expect(() => _service("nope" as AzureProfanity)).toThrow("KeyError");
-  });
-
-  test("test_profanity_calls_set_profanity_on_speech_config", () => {
-    // Spy on AzureSpeechConfig.setProfanity to confirm the setting is wired
-    // through.
-    const mockSet = spyOn(AzureSpeechConfig.prototype, "setProfanity");
-    _service("raw");
-    expect(mockSet).toHaveBeenCalledTimes(1);
-  });
-
-  test("test_profanity_not_called_when_omitted", () => {
-    const mockSet = spyOn(AzureSpeechConfig.prototype, "setProfanity");
-    new AzureSTTService({ apiKey: "fake", region: "eastus" });
-    expect(mockSet).not.toHaveBeenCalled();
+    expect(
+      () =>
+        new AzureSTTService({
+          apiKey: "fake",
+          region: "eastus",
+          settings: new AzureSTTService.Settings({ profanity: "nope" as AzureProfanity }),
+        }),
+    ).toThrow("KeyError");
   });
 });
 
@@ -109,41 +106,120 @@ describe("TestAzureSTTSegmentationSilenceTimeout", () => {
 });
 
 /**
- * Azure's `RecognizedSpeech` event is the final recognition for an utterance —
- * the emitted `TranscriptionFrame` must carry `finalized=true` so downstream
+ * The `postProcessingOption` setting surfaces Azure's
+ * `SpeechServiceResponse_PostProcessingOption` property, which selects
+ * display formatting (`TrueText`) or post-stream refinement
+ * (`PostRefinement`) of final results.
+ */
+describe("TestAzureSTTPostProcessingOption", () => {
+  function _postProcessingCalls(mockSet: ReturnType<typeof spyOn>): unknown[][] {
+    // Look only at the post-processing property.
+    return (mockSet.mock.calls as unknown[][]).filter(
+      (call) => call[0] === PropertyId.SpeechServiceResponse_PostProcessingOption,
+    );
+  }
+
+  test("test_option_sets_speech_config_property", () => {
+    const mockSet = spyOn(AzureSpeechConfig.prototype, "setProperty");
+    new AzureSTTService({
+      apiKey: "fake",
+      region: "eastus",
+      settings: new AzureSTTService.Settings({ postProcessingOption: "PostRefinement" }),
+    });
+    const calls = _postProcessingCalls(mockSet);
+    expect(calls.length).toEqual(1);
+    expect(calls[0]![1]).toEqual("PostRefinement");
+  });
+
+  test("test_option_omitted_is_no_op", () => {
+    const mockSet = spyOn(AzureSpeechConfig.prototype, "setProperty");
+    new AzureSTTService({ apiKey: "fake", region: "eastus" });
+    expect(_postProcessingCalls(mockSet)).toEqual([]);
+  });
+});
+
+/**
+ * Stands in for the Azure recognition WebSocket: every audio chunk is
+ * recognized as speech.
+ *
+ * DIVERGENCE: upstream fakes the SDK's `PushAudioInputStream` and
+ * `SpeechRecognizer`; this port talks to the service protocol over a
+ * WebSocket, so the fake is the socket.
+ */
+class FakeWebSocket extends EventTarget {
+  readyState = 0;
+  binaryType = "arraybuffer";
+  bufferedAmount = 0;
+
+  constructor(readonly url: string) {
+    super();
+    setTimeout(() => {
+      this.readyState = 1;
+      this.dispatchEvent(new Event("open"));
+    }, 0);
+  }
+
+  send(data: string | Uint8Array): void {
+    if (typeof data === "string") return;
+    const message = parseSpeechMessage(data);
+    // Only audio chunks, not the WAV header or the end-of-stream message.
+    if (message.path !== "audio" || !message.binary || message.headers["content-type"]) return;
+    const body = JSON.stringify({
+      RecognitionStatus: "Success",
+      DisplayText: "hello world",
+    });
+    const reply = buildTextMessage("speech.phrase", message.requestId, "application/json", body);
+    setTimeout(() => this.dispatchEvent(new MessageEvent("message", { data: reply })), 0);
+  }
+
+  close(code = 1000, reason = ""): void {
+    this.readyState = 3;
+    const event = new Event("close") as Event & { code: number; reason: string };
+    event.code = code;
+    event.reason = reason;
+    this.dispatchEvent(event);
+  }
+}
+
+/** Records the transcription frames pushed in the pipeline. */
+class TranscriptionObserver extends BaseObserver {
+  frames: TranscriptionFrame[] = [];
+
+  override async onPushFrame(data: FramePushed): Promise<void> {
+    if (data.frame instanceof TranscriptionFrame) {
+      this.frames.push(data.frame);
+    }
+  }
+}
+
+/**
+ * Azure's `RecognizedSpeech` event is the final recognition for an utterance,
+ * so the emitted `TranscriptionFrame` carries `finalized=true` and downstream
  * user-turn stop strategies can take their fast-path.
  */
 describe("TestAzureSTTFinalizedFlag", () => {
   test("test_recognized_speech_emits_finalized_transcription_frame", async () => {
-    // Capture the frames `_onHandleRecognized` pushes, without bringing up the
-    // full STT service lifecycle.
-    const service = new AzureSTTService({ apiKey: "fake", region: "eastus" });
-    const internals = service as unknown as {
-      _handleTranscription: (...args: unknown[]) => Promise<void>;
-      emitSttUsageMetrics: () => Promise<void>;
-    };
-    internals._handleTranscription = async () => {};
-    internals.emitSttUsageMetrics = async () => {};
+    const service = new AzureSTTService({
+      apiKey: "fake",
+      region: "eastus",
+      webSocketFactory: (uri) => new FakeWebSocket(uri) as unknown as WebSocket,
+    });
+    const transcriptions = new TranscriptionObserver();
 
-    const constructed: Frame[] = [];
-    spyOn(service, "pushFrame").mockImplementation(async (frame: Frame) => {
-      constructed.push(frame);
+    const [receivedDown] = await runTest(service, {
+      framesToSend: [
+        new InputAudioRawFrame({
+          audio: new Uint8Array(320),
+          sampleRate: 16000,
+          numChannels: 1,
+        }),
+        new WaitUntilFrame({ condition: () => transcriptions.frames.length > 0 }),
+      ],
+      observers: [transcriptions],
     });
 
-    const event = {
-      result: {
-        reason: ResultReason.RecognizedSpeech,
-        text: "hello world",
-        language: null,
-      },
-    };
-
-    await service._onHandleRecognized(event);
-
-    expect(constructed.length).toEqual(1);
-    expect(constructed[0]).toBeInstanceOf(TranscriptionFrame);
-    // `finalized` is a field of TranscriptionFrame; the recognized path must
-    // set it to true.
-    expect((constructed[0] as TranscriptionFrame).finalized).toBe(true);
+    const transcripts = receivedDown.filter((f) => f instanceof TranscriptionFrame);
+    expect(transcripts.map((f) => f.text)).toEqual(["hello world"]);
+    expect(transcripts[0]!.finalized).toBe(true);
   });
 });

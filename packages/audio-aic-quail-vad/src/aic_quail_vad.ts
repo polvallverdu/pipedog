@@ -151,25 +151,25 @@ export interface AICQuailVADAnalyzerOptions extends VADAnalyzerOptions {
  * ```
  */
 export class AICQuailVADAnalyzer extends VADAnalyzer {
-  readonly #sdk: AicSdk;
-  readonly #licenseKey: string;
-  readonly #modelId: string | null;
-  readonly #modelPath: string | null;
-  readonly #modelDownloadDir: string;
+  protected readonly _sdk: AicSdk;
+  protected readonly _licenseKey: string;
+  protected readonly _modelId: string | null;
+  protected readonly _modelPath: string | null;
+  protected readonly _modelDownloadDir: string;
 
-  #model: AicModel | null = null;
-  #vad: AicVad | null = null;
-  #vadCtx: AicVadContext | null = null;
-  #framesPerBlock = 0;
+  protected _model: AicModel | null = null;
+  protected _vad: AicVad | null = null;
+  protected _vadCtx: AicVadContext | null = null;
+  protected _framesPerBlock = 0;
   // Pre-allocated float32 buffer used by voiceConfidence; sized at
   // VAD init. Avoids per-call heap allocations on the audio path.
-  #inF32: Float32Array | null = null;
+  protected _inF32: Float32Array | null = null;
   // Latches so we log inference / buffer-size errors at ERROR once and
   // drop subsequent occurrences to DEBUG. The inference latch resets on a
   // successful inference so a recovery followed by a new failure surfaces
   // at ERROR again. The buffer-size latch resets on VAD re-init.
-  #inferenceErrorLogged = false;
-  #bufferSizeWarningLogged = false;
+  protected _inferenceErrorLogged = false;
+  protected _bufferSizeWarningLogged = false;
 
   /**
    * Initialize the VAD analyzer.
@@ -196,46 +196,46 @@ export class AICQuailVADAnalyzer extends VADAnalyzer {
 
     super(options);
 
-    this.#sdk = options.sdk ?? notPortedSdk;
-    this.#licenseKey = options.licenseKey;
-    this.#modelId = modelId;
-    this.#modelPath = modelPath;
-    this.#modelDownloadDir = options.modelDownloadDir ?? defaultModelDownloadDir();
+    this._sdk = options.sdk ?? notPortedSdk;
+    this._licenseKey = options.licenseKey;
+    this._modelId = modelId;
+    this._modelPath = modelPath;
+    this._modelDownloadDir = options.modelDownloadDir ?? defaultModelDownloadDir();
 
     // Eager model load shifts CDN download out of the hot path.
-    this.#sdk.setSdkId(_AIC_SDK_PIPECAT_ID);
-    this.#ensureModelLoaded();
+    this._sdk.setSdkId(_AIC_SDK_PIPECAT_ID);
+    this._ensureModelLoaded();
     if (options.sampleRate != null) {
-      this.#initializeVad(options.sampleRate);
+      this._initializeVad(options.sampleRate);
     }
   }
 
-  #ensureModelLoaded(): void {
-    if (this.#model !== null) {
+  protected _ensureModelLoaded(): void {
+    if (this._model !== null) {
       return;
     }
-    if (this.#modelPath !== null) {
-      logger.debug(`Loading AIC VAD model from file: ${this.#modelPath}`);
-      this.#model = this.#sdk.modelFromFile(this.#modelPath);
+    if (this._modelPath !== null) {
+      logger.debug(`Loading AIC VAD model from file: ${this._modelPath}`);
+      this._model = this._sdk.modelFromFile(this._modelPath);
       return;
     }
     // model_id path (validated in constructor).
-    const modelId = this.#modelId as string;
-    logger.debug(`Downloading AIC VAD model '${modelId}' to ${this.#modelDownloadDir}`);
-    const modelPath = this.#sdk.modelDownload(modelId, this.#modelDownloadDir);
-    this.#model = this.#sdk.modelFromFile(modelPath);
+    const modelId = this._modelId as string;
+    logger.debug(`Downloading AIC VAD model '${modelId}' to ${this._modelDownloadDir}`);
+    const modelPath = this._sdk.modelDownload(modelId, this._modelDownloadDir);
+    this._model = this._sdk.modelFromFile(modelPath);
   }
 
-  #initializeVad(sampleRate: number): void {
-    this.#ensureModelLoaded();
-    const model = this.#model as AicModel;
+  protected _initializeVad(sampleRate: number): void {
+    this._ensureModelLoaded();
+    const model = this._model as AicModel;
 
     const blockSize = model.getOptimalBlockSize(sampleRate);
     const config: AicProcessorConfig = { sampleRate, blockSize };
 
     let vad: AicVad;
     try {
-      vad = this.#sdk.createVad(model, this.#licenseKey, config);
+      vad = this._sdk.createVad(model, this._licenseKey, config);
     } catch (e) {
       rethrowIfCancelled(e);
       logger.error(
@@ -248,7 +248,7 @@ export class AICQuailVADAnalyzer extends VADAnalyzer {
     // New VAD constructed successfully; only now is it safe to tear the
     // previous one down. Terminating before construction would wipe
     // in-flight state on the rollback path if createVad() threw.
-    const previousVad = this.#vad;
+    const previousVad = this._vad;
     if (previousVad !== null) {
       try {
         previousVad.terminateSession();
@@ -259,12 +259,12 @@ export class AICQuailVADAnalyzer extends VADAnalyzer {
     }
 
     const vadCtx = vad.getContext();
-    this.#vad = vad;
-    this.#vadCtx = vadCtx;
-    this.#framesPerBlock = blockSize;
-    this.#inF32 = new Float32Array(blockSize);
-    this.#inferenceErrorLogged = false;
-    this.#bufferSizeWarningLogged = false;
+    this._vad = vad;
+    this._vadCtx = vadCtx;
+    this._framesPerBlock = blockSize;
+    this._inF32 = new Float32Array(blockSize);
+    this._inferenceErrorLogged = false;
+    this._bufferSizeWarningLogged = false;
     logger.debug(
       `AICQuailVADAnalyzer initialized at ${sampleRate} Hz, block_size=${blockSize}, ` +
         `prediction delay=${vadCtx.getPredictionDelay()} samples`,
@@ -283,13 +283,13 @@ export class AICQuailVADAnalyzer extends VADAnalyzer {
    * @param sampleRate Audio sample rate in Hz.
    */
   override setSampleRate(sampleRate: number): void {
-    // Snapshot current state for rollback if #initializeVad throws.
-    const snapshot = [this.#vad, this.#vadCtx, this.#inF32, this.#framesPerBlock] as const;
+    // Snapshot current state for rollback if _initializeVad throws.
+    const snapshot = [this._vad, this._vadCtx, this._inF32, this._framesPerBlock] as const;
     try {
-      this.#initializeVad(sampleRate);
+      this._initializeVad(sampleRate);
     } catch (e) {
       rethrowIfCancelled(e);
-      [this.#vad, this.#vadCtx, this.#inF32, this.#framesPerBlock] = snapshot;
+      [this._vad, this._vadCtx, this._inF32, this._framesPerBlock] = snapshot;
       throw e;
     }
     super.setSampleRate(sampleRate);
@@ -297,8 +297,8 @@ export class AICQuailVADAnalyzer extends VADAnalyzer {
 
   /** Return the number of int16 frames per analysis window. */
   numFramesRequired(): number {
-    if (this.#framesPerBlock > 0) {
-      return this.#framesPerBlock;
+    if (this._framesPerBlock > 0) {
+      return this._framesPerBlock;
     }
     // Pre-initialization fallback so the base class can compute internal
     // sizes before the pipeline calls setSampleRate.
@@ -317,17 +317,17 @@ export class AICQuailVADAnalyzer extends VADAnalyzer {
    *   expected window, or if an SDK inference error occurs.
    */
   voiceConfidence(buffer: Uint8Array): number {
-    if (this.#vad === null || this.#vadCtx === null || this.#inF32 === null) {
+    if (this._vad === null || this._vadCtx === null || this._inF32 === null) {
       return 0.0;
     }
-    const expectedBytes = this.#framesPerBlock * 2; // int16 = 2 bytes per sample
+    const expectedBytes = this._framesPerBlock * 2; // int16 = 2 bytes per sample
     if (buffer.length !== expectedBytes) {
-      if (!this.#bufferSizeWarningLogged) {
+      if (!this._bufferSizeWarningLogged) {
         logger.warning(
           `AIC VAD buffer size ${buffer.length} != expected ${expectedBytes}; ` +
             "skipping window. Subsequent size-mismatch warnings will be silenced.",
         );
-        this.#bufferSizeWarningLogged = true;
+        this._bufferSizeWarningLogged = true;
       }
       return 0.0;
     }
@@ -335,24 +335,24 @@ export class AICQuailVADAnalyzer extends VADAnalyzer {
       // Reuse the pre-allocated buffer: cast int16 -> float32 and normalize
       // to [-1.0, 0.99997].
       const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-      const out = this.#inF32;
+      const out = this._inF32;
       for (let i = 0; i < out.length; i++) {
         out[i] = view.getInt16(i * 2, true) / _INT16_SCALE;
       }
-      this.#vad.process(out);
+      this._vad.process(out);
       // Successful inference re-arms the error latch so a fresh error
       // after a recovery is reported at ERROR rather than buried at DEBUG.
-      this.#inferenceErrorLogged = false;
+      this._inferenceErrorLogged = false;
       // Raw model probability (no SDK post-processing); clamp defensively
       // to the [0.0, 1.0] the VADAnalyzer state machine expects.
-      const probability = Number(this.#vadCtx.rawVadProbability());
+      const probability = Number(this._vadCtx.rawVadProbability());
       return Math.max(0.0, Math.min(1.0, probability));
     } catch (e) {
       rethrowIfCancelled(e);
       // Keep the pipeline alive on SDK errors.
-      if (!this.#inferenceErrorLogged) {
+      if (!this._inferenceErrorLogged) {
         logger.error(`AIC VAD inference error: ${e}`);
-        this.#inferenceErrorLogged = true;
+        this._inferenceErrorLogged = true;
       } else {
         logger.debug(`AIC VAD inference error: ${e}`);
       }
@@ -371,18 +371,18 @@ export class AICQuailVADAnalyzer extends VADAnalyzer {
    */
   override async cleanup(): Promise<void> {
     await super.cleanup();
-    if (this.#vad !== null) {
+    if (this._vad !== null) {
       try {
-        this.#vad.terminateSession();
+        this._vad.terminateSession();
       } catch (e) {
         rethrowIfCancelled(e);
         logger.debug(`AIC VAD session termination failed during cleanup: ${e}`);
       }
     }
-    this.#vad = null;
-    this.#vadCtx = null;
-    this.#model = null;
-    this.#inF32 = null;
-    this.#framesPerBlock = 0;
+    this._vad = null;
+    this._vadCtx = null;
+    this._model = null;
+    this._inF32 = null;
+    this._framesPerBlock = 0;
   }
 }

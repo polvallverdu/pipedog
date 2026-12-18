@@ -5,10 +5,15 @@
 // Ported from pipecat: tests/test_bot_capabilities.py
 
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { SystemClock } from "@pipedog/core/clocks/system_clock";
 import { BotCapabilities } from "@pipedog/core/pipeline/capabilities";
 import { ParallelPipeline } from "@pipedog/core/pipeline/parallel_pipeline";
 import { Pipeline } from "@pipedog/core/pipeline/pipeline";
 import { PipelineParams, PipelineWorker } from "@pipedog/core/pipeline/worker";
+import {
+  FrameProcessorSetup,
+  type FrameProcessorSetupOptions,
+} from "@pipedog/core/processors/frame_processor";
 import * as RTVI from "@pipedog/core/processors/frameworks/rtvi/models";
 import { RTVIProcessor } from "@pipedog/core/processors/frameworks/rtvi/processor";
 import { BaseInputTransport } from "@pipedog/core/transports/base_input";
@@ -18,6 +23,7 @@ import {
   type TransportParamsOptions,
   VideoInSourceParams,
 } from "@pipedog/core/transports/base_transport";
+import { type BaseTaskManager, TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
 import { logger } from "@pipedog/core/utils/logger";
 import type { HeyGenClient } from "@pipedog/heygen/client";
 import { HeyGenOutputTransport } from "../src/transport.ts";
@@ -25,6 +31,19 @@ import { HeyGenOutputTransport } from "../src/transport.ts";
 afterEach(() => {
   mock.restore();
 });
+
+/** Local port of upstream tests/frame_processor_helpers.py `frame_processor_setup`. */
+function frameProcessorSetup(
+  taskManager: BaseTaskManager,
+  options: Partial<FrameProcessorSetupOptions> = {},
+): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    ...options,
+    taskManager,
+  });
+}
 
 describe("TestBotCapabilities", () => {
   test("test_combine_true_wins", () => {
@@ -71,7 +90,7 @@ describe("TestPipelineWorkerCapabilities", () => {
         videoIn: false,
         screenIn: false,
         videoOut: false,
-        metrics: false,
+        metrics: true,
       }),
     );
   });
@@ -141,7 +160,7 @@ describe("TestPipelineWorkerCapabilities", () => {
 
   test("test_no_transport_leaves_media_unknown", () => {
     const worker = new PipelineWorker(new Pipeline([]));
-    expect(worker.capabilities).toEqual(new BotCapabilities({ metrics: false }));
+    expect(worker.capabilities).toEqual(new BotCapabilities({ metrics: true }));
   });
 
   test("test_constructor_override", () => {
@@ -168,9 +187,11 @@ describe("TestBotReadyCapabilities", () => {
   test("test_bot_ready_carries_worker_capabilities", async () => {
     const capabilities = new BotCapabilities({ audioIn: true, audioOut: true, videoIn: false });
     const processor = new RTVIProcessor();
-    (processor as unknown as { _setup: unknown })._setup = {
-      pipelineWorker: { capabilities },
-    };
+    await processor.setup(
+      frameProcessorSetup(new TaskManager(), {
+        pipelineWorker: { capabilities } as unknown as PipelineWorker,
+      }),
+    );
     const pushTransportMessage = mock(async (_model: unknown, _excludeNone?: boolean) => {});
     processor.pushTransportMessage = pushTransportMessage;
 

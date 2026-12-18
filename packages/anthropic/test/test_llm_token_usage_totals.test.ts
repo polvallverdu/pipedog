@@ -15,26 +15,78 @@
  * PORTING NOTES:
  * - `AWSBedrockLLMService` is imported by relative path from `@pipedog/aws`, which
  *   this package does not depend on.
- * - `_report_usage_metrics(**kwargs)` takes positional parameters in the port
- *   (`promptTokens, completionTokens, cacheCreation, cacheRead` for Anthropic;
- *   `promptTokens, completionTokens, cacheRead, cacheCreation` for Bedrock, as upstream).
- * - `AsyncMock` → `mock(async () => {})` assigned on the instance.
+ * - The Anthropic client and Bedrock `_createClient` are replaced by fakes; upstream
+ *   patches `aiobotocore.session.get_session`.
+ * - `AsyncMock` -> `mock(async () => {})` assigned on the instance.
  */
 
 import { describe, expect, mock, test } from "bun:test";
+import { LLMContextFrame } from "@pipedog/core/frames/frames";
 import type { LLMTokenUsage } from "@pipedog/core/metrics/metrics";
+import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
+import { runTest } from "@pipedog/core/tests/utils";
 import { AWSBedrockLLMService } from "../../aws/src/llm.ts";
 import { AnthropicLLMService } from "../src/llm.ts";
 
 type Internals = any;
 
-function _anthropicService(): Internals {
-  const service = new AnthropicLLMService({ apiKey: "test-key" }) as Internals;
+async function* _stream(...events: unknown[]): AsyncGenerator<unknown> {
+  for (const event of events) yield event;
+}
+
+/** Run one inference through the service, with its usage reports recorded. */
+async function _runTurn(service: Internals): Promise<void> {
   service.startLlmUsageMetrics = mock(async (_tokens: LLMTokenUsage) => {});
+  const context = new LLMContext({ messages: [{ role: "user", content: "Hello" }] });
+  await runTest(service, { framesToSend: [new LLMContextFrame({ context })] });
+}
+
+/** An Anthropic service that has streamed one reply reporting these counts. */
+async function _anthropicUsage(options: {
+  promptTokens: number;
+  completionTokens: number;
+  cacheCreationInputTokens: number;
+  cacheReadInputTokens: number;
+}): Promise<Internals> {
+  const usage = {
+    input_tokens: options.promptTokens,
+    output_tokens: options.completionTokens,
+    cache_creation_input_tokens: options.cacheCreationInputTokens,
+    cache_read_input_tokens: options.cacheReadInputTokens,
+  };
+  const client = {
+    beta: {
+      messages: {
+        create: async () => _stream({ type: "message_start", message: { usage } }),
+      },
+    },
+  };
+  const service = new AnthropicLLMService({ apiKey: "test-key", client }) as Internals;
+  await _runTurn(service);
   return service;
 }
 
-function _bedrockService(): Internals {
+/** A Bedrock service that has streamed one reply reporting these counts. */
+async function _bedrockUsage(options: {
+  promptTokens: number;
+  completionTokens: number;
+  cacheReadInputTokens: number;
+  cacheCreationInputTokens: number;
+}): Promise<Internals> {
+  const client = {
+    converseStream: async () => ({
+      stream: _stream({
+        metadata: {
+          usage: {
+            inputTokens: options.promptTokens,
+            outputTokens: options.completionTokens,
+            cacheReadInputTokens: options.cacheReadInputTokens,
+            cacheWriteInputTokens: options.cacheCreationInputTokens,
+          },
+        },
+      }),
+    }),
+  };
   const service = new AWSBedrockLLMService({
     awsAccessKey: "test-key",
     awsSecretKey: "test-secret",
@@ -43,7 +95,8 @@ function _bedrockService(): Internals {
       model: "us.anthropic.claude-sonnet-4-20250514-v1:0",
     }),
   }) as Internals;
-  service.startLlmUsageMetrics = mock(async (_tokens: LLMTokenUsage) => {});
+  service._createClient = () => client;
+  await _runTurn(service);
   return service;
 }
 
@@ -57,23 +110,35 @@ function _reported(service: Internals): LLMTokenUsage {
 describe("TestAnthropicTotals", () => {
   test("test_cached_reads_are_counted_in_the_total", async () => {
     // A turn billed for 2100 input tokens, only 100 of them uncached.
-    const service = _anthropicService();
-    await service._reportUsageMetrics(100, 50, 0, 2000);
+    const service = await _anthropicUsage({
+      promptTokens: 100,
+      completionTokens: 50,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 2000,
+    });
     const usage = _reported(service);
     expect(usage.totalTokens).toBe(2150);
   });
 
   test("test_cache_creation_is_counted_in_the_total", async () => {
     // Writing the cache is billed too, and at a premium.
-    const service = _anthropicService();
-    await service._reportUsageMetrics(100, 50, 1500, 0);
+    const service = await _anthropicUsage({
+      promptTokens: 100,
+      completionTokens: 50,
+      cacheCreationInputTokens: 1500,
+      cacheReadInputTokens: 0,
+    });
     expect(_reported(service).totalTokens).toBe(1650);
   });
 
   test("test_the_components_are_reported_separately", async () => {
     // The total is the gross figure, so the breakdown stays available beside it.
-    const service = _anthropicService();
-    await service._reportUsageMetrics(100, 50, 300, 2000);
+    const service = await _anthropicUsage({
+      promptTokens: 100,
+      completionTokens: 50,
+      cacheCreationInputTokens: 300,
+      cacheReadInputTokens: 2000,
+    });
     const usage = _reported(service);
     expect(usage.promptTokens).toBe(100);
     expect(usage.cacheReadInputTokens).toBe(2000);
@@ -83,8 +148,12 @@ describe("TestAnthropicTotals", () => {
 
   test("test_an_uncached_turn_counts_input_plus_output", async () => {
     // With no cache activity the total is just the input and output counts.
-    const service = _anthropicService();
-    await service._reportUsageMetrics(100, 50, 0, 0);
+    const service = await _anthropicUsage({
+      promptTokens: 100,
+      completionTokens: 50,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+    });
     expect(_reported(service).totalTokens).toBe(150);
   });
 });
@@ -93,22 +162,34 @@ describe("TestAnthropicTotals", () => {
 describe("TestBedrockTotals", () => {
   test("test_cached_reads_are_counted_in_the_total", async () => {
     // A turn carrying both cache reads and cache writes.
-    const service = _bedrockService();
-    await service._reportUsageMetrics(100, 50, 2000, 300);
+    const service = await _bedrockUsage({
+      promptTokens: 100,
+      completionTokens: 50,
+      cacheReadInputTokens: 2000,
+      cacheCreationInputTokens: 300,
+    });
     expect(_reported(service).totalTokens).toBe(2450);
   });
 
   test("test_a_cache_only_report_is_not_dropped", async () => {
     // Cache activity alone is enough to report usage.
-    const service = _bedrockService();
-    await service._reportUsageMetrics(0, 0, 2000, 0);
+    const service = await _bedrockUsage({
+      promptTokens: 0,
+      completionTokens: 0,
+      cacheReadInputTokens: 2000,
+      cacheCreationInputTokens: 0,
+    });
     expect(_reported(service).totalTokens).toBe(2000);
   });
 
   test("test_an_empty_report_is_skipped", async () => {
     // An all-zero report produces no usage metrics.
-    const service = _bedrockService();
-    await service._reportUsageMetrics(0, 0, 0, 0);
+    const service = await _bedrockUsage({
+      promptTokens: 0,
+      completionTokens: 0,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
+    });
     expect(service.startLlmUsageMetrics).not.toHaveBeenCalled();
   });
 });

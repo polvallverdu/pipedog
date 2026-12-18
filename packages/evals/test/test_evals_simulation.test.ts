@@ -7,25 +7,16 @@
 /** Tests for the simulation file format and the persona. */
 
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { createTask, monotonic, sleep } from "@pipedog/asyncio";
-import {
-  type Frame,
-  type FunctionCallResultProperties,
-  LLMFullResponseEndFrame,
-  LLMFullResponseStartFrame,
-  LLMTextFrame,
-  TextType,
-  TTSTextFrame,
-} from "@pipedog/core/frames/frames";
+import type { FunctionCallResultProperties } from "@pipedog/core/frames/frames";
 import type { PipelineWorker } from "@pipedog/core/pipeline/worker";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
-import { FrameDirection, FrameProcessor } from "@pipedog/core/processors/frame_processor";
+import * as RTVI from "@pipedog/core/processors/frameworks/rtvi/models";
 import { FunctionCallParams, type LLMService } from "@pipedog/core/services/llm_service";
 import {
-  _PersonaTurnRelay,
   BOT_ENDED_EVENT,
   type EvalClient,
   HARNESS_ERROR_EVENT,
@@ -42,7 +33,6 @@ import {
   EvalTrace,
 } from "../src/results.ts";
 import {
-  _loadMapping,
   describeSimulation,
   EvalScenarioFile,
   EvalScriptScenario,
@@ -50,8 +40,11 @@ import {
   EvalSimulationScenario,
 } from "../src/scenario.ts";
 import { EvalFunctionCall } from "../src/script.ts";
-import { _parseSimulation } from "../src/simulation.ts";
-import { END_CALL_EVENT, EvalSimulationDriver } from "../src/simulation_driver.ts";
+import {
+  END_CALL_EVENT,
+  EvalSimulationDriver,
+  simulationDriverLimits,
+} from "../src/simulation_driver.ts";
 
 // A simulation's own mapping, as EvalSimulationScenario parses it.
 const MINIMAL = `
@@ -79,9 +72,41 @@ function _write(yamlText: string): string {
   return path;
 }
 
-/** Parse a file holding one simulation's own keys at its top level. */
+/** `textwrap.dedent`: strip the whitespace prefix every non-blank line shares. */
+function _dedent(text: string): string {
+  const lines = text.split("\n");
+  let margin: string | null = null;
+  for (const line of lines) {
+    if (line.trim() === "") continue;
+    const indent = /^[ \t]*/.exec(line)![0];
+    if (margin === null) {
+      margin = indent;
+    } else {
+      let i = 0;
+      while (i < margin.length && i < indent.length && margin[i] === indent[i]) i++;
+      margin = margin.slice(0, i);
+    }
+  }
+  const strip = margin?.length ?? 0;
+  return lines.map((line) => (line.trim() === "" ? "" : line.slice(strip))).join("\n");
+}
+
+/**
+ * Load a file holding one simulation's own keys at its top level.
+ *
+ * The keys become the one entry of a `scenarios:` list in a file named `t`,
+ * written beside the original so relative paths resolve the same.
+ */
 async function _loadSimulation(path: string): Promise<EvalSimulationScenario> {
-  return _parseSimulation(await _loadMapping(path), path);
+  const lines = _dedent(readFileSync(path, "utf8"))
+    .replace(/^\n+|\n+$/g, "")
+    .split("\n");
+  const entry = [`  - ${lines[0]}`, ...lines.slice(1).map((line) => `    ${line}`)].join("\n");
+  const group = join(dirname(path), `${basename(path, extname(path))}.group.yaml`);
+  writeFileSync(group, `name: t\nscenarios:\n${entry}\n`, "utf8");
+  const scenario = [...(await EvalScenarioFile.load(group))][0];
+  expect(scenario).toBeInstanceOf(EvalSimulationScenario);
+  return scenario as EvalSimulationScenario;
 }
 
 /** The error an async call rejects with. */
@@ -97,7 +122,7 @@ async function rejection(fn: () => Promise<unknown>): Promise<Error> {
 describe("TestSimulationLoader", () => {
   test("test_minimal_has_defaults", async () => {
     const s = await _loadSimulation(_write(MINIMAL));
-    expect(s.name).toBe("capital_curious");
+    expect(s.name).toBe("t/capital_curious");
     expect(s.persona).toBe("A curious traveler.");
     expect(s.goal).toBe("Learn the capital of Germany.");
     expect(s.simulator).toEqual({ service: "openai", model: "gpt-4o-mini" });
@@ -208,9 +233,10 @@ judge:
   });
 
   test("test_required_fields", async () => {
+    // A blank persona still marks the scenario a simulation, so it reaches the check.
     for (const missing of ["persona", "goal", "success"]) {
       const text = MINIMAL.split("\n")
-        .filter((line) => !line.startsWith(missing))
+        .map((line) => (line.startsWith(missing) ? `${missing}: ""` : line))
         .join("\n");
       const error = await rejection(() => _loadSimulation(_write(text)));
       expect(error.message).toContain(missing);
@@ -261,6 +287,17 @@ metrics:
   test("test_caps_must_be_positive", async () => {
     await expect(_loadSimulation(_write(`${MINIMAL}max_turns: 0\n`))).rejects.toThrow();
     await expect(_loadSimulation(_write(`${MINIMAL}max_duration_s: -1\n`))).rejects.toThrow();
+  });
+
+  test("test_timeout_caps_must_be_finite", async () => {
+    for (const field of ["max_duration_s", "max_silence_s"]) {
+      for (const value of [".nan", ".inf", "-.inf"]) {
+        const error = await rejection(() =>
+          _loadSimulation(_write(`${MINIMAL}${field}: ${value}\n`)),
+        );
+        expect(error.message).toMatch(new RegExp(field));
+      }
+    }
   });
 
   test("test_describe", async () => {
@@ -408,16 +445,10 @@ class _FakeConversationJudge {
   }
 }
 
-/** Takes what the processor before it pushes, without a running pipeline. */
-class _Discard extends FrameProcessor {
-  override async queueFrame(
-    _frame: Frame,
-    _direction: FrameDirection = FrameDirection.DOWNSTREAM,
-  ): Promise<void> {}
-}
-
 class _FakeClient {
   hungUp = false;
+  // Whether the run's end found a persona reply still owed, to cut off.
+  cutOff = false;
   protected _stream: EvalEventStream;
 
   constructor(stream: EvalEventStream) {
@@ -426,6 +457,10 @@ class _FakeClient {
 
   async hangUp(): Promise<void> {
     this.hungUp = true;
+  }
+
+  async cutOffPersona(): Promise<void> {
+    this.cutOff = this._stream.personaAskedAt !== null;
   }
 
   async reportEndCall(event: EvalEvent): Promise<void> {
@@ -636,13 +671,93 @@ describe("TestSimulationDriver", () => {
     const byName = Object.fromEntries(result.metrics.map((m) => [m.name, m]));
     // The slowest reply took 1.4 s, over the 1 s bound; the greeting had no send before it.
     expect([byName.latency!.value, byName.latency!.passed]).toEqual([1.4, false]);
-    expect(byName.latency!.reason).toBe("slowest reply 1.40 s to the first token, at most 1");
+    expect(byName.latency!.reason).toBe(
+      "slowest reply 1.40 s from the persona's send to the first token, at most 1",
+    );
     expect([byName.words!.value, byName.words!.passed]).toEqual([5.0, false]);
     expect([byName.turns!.value, byName.turns!.passed]).toEqual([2.0, true]);
     expect(byName.duration!.passed).toBe(true);
     expect(result.succeeded).toBe(true);
     expect(result.passed).toBe(false);
-    expect(result.failure).toBe("latency: slowest reply 1.40 s to the first token, at most 1");
+    expect(result.failure).toBe(
+      "latency: slowest reply 1.40 s from the persona's send to the first token, at most 1",
+    );
+  });
+
+  test("test_a_required_measurement_without_a_value_fails_a_successful_goal", async () => {
+    for (const measure of ["latency", "words"]) {
+      for (const bounds of [{ minValue: 0 }, { maxValue: 3 }, { minValue: 0, maxValue: 3 }]) {
+        const [driver, stream, llm] = _driver(
+          _simulation({
+            metrics: [new EvalSimulationMetric({ name: measure, measure, ...bounds })],
+          }),
+          new _FakeConversationJudge(["yes"]),
+        );
+        const endCall = createTask(() => _endCall(llm, { success: true, reason: "done" }));
+        const failures = await driver.run();
+        await endCall;
+        const result = driver.result({
+          failures,
+          durationMs: 0,
+          eventsSeen: stream.eventsSeen,
+          debugLog: [],
+        });
+        const metric = result.metrics[0]!;
+        expect(result.succeeded).toBe(true);
+        expect(result.error).toBeNull();
+        expect(metric.value).toBeNull();
+        expect(metric.score).toBeNull();
+        expect(metric.passed).toBe(false);
+        expect(metric.failureKind).toBe("error");
+        expect(result.passed).toBe(false);
+        expect(result.failure ?? "").toContain("no reply");
+      }
+    }
+  });
+
+  test("test_a_measured_zero_can_pass_its_bounds", async () => {
+    const [driver, stream, llm] = _driver(
+      _simulation({
+        metrics: [new EvalSimulationMetric({ name: "turns", measure: "turns", maxValue: 0 })],
+      }),
+      new _FakeConversationJudge(["yes"]),
+    );
+    const endCall = createTask(() => _endCall(llm, { success: true, reason: "done" }));
+    const failures = await driver.run();
+    await endCall;
+    const result = driver.result({
+      failures,
+      durationMs: 0,
+      eventsSeen: stream.eventsSeen,
+      debugLog: [],
+    });
+    const metric = result.metrics[0]!;
+    expect(metric.value).toBe(0.0);
+    expect(metric.score).toBe(1.0);
+    expect(metric.passed).toBe(true);
+    expect(metric.failureKind).toBeNull();
+    expect(result.passed).toBe(true);
+  });
+
+  test("test_words_measure_counts_each_cjk_character", async () => {
+    const chinese = "这是一个比较长的中文回复用来测量字数";
+    const metrics = [new EvalSimulationMetric({ name: "words", measure: "words", maxValue: 10 })];
+    const [driver, stream, llm] = _driver(
+      _simulation({ metrics }),
+      new _FakeConversationJudge(["yes"]),
+    );
+
+    await runWith(driver, async () => {
+      await stream.append({ type: "llm_response", text: chinese });
+      await stream.append({ type: PERSONA_TURN_EVENT, text: "好" });
+      await stream.append({ type: "llm_response", text: "Berlin." });
+      await _endCall(llm, { success: true, reason: "done" });
+    });
+    const result = resultOf(driver, stream);
+    const words = result.metrics[0]!;
+    expect(words.value).toBe([...chinese].length);
+    expect(words.passed).toBe(false);
+    expect(words.reason ?? "").toContain("longest reply");
   });
 
   test("test_function_calls_are_checked_against_the_list_the_bot_should_make", async () => {
@@ -833,6 +948,32 @@ describe("TestSimulationDriver", () => {
     expect(client.hungUp).toBe(true);
   });
 
+  test("test_the_bots_last_words_before_hanging_up_are_judged", async () => {
+    const judge = new _FakeConversationJudge(["yes"]);
+    const records: EvalProgress[] = [];
+    const [driver, stream] = _driver(_simulation({ botAudio: true }), judge, records);
+
+    await runWith(driver, async () => {
+      stream.botTurnStarted();
+      // The bot hangs up as it stops speaking, before the harness has
+      // closed its last words into a turn.
+      await stream.append({ type: BOT_ENDED_EVENT });
+      await sleep(0.1);
+      await stream.botTurnStopped("Have a wonderful day!");
+    });
+    const result = driver.result({ failures: [], durationMs: 0, eventsSeen: [], debugLog: [] });
+    expect(result.endedBy).toBe("bot");
+    expect(result.messages[result.messages.length - 1]).toEqual({
+      role: "assistant",
+      content: "Have a wonderful day!",
+    });
+    // The live conversation shows them too, before the run's end.
+    expect((records as EvalSimulationProgress[]).slice(-2).map((r) => [r.status, r.text])).toEqual([
+      ["bot", "Have a wonderful day!"],
+      ["ended", "bot"],
+    ]);
+  });
+
   test("test_the_bots_tool_calls_are_the_judges_evidence", async () => {
     const judge = new _FakeConversationJudge(["yes"]);
     const [driver, stream, llm] = _driver(_simulation(), judge);
@@ -917,6 +1058,153 @@ describe("TestSimulationDriver", () => {
   });
 });
 
+/** Latency is timed from the caller's side by its modality, to the bot's side by its own. */
+describe("TestReplyLatency", () => {
+  // (userAudio, botAudio, events after the greeting, expected value, expected reason).
+  // Times are seconds on the stream's clock. In the first three cases the reply
+  // follows an LLM response that only calls a function, which has no text and
+  // isn't the reply.
+  const CASES: [boolean, boolean, EvalEvent[], number, string][] = [
+    [
+      false,
+      false,
+      [
+        { type: PERSONA_TURN_EVENT, text: "A table for two.", at: 1.0 },
+        { type: "llm_response", text: "", at: 1.5 },
+        { type: "llm_response", text: "Done.", at: 3.0, started_at: 2.4 },
+      ],
+      1.4,
+      "slowest reply 1.40 s from the persona's send to the first token",
+    ],
+    [
+      true,
+      false,
+      [
+        // The persona's line is sent before its audio has been heard.
+        { type: PERSONA_TURN_EVENT, text: "A table for two.", at: 1.0 },
+        { type: "user_started_speaking", at: 1.2 },
+        { type: "user_stopped_speaking", at: 3.0 },
+        { type: "llm_response", text: "", at: 3.4 },
+        { type: "llm_response", text: "Done.", at: 4.5, started_at: 3.9 },
+      ],
+      0.9,
+      "slowest reply 0.90 s from the persona stopping to the first token",
+    ],
+    [
+      false,
+      true,
+      [
+        // Text input never makes the bot report the persona stopping.
+        { type: PERSONA_TURN_EVENT, text: "A table for two.", at: 1.0 },
+        { type: "llm_response", text: "", at: 1.5 },
+        { type: "bot_started_speaking", at: 2.2 },
+        { type: "tts_response", text: "Done.", at: 2.3 },
+      ],
+      1.2,
+      "slowest reply 1.20 s from the persona's send to the bot starting to speak",
+    ],
+    [
+      true,
+      true,
+      [
+        { type: PERSONA_TURN_EVENT, text: "A table for two.", at: 1.0 },
+        { type: "user_stopped_speaking", at: 3.0 },
+        // The bot's report of its first spoken word lags its audio.
+        { type: "bot_started_speaking", at: 3.8 },
+        { type: "tts_response", text: "Done.", at: 3.9 },
+      ],
+      0.8,
+      "slowest reply 0.80 s from the persona stopping to the bot starting to speak",
+    ],
+  ];
+
+  /** The latency metric of a run of `events` the bot then ends. */
+  async function _latency(simulation: EvalSimulationScenario, events: EvalEvent[]) {
+    const metric = new EvalSimulationMetric({ name: "latency", measure: "latency", maxValue: 9 });
+    simulation.metrics = [metric];
+    const [driver, stream] = _driver(simulation, new _FakeConversationJudge(["yes"]));
+    for (const event of [...events, { type: BOT_ENDED_EVENT }]) {
+      await stream.append(event);
+    }
+    await driver.run();
+    const result = driver.result({ failures: [], durationMs: 0, eventsSeen: [], debugLog: [] });
+    return Object.fromEntries(result.metrics.map((m) => [m.name, m])).latency!;
+  }
+
+  test("test_each_end_is_timed_by_its_own_sides_modality", async () => {
+    for (const [userAudio, botAudio, events, value, reason] of CASES) {
+      const simulation = _simulation({ userAudio, botAudio });
+      const greeting: EvalEvent = { type: "llm_response", text: "Hi.", at: 0.5 };
+      const latency = await _latency(simulation, [greeting, ...events]);
+      expect([latency.value, latency.reason]).toEqual([value, `${reason}, at most 9`]);
+    }
+  });
+
+  test("test_a_spoken_turn_the_bot_ends_twice_is_timed_from_the_later_end", async () => {
+    // A pause mid-line makes the bot end the persona's turn once too early.
+    const latency = await _latency(_simulation({ userAudio: true }), [
+      { type: PERSONA_TURN_EVENT, text: "A table for two, at seven.", at: 1.0 },
+      { type: "user_stopped_speaking", at: 2.0 },
+      { type: "user_started_speaking", at: 2.2 },
+      { type: "user_stopped_speaking", at: 3.0 },
+      { type: "llm_response", text: "Done.", at: 4.0, started_at: 3.5 },
+    ]);
+    expect([latency.value, latency.reason]).toEqual([
+      0.5,
+      "slowest reply 0.50 s from the persona stopping to the first token, at most 9",
+    ]);
+  });
+
+  /** A reply in 0.05 s, then a turn the bot answers only with a function call. */
+  async function _runEndingWithAnUnansweredTurn(botAudio: boolean, hangUp: boolean) {
+    const metric = new EvalSimulationMetric({ name: "latency", measure: "latency", maxValue: 0.3 });
+    const simulation = _simulation({ botAudio, maxSilenceS: 0.4, metrics: [metric] });
+    const [driver, stream, llm] = _driver(simulation, new _FakeConversationJudge(["yes"]));
+    const reply: EvalEvent = botAudio
+      ? { type: "bot_started_speaking" }
+      : { type: "llm_response", text: "Sure." };
+
+    await runWith(driver, async () => {
+      await stream.append({ type: PERSONA_TURN_EVENT, text: "A table for two?" });
+      await sleep(0.05);
+      await stream.append(reply);
+      await stream.append({ type: PERSONA_TURN_EVENT, text: "At seven." });
+      await stream.append({ type: "llm_response", text: "" });
+      if (hangUp) {
+        await _endCall(llm, { success: true, reason: "done" });
+      }
+    });
+    const result = driver.result({
+      failures: [],
+      durationMs: 10,
+      eventsSeen: stream.eventsSeen,
+      debugLog: [],
+    });
+    return { result, latency: Object.fromEntries(result.metrics.map((m) => [m.name, m])).latency! };
+  }
+
+  test("test_a_turn_unanswered_when_the_run_falls_silent_counts_its_wait", async () => {
+    for (const botAudio of [false, true]) {
+      const { result, latency } = await _runEndingWithAnUnansweredTurn(botAudio, false);
+      expect(result.endedBy).toBe("silence");
+      // The caller waited out the silence window, well over the bound.
+      expect(latency.value!).toBeGreaterThanOrEqual(0.4);
+      expect(latency.passed).toBe(false);
+      expect(latency.reason ?? "").toContain(
+        "the last turn unanswered when the run ended by silence",
+      );
+      expect(result.passed).toBe(false);
+    }
+  });
+
+  test("test_a_turn_left_when_the_persona_hangs_up_is_not_counted", async () => {
+    const { result, latency } = await _runEndingWithAnUnansweredTurn(false, true);
+    expect(result.endedBy).toBe("end_call");
+    expect(latency.value!).toBeLessThan(0.3);
+    expect(latency.passed).toBe(true);
+  });
+});
+
 /** A persona that hangs up on its own last line leaves the bot its reply to it. */
 describe("TestClosingTurn", () => {
   /** Run a conversation whose last persona line ends with end_call, made while the line is spoken. */
@@ -927,23 +1215,20 @@ describe("TestClosingTurn", () => {
     // spoken the line the call came with.
     const judge = new _FakeConversationJudge(["yes"]);
     const [driver, stream, llm, client] = _driver(simulation, judge);
-    const relay = new _PersonaTurnRelay(() => ({}), new EvalTrace(), stream);
-    relay.link(new _Discard());
-    client.reportEndCall = (event) => relay.endCall(event);
+    // The client holds the end_call event until the line it came with has gone out.
+    const held: EvalEvent[] = [];
+    client.reportEndCall = async (event) => {
+      held.push(event);
+    };
 
     await runWith(driver, async () => {
       await stream.append({ type: "response", text: "Anything else?" });
-      await relay.processFrame(new LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM);
       await _endCall(llm, { success: true, reason: "done" });
       expect(client.hungUp).toBe(true);
       // Speaking the line takes a while.
       await sleep(0.1);
-      for (const frame of [
-        new TTSTextFrame({ text: "No, goodbye!", textType: TextType.SENTENCE }),
-        new LLMFullResponseEndFrame(),
-      ]) {
-        await relay.processFrame(frame, FrameDirection.DOWNSTREAM);
-      }
+      await stream.append({ type: PERSONA_TURN_EVENT, text: "No, goodbye!" });
+      await stream.append(held.pop()!);
       await sleep(0.1);
       await stream.append({ type: "response", text: "Goodbye!" });
     });
@@ -993,6 +1278,67 @@ describe("TestClosingTurn", () => {
     });
   });
 
+  test("test_the_wait_for_the_bots_reply_counts_from_when_it_heard_the_line_end", async () => {
+    const [driver, stream, llm] = _driver(_simulation(), new _FakeConversationJudge(["yes"]));
+    const saved = simulationDriverLimits.CLOSING_REPLY_WAIT_S;
+    simulationDriverLimits.CLOSING_REPLY_WAIT_S = 0.5;
+    try {
+      await runWith(driver, async () => {
+        await stream.append({ type: "llm_response", text: "Is that all correct?" });
+        await stream.append({ type: "user_started_speaking" });
+        await stream.append({ type: PERSONA_TURN_EVENT, text: "Yes, thanks, goodbye." });
+        await _endCall(llm, { success: true, reason: "done" });
+        // The line plays to the bot for longer than the wait itself.
+        await sleep(0.7);
+        await stream.append({ type: "user_stopped_speaking" });
+        await sleep(0.3);
+        await stream.append({ type: "llm_response", text: "Goodbye!" });
+      });
+    } finally {
+      simulationDriverLimits.CLOSING_REPLY_WAIT_S = saved;
+    }
+    const result = driver.result({ failures: [], durationMs: 0, eventsSeen: [], debugLog: [] });
+    expect(result.endedBy).toBe("end_call");
+    expect(result.messages[result.messages.length - 1]).toEqual({
+      role: "assistant",
+      content: "Goodbye!",
+    });
+  });
+
+  test("test_a_long_closing_reply_holds_the_wait_until_the_bot_stops", async () => {
+    const [driver, stream, llm] = _driver(_simulation(), new _FakeConversationJudge(["yes"]));
+
+    const botReport = async (msgType: string): Promise<void> => {
+      const event = stream.rtviMessageToEvent({ label: RTVI.MESSAGE_LABEL, type: msgType });
+      expect(event).not.toBeNull();
+      await stream.append(event!);
+    };
+
+    const saved = simulationDriverLimits.CLOSING_REPLY_WAIT_S;
+    simulationDriverLimits.CLOSING_REPLY_WAIT_S = 0.5;
+    try {
+      await runWith(driver, async () => {
+        await stream.append({ type: "llm_response", text: "Is that all correct?" });
+        await stream.append({ type: PERSONA_TURN_EVENT, text: "Yes, goodbye." });
+        await _endCall(llm, { success: true, reason: "done" });
+        await botReport("bot-started-speaking");
+        // The bot's reply goes on for longer than the wait itself.
+        await sleep(0.7);
+        await botReport("bot-stopped-speaking");
+        await sleep(0.2);
+        await stream.append({ type: "llm_response", text: "Goodbye, safe travels!" });
+      });
+    } finally {
+      simulationDriverLimits.CLOSING_REPLY_WAIT_S = saved;
+    }
+    const result = driver.result({ failures: [], durationMs: 0, eventsSeen: [], debugLog: [] });
+    expect(result.endedBy).toBe("end_call");
+    expect(result.messages[result.messages.length - 1]).toEqual({
+      role: "assistant",
+      content: "Goodbye, safe travels!",
+    });
+  });
+
   test("test_a_hang_up_with_no_reply_coming_still_ends_as_end_call", async () => {
     const [driver, stream, llm] = _driver(
       _simulation({ maxDurationS: 0.3 }),
@@ -1028,6 +1374,142 @@ describe("TestClosingTurn", () => {
   });
 });
 
+type BotMessage = string | [string, Record<string, unknown>];
+
+/** Feed the bot's RTVI messages to the stream as the client's sink does: a type, or a type and its data. */
+async function _bot(stream: EvalEventStream, ...messages: BotMessage[]): Promise<void> {
+  for (const message of messages) {
+    const [msgType, data] = typeof message === "string" ? [message, null] : message;
+    const event = stream.rtviMessageToEvent({ label: RTVI.MESSAGE_LABEL, type: msgType, data });
+    if (event !== null) {
+      await stream.append(event);
+    }
+  }
+}
+
+/**
+ * The bot speaks a new response, which `cutBy`, the bot's reports, interrupt.
+ *
+ * The harness's turn of the bot's speech starts as the bot speaks and ends
+ * once it is silent, after any interruption.
+ */
+async function _botSays(
+  stream: EvalEventStream,
+  text: string,
+  options: { cutBy?: string[] } = {},
+): Promise<void> {
+  await _bot(stream, "bot-llm-started", "bot-started-speaking");
+  stream.botTurnStarted();
+  await _bot(stream, ...(options.cutBy ?? []), "bot-stopped-speaking");
+  await stream.botTurnStopped(text);
+}
+
+// What the bot reports when its own turn detection starts a user turn while
+// nobody speaks, or the caller talks over it: either way it stops speaking.
+const _INTERRUPTED = ["user-started-speaking", "bot-interrupted"];
+
+/** What the bot said before an interruption cut it short is judged: the persona heard it. */
+describe("TestInterruptedBotTurn", () => {
+  /** What the judge saw of a spoken conversation, and the stream it was played to. */
+  async function _judged(
+    conversation: (stream: EvalEventStream) => Promise<void>,
+  ): Promise<[{ role: string; content: string }[], EvalEventStream]> {
+    const judge = new _FakeConversationJudge(["yes"]);
+    const [driver, stream, llm] = _driver(_simulation({ botAudio: true }), judge);
+
+    await runWith(driver, async () => {
+      await conversation(stream);
+      await _endCall(llm, { success: true, reason: "done" });
+    });
+    return [judge.transcript, stream];
+  }
+
+  test("test_a_line_the_bots_own_interruption_cut_short_is_judged", async () => {
+    const [transcript] = await _judged(async (stream) => {
+      await stream.append({ type: PERSONA_TURN_EVENT, text: "Open late on Fridays?" });
+      await _botSays(stream, "Yes, on Fridays we're open a bit later, from", {
+        cutBy: _INTERRUPTED,
+      });
+      await _bot(stream, "user-stopped-speaking");
+      await _botSays(stream, "Sorry, I missed that. On Fridays we're open until eleven.");
+    });
+    expect(transcript).toEqual([
+      { role: "user", content: "Open late on Fridays?" },
+      {
+        role: "assistant",
+        content:
+          "Yes, on Fridays we're open a bit later, from " +
+          "Sorry, I missed that. On Fridays we're open until eleven.",
+      },
+    ]);
+  });
+
+  test("test_a_line_the_caller_talked_over_is_judged", async () => {
+    const [transcript] = await _judged(async (stream) => {
+      await stream.append({ type: PERSONA_TURN_EVENT, text: "What are your hours?" });
+      await _botSays(stream, "We're open Monday to Friday, nine to", { cutBy: _INTERRUPTED });
+      await stream.append({ type: PERSONA_TURN_EVENT, text: "Just the weekend, please." });
+      await _bot(stream, "user-stopped-speaking");
+      await _botSays(stream, "On weekends we're open ten to four.");
+    });
+    expect(transcript).toEqual([
+      { role: "user", content: "What are your hours?" },
+      { role: "assistant", content: "We're open Monday to Friday, nine to" },
+      { role: "user", content: "Just the weekend, please." },
+      { role: "assistant", content: "On weekends we're open ten to four." },
+    ]);
+  });
+
+  test("test_a_reply_cut_before_it_was_spoken_leaves_nothing", async () => {
+    const [transcript, stream] = await _judged(async (stream) => {
+      await stream.append({ type: PERSONA_TURN_EVENT, text: "What are your hours?" });
+      await _bot(
+        stream,
+        "bot-llm-started",
+        ["bot-llm-text", { text: "We're open" }],
+        ..._INTERRUPTED,
+        "bot-llm-stopped",
+        "user-stopped-speaking",
+      );
+      await _botSays(stream, "Sorry, could you say that again?");
+    });
+    expect(transcript).toEqual([
+      { role: "user", content: "What are your hours?" },
+      { role: "assistant", content: "Sorry, could you say that again?" },
+    ]);
+    expect(stream.eventsSeen.filter((e) => e.type === "llm_response")).toEqual([]);
+  });
+
+  test("test_a_closing_reply_cut_short_waits_for_the_one_the_bot_starts_over", async () => {
+    // The bot's turn detection cuts off its reply to the persona's goodbye:
+    // the run ends on the reply it starts over, which the judge sees whole.
+    const judge = new _FakeConversationJudge(["yes"]);
+    const [driver, stream, llm] = _driver(_simulation({ botAudio: true }), judge);
+
+    await runWith(driver, async () => {
+      await _botSays(stream, "Your table is booked.");
+      await stream.append({ type: PERSONA_TURN_EVENT, text: "Great, bye!" });
+      await _endCall(llm, { success: true, reason: "done" });
+      await sleep(0.1);
+      await _botSays(stream, "You're welcome! Your table for four is", { cutBy: _INTERRUPTED });
+      await _bot(stream, "user-stopped-speaking");
+      await sleep(0.1);
+      await _botSays(stream, "Sorry about that. See you Friday at seven!");
+    });
+    const result = driver.result({ failures: [], durationMs: 0, eventsSeen: [], debugLog: [] });
+    expect(result.endedBy).toBe("end_call");
+    expect(judge.transcript).toEqual([
+      { role: "assistant", content: "Your table is booked." },
+      { role: "user", content: "Great, bye!" },
+      {
+        role: "assistant",
+        content:
+          "You're welcome! Your table for four is " + "Sorry about that. See you Friday at seven!",
+      },
+    ]);
+  });
+});
+
 /** A lull, a harness failure, or a judge with no verdict ends the run without waiting out the caps. */
 describe("TestSimulationEarlyEndings", () => {
   test("test_a_lull_ends_the_run_as_silence", async () => {
@@ -1054,12 +1536,60 @@ describe("TestSimulationEarlyEndings", () => {
       await stream.append({ type: "llm_started" });
       for (let i = 0; i < 3; i++) {
         await sleep(0.1);
-        stream.frameToEvent(new LLMTextFrame({ text: "token " }));
+        stream.rtviMessageToEvent({
+          label: RTVI.MESSAGE_LABEL,
+          type: "bot-llm-text",
+          data: { text: "token " },
+        });
       }
       await _endCall(llm, { success: true, reason: "done" });
     });
     const result = driver.result({ failures: [], durationMs: 0, eventsSeen: [], debugLog: [] });
     expect(result.endedBy).toBe("end_call");
+  });
+
+  test("test_waiting_on_the_persona_is_not_silence", async () => {
+    const [driver, stream, llm, client] = _driver(
+      _simulation({ maxSilenceS: 0.05, maxDurationS: 5.0 }),
+      new _FakeConversationJudge(["yes"]),
+    );
+
+    await runWith(driver, async () => {
+      await stream.append({ type: "llm_response", text: "Berlin." });
+      // The persona's LLM takes longer than the silence cap to answer.
+      stream.personaAsked();
+      await sleep(0.2);
+      stream.personaAnswered();
+      await _endCall(llm, { success: true, reason: "done" });
+    });
+    const result = driver.result({ failures: [], durationMs: 0, eventsSeen: [], debugLog: [] });
+    expect(result.endedBy).toBe("end_call");
+    expect(client.cutOff).toBe(false);
+  });
+
+  test("test_a_persona_reply_that_never_comes_is_the_runs_error", async () => {
+    const [driver, stream, , client] = _driver(
+      _simulation({ maxSilenceS: 0.05, maxDurationS: 5.0 }),
+      new _FakeConversationJudge(["yes"]),
+    );
+    stream.personaAsked();
+    const saved = simulationDriverLimits.PERSONA_REPLY_TIMEOUT_S;
+    simulationDriverLimits.PERSONA_REPLY_TIMEOUT_S = 0.2;
+    let failures: EvalAssertionFailure[];
+    try {
+      failures = await driver.run();
+    } finally {
+      simulationDriverLimits.PERSONA_REPLY_TIMEOUT_S = saved;
+    }
+    expect(failures.map((f) => [f.kind, f.reason])).toEqual([
+      ["error", "the persona's LLM gave no reply within 0.2s"],
+    ]);
+    // The reply is cut off, so it can't reach the bot once it comes.
+    expect(client.hungUp).toBe(true);
+    expect(client.cutOff).toBe(true);
+    const result = driver.result({ failures, durationMs: 0, eventsSeen: [], debugLog: [] });
+    expect(result.endedBy).toBe("error");
+    expect(result.passed).toBe(false);
   });
 
   test("test_a_harness_pipeline_error_is_the_runs_error", async () => {

@@ -83,17 +83,20 @@ for (const adapter of ADAPTERS) {
       string,
       string[],
     ][]) {
+      let freeText: boolean;
       let declared: ExpressionTerm[];
       let performed: string | null;
       if (DELIVERIES.has(universal)) {
+        freeText = capabilities.allowsFreeTextDelivery;
         declared = capabilities.delivery;
         performed = capabilities.deliveryName(universal);
       } else {
+        freeText = capabilities.allowsFreeTextSounds;
         declared = capabilities.sounds;
         performed = capabilities.soundName(universal);
       }
       expect(names).toContain(performed as string);
-      if (!capabilities.allowsFreeText) {
+      if (!freeText) {
         const declaredNames = new Set(declared.map((term) => term.name));
         expect(names.filter((name) => declaredNames.has(name)).length).toBeGreaterThan(0);
       }

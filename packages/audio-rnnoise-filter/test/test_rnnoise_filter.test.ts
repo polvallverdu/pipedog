@@ -123,3 +123,23 @@ describe("TestRNNoiseFilter", () => {
     await filter.stop();
   });
 });
+
+describe("TestRNNoiseFilterStartFailure", () => {
+  // A start failure is raised and the filter passes audio through.
+
+  // pyrnnoise is an optional native dependency upstream; here RNNoise is bundled
+  // WebAssembly, so there is no "not installed" (ImportError) path to exercise.
+  test.skip("test_missing_pyrnnoise_is_raised_and_audio_passes_through", () => {});
+
+  test("test_initialization_error_is_raised_and_audio_passes_through", async () => {
+    const filter = new RNNoiseFilter({
+      rnnoise: () => {
+        throw new Error("init failed");
+      },
+    });
+    await expect(filter.start(48000)).rejects.toThrow("init failed");
+
+    const audio = new Uint8Array(480 * 2).map((_, i) => (i % 2 === 0 ? 1 : 0));
+    expect(await filter.filter(audio)).toEqual(audio);
+  });
+});

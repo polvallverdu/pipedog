@@ -125,6 +125,21 @@ export class EvalSessionParams {
     this.useCache = options.useCache ?? true;
     this.audioSupportCheck = options.audioSupportCheck ?? "off";
     this.functionCallReportLevel = options.functionCallReportLevel ?? null;
+    // Upstream's pydantic model rejects a value outside these `Literal`s.
+    if (this.audioSupportCheck !== "off" && this.audioSupportCheck !== "when_advertised") {
+      throw new Error(
+        `audioSupportCheck must be 'off' or 'when_advertised', not ${JSON.stringify(this.audioSupportCheck)}`,
+      );
+    }
+    if (
+      this.functionCallReportLevel !== null &&
+      this.functionCallReportLevel !== "name" &&
+      this.functionCallReportLevel !== "full"
+    ) {
+      throw new Error(
+        `functionCallReportLevel must be 'name', 'full' or null, not ${JSON.stringify(this.functionCallReportLevel)}`,
+      );
+    }
   }
 }
 

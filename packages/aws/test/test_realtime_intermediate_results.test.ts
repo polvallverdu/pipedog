@@ -20,14 +20,21 @@
  * Inworld, Ultravox), and `@pipedog/aws` does not depend on any of them.
  */
 
-import { describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Event } from "@pipedog/asyncio";
+import { SystemClock } from "@pipedog/core/clocks/system_clock";
 import {
   FunctionCallResultFrame,
   FunctionCallResultProperties,
+  LLMContextFrame,
   LLMMessagesAppendFrame,
 } from "@pipedog/core/frames/frames";
 import * as asyncToolMessages from "@pipedog/core/processors/aggregators/async_tool_messages";
-import { AWSNovaSonicLLMService } from "../src/nova_sonic/llm.ts";
+import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
+import { FrameDirection, FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
+import { TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
+import type { BidirectionalStream } from "../src/bidirectional_stream.ts";
+import { AWSNovaSonicLLMService, type NovaSonicStreamClient } from "../src/nova_sonic/llm.ts";
 
 const WEATHER = { temperature: 75 };
 
@@ -111,80 +118,150 @@ describe("TestGeminiLiveIntermediateResults", () => {
   }
 });
 
-/** The protected members these tests reach into, as upstream does. */
-interface NovaInternals {
-  sendText: ReturnType<typeof mock>;
-  _sendToolResult: ReturnType<typeof mock>;
-  _stream: unknown;
-  _promptName: string | null;
-  _completedToolCalls: Set<string>;
-  _handleMessagesAppend(frame: LLMMessagesAppendFrame): Promise<void>;
+type Json = Record<string, any>;
+
+/** A setup outside a pipeline, with the worker a function call reads its resources from. */
+function _setup(): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    taskManager: new TaskManager(),
+    pipelineWorker: { appResources: null, workerRunner: null } as never,
+  });
+}
+
+/** Stands in for a Nova Sonic stream and records the events sent on it. */
+class FakeBedrockStream implements BidirectionalStream {
+  events: Json[] = [];
+  readonly #closed = new Event<void>();
+
+  async send(payload: Uint8Array): Promise<void> {
+    this.events.push(JSON.parse(new TextDecoder().decode(payload)).event);
+  }
+
+  async receive(): Promise<Uint8Array | null> {
+    await this.#closed.wait();
+    return null;
+  }
+
+  async closeInput(): Promise<void> {}
+
+  async close(): Promise<void> {
+    this.#closed.set();
+  }
+
+  /** Each text sent, with whether it was interactive. */
+  texts(): [string, boolean][] {
+    const interactive = new Map<string, boolean>();
+    const texts: [string, boolean][] = [];
+    for (const event of this.events) {
+      if ("contentStart" in event && event.contentStart.type === "TEXT") {
+        interactive.set(event.contentStart.contentName, event.contentStart.interactive);
+      } else if ("textInput" in event) {
+        texts.push([event.textInput.content, interactive.get(event.textInput.contentName)!]);
+      }
+    }
+    return texts;
+  }
+
+  toolResults(): Json[] {
+    return this.events.filter((e) => "toolResult" in e).map((e) => e.toolResult);
+  }
 }
 
 describe("TestNovaSonicIntermediateResults", () => {
   /** Nova Sonic takes them as text beside the call. */
-  function setUp(): { service: AWSNovaSonicLLMService; internals: NovaInternals } {
-    const service = new AWSNovaSonicLLMService({
+  let stream: FakeBedrockStream;
+  let service: AWSNovaSonicLLMService;
+  let context: LLMContext;
+  let setup: FrameProcessorSetup;
+
+  beforeEach(async () => {
+    stream = new FakeBedrockStream();
+    const client: NovaSonicStreamClient = {
+      invokeModelWithBidirectionalStream: async () => stream,
+    };
+    service = new AWSNovaSonicLLMService({
       secretAccessKey: "k",
       accessKeyId: "i",
       region: "r",
+      clientFactory: () => client,
     });
-    const internals = service as unknown as NovaInternals;
-    internals.sendText = mock(async () => {});
-    internals._sendToolResult = mock(async () => {});
-    internals._stream = {};
-    internals._promptName = "prompt";
-    return { service, internals };
-  }
+    setup = _setup();
+    await service.setup(setup);
+  });
 
-  function _texts(internals: NovaInternals): [string, boolean][] {
-    // sendText(text, role, promptName, stream, interactive)
-    return internals.sendText.mock.calls.map((c) => [c[0] as string, c[4] as boolean]);
+  afterEach(async () => {
+    // Cancel the service's tasks rather than disconnect, which pauses for a
+    // second to let the stream close.
+    const taskManager = setup.taskManager;
+    for (const task of taskManager.currentTasks()) {
+      await taskManager.cancelTask(task);
+    }
+  });
+
+  /** Hand the service its first context, which sets the session up. */
+  async function setUpSession(): Promise<void> {
+    context = new LLMContext();
+    await service.processFrame(new LLMContextFrame({ context }), FrameDirection.DOWNSTREAM);
+    stream.events.length = 0;
   }
 
   test("test_an_intermediate_result_goes_in_as_interactive_text", async () => {
-    const { service, internals } = setUp();
+    await setUpSession();
     await service.pushFrame(_result("call_1", { isFinal: false }));
 
-    const texts = _texts(internals);
+    const texts = stream.texts();
     expect(texts.length).toBe(1);
     const [text, interactive] = texts[0] as [string, boolean];
     const payload = asyncToolMessages.parseMessage({ role: "developer", content: text });
     expect(payload).not.toBeNull();
     expect(payload?.kind).toBe("intermediate");
     expect(interactive).toBe(true);
-    expect(internals._sendToolResult).not.toHaveBeenCalled();
+    expect(stream.toolResults()).toEqual([]);
   });
 
   test("test_a_silent_result_goes_in_without_asking_for_a_reply", async () => {
-    const { service, internals } = setUp();
+    await setUpSession();
     await service.pushFrame(_result("call_1", { isFinal: false, runLlm: false }));
 
-    const texts = _texts(internals);
+    const texts = stream.texts();
     expect(texts.length).toBe(1);
     expect((texts[0] as [string, boolean])[1]).toBe(false);
   });
 
   test("test_a_final_result_settles_the_call", async () => {
-    const { service, internals } = setUp();
+    await setUpSession();
     await service.pushFrame(_result("call_1", { isFinal: true }));
 
-    expect(_texts(internals)).toEqual([]);
-    expect(internals._sendToolResult).toHaveBeenCalledTimes(1);
-    expect(internals._completedToolCalls.has("call_1")).toBe(true);
+    expect(stream.texts()).toEqual([]);
+    expect(stream.toolResults().length).toBe(1);
+    expect(JSON.parse(stream.toolResults()[0]?.content)).toEqual(WEATHER);
+
+    // Settled: the result, once the aggregator records it, isn't sent again.
+    context.addMessage({ role: "tool", tool_call_id: "call_1", content: JSON.stringify(WEATHER) });
+    await service.processFrame(new LLMContextFrame({ context }), FrameDirection.DOWNSTREAM);
+    expect(stream.toolResults().length).toBe(1);
   });
 
   test("test_an_appended_message_goes_in_as_text_interactive_as_asked", async () => {
-    const { internals } = setUp();
-    await internals._handleMessagesAppend(_append());
-    await internals._handleMessagesAppend(
+    await setUpSession();
+
+    await service.processFrame(_append(), FrameDirection.DOWNSTREAM);
+    await service.processFrame(
       _append("Backend (working): read_file()", { runLlm: false }),
+      FrameDirection.DOWNSTREAM,
     );
 
-    expect(_texts(internals)).toEqual([
+    expect(stream.texts()).toEqual([
       ["Backend: On it.", true],
       ["Backend (working): read_file()", false],
     ]);
+  });
+
+  test("test_nothing_is_appended_before_the_session_is_set_up", async () => {
+    await service.processFrame(_append(), FrameDirection.DOWNSTREAM);
+
+    expect(stream.texts()).toEqual([]);
   });
 });
 

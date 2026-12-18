@@ -65,6 +65,9 @@ export class RimePermissionError extends RimeError {
 export class RimeResourceLimitError extends RimeError {
   override name = "RimeResourceLimitError";
 }
+export class RimeStreamError extends RimeError {
+  override name = "RimeStreamError";
+}
 export class RimeTimeoutError extends RimeError {
   override name = "RimeTimeoutError";
 }
@@ -200,6 +203,14 @@ export class TurnDetectionUpdate {
     const words = options.interruptMinWords ?? null;
     if (words !== null && (!Number.isInteger(words) || words < 1 || words > 10)) {
       throw new RimeInputError("interrupt_min_words must be an integer from 1 to 10");
+    }
+    for (const [name, value] of [
+      ["interrupt_phrases", options.interruptPhrases],
+      ["acknowledgment_phrases", options.acknowledgmentPhrases],
+    ] as const) {
+      if (value != null && (!Array.isArray(value) || value.some((x) => typeof x !== "string"))) {
+        throw new RimeInputError(`${name} must be a list of strings`);
+      }
     }
     this.interruptMinWords = words;
     this.interruptPhrases = options.interruptPhrases ?? null;

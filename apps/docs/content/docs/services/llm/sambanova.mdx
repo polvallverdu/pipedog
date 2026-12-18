@@ -55,8 +55,8 @@ The other options (`organization`, `project`, `defaultHeaders`, `serviceTier`,
 | | |
 |---|---|
 | Base URL | `https://api.sambanova.ai/v1` |
-| Default model | `Meta-Llama-3.3-70B-Instruct` |
-| Models to try | `Meta-Llama-3.3-70B-Instruct`. See the provider's catalog for the rest. |
+| Default model | `gemma-4-31B-it` |
+| Models to try | `gemma-4-31B-it`. See the provider's catalog for the rest. |
 
 ### Settings
 
@@ -66,7 +66,7 @@ defaults:
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
-| `model` | `string` | `"Meta-Llama-3.3-70B-Instruct"` | Model name. |
+| `model` | `string` | `"gemma-4-31B-it"` | Model name. |
 
 Every other setting keeps OpenAI's default. Unset sampling settings are left out of the request, so
 the provider's own defaults apply. `extra` carries provider-specific request fields.

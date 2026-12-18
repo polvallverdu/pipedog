@@ -323,6 +323,8 @@ export interface SimliVideoServiceOptions extends AIServiceOptions {
    * Defaults to `createSimliClient`, which is not ported yet.
    */
   simliClient?: SimliClientLike | null;
+  /** Builds the Simli client from the session config; defaults to `createSimliClient`. */
+  createClient?: ((options: SimliClientOptions) => SimliClientLike) | null;
 }
 
 /**
@@ -383,12 +385,12 @@ export class SimliVideoService extends AIService {
     // 4. Call super
     super({ ...options, settings: defaultSettings });
 
-    // Build SimliConfig from parameters. The SDK's defaults for the session
-    // limits are 600 s and 300 s.
+    // Build SimliConfig from parameters. The SDK's (simli-ai 2.1) defaults for
+    // the session limits are 600 s and 30 s.
     const config: SimliConfig = {
       faceId: options.faceId,
       maxSessionLength: 600,
-      maxIdleTime: 300,
+      maxIdleTime: 30,
     };
     if (options.maxSessionLength !== undefined && options.maxSessionLength !== null) {
       config.maxSessionLength = options.maxSessionLength;
@@ -405,7 +407,7 @@ export class SimliVideoService extends AIService {
     config.maxSessionLength += 5;
     this._simliClient =
       options.simliClient ??
-      createSimliClient({
+      (options.createClient ?? createSimliClient)({
         apiKey: options.apiKey,
         config,
         simliURL: options.simliUrl ?? "https://api.simli.ai",

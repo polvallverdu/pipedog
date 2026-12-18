@@ -16,9 +16,10 @@ import {
   type Task,
   waitFor,
 } from "@pipedog/asyncio";
-import { type Frame, OutputAudioRawFrame } from "@pipedog/core/frames/frames";
-import { FrameSerializer } from "@pipedog/core/serializers/base_serializer";
+import { type Frame, OutputAudioRawFrame, TextFrame } from "@pipedog/core/frames/frames";
+import { FrameSerializer, type SerializedData } from "@pipedog/core/serializers/base_serializer";
 import { LOG_LEVELS, type LogLevel, logger } from "@pipedog/core/utils/logger";
+import { ProtobufFrameSerializer } from "@pipedog/serializer-protobuf/protobuf";
 
 import {
   _WebSocketMessageIterator,
@@ -28,7 +29,11 @@ import {
   FastAPIWebsocketParams,
   FastAPIWebsocketTransport,
 } from "../src/fastapi.ts";
-import { WebSocketState, type WebsocketReceiveMessage } from "../src/socket.ts";
+import {
+  WebSocketDisconnect,
+  WebSocketState,
+  type WebsocketReceiveMessage,
+} from "../src/socket.ts";
 
 type Any = any;
 
@@ -128,6 +133,77 @@ describe("TestWebSocketMessageIterator", () => {
     const messages = await collect(iterator);
 
     expect(messages.length).toEqual(0);
+  });
+});
+
+describe("TestProtobufReceive", () => {
+  test("test_continues_after_malformed_protobuf", async () => {
+    const serializer = new ProtobufFrameSerializer();
+    const text = new TextFrame({ text: "Still connected" });
+    const audio = new OutputAudioRawFrame({
+      audio: new Uint8Array(320),
+      sampleRate: 16000,
+      numChannels: 1,
+    });
+    const [textData] = await serializer.serialize(text);
+    const [audioData] = await serializer.serialize(audio);
+    const mockWs = makeMockWs();
+    mockWs.receive = receiveSideEffect([
+      { type: "websocket.receive", bytes: new Uint8Array([0x80]) },
+      { type: "websocket.receive", bytes: textData as Uint8Array },
+      { type: "websocket.receive", bytes: audioData as Uint8Array },
+      { type: "websocket.disconnect" },
+    ]);
+    const transport = new FastAPIWebsocketTransport(
+      mockWs,
+      new FastAPIWebsocketParams({ serializer }),
+    );
+    const inputTransport: Any = transport.input();
+    inputTransport.pushFrame = mock(async () => {});
+    inputTransport.pushAudioFrame = mock(async () => {});
+
+    await inputTransport._receiveMessages();
+
+    expect(inputTransport.pushFrame).toHaveBeenCalledTimes(1);
+    expect(inputTransport.pushFrame.mock.calls[0][0].text).toEqual(text.text);
+    expect(inputTransport.pushAudioFrame).toHaveBeenCalledTimes(1);
+    expect(inputTransport.pushAudioFrame.mock.calls[0][0].audio).toEqual(audio.audio);
+    expect(mockWs.receive).toHaveBeenCalledTimes(4);
+  });
+});
+
+/** Deserializes a message to one TextFrame per word. */
+class _WordSerializer extends FrameSerializer {
+  async serialize(_frame: Frame): Promise<SerializedData[]> {
+    return [];
+  }
+
+  async deserialize(data: SerializedData): Promise<Frame[]> {
+    return String(data)
+      .split(/\s+/)
+      .filter((word) => word)
+      .map((word) => new TextFrame({ text: word }));
+  }
+}
+
+describe("TestReceiveSeveralFrames", () => {
+  test("test_every_frame_of_a_message_is_pushed_in_order", async () => {
+    const mockWs = makeMockWs();
+    mockWs.receive = receiveSideEffect([
+      { type: "websocket.receive", text: "hello there world" },
+      { type: "websocket.disconnect" },
+    ]);
+    const transport = new FastAPIWebsocketTransport(
+      mockWs,
+      new FastAPIWebsocketParams({ serializer: new _WordSerializer() }),
+    );
+    const inputTransport: Any = transport.input();
+    inputTransport.pushFrame = mock(async () => {});
+
+    await inputTransport._receiveMessages();
+
+    const pushed = inputTransport.pushFrame.mock.calls.map((c: Any) => c[0].text);
+    expect(pushed).toEqual(["hello", "there", "world"]);
   });
 });
 
@@ -277,6 +353,27 @@ describe("TestSendDisconnectRace", () => {
 
     expect(client.isClosing).toBe(false);
   });
+
+  test("test_disconnect_skips_close_after_send_disconnect", async () => {
+    // disconnect() does not close a socket Starlette already marked DISCONNECTED.
+    //
+    // When the input transport stops first, the receive loop never reads the
+    // peer's disconnect, so client_state stays CONNECTED while a failed send has
+    // already set application_state to DISCONNECTED. Starlette refuses a close
+    // in that state with "Cannot call "send" once a close message has been sent".
+    const mockWs = makeMockWs({
+      clientState: () => WebSocketState.CONNECTED,
+      applicationState: () => WebSocketState.DISCONNECTED,
+    });
+    mockWs.close = mock(async () => {});
+
+    const { client } = _makeClient(mockWs);
+    (client as Any)._leaveCounter = 1;
+
+    await client.disconnect();
+
+    expect(mockWs.close).not.toHaveBeenCalled();
+  });
 });
 
 /**
@@ -403,6 +500,64 @@ describe("TestDisconnectCloseTimeout", () => {
     expect(logs).toContain("exception while closing the websocket");
   });
 
+  test("test_close_after_peer_gone_logs_debug_not_error", async () => {
+    // A WebSocketDisconnect from close() (peer already gone) is logged at DEBUG.
+    const mockWs = makeMockWs({ clientState: () => WebSocketState.CONNECTED });
+    mockWs.close = mock(async () => {
+      throw new WebSocketDisconnect(1006);
+    });
+
+    const { client } = _makeClient(mockWs, 5.0);
+
+    let logs = "";
+    const errors = await _captureLogs("ERROR", async () => {
+      logs = await _captureLogs("DEBUG", async () => {
+        await client.disconnect(); // must not raise
+        await sleep(0); // let the done callback run
+      });
+    });
+
+    expect(errors).toEqual("");
+    expect(logs).toContain("peer already disconnected");
+    expect(logs).toContain("WebSocketDisconnect (code=1006)");
+  });
+
+  test("test_close_error_message_includes_exception_class", async () => {
+    // Any other close() exception stays at ERROR, with its class name and text.
+    class RuntimeError extends Error {
+      override name = "RuntimeError";
+    }
+    const mockWs = makeMockWs({ clientState: () => WebSocketState.CONNECTED });
+    mockWs.close = mock(async () => {
+      throw new RuntimeError("boom");
+    });
+
+    const { client } = _makeClient(mockWs, 5.0);
+
+    const logs = await _captureLogs("ERROR", async () => {
+      await client.disconnect();
+      await sleep(0);
+    });
+
+    expect(logs).toContain("exception while closing the websocket");
+    expect(logs).toContain("RuntimeError (boom)");
+  });
+
+  test("test_close_success_logs_no_error", async () => {
+    // A close that succeeds logs nothing at ERROR.
+    const mockWs = makeMockWs({ clientState: () => WebSocketState.CONNECTED });
+    mockWs.close = mock(async () => {});
+
+    const { client } = _makeClient(mockWs, 5.0);
+
+    const logs = await _captureLogs("ERROR", async () => {
+      await client.disconnect();
+      await sleep(0);
+    });
+
+    expect(logs).toEqual("");
+  });
+
   test("test_transport_passes_ws_close_timeout_to_client", async () => {
     // The transport wires params.ws_close_timeout through to its client.
     const mockWs = makeMockWs();
@@ -419,17 +574,17 @@ class _CoalescingSerializer extends FrameSerializer {
   _seen = 0;
 
   /** Emit the accumulated block on every third frame. */
-  async serialize(_frame: Frame): Promise<string | Uint8Array | null> {
+  async serialize(_frame: Frame): Promise<SerializedData[]> {
     this._seen += 1;
     if (this._seen % 3) {
-      return null;
+      return [];
     }
-    return new Uint8Array(960);
+    return [new Uint8Array(960)];
   }
 
   /** Unused; only the output transport is exercised here. */
-  async deserialize(_data: string | Uint8Array): Promise<Frame | null> {
-    return null;
+  async deserialize(_data: SerializedData): Promise<Frame[]> {
+    return [];
   }
 }
 
@@ -469,11 +624,59 @@ describe("TestWriteAudioFramePacesWrittenFrames", () => {
     const { output, mockWs } = _makeOutput(new _CoalescingSerializer());
 
     const written: boolean[] = [];
-    for (let i = 0; i < 9; i++) written.push(await output.writeAudioFrame(_audioFrame()));
+    for (let i = 0; i < 9; i++) written.push(await output.writeFrame(_audioFrame()));
 
     expect(written).toEqual(Array(9).fill(true));
     expect(output._writeAudioSleep).toHaveBeenCalledTimes(9);
     expect(mockWs.sendBytes).toHaveBeenCalledTimes(3);
+  });
+
+  test("test_other_frames_go_to_the_serializer_unpaced", async () => {
+    const serializer = new _CoalescingSerializer();
+    serializer.serialize = mock(async () => ["hello"]);
+    const { output, mockWs } = _makeOutput(serializer);
+    const frame = new TextFrame({ text: "hello" });
+
+    const written = await output.writeFrame(frame);
+
+    expect(written).toBe(true);
+    expect(serializer.serialize).toHaveBeenCalledTimes(1);
+    expect(serializer.serialize).toHaveBeenCalledWith(frame);
+    expect(mockWs.sendText).toHaveBeenCalledTimes(1);
+    expect(mockWs.sendText).toHaveBeenCalledWith("hello");
+    expect(output._writeAudioSleep).not.toHaveBeenCalled();
+  });
+
+  test("test_every_payload_of_a_list_is_sent_in_order", async () => {
+    const serializer = new _CoalescingSerializer();
+    serializer.serialize = mock(async () => ["first", enc("second")]);
+    const { output, mockWs } = _makeOutput(serializer);
+    const order: unknown[] = [];
+    mockWs.sendText = mock(async (data: string) => {
+      order.push(["send_text", data]);
+    });
+    mockWs.sendBytes = mock(async (data: Uint8Array) => {
+      order.push(["send_bytes", data]);
+    });
+
+    expect(await output.writeFrame(new TextFrame({ text: "hello" }))).toBe(true);
+
+    expect(order).toEqual([
+      ["send_text", "first"],
+      ["send_bytes", enc("second")],
+    ]);
+  });
+
+  test("test_payloads_are_cut_into_fixed_size_packets", async () => {
+    const serializer = new _CoalescingSerializer();
+    serializer.serialize = mock(async () => [new Uint8Array(6).fill(1), new Uint8Array(2).fill(2)]);
+    const { output, mockWs } = _makeOutput(serializer);
+    output._params.fixedAudioPacketSize = 4;
+
+    expect(await output.writeFrame(new TextFrame({ text: "hello" }))).toBe(true);
+
+    const sent = mockWs.sendBytes.mock.calls.map((c: Any) => c[0]);
+    expect(sent).toEqual([new Uint8Array(4).fill(1), new Uint8Array([1, 1, 2, 2])]);
   });
 
   test("test_frame_is_not_written_when_serializing_fails", async () => {
@@ -484,7 +687,7 @@ describe("TestWriteAudioFramePacesWrittenFrames", () => {
     });
     const { output } = _makeOutput(serializer);
 
-    const written = await output.writeAudioFrame(_audioFrame());
+    const written = await output.writeFrame(_audioFrame());
 
     expect(written).toBe(false);
     expect(output._writeAudioSleep).not.toHaveBeenCalled();

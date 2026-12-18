@@ -16,26 +16,27 @@
  * from the final request params, captured just before that merge.
  */
 
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
 import { AnthropicLLMService, type AnthropicLLMSettingsOptions } from "../src/llm.ts";
+import { FakeAnthropicClient } from "./anthropic_llm_helpers.ts";
 
 /** Return the kwargs run_inference sends for a service with these settings. */
 async function _requestKwargs(
   settings: AnthropicLLMSettingsOptions = {},
 ): Promise<Record<string, unknown>> {
-  const create = mock(async () => ({ content: [] }));
+  const client = new FakeAnthropicClient();
   const service = new AnthropicLLMService({
     apiKey: "test-key",
     settings: new AnthropicLLMService.Settings(settings),
-    client: { beta: { messages: { create } } },
+    client: client as any,
   });
   // The last step before the request is sent; it receives the final params.
   const finalParams = spyOn(service as any, "_maybeApplyThinkingDefault");
 
   await service.runInference(new LLMContext({ messages: [{ role: "user", content: "hi" }] }));
 
-  expect(create).toHaveBeenCalledTimes(1);
+  expect(client.requests).toHaveLength(1);
   return finalParams.mock.calls[0]![0] as Record<string, unknown>;
 }
 

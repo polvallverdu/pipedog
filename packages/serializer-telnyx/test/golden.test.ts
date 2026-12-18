@@ -6,11 +6,14 @@
  * TelnyxFrameSerializer produced for the same inputs
  * (tools/golden/serializers.py).
  *
- * Without resampling (pipeline at 8 kHz) the audio must be byte-identical. With
- * resampling, upstream runs libsoxr and we run `@pipedog/resampler-wasm`, whose
- * presets carry libsoxr's names but are not bit-identical, so the resampled
- * audio is compared after aligning the two streams (their filter delays
- * differ), by signal-to-noise ratio.
+ * With the pipeline at 8 kHz no resampling happens.
+ * Audio that is not resampled is byte-identical. Where it is
+ * resampled, upstream runs its native Sinc resampler (pipecat-resampler) and we
+ * run the TypeScript port of it (`@pipedog/core/audio/resamplers/sinc_filter`).
+ * They agree to within a least-significant bit per sample and a one-sample
+ * difference in where the 20 ms chunks fall, so the resampled audio is
+ * compared after alignment, by signal-to-noise ratio (70 dB; it measures
+ * 83 dB and above).
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -32,6 +35,16 @@ import { TelnyxFrameSerializer } from "../src/telnyx.ts";
 import golden from "./fixtures/golden.json";
 
 type Any = any;
+
+/** The single payload or frame of a serialize()/deserialize() list, or null when it is empty. */
+function one<T>(items: T[]): T | null {
+  expect(items.length).toBeLessThanOrEqual(1);
+  return items[0] ?? null;
+}
+const ser = async (s: { serialize(f: Any): Promise<Any[]> }, f: Any): Promise<Any> =>
+  one(await s.serialize(f));
+const deser = async (s: { deserialize(d: Any): Promise<Any[]> }, d: Any): Promise<Any> =>
+  one(await s.deserialize(d));
 
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
 const toHex = (bytes: Uint8Array) =>
@@ -112,7 +125,8 @@ describe("telnyx golden vectors: audio", () => {
       const step = 320;
       const messages: (string | null)[] = [];
       for (let i = 0; i < src.length; i += step) {
-        const out = await encoder.serialize(
+        const out = await ser(
+          encoder,
           new OutputAudioRawFrame({
             audio: src.slice(i, i + step),
             sampleRate: 8000,
@@ -129,7 +143,7 @@ describe("telnyx golden vectors: audio", () => {
       const chunks: Uint8Array[] = [];
       const ours: (string | null)[] = [];
       for (const message of c.mediaMessages as string[]) {
-        const frame = await serializer.deserialize(message);
+        const frame = await deser(serializer, message);
         ours.push(frame ? toHex((frame as Any).audio) : null);
         if (frame) {
           expect((frame as Any).sampleRate).toEqual(c.rate);
@@ -147,9 +161,8 @@ describe("telnyx golden vectors: audio", () => {
         ),
       );
       const { snr } = alignedSnr(ref, int16(concat(chunks)));
-      // Two VHQ-class resamplers of the same 8 kHz input agree to well
-      // 50 dB here; the mu-law/A-law decode itself is exact.
-      expect(snr).toBeGreaterThan(45);
+      // The mu-law/A-law decode itself is exact; only the resampling differs.
+      expect(snr).toBeGreaterThan(70);
     });
 
     test(`${name}: serialize pipeline audio`, async () => {
@@ -159,7 +172,8 @@ describe("telnyx golden vectors: audio", () => {
       const ours: (string | null)[] = [];
       for (let i = 0; i < pcm.length; i += step) {
         ours.push(
-          (await serializer.serialize(
+          (await ser(
+            serializer,
             new OutputAudioRawFrame({
               audio: pcm.slice(i, i + step),
               sampleRate: c.rate,
@@ -182,13 +196,13 @@ describe("telnyx golden vectors: audio", () => {
         for (const m of messages) {
           if (m === null) continue;
           expect(ulawOrAlawPayload(m).length).toBeGreaterThan(0);
-          out.push(((await decoder.deserialize(m)) as Any).audio);
+          out.push(((await deser(decoder, m)) as Any).audio);
         }
         return int16(concat(out));
       };
       const { snr } = alignedSnr(await decode(c.serialized), await decode(ours));
       // About 39 dB, bounded by the 8-bit companding noise of the two encodings.
-      expect(snr).toBeGreaterThan(35);
+      expect(snr).toBeGreaterThan(70);
     });
   }
 });
@@ -197,7 +211,7 @@ describe("telnyx golden vectors: events and messages", () => {
   for (const { input, frame: expected } of golden.events as Any[]) {
     test(`deserialize ${input}`, async () => {
       const serializer = await makeSerializer("PCMU", 16000);
-      const frame = await serializer.deserialize(input);
+      const frame = await deser(serializer, input);
       if (expected === null) {
         expect(frame).toBeNull();
       } else if (expected.type === "InputDTMFFrame") {
@@ -223,9 +237,9 @@ describe("telnyx golden vectors: events and messages", () => {
         frame = new OutputTransportMessageFrame({ message: input.message });
       else frame = new OutputTransportMessageUrgentFrame({ message: input.message });
       if (isError) {
-        await expect(serializer.serialize(frame)).rejects.toThrow("object has no attribute 'get'");
+        await expect(ser(serializer, frame)).rejects.toThrow("object has no attribute 'get'");
       } else {
-        expect(await serializer.serialize(frame)).toEqual(out);
+        expect(await ser(serializer, frame)).toEqual(out);
       }
     });
   }
@@ -282,8 +296,8 @@ describe("telnyx golden vectors: hang-up REST call", () => {
           callControlId: "v3:call/ctrl id",
           apiKey: "KEY_123",
         });
-        expect(await serializer.serialize(new EndFrame())).toEqual(h.serializeEnd);
-        expect(await serializer.serialize(new CancelFrame())).toEqual(h.serializeCancelAfter);
+        expect(await ser(serializer, new EndFrame())).toEqual(h.serializeEnd);
+        expect(await ser(serializer, new CancelFrame())).toEqual(h.serializeCancelAfter);
       } finally {
         remove();
       }

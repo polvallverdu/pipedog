@@ -361,7 +361,7 @@ describe("streamable HTTP", () => {
         results.push(result);
       },
     });
-    expect(String(results[0])).toContain("Error calling mcp tool add:");
+    expect(String(results[0])).toContain("Error calling MCP tool add:");
   });
 
   test("an unreachable server fails tools() with the cause", async () => {
@@ -445,7 +445,7 @@ describe("stdio", () => {
     await call(); // finds the connection gone: the model reads the error
     await call(); // connects again
     expect(results[0]).toBe("3");
-    expect(String(results[1])).toContain("Error calling mcp tool add:");
+    expect(String(results[1])).toContain("Error calling MCP tool add:");
     expect(results[2]).toBe("3");
   });
 });

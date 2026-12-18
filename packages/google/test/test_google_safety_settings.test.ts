@@ -9,12 +9,13 @@
 import { expect, test } from "bun:test";
 
 import { HarmBlockThreshold, HarmCategory, type SafetySetting } from "@google/genai";
+import { LLMContextFrame, LLMUpdateSettingsFrame } from "@pipedog/core/frames/frames";
+import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
+import { runTest } from "@pipedog/core/tests/utils";
 import { isGiven } from "@pipedog/core/utils/types";
 
-import { GoogleLLMService, GoogleLLMSettings } from "../src/llm.ts";
-
-// Access to protected members (`_buildGenerationParams`, `_settings`), as upstream does.
-type Internals = any;
+import { GoogleLLMService, type GoogleLLMServiceOptions, GoogleLLMSettings } from "../src/llm.ts";
+import { FakeGenaiModels, googleLlmService } from "./google_llm_helpers.ts";
 
 function _safetySetting(
   category: HarmCategory = HarmCategory.HARM_CATEGORY_HATE_SPEECH,
@@ -23,37 +24,28 @@ function _safetySetting(
   return { category, threshold };
 }
 
-test("test_safety_settings_omitted_by_default", () => {
-  // Generation params carry no safety_settings key unless configured.
-  const service: Internals = new GoogleLLMService({ apiKey: "test-key" });
+/** The generation config a one-shot request carries. */
+async function _sentConfig(options: Partial<GoogleLLMServiceOptions> = {}): Promise<any> {
+  const models = new FakeGenaiModels();
+  const service = googleLlmService(models, options);
 
-  const params = service._buildGenerationParams();
+  await service.runInference(new LLMContext());
 
-  expect("safety_settings" in params).toBe(false);
+  return models.requests[models.requests.length - 1]!.config;
+}
+
+test("test_safety_settings_omitted_by_default", async () => {
+  // Requests carry no safety settings unless configured.
+  const config = await _sentConfig();
+
+  expect(config.safetySettings ?? null).toBeNull();
 });
 
-test("test_safety_settings_passed_to_generation_params", () => {
-  // Configured safety settings reach the generation params verbatim.
-  const safety = [_safetySetting()];
-  const service: Internals = new GoogleLLMService({
-    apiKey: "test-key",
-    settings: new GoogleLLMService.Settings({ safetySettings: safety }),
-  });
-
-  const params = service._buildGenerationParams();
-
-  expect(params.safety_settings).toEqual(safety);
-});
-
-test("test_safety_settings_survive_config_construction", () => {
-  // The generation params build a GenerateContentConfig the SDK accepts.
-  const service: Internals = new GoogleLLMService({
-    apiKey: "test-key",
+test("test_safety_settings_sent_with_the_request", async () => {
+  // Configured safety settings reach the request's config.
+  const config = await _sentConfig({
     settings: new GoogleLLMService.Settings({ safetySettings: [_safetySetting()] }),
   });
-
-  // Upstream: `GenerateContentConfig(**service._build_generation_params())`.
-  const config = service._toGenerateContentConfig(service._buildGenerationParams());
 
   expect(config.safetySettings).not.toBeNull();
   expect(config.safetySettings).toBeDefined();
@@ -61,19 +53,26 @@ test("test_safety_settings_survive_config_construction", () => {
   expect(config.safetySettings[0].threshold).toBe(HarmBlockThreshold.BLOCK_LOW_AND_ABOVE);
 });
 
-test("test_safety_settings_updated_at_runtime", () => {
+test("test_safety_settings_updated_at_runtime", async () => {
   // A settings delta replaces the safety settings on the live service.
-  const service: Internals = new GoogleLLMService({
-    apiKey: "test-key",
+  const models = new FakeGenaiModels();
+  const service = googleLlmService(models, {
     settings: new GoogleLLMService.Settings({ safetySettings: [_safetySetting()] }),
   });
   const updated = [
     _safetySetting(HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, HarmBlockThreshold.BLOCK_NONE),
   ];
 
-  service._settings.applyUpdate(new GoogleLLMService.Settings({ safetySettings: updated }));
+  await runTest(service, {
+    framesToSend: [
+      new LLMUpdateSettingsFrame({
+        delta: new GoogleLLMService.Settings({ safetySettings: updated }),
+      }),
+      new LLMContextFrame({ context: new LLMContext() }),
+    ],
+  });
 
-  expect(service._buildGenerationParams().safety_settings).toEqual(updated);
+  expect(models.requests[models.requests.length - 1]!.config.safetySettings).toEqual(updated);
 });
 
 test("test_from_mapping_coerces_dict_entries", () => {

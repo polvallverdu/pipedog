@@ -6,13 +6,19 @@
 
 import { afterEach, expect, mock, test } from "bun:test";
 
-import type { ErrorFrame, Frame } from "@pipedog/core/frames/frames";
+import { Event } from "@pipedog/asyncio";
+import {
+  ErrorFrame,
+  InputAudioRawFrame,
+  STTUpdateSettingsFrame,
+} from "@pipedog/core/frames/frames";
 import * as websocketServiceModule from "@pipedog/core/services/websocket_service";
 import {
   State,
   type WebsocketClientConnection,
   type WebsocketConnectOptions,
 } from "@pipedog/core/services/websocket_service";
+import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
 import { ErrorCategory } from "@pipedog/core/utils/errors";
 
 import { CartesiaSTTService, type CartesiaSTTServiceOptions } from "../src/stt.ts";
@@ -34,17 +40,93 @@ afterEach(() => {
   mock.module("@pipedog/core/services/websocket_service", () => originalWebsocketServiceModule);
 });
 
+/** A Cartesia connection that records what is sent and stays open until closed. */
 class _FakeWebsocket {
-  state: State;
-  send: ReturnType<typeof mock>;
+  url: string;
+  headers: Record<string, string>;
+  state: State = State.OPEN;
+  response: unknown = null;
+  sent: (string | Uint8Array)[] = [];
+  failedSends: number;
+  closed = new Event();
 
-  constructor(options: { state?: State; sendSideEffect?: Error | null } = {}) {
-    this.state = options.state ?? State.OPEN;
-    const sideEffect = options.sendSideEffect ?? null;
-    this.send = mock(async (..._args: unknown[]) => {
-      if (sideEffect) throw sideEffect;
-    });
+  constructor(
+    url: string,
+    headers: Record<string, string>,
+    options: { failedSends?: number } = {},
+  ) {
+    this.url = url;
+    this.headers = headers;
+    this.failedSends = options.failedSends ?? 0;
   }
+
+  /** `urllib.parse.parse_qs`: query parameter name -> list of values. */
+  get query(): Record<string, string[]> {
+    const result: Record<string, string[]> = {};
+    for (const [key, value] of new URL(this.url).searchParams) {
+      const values = result[key] ?? [];
+      values.push(value);
+      result[key] = values;
+    }
+    return result;
+  }
+
+  get audio(): Uint8Array[] {
+    return this.sent.filter((message): message is Uint8Array => message instanceof Uint8Array);
+  }
+
+  async send(message: string | Uint8Array): Promise<void> {
+    if (this.failedSends) {
+      this.failedSends -= 1;
+      throw new Error("websocket closed");
+    }
+    this.sent.push(message);
+  }
+
+  async ping(): Promise<void> {}
+
+  async close(): Promise<void> {
+    this.state = State.CLOSED;
+    this.closed.set();
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<string | Uint8Array> {
+    return {
+      next: async () => {
+        await this.closed.wait();
+        return { done: true, value: undefined };
+      },
+    };
+  }
+}
+
+/** Stands in for `websocket_connect`, failing or opening fake connections. */
+class _FakeCartesia {
+  error: Error | null;
+  failedSends: number;
+  connections: _FakeWebsocket[] = [];
+
+  constructor(options: { error?: Error | null; failedSends?: number } = {}) {
+    this.error = options.error ?? null;
+    this.failedSends = options.failedSends ?? 0;
+  }
+
+  connect = async (url: string, options: WebsocketConnectOptions = {}): Promise<unknown> => {
+    if (this.error) throw this.error;
+    const websocket = new _FakeWebsocket(url, options.additionalHeaders ?? {}, {
+      failedSends: this.failedSends,
+    });
+    this.connections.push(websocket);
+    return websocket as unknown as WebsocketClientConnection;
+  };
+}
+
+function _fakeCartesia(
+  options: { error?: Error | null; failedSends?: number } = {},
+): _FakeCartesia {
+  const fake = new _FakeCartesia(options);
+  setWebsocketConnect(fake.connect);
+  return fake;
 }
 
 /**
@@ -67,235 +149,174 @@ function _websocketRejection(statusCode: number): InvalidStatus {
   return new InvalidStatus({ status_code: statusCode });
 }
 
-// Test access to protected members, as the Python tests do.
-type Internals = {
-  _websocket: WebsocketClientConnection | null;
-  _sampleRate: number;
-  _settings: InstanceType<typeof CartesiaSTTService.Settings>;
-  _requestReconnect: () => Promise<void>;
-  _updateSettings: (delta: unknown) => Promise<Record<string, unknown>>;
-  _connectWebsocket: () => Promise<void>;
-  pushFrame: (frame: Frame, ...args: unknown[]) => Promise<void>;
-};
-
-function internals(service: CartesiaSTTService): Internals {
-  return service as unknown as Internals;
+function _audio(): InputAudioRawFrame {
+  const audio = new Uint8Array(320);
+  for (let i = 0; i < audio.length; i += 2) audio[i] = 1;
+  return new InputAudioRawFrame({ audio, sampleRate: 16000, numChannels: 1 });
 }
 
-test("test_cartesia_connect_failure_clears_stale_websocket", async () => {
-  setWebsocketConnect(async () => {
-    throw new Error("connection failed");
-  });
-
-  const service = new CartesiaSTTService({ apiKey: "test-key", sampleRate: 16000 });
-  internals(service)._websocket = new _FakeWebsocket({
-    state: State.CLOSED,
-  }) as unknown as WebsocketClientConnection;
-
-  await internals(service)._connectWebsocket();
-
-  expect(internals(service)._websocket).toBeNull();
-});
-
-/** Stub out the websocket connect and capture the URL it's called with. */
-function _captureConnectUrl(): { url?: string; headers?: Record<string, string> } {
-  const captured: { url?: string; headers?: Record<string, string> } = {};
-
-  setWebsocketConnect(async (url, options = {}) => {
-    captured.url = url;
-    captured.headers = options.additionalHeaders;
-    return new _FakeWebsocket();
-  });
-  return captured;
-}
-
-function _connectedService(options: Partial<CartesiaSTTServiceOptions> = {}): CartesiaSTTService {
+/** Run the service through a pipeline and return the connection it opened. */
+async function _connect(options: Partial<CartesiaSTTServiceOptions> = {}): Promise<_FakeWebsocket> {
+  const fake = _fakeCartesia();
   const service = new CartesiaSTTService({ apiKey: "test-key", sampleRate: 16000, ...options });
-  // sample_rate is normally set from StartFrame, which these tests skip.
-  internals(service)._sampleRate = 16000;
-  return service;
-}
 
-/** `urllib.parse.parse_qs`: query parameter name -> list of values. */
-function parseQs(query: string): Record<string, string[]> {
-  const result: Record<string, string[]> = {};
-  for (const [key, value] of new URLSearchParams(query)) {
-    const values = result[key] ?? [];
-    values.push(value);
-    result[key] = values;
-  }
-  return result;
+  await runTest(service, { framesToSend: [] });
+
+  expect(fake.connections.length).toBe(1);
+  return fake.connections[0]!;
 }
 
 test("test_cartesia_connect_websocket_url_includes_keyterm", async () => {
-  const captured = _captureConnectUrl();
-
-  const service = _connectedService({
+  const websocket = await _connect({
     settings: new CartesiaSTTService.Settings({ model: "ink-2", keyterm: ["Cartesia", "Ink 2"] }),
   });
 
-  await internals(service)._connectWebsocket();
-
-  const parsed = new URL(captured.url!);
-  const query = parseQs(parsed.search);
+  const parsed = new URL(websocket.url);
   expect(parsed.protocol).toEqual("wss:");
   expect(parsed.host).toEqual("api.cartesia.ai");
   expect(parsed.pathname).toEqual("/stt/websocket");
-  expect(query.model).toEqual(["ink-2"]);
-  expect(query.sample_rate).toEqual(["16000"]);
-  expect(query.keyterm).toEqual(["Cartesia", "Ink 2"]);
-  expect(captured.headers!["X-API-Key"]).toEqual("test-key");
+  expect(websocket.query.model).toEqual(["ink-2"]);
+  expect(websocket.query.sample_rate).toEqual(["16000"]);
+  expect(websocket.query.keyterm).toEqual(["Cartesia", "Ink 2"]);
+  expect(websocket.headers["X-API-Key"]).toEqual("test-key");
 });
 
 test("test_cartesia_connect_websocket_url_encodes_keyterm_spaces_as_percent_20", async () => {
-  const captured = _captureConnectUrl();
-
-  const service = _connectedService({
+  const websocket = await _connect({
     settings: new CartesiaSTTService.Settings({ model: "ink-2", keyterm: ["Ink 2"] }),
   });
 
-  await internals(service)._connectWebsocket();
-
-  expect(captured.url).toContain("keyterm=Ink%202");
+  expect(websocket.url).toContain("keyterm=Ink%202");
 });
 
 test("test_cartesia_connect_websocket_url_includes_keyterm_for_ink_preview", async () => {
-  const captured = _captureConnectUrl();
-
-  const service = _connectedService({
+  const websocket = await _connect({
     settings: new CartesiaSTTService.Settings({ model: "ink-preview", keyterm: ["Cartesia"] }),
   });
 
-  await internals(service)._connectWebsocket();
-
-  const query = parseQs(new URL(captured.url!).search);
-  expect(query.model).toEqual(["ink-preview"]);
-  expect(query.keyterm).toEqual(["Cartesia"]);
+  expect(websocket.query.model).toEqual(["ink-preview"]);
+  expect(websocket.query.keyterm).toEqual(["Cartesia"]);
 });
 
 test("test_cartesia_connect_websocket_url_omits_keyterm_when_not_set", async () => {
-  const captured = _captureConnectUrl();
+  const websocket = await _connect();
 
-  const service = _connectedService();
-
-  await internals(service)._connectWebsocket();
-
-  const query = parseQs(new URL(captured.url!).search);
-  expect("keyterm" in query).toBe(false);
+  expect("keyterm" in websocket.query).toBe(false);
 });
 
 test("test_cartesia_connect_websocket_url_omits_keyterm_for_non_ink_2_model", async () => {
-  const captured = _captureConnectUrl();
-
-  const service = _connectedService({
+  const websocket = await _connect({
     settings: new CartesiaSTTService.Settings({ keyterm: ["Cartesia"] }),
   });
 
-  await internals(service)._connectWebsocket();
+  expect(websocket.query.model).toEqual(["ink-whisper"]);
+  expect("keyterm" in websocket.query).toBe(false);
+});
 
-  const query = parseQs(new URL(captured.url!).search);
-  expect(query.model).toEqual(["ink-whisper"]);
-  expect("keyterm" in query).toBe(false);
+test("test_cartesia_connect_websocket_url_includes_finalization_settings", async () => {
+  const websocket = await _connect({
+    settings: new CartesiaSTTService.Settings({ minVolume: 0.1, maxSilenceDurationSecs: 2.5 }),
+  });
+
+  expect(websocket.query.min_volume).toEqual(["0.1"]);
+  expect(websocket.query.max_silence_duration_secs).toEqual(["2.5"]);
+});
+
+test("test_cartesia_connect_websocket_url_omits_finalization_settings_when_not_set", async () => {
+  const websocket = await _connect();
+
+  expect("min_volume" in websocket.query).toBe(false);
+  expect("max_silence_duration_secs" in websocket.query).toBe(false);
+});
+
+test("test_cartesia_connect_websocket_url_omits_finalization_for_non_ink_whisper_model", async () => {
+  const websocket = await _connect({
+    settings: new CartesiaSTTService.Settings({ model: "ink-2", minVolume: 0.1 }),
+  });
+
+  expect(websocket.query.model).toEqual(["ink-2"]);
+  expect("min_volume" in websocket.query).toBe(false);
 });
 
 test("test_cartesia_connect_websocket_url_clamps_keyterms_to_limits", async () => {
-  const captured = _captureConnectUrl();
-
-  const service = _connectedService({
+  const websocket = await _connect({
     settings: new CartesiaSTTService.Settings({
       model: "ink-2",
       keyterm: Array.from({ length: 150 }, (_, i) => `term${i}`),
     }),
   });
 
-  await internals(service)._connectWebsocket();
-
-  const query = parseQs(new URL(captured.url!).search);
-  expect(query.keyterm).toEqual(Array.from({ length: 100 }, (_, i) => `term${i}`));
+  expect(websocket.query.keyterm).toEqual(Array.from({ length: 100 }, (_, i) => `term${i}`));
 });
 
 test("test_cartesia_connect_websocket_url_clamps_keyterms_to_character_budget", async () => {
-  const captured = _captureConnectUrl();
-
-  const service = _connectedService({
+  const websocket = await _connect({
     settings: new CartesiaSTTService.Settings({
       model: "ink-2",
       keyterm: ["a".repeat(700), "b".repeat(700), "c"],
     }),
   });
 
-  await internals(service)._connectWebsocket();
-
-  const query = parseQs(new URL(captured.url!).search);
-  expect(query.keyterm).toEqual(["a".repeat(700)]);
+  expect(websocket.query.keyterm).toEqual(["a".repeat(700)]);
 });
 
 test("test_cartesia_update_keyterm_reconnects", async () => {
-  _captureConnectUrl();
-
-  const service = _connectedService({
+  const fake = _fakeCartesia();
+  const service = new CartesiaSTTService({
+    apiKey: "test-key",
+    sampleRate: 16000,
     settings: new CartesiaSTTService.Settings({ model: "ink-2", keyterm: ["Cartesia"] }),
   });
-  const reconnect = mock(async () => {});
-  internals(service)._requestReconnect = reconnect;
 
-  await internals(service)._updateSettings(new CartesiaSTTService.Settings({ keyterm: ["Ink 2"] }));
+  await runTest(service, {
+    framesToSend: [
+      new STTUpdateSettingsFrame({
+        delta: new CartesiaSTTService.Settings({ keyterm: ["Ink 2"] }),
+      }),
+    ],
+  });
 
-  expect(internals(service)._settings.keyterm).toEqual(["Ink 2"]);
-  expect(reconnect).toHaveBeenCalledTimes(1);
+  expect(service.settings.keyterm).toEqual(["Ink 2"]);
+  expect(fake.connections.map((websocket) => websocket.query.keyterm)).toEqual([
+    ["Cartesia"],
+    ["Ink 2"],
+  ]);
 });
 
-test("test_cartesia_run_stt_logs_send_failure_without_clearing_websocket", async () => {
+test("test_cartesia_run_stt_keeps_the_websocket_after_a_send_failure", async () => {
+  const fake = _fakeCartesia({ failedSends: 1 });
   const service = new CartesiaSTTService({ apiKey: "test-key", sampleRate: 16000 });
-  const websocket = new _FakeWebsocket({
-    sendSideEffect: new Error("websocket closed"),
-  }) as unknown as WebsocketClientConnection;
-  internals(service)._websocket = websocket;
 
-  for await (const _ of service.runStt(new Uint8Array(160))) {
-    // drain
-  }
+  await runTest(service, { framesToSend: [_audio(), new SleepFrame({ sleep: 0.05 }), _audio()] });
 
-  expect(internals(service)._websocket).toBe(websocket);
+  expect(fake.connections.length).toBe(1);
+  expect(fake.connections[0]!.audio).toEqual([_audio().audio]);
 });
 
 test("test_cartesia_rejected_api_key_makes_the_service_unusable", async () => {
-  setWebsocketConnect(async () => {
-    throw _websocketRejection(401);
-  });
-
+  _fakeCartesia({ error: _websocketRejection(401) });
   const service = new CartesiaSTTService({ apiKey: "wrong-key", sampleRate: 16000 });
 
-  await internals(service)._connectWebsocket();
+  await runTest(service, { framesToSend: [] });
 
   expect(service.isUsable).toBe(false);
 });
 
 test("test_cartesia_server_error_leaves_the_service_usable", async () => {
-  setWebsocketConnect(async () => {
-    throw _websocketRejection(503);
-  });
-
+  _fakeCartesia({ error: _websocketRejection(503) });
   const service = new CartesiaSTTService({ apiKey: "test-key", sampleRate: 16000 });
 
-  await internals(service)._connectWebsocket();
+  await runTest(service, { framesToSend: [] });
 
   expect(service.isUsable).toBe(true);
 });
 
 test("test_cartesia_classifies_the_rejection", async () => {
-  setWebsocketConnect(async () => {
-    throw _websocketRejection(401);
-  });
-
+  _fakeCartesia({ error: _websocketRejection(401) });
   const service = new CartesiaSTTService({ apiKey: "wrong-key", sampleRate: 16000 });
 
-  const errors: Frame[] = [];
-  internals(service).pushFrame = mock(async (frame: Frame, ..._a: unknown[]) => {
-    errors.push(frame);
-  });
+  const [, up] = await runTest(service, { framesToSend: [] });
 
-  await internals(service)._connectWebsocket();
-
-  expect((errors[0] as ErrorFrame).category).toBe(ErrorCategory.AUTHENTICATION);
+  const errors = up.filter((frame): frame is ErrorFrame => frame instanceof ErrorFrame);
+  expect(errors[0]!.category).toBe(ErrorCategory.AUTHENTICATION);
 });

@@ -7,21 +7,19 @@
 /**
  * Tests for SimliVideoService: Trinity-2 framing and the audio it animates from.
  *
- * `av` and `simli` are optional extras the test environment doesn't install,
- * so they are stubbed: the av fakes pass audio through unchanged, and the fake
- * Simli client echoes the audio it is sent back as the avatar's voice.
- *
- * Upstream stubs them by replacing `sys.modules` entries before importing
- * `pipecat.services.simli.video`. Here the same fakes are handed to the
- * service through its `sdk` option (`{ AudioFrame, AudioResampler,
- * CameraSetting, SimliClient, SimliConfig }`), the seam where the port loads
- * those dependencies. The service module lives in its own (not yet ported)
- * package, `@pipedog/simli`; it is loaded with a dynamic import, and while it
- * is unported its tests are `test.todo` naming it.
+ * Upstream stubs `av` and `simli` (optional extras) in `sys.modules`: the av
+ * fakes pass audio through unchanged, and the fake Simli client echoes the
+ * audio it is sent back as the avatar's voice. Here there is no SDK to stub:
+ * the service takes its Simli client from the `createClient` option, so the
+ * fake client (with a `_SimliConfig` mirroring the SDK's) is built there, and
+ * the service's stream resamplers, which stand in for av's, are replaced with
+ * pass-through ones.
  */
 
 import { describe, expect, test } from "bun:test";
 import { Event, Queue } from "@pipedog/asyncio";
+import type { SimliAudioFrame, SimliVideoFrame } from "../../simli/src/video.ts";
+import * as simliVideoModule from "../../simli/src/video.ts";
 import {
   type Frame,
   InterruptionFrame,
@@ -34,32 +32,10 @@ import {
 } from "../src/frames/frames.ts";
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
 
-// The service module lives in its own (not yet ported) package.
 type AnyModule = any;
 
-const SIMLI_VIDEO = {
-  name: "pipecat.services.simli.video",
-  path: "../../simli/src/video.ts",
-} as const;
-
-async function importOrNull(path: string): Promise<AnyModule | null> {
-  try {
-    return await import(path);
-  } catch {
-    return null;
-  }
-}
-
-const simliVideoModule: AnyModule | null = await importOrNull(SIMLI_VIDEO.path);
-
-/** A `test` when the service module loaded, else a `test.todo` naming it. */
-function testWithSimli(name: string, fn: () => Promise<void> | void): void {
-  if (simliVideoModule) {
-    test(name, fn);
-  } else {
-    test.todo(`${name} — unported module: ${SIMLI_VIDEO.name} (packages/simli/src/video.ts)`, fn);
-  }
-}
+/** `test`: the service module is ported (packages/simli). */
+const testWithSimli = test;
 
 /** 160 int16 samples of 1000, little-endian. */
 const SPEECH = (() => {
@@ -68,47 +44,16 @@ const SPEECH = (() => {
 })();
 const SILENCE = new Uint8Array(320);
 
-function int16(data: Uint8Array): Int16Array {
-  const copy = data.slice();
-  return new Int16Array(copy.buffer, 0, copy.length / 2);
-}
-
-class _FakeAudioFrame {
-  _array: Int16Array;
-  layout: string;
-  sampleRate = 0;
-
-  constructor(array: Int16Array, layout: string) {
-    this._array = array;
-    this.layout = layout;
-  }
-
-  static fromNdarray(array: Int16Array, layout: string): _FakeAudioFrame {
-    return new _FakeAudioFrame(array, layout);
-  }
-
-  toNdarray(): Int16Array {
-    return this._array;
-  }
-}
-
-class _FakeAudioResampler {
-  layout: string;
-  rate: number;
-
-  constructor(_format: string, layout: string, rate: number) {
-    this.layout = layout;
-    this.rate = rate;
-  }
-
-  resample(frame: _FakeAudioFrame | null): _FakeAudioFrame[] {
-    return frame === null ? [] : [frame];
-  }
-}
+/** Passes audio through unchanged, like upstream's av resampler stub. */
+const _identityResampler = {
+  async resample(audio: Uint8Array): Promise<Uint8Array> {
+    return audio;
+  },
+};
 
 interface FakeSimliClientOptions {
   apiKey: string;
-  config: _SimliConfig;
+  config: Record<string, any>;
   simliURL: string;
   enableSFU: boolean;
 }
@@ -122,7 +67,12 @@ class _FakeSimliClient {
   _echo = new Queue<Uint8Array>();
 
   constructor(options: FakeSimliClientOptions) {
-    this.config = options.config;
+    // The service's session request, through the SDK's SimliConfig.
+    const { camera, ...rest } = options.config;
+    this.config = new _SimliConfig({
+      ...(rest as _SimliConfigOptions),
+      camera: camera ? new _CameraSetting(camera) : null,
+    });
   }
 
   async start(): Promise<this> {
@@ -147,16 +97,16 @@ class _FakeSimliClient {
     this.bufferClears += 1;
   }
 
-  async *getAudioStreamIterator(): AsyncGenerator<_FakeAudioFrame> {
+  async *getAudioStreamIterator(): AsyncGenerator<SimliAudioFrame> {
     while (true) {
       const data = await this._echo.get();
-      yield new _FakeAudioFrame(int16(data), "mono");
+      yield { data, sampleRate: 24000, numChannels: 1 };
     }
   }
 
-  async *getVideoStreamIterator(_targetFormat = "rgb24"): AsyncGenerator<unknown> {
+  async *getVideoStreamIterator(_targetFormat = "rgb24"): AsyncGenerator<SimliVideoFrame> {
     await new Event().wait();
-    yield undefined;
+    yield _videoFrame();
   }
 }
 
@@ -186,7 +136,7 @@ function asdict(obj: object): Record<string, unknown> {
   return out;
 }
 
-interface SimliConfigOptions {
+interface _SimliConfigOptions {
   faceId: string;
   handleSilence?: boolean;
   maxSessionLength?: number;
@@ -216,7 +166,7 @@ class _SimliConfig {
   background_id: string | null;
   foreground_id: string | null;
 
-  constructor(options: SimliConfigOptions) {
+  constructor(options: _SimliConfigOptions) {
     this.faceId = options.faceId;
     this.handleSilence = options.handleSilence ?? true;
     this.maxSessionLength = options.maxSessionLength ?? 600;
@@ -236,22 +186,8 @@ class _SimliConfig {
   }
 }
 
-class _FakeVideoFrame {
-  width = 2;
-  height = 2;
-  pts = 0;
-
-  toRgb(): this {
-    return this;
-  }
-
-  toImage(): this {
-    return this;
-  }
-
-  tobytes(): Uint8Array {
-    return new Uint8Array(12);
-  }
+function _videoFrame(): SimliVideoFrame {
+  return { data: new Uint8Array(12), width: 2, height: 2, pts: 0 };
 }
 
 /** Like Simli with handleSilence: idle video and silence from the moment it connects. */
@@ -263,33 +199,27 @@ class _IdleStreamingSimliClient extends _FakeSimliClient {
     }
   }
 
-  override async *getVideoStreamIterator(_targetFormat = "rgb24"): AsyncGenerator<unknown> {
+  override async *getVideoStreamIterator(_targetFormat = "rgb24"): AsyncGenerator<SimliVideoFrame> {
     for (let i = 0; i < 3; i++) {
-      yield new _FakeVideoFrame();
+      yield _videoFrame();
     }
     await new Event().wait();
   }
 }
 
-/** The stubbed `av` and `simli` modules upstream puts in `sys.modules`. */
-function _sdk(clientClass: typeof _FakeSimliClient = _FakeSimliClient) {
-  return {
-    AudioFrame: _FakeAudioFrame,
-    AudioResampler: _FakeAudioResampler,
-    CameraSetting: _CameraSetting,
-    SimliClient: clientClass,
-    SimliConfig: _SimliConfig,
-  };
-}
-
-/** The `simli_video` fixture: builds services with the fake SDK. */
+/** The `simli_video` fixture: builds services with the fake Simli client. */
 function simliVideo(clientClass: typeof _FakeSimliClient = _FakeSimliClient) {
   const module = simliVideoModule as AnyModule;
-  const sdk = _sdk(clientClass);
   return {
     SimliVideoService: module.SimliVideoService,
     create(options: Record<string, unknown>): AnyModule {
-      return new module.SimliVideoService({ ...options, sdk });
+      const service = new module.SimliVideoService({
+        ...options,
+        createClient: (clientOptions: FakeSimliClientOptions) => new clientClass(clientOptions),
+      });
+      service._simliResampler = _identityResampler;
+      service._pipecatResampler = _identityResampler;
+      return service;
     },
   };
 }

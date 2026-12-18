@@ -70,7 +70,7 @@ const transcriptions = (frames: Frame[]) =>
   frames.filter((f) => f instanceof InterimTranscriptionFrame || f instanceof TranscriptionFrame);
 
 describe("GeminiSTTService over @google/genai Live", () => {
-  test("gemini-3.5-transcribe-live: setup, audio, stream end, transcriptions", async () => {
+  test("gemini-transcribe-live-1: setup, audio, stream end, transcriptions", async () => {
     server = startFakeGenaiServer({ onLiveMessage: transcriber() });
     const stt = new GeminiSTTService({
       apiKey: "test-key",
@@ -89,7 +89,7 @@ describe("GeminiSTTService over @google/genai Live", () => {
     expect(session.messages).toEqual([
       {
         setup: {
-          model: "models/gemini-3.5-transcribe-live",
+          model: "models/gemini-transcribe-live-1",
           generationConfig: { responseModalities: ["TEXT"] },
           inputAudioTranscription: { languageAuto: {} },
         },
@@ -122,7 +122,7 @@ describe("GeminiSTTService over @google/genai Live", () => {
     await runTest(stt, { framesToSend: utterance() });
     expect(server.sessions[0]!.messages[0]).toEqual({
       setup: {
-        model: "models/gemini-3.5-transcribe-live",
+        model: "models/gemini-transcribe-live-1",
         generationConfig: { responseModalities: ["TEXT"] },
         inputAudioTranscription: {
           languageHints: { languageCodes: ["es-ES", "en-US"] },

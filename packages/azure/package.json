@@ -56,5 +56,10 @@
       "src/pipecat/services/azure",
       "src/pipecat/adapters/llm/services/azure_voice_live_adapter.py"
     ]
+  },
+  "devDependencies": {
+    "@opentelemetry/api": "1.9.1",
+    "@opentelemetry/sdk-trace-base": "2.11.0",
+    "@pipedog/google": "workspace:*"
   }
 }

@@ -9,6 +9,7 @@ import { describe, expect, test } from "bun:test";
 import { VADParams } from "@pipedog/core/audio/vad/vad_analyzer";
 import {
   AggregatedTextFrame,
+  InterruptionFrame,
   LLMFullResponseEndFrame,
   LLMMessagesUpdateFrame,
   LLMTextFrame,
@@ -16,7 +17,7 @@ import {
   TextFrame,
   VADParamsUpdateFrame,
 } from "@pipedog/core/frames/frames";
-import { runTest } from "@pipedog/core/tests/utils";
+import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
 
 import { IVRProcessor, IVRStatus } from "../src/ivr_navigator.ts";
 
@@ -197,5 +198,24 @@ describe("TestIVRNavigation", () => {
       ],
       expectedUpFrames: [LLMMessagesUpdateFrame],
     });
+  });
+
+  test("test_interruption_discards_partial_response", async () => {
+    // Text and an open tag from an interrupted response don't leak into the next one.
+    const processor = makeProcessor();
+
+    const [downFrames] = await runTest(processor, {
+      framesToSend: [
+        new LLMTextFrame({ text: "<dtmf>" }),
+        new SleepFrame({ sleep: 0.1 }),
+        new InterruptionFrame(),
+        new SleepFrame({ sleep: 0.1 }),
+        new LLMTextFrame({ text: "Yes." }),
+        new LLMFullResponseEndFrame(),
+      ],
+      expectedDownFrames: [InterruptionFrame, AggregatedTextFrame, LLMFullResponseEndFrame],
+    });
+
+    expect((downFrames[1] as AggregatedTextFrame).text).toBe("Yes.");
   });
 });

@@ -28,7 +28,8 @@ describe("TestQuickstart", () => {
     expect(existsSync(join(project, "README.md"))).toBe(true);
     // The coding-agent guide comes with it.
     expect(existsSync(join(project, "AGENTS.md"))).toBe(true);
-    expect(existsSync(join(project, "CLAUDE.md"))).toBe(true);
+    // (Claude Code reads AGENTS.md natively: no CLAUDE.md pointer.)
+    expect(existsSync(join(project, "CLAUDE.md"))).toBe(false);
     // No Pipecat Cloud Dockerfile: that's the optional --dockerfile.
     expect(existsSync(join(project, "server", "Dockerfile"))).toBe(false);
   });

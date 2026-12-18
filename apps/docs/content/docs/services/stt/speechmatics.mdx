@@ -41,11 +41,11 @@ Runtime-updatable settings, passed as `settings: new SpeechmaticsSTTService.Sett
 | `model` | `"linden-1"` | Speechmatics model. |
 | `language`, `domain` | | Language and domain. |
 | `turnDetectionMode` | `EXTERNAL` | `VAD` hands turn detection to the server. |
-| `speakerActiveFormat` | `"{text}"` | Template with `{speaker_id}`, `{text}`, `{ts}`, `{lang}`. Applies live. |
+| `speakerFormat` | `null` | Template with `{speaker}`, `{text}`, `{speaker_number}`. Applies live. |
 | `enableDiarization`, `speakerSensitivity`, `maxSpeakers`, `preferCurrentSpeaker`, `knownSpeakers` | | Diarization. |
 | `additionalVocab`, `enablePartials`, `emitSentences`, `punctuationOverrides`, `transcriptFilteringConfig` | | Transcript shaping. |
 
-Changing any setting other than `speakerActiveFormat` reconnects.
+Changing any setting other than `speakerFormat` reconnects.
 
 ### Usage
 

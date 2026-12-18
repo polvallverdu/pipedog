@@ -19,7 +19,7 @@
 
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { createTask, sleep, type Task, waitFor } from "@pipedog/asyncio";
-import { EndFrame, type Frame, OutputAudioRawFrame } from "@pipedog/core/frames/frames";
+import { EndFrame, type Frame, OutputAudioRawFrame, TextFrame } from "@pipedog/core/frames/frames";
 import { Pipeline } from "@pipedog/core/pipeline/pipeline";
 import { PipelineParams, PipelineWorker } from "@pipedog/core/pipeline/worker";
 import type { FrameProcessor } from "@pipedog/core/processors/frame_processor";
@@ -72,18 +72,18 @@ function _freePort(): number {
 
 /** Serialize audio frames as their raw bytes and EndFrame as a marker. */
 class _RawAudioSerializer extends FrameSerializer {
-  async serialize(frame: Frame): Promise<SerializedData | null> {
+  async serialize(frame: Frame): Promise<SerializedData[]> {
     if (frame instanceof OutputAudioRawFrame) {
-      return frame.audio;
+      return [frame.audio];
     }
     if (frame instanceof EndFrame) {
-      return END_MARKER;
+      return [END_MARKER];
     }
-    return null;
+    return [];
   }
 
-  async deserialize(_data: SerializedData): Promise<Frame | null> {
-    return null;
+  async deserialize(_data: SerializedData): Promise<Frame[]> {
+    return [];
   }
 }
 
@@ -245,20 +245,20 @@ class _CoalescingSerializer extends FrameSerializer {
   _seen = 0;
 
   /** Emit the accumulated block on every third audio frame. */
-  async serialize(frame: Frame): Promise<SerializedData | null> {
+  async serialize(frame: Frame): Promise<SerializedData[]> {
     if (!(frame instanceof OutputAudioRawFrame)) {
-      return null;
+      return [];
     }
     this._seen += 1;
     if (this._seen % 3) {
-      return null;
+      return [];
     }
-    return concatBytes([frame.audio, frame.audio, frame.audio]);
+    return [concatBytes([frame.audio, frame.audio, frame.audio])];
   }
 
   /** Unused; only the output transport is exercised here. */
-  async deserialize(_data: SerializedData): Promise<Frame | null> {
-    return null;
+  async deserialize(_data: SerializedData): Promise<Frame[]> {
+    return [];
   }
 }
 
@@ -295,11 +295,22 @@ describe("TestWriteAudioFramePacesWrittenFrames", () => {
 
     const written: boolean[] = [];
     for (let i = 0; i < 9; i++) {
-      written.push(await output.writeAudioFrame(_audioFrame()));
+      written.push(await output.writeFrame(_audioFrame()));
     }
 
     expect(written).toEqual(Array(9).fill(true));
     expect(output._writeAudioSleep).toHaveBeenCalledTimes(9);
     expect(output._websocket.send).toHaveBeenCalledTimes(3);
+  });
+
+  test("test_every_payload_of_a_list_is_sent_in_order", async () => {
+    const serializer = new _CoalescingSerializer();
+    serializer.serialize = mock(async () => ["first", new TextEncoder().encode("second")]);
+    const output = _makeOutput(serializer);
+
+    expect(await output.writeFrame(new TextFrame({ text: "hello" }))).toBe(true);
+
+    const sent = output._websocket.send.mock.calls.map((call: unknown[]) => call[0]);
+    expect(sent).toEqual(["first", new TextEncoder().encode("second")]);
   });
 });

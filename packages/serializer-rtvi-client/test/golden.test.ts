@@ -16,14 +16,13 @@ import {
   OutputTransportMessageUrgentFrame,
   TextFrame,
 } from "@pipedog/core/frames/frames";
+import { pyJsonDumps } from "@pipedog/core/utils/py_json";
 import { RTVIClientSerializer } from "../src/rtvi_client.ts";
 import golden from "./fixtures/golden.json";
 
 type Any = any;
 
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
-
-const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 
 describe("rtvi client golden vectors", () => {
   test("serialize", async () => {
@@ -42,27 +41,20 @@ describe("rtvi client golden vectors", () => {
           numChannels: input.num_channels,
         });
       else frame = new TextFrame({ text: input.text });
-      expect(await serializer.serialize(frame)).toEqual(out);
+      expect(await serializer.serialize(frame)).toEqual(out === null ? [] : [out]);
     }
   });
 
-  for (const { input, frame: expected, error } of golden.deserialize as Any[]) {
+  for (const { input, frame: expected } of golden.deserialize as Any[]) {
     test(`deserialize ${input.slice(0, 90)}`, async () => {
-      if (error !== undefined) {
-        // Upstream raises AttributeError / TypeError; we raise a TypeError.
-        await expect(new RTVIClientSerializer().deserialize(input)).rejects.toThrow(TypeError);
-        return;
-      }
-      const frame = await new RTVIClientSerializer().deserialize(input);
+      const frames = await new RTVIClientSerializer().deserialize(input);
       if (expected == null) {
-        expect(frame).toBeNull();
+        expect(frames).toEqual([]);
         return;
       }
-      expect(frame?.constructor.name).toEqual(expected.type);
-      for (const [key, value] of Object.entries(expected)) {
-        if (key === "type") continue;
-        expect([key, (frame as Any)[camel(key)]]).toEqual([key, value]);
-      }
+      expect(frames).toHaveLength(1);
+      expect(frames[0]?.constructor.name).toEqual(expected.type);
+      expect(pyJsonDumps((frames[0] as Any).message)).toEqual(expected.message);
     });
   }
 });

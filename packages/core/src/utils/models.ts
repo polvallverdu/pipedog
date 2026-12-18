@@ -21,7 +21,7 @@ import { createTask, Lock, shield } from "@pipedog/asyncio";
 /** What identifies a model and its settings: a primitive, or an array of keys (a Python tuple). */
 export type ModelKey = string | number | boolean | null | undefined | readonly ModelKey[];
 
-const _models = new Map<string, unknown>();
+export const _models = new Map<string, unknown>();
 const _loading = new Lock();
 
 function keyOf(key: ModelKey): string {

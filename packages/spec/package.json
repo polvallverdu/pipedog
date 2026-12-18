@@ -36,5 +36,8 @@
     "upstream": [
       "src/pipecat/processors/frameworks/rtvi/spec"
     ]
+  },
+  "devDependencies": {
+    "ajv": "8.18.0"
   }
 }

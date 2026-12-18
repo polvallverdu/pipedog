@@ -95,10 +95,12 @@ export async function askQuestion(
   let questionSentAt = Number.POSITIVE_INFINITY;
   const answered = new Promise<void>((resolve) => {
     ws.onmessage = async (event) => {
-      const frame = await serializer.deserialize(new Uint8Array(event.data as ArrayBuffer));
-      if (frame instanceof InputAudioRawFrame && Date.now() >= questionSentAt) {
-        audioBytes += frame.audio.length;
-        if (audioBytes >= minAudioBytes) resolve();
+      const frames = await serializer.deserialize(new Uint8Array(event.data as ArrayBuffer));
+      for (const frame of frames) {
+        if (frame instanceof InputAudioRawFrame && Date.now() >= questionSentAt) {
+          audioBytes += frame.audio.length;
+          if (audioBytes >= minAudioBytes) resolve();
+        }
       }
     };
   });

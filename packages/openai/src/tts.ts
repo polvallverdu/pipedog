@@ -172,6 +172,12 @@ async function* iterBytes(
       const { done, value } = await abortable(reader.read());
       if (done) break;
       if (!value || value.length === 0) continue;
+      // No chunk size yet (an unstarted service reports 0): pass bytes through
+      // instead of spinning on an empty slice.
+      if (chunkSize <= 0) {
+        yield value;
+        continue;
+      }
       const merged = new Uint8Array(buffer.length + value.length);
       merged.set(buffer);
       merged.set(value, buffer.length);

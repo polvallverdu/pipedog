@@ -139,9 +139,11 @@ describe("get_api", () => {
     expect(found).toBe(true);
     expect(text).toContain('import { DeepgramSTTService } from "@pipedog/deepgram/stt";');
     expect(text).toContain("constructor(options: DeepgramSTTServiceOptions);");
-    expect(text).toContain("export interface DeepgramSTTServiceOptions extends STTServiceOptions");
+    expect(text).toContain(
+      "export interface DeepgramSTTServiceOptions extends WebsocketSTTServiceOptions",
+    );
     expect(text).toContain("apiKey: string;");
-    expect(text).toContain("Extends: `STTService`");
+    expect(text).toContain("Extends: `WebsocketSTTService`");
     expect(text).toContain("services/stt/deepgram");
   });
 
