@@ -117,7 +117,8 @@ export class ElevenLabsAudioTagExpressionAdapter extends BaseExpressionAdapter {
     return new ExpressionCapabilities({
       sounds: [..._AUDIO_TAG_SOUNDS],
       delivery: [..._AUDIO_TAG_DELIVERY, ...SPEED_DELIVERY],
-      allowsFreeText: true,
+      allowsFreeTextSounds: true,
+      allowsFreeTextDelivery: true,
       pauseRangeMs: [100, 3000],
       emphasis: true,
       serviceVocabulary: {

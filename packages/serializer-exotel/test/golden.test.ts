@@ -7,9 +7,14 @@
  * (tools/golden/telephony.py).
  *
  * Exotel streams 16-bit PCM at 8 kHz in base64 `media` events. With the
- * pipeline at 8 kHz the audio is byte-identical; at other rates it is
- * resampled (libsoxr upstream, `@pipedog/resampler-wasm` here) and compared
- * after alignment, by signal-to-noise ratio.
+ * pipeline at 8 kHz no resampling happens.
+ * Audio that is not resampled is byte-identical. Where it is
+ * resampled, upstream runs its native Sinc resampler (pipecat-resampler) and we
+ * run the TypeScript port of it (`@pipedog/core/audio/resamplers/sinc_filter`).
+ * They agree to within a least-significant bit per sample and a one-sample
+ * difference in where the 20 ms chunks fall, so the resampled audio is
+ * compared after alignment, by signal-to-noise ratio (70 dB; it measures
+ * 83 dB and above).
  */
 
 import { describe, expect, test } from "bun:test";
@@ -31,6 +36,16 @@ import { ExotelFrameSerializer } from "../src/exotel.ts";
 import golden from "./fixtures/golden.json";
 
 type Any = any;
+
+/** The single payload or frame of a serialize()/deserialize() list, or null when it is empty. */
+function one<T>(items: T[]): T | null {
+  expect(items.length).toBeLessThanOrEqual(1);
+  return items[0] ?? null;
+}
+const ser = async (s: { serialize(f: Any): Promise<Any[]> }, f: Any): Promise<Any> =>
+  one(await s.serialize(f));
+const deser = async (s: { deserialize(d: Any): Promise<Any[]> }, d: Any): Promise<Any> =>
+  one(await s.deserialize(d));
 
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
 const toHex = (bytes: Uint8Array) =>
@@ -99,7 +114,7 @@ describe("exotel golden vectors: audio", () => {
       const chunks: Uint8Array[] = [];
       const ours: (string | null)[] = [];
       for (const message of c.inbound as string[]) {
-        const frame = (await serializer.deserialize(message)) as InputAudioRawFrame | null;
+        const frame = (await deser(serializer, message)) as InputAudioRawFrame | null;
         ours.push(frame ? toHex(frame.audio) : null);
         if (frame) {
           expect(frame.sampleRate).toEqual(c.rate);
@@ -116,7 +131,7 @@ describe("exotel golden vectors: audio", () => {
           (c.deserialized as (string | null)[]).filter((x) => x).map((x) => fromHex(x as string)),
         ),
       );
-      expect(alignedSnr(ref, int16(concat(chunks)))).toBeGreaterThan(45);
+      expect(alignedSnr(ref, int16(concat(chunks)))).toBeGreaterThan(70);
     });
 
     test(`${name}: serialize pipeline audio`, async () => {
@@ -126,7 +141,8 @@ describe("exotel golden vectors: audio", () => {
       const ours: (string | null)[] = [];
       for (let i = 0; i < pcm.length; i += step) {
         ours.push(
-          (await serializer.serialize(
+          (await ser(
+            serializer,
             new OutputAudioRawFrame({
               audio: pcm.slice(i, i + step),
               sampleRate: c.rate,
@@ -145,7 +161,7 @@ describe("exotel golden vectors: audio", () => {
       }
       const decode = (messages: (string | null)[]) =>
         int16(concat(messages.filter((m): m is string => m !== null).map(payloadOf)));
-      expect(alignedSnr(decode(c.serialized), decode(ours))).toBeGreaterThan(45);
+      expect(alignedSnr(decode(c.serialized), decode(ours))).toBeGreaterThan(70);
     });
   }
 });
@@ -158,12 +174,10 @@ describe("exotel golden vectors: events and messages", () => {
     try {
       for (const e of golden.events as Any[]) {
         if (e.error) {
-          await expect(serializer.deserialize(e.input)).rejects.toThrow(
-            "object has no attribute 'get'",
-          );
+          await expect(deser(serializer, e.input)).rejects.toThrow("object has no attribute 'get'");
           continue;
         }
-        const frame = await serializer.deserialize(e.input);
+        const frame = await deser(serializer, e.input);
         if (e.frame === null) {
           expect(frame).toBeNull();
         } else {
@@ -187,9 +201,9 @@ describe("exotel golden vectors: events and messages", () => {
         frame = new OutputTransportMessageFrame({ message: input.message });
       else frame = new OutputTransportMessageUrgentFrame({ message: input.message });
       if (out !== null && typeof out === "object") {
-        await expect(serializer.serialize(frame)).rejects.toThrow("object has no attribute 'get'");
+        await expect(ser(serializer, frame)).rejects.toThrow("object has no attribute 'get'");
       } else {
-        expect(await serializer.serialize(frame)).toEqual(out);
+        expect(await ser(serializer, frame)).toEqual(out);
       }
     });
   }

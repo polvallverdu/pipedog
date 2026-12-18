@@ -97,9 +97,8 @@ export class FunctionFilter extends FrameProcessor {
   override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
     await super.processFrame(frame, direction);
 
-    const passthrough = this._shouldPassthroughFrame(frame, direction);
-    const allowed = await this._filter(frame);
-    if (passthrough || allowed) {
+    // Frames that pass through unfiltered never reach the filter function.
+    if (this._shouldPassthroughFrame(frame, direction) || (await this._filter(frame))) {
       await this.pushFrame(frame, direction);
     }
   }

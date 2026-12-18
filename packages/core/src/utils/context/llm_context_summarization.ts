@@ -15,12 +15,14 @@
  * `LLMAutoContextSummarizationConfig` with a nested `LLMContextSummaryConfig`.
  */
 
+import { rethrowIfCancelled } from "@pipedog/asyncio";
 import {
   type LLMContext,
   type LLMContextMessage,
   LLMSpecificMessage,
 } from "../../processors/aggregators/llm_context.ts";
 import type { LLMService } from "../../services/llm_service.ts";
+import { base64ToBytes } from "../base64.ts";
 import { logger } from "../logger.ts";
 
 /** Fallback timeout (seconds) used when summarizationTimeout is null. */
@@ -33,6 +35,10 @@ export const CHARS_PER_TOKEN = 4;
 export const TOKEN_OVERHEAD_PER_MESSAGE = 10;
 /** Rough estimate for image content. */
 export const IMAGE_TOKEN_ESTIMATE = 500;
+/** Gemini's rate for audio; OpenAI's is 10/s, so this errs high. */
+export const AUDIO_TOKENS_PER_SECOND = 32;
+/** Base64 prefix decoded to read a WAV header. */
+export const WAV_HEADER_BASE64_CHARS = 1024;
 /** Keep summary at 80% of available space for safety. */
 export const SUMMARY_TOKEN_BUFFER = 0.8;
 /** Minimum tokens to allocate for summary. */
@@ -218,7 +224,9 @@ export class LLMAutoContextSummarizationConfig {
       this.summaryConfig.targetContextTokens > this.maxContextTokens
     ) {
       // Use 80% of maxContextTokens as a reasonable default
-      this.summaryConfig.targetContextTokens = Math.trunc(this.maxContextTokens * 0.8);
+      this.summaryConfig.targetContextTokens = Math.trunc(
+        this.maxContextTokens * SUMMARY_TOKEN_BUFFER,
+      );
     }
   }
 }
@@ -324,8 +332,8 @@ export class LLMContextSummarizationUtil {
    * including text content, tool calls, and structural overhead.
    *
    * @param context LLM context to estimate.
-   * @returns The estimated total token count, covering message content (text
-   *   and images), tool calls and their arguments, tool results, and
+   * @returns The estimated total token count, covering message content (text,
+   *   images and audio), tool calls and their arguments, tool results, and
    *   `TOKEN_OVERHEAD_PER_MESSAGE` of structural overhead per message.
    */
   static estimateContextTokens(context: LLMContext): number {
@@ -359,6 +367,10 @@ export class LLMContextSummarizationUtil {
               // Images are expensive, rough estimate
               total += IMAGE_TOKEN_ESTIMATE;
             }
+            // Audio content
+            else if (itemType === "input_audio") {
+              total += LLMContextSummarizationUtil._estimateAudioTokens(item.input_audio);
+            }
           }
         }
       }
@@ -387,6 +399,59 @@ export class LLMContextSummarizationUtil {
     }
 
     return total;
+  }
+
+  /**
+   * Estimate token count for an `input_audio` part from the audio's duration.
+   *
+   * The duration is the payload's decoded size over the byte rate in its
+   * WAV header. Only the header is decoded, since this runs over the whole
+   * context on every LLM response. A part that isn't a readable WAV,
+   * whatever its `format` says, counts as 0.
+   *
+   * @param inputAudio The `input_audio` value of the content part.
+   * @returns Estimated token count, `AUDIO_TOKENS_PER_SECOND` per second of audio.
+   */
+  protected static _estimateAudioTokens(inputAudio: unknown): number {
+    const data = isDict(inputAudio) ? inputAudio.data : null;
+    if (typeof data !== "string") {
+      return 0;
+    }
+
+    let header: Uint8Array;
+    try {
+      header = base64ToBytes(data.slice(0, WAV_HEADER_BASE64_CHARS));
+    } catch (e) {
+      rethrowIfCancelled(e);
+      return 0;
+    }
+
+    const ascii = (start: number, end: number) =>
+      String.fromCharCode(...header.subarray(start, end));
+    if (ascii(0, 4) !== "RIFF" || ascii(8, 12) !== "WAVE") {
+      return 0;
+    }
+
+    const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
+    let offset = 12;
+    while (offset + 20 <= header.length) {
+      const chunkId = ascii(offset, offset + 4);
+      const chunkSize = view.getUint32(offset + 4, true);
+      if (chunkId === "fmt ") {
+        // Average bytes per second, 8 bytes into the chunk's data
+        const byteRate = view.getUint32(offset + 16, true);
+        if (!byteRate) {
+          return 0;
+        }
+        // Size of the decoded payload, computed without decoding it
+        const padding = data.slice(-2).split("=").length - 1;
+        const numBytes = Math.floor((data.length * 3) / 4) - padding;
+        return Math.floor((numBytes * AUDIO_TOKENS_PER_SECOND) / byteRate);
+      }
+      offset += 8 + chunkSize + (chunkSize & 1);
+    }
+
+    return 0;
   }
 
   /**
@@ -629,7 +694,8 @@ export class LLMContextSummarizationUtil {
         text = content === null || content === undefined ? "None" : String(content);
       }
 
-      if (text) {
+      // A tool message's text is written once, as its TOOL_RESULT line below.
+      if (text && role !== "tool") {
         // Capitalize role for readability
         const formattedRole = role.toUpperCase();
         transcriptParts.push(`${formattedRole}: ${text}`);

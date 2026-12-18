@@ -13,13 +13,14 @@
  * sent as the session's input.
  */
 
+import { rethrowIfCancelled } from "@pipedog/asyncio";
+import { State } from "@pipedog/core/services/websocket_service";
+import { logger } from "@pipedog/core/utils/logger";
+import { describeRefusal } from "@pipedog/deepgram/_errors";
 import {
-  type DeepgramClient,
   DeepgramSTTService,
   type DeepgramSTTServiceOptions,
   DeepgramSTTSettings,
-  ListenV1Connection,
-  type ListenV1ConnectParams,
 } from "@pipedog/deepgram/stt";
 import {
   splitConnectionOptions,
@@ -42,39 +43,6 @@ export interface WorkersAINova3STTServiceOptions
    * ID, `"@cf/deepgram/nova-3"` by default.
    */
   settings?: DeepgramSTTSettings | null;
-}
-
-/** One session parameter as a string, as it appears in the query string. */
-function paramValue(value: unknown): string {
-  return String(value);
-}
-
-/**
- * A `DeepgramClient` stand-in whose `listen.v1.connect()` opens the session
- * through Workers AI.
- */
-export function workersAIDeepgramClient(
-  client: WorkersAIClient,
-  defaultModel: string = WORKERS_AI_NOVA_3_MODEL,
-): DeepgramClient {
-  const connect = async (params: ListenV1ConnectParams): Promise<ListenV1Connection> => {
-    const { model, ...rest } = params;
-    const session: Record<string, string | string[]> = {};
-    for (const [key, value] of Object.entries(rest)) {
-      session[key] = Array.isArray(value) ? value.map(paramValue) : paramValue(value);
-    }
-    const modelId = typeof model === "string" && model.startsWith("@") ? model : defaultModel;
-    const ws = await client.connectWebSocket(modelId, session as WorkersAIWebSocketParams);
-    return new ListenV1Connection(ws);
-  };
-  // The service only uses `listen.v1.connect()`; DeepgramClient's private
-  // fields make the stand-in nominally different, hence the cast.
-  return {
-    apiKey: "",
-    environment: { base: client.baseUrl, production: client.baseUrl, agent: client.baseUrl },
-    webSocketFactory: null,
-    listen: { v1: { connect } },
-  } as unknown as DeepgramClient;
 }
 
 /**
@@ -100,11 +68,53 @@ export class WorkersAINova3STTService extends DeepgramSTTService {
     }
     super({ ...rest, apiKey: "", settings });
     this._workersAI = client;
-    this._client = workersAIDeepgramClient(this._workersAI);
   }
 
   /** The client the service reaches Workers AI with. */
   get workersAI(): WorkersAIClient {
     return this._workersAI;
+  }
+
+  /** Open the Deepgram session through the binding or the REST WebSocket. */
+  override async _connectWebsocket(): Promise<void> {
+    try {
+      if (this._websocket && this._websocket.state === State.OPEN) {
+        return;
+      }
+      logger.debug(`${this}: Connecting to Workers AI`);
+      // The model is the session's model ID, not a query parameter; every
+      // other Deepgram parameter is sent as the session's input.
+      let modelId = WORKERS_AI_NOVA_3_MODEL;
+      const session: Record<string, string | string[]> = {};
+      for (const [key, value] of this._queryParams()) {
+        if (key === "model") {
+          if (value.startsWith("@")) modelId = value;
+          continue;
+        }
+        const current = session[key];
+        if (current === undefined) {
+          session[key] = value;
+        } else if (Array.isArray(current)) {
+          current.push(value);
+        } else {
+          session[key] = [current, value];
+        }
+      }
+      this._websocket = await this._workersAI.connectWebSocket(modelId, session);
+      logger.debug(`${this}: Workers AI session opened (${this._workersAI.mode})`);
+      await this._callEventHandler("on_connected");
+    } catch (e) {
+      rethrowIfCancelled(e);
+      this._websocket = null;
+      const refusal = describeRefusal(e);
+      await this.pushError(
+        refusal ?? `Unable to connect to Workers AI: ${e instanceof Error ? e.message : String(e)}`,
+        { exception: e },
+      );
+      await this._callEventHandler(
+        "on_connection_error",
+        refusal ?? (e instanceof Error ? e.message : String(e)),
+      );
+    }
   }
 }

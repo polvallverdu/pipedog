@@ -91,14 +91,29 @@ const LANGUAGE_CASES: [string, string[]][] = [
   ["pl", ["Prof. Kowalski przyszedł.", "Potem wyszedł."]],
   ["it", ["Il dott. Rossi arriva.", "Poi parte."]],
   ["nl", ["Dr. Jansen komt.", "Daarna vertrekt hij."]],
+  ["tr-TR", ["Kartınızın 3. taksiti yarın ödenecek.", "Başka bir sorunuz var mı?"]],
+  ["tr", ["Randevunuz Doç. Dr. Ayşe Kaya ile yarın.", "Lütfen erken gelin."]],
+  ["tr", ["Kartınız Bağdat Cad. No: 12 adresine gönderildi.", "Yarın elinizde olur."]],
   ["ja", ["こんにちは。", "次の文です。"]],
   ["ja", ["Dr. 田中が来ます。", "次の文です。"]],
   ["ja", ["U.S.のAWSです。", "次の文です。"]],
 ];
 
+// Turkish abbreviation and ordinal rules arrived in sentencex 1.0.33-1.0.38 (upstream pins
+// 1.0.38); @pipedog/sentencex-wasm still bundles the 1.0.32 Rust core. Un-todo these once
+// packages/sentencex-wasm is rebuilt against sentencex =0.1.38.
+const NEEDS_SENTENCEX_1_0_38 = new Set(["tr", "tr-TR"]);
+
 for (const [language, sentences] of LANGUAGE_CASES) {
   for (const chunkSize of CHUNK_SIZES) {
-    test(`test_chunk_boundaries_do_not_change_sentences[${language}-${JSON.stringify(sentences)}-${chunkSize}]`, async () => {
+    const name = `test_chunk_boundaries_do_not_change_sentences[${language}-${JSON.stringify(sentences)}-${chunkSize}]`;
+    if (NEEDS_SENTENCEX_1_0_38.has(language)) {
+      test.todo(`${name} (needs @pipedog/sentencex-wasm rebuilt on sentencex 1.0.38)`, async () => {
+        await testChunkBoundariesDoNotChangeSentences(chunkSize, language, sentences);
+      });
+      continue;
+    }
+    test(name, async () => {
       await testChunkBoundariesDoNotChangeSentences(chunkSize, language, sentences);
     });
   }

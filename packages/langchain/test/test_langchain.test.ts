@@ -12,7 +12,9 @@
  */
 
 import { beforeEach, describe, expect, test } from "bun:test";
+import { AIMessageChunk } from "@langchain/core/messages";
 import { ChatPromptTemplate } from "@langchain/core/prompts";
+import { RunnableLambda } from "@langchain/core/runnables";
 import { FakeStreamingLLM } from "@langchain/core/utils/testing";
 import {
   type Frame,
@@ -23,6 +25,7 @@ import {
   LLMContextUserTurnFrame,
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
+  SpeechControlParamsFrame,
   TextFrame,
   TranscriptionFrame,
   UserStartedSpeakingFrame,
@@ -113,6 +116,7 @@ describe("TestLangchain", () => {
       new SleepFrame({ sleep: 1.0 }),
     ];
     const expectedDownFrames = [
+      SpeechControlParamsFrame,
       VADUserStartedSpeakingFrame,
       UserStartedSpeakingFrame,
       InterruptionFrame,
@@ -133,5 +137,36 @@ describe("TestLangchain", () => {
     expect(
       (assistantMessages[assistantMessages.length - 1] as { content: unknown }).content,
     ).toEqual(expectedResponse);
+  });
+
+  test("test_langchain_content_blocks", async () => {
+    // RunnableGenerator(stream) -> a RunnableLambda returning an async generator
+    const stream = new RunnableLambda({
+      func: async function* (_input: unknown) {
+        for (const content of [
+          [],
+          [
+            { type: "reasoning", reasoning: "Greet the user." },
+            { type: "text", text: "Hello" },
+          ],
+          [{ type: "text", text: " dear human", extras: { signature: "c2ln" } }],
+          [],
+        ]) {
+          yield new AIMessageChunk({ content: content as never });
+        }
+      },
+    });
+
+    const context = new LLMContext({ messages: [{ role: "user", content: "Hi" }] });
+    const [downFrames] = await runTest(new LangchainProcessor(stream), {
+      framesToSend: [new LLMContextFrame({ context })],
+      expectedDownFrames: null,
+    });
+
+    const text = downFrames
+      .filter((f): f is TextFrame => f instanceof TextFrame)
+      .map((f) => f.text)
+      .join("");
+    expect(text).toEqual(expectedResponse);
   });
 });

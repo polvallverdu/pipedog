@@ -255,6 +255,86 @@ function isLoud(audio: Uint8Array): boolean {
   return pcm.length > 0 && Math.sqrt(sum / pcm.length) > 500;
 }
 
+/**
+ * Speech for one scripted turn: 16-bit mono PCM (16 kHz unless `sampleRate` says otherwise) with
+ * every pause inside it cut to at most `maxPauseMs` (in 20 ms steps), so the whole of it is one
+ * stretch of sound.
+ *
+ * The demo's VAD reports the user stopped after 0.2 s of silence (`VAD_STOP_SECS`), and leaves the
+ * rest to Smart Turn, whose fake here calls every turn complete. A pause near 0.2 s inside a
+ * question (`capital_question.wav` has one of 220 ms) then ends the turn or not depending on where
+ * Silero's 32 ms windows happen to fall, which depends on how much audio reached it first: when it
+ * does, the fake Nova-3 is asked to finalize, and hears the rest of the question as the next
+ * scripted turn. Leading and trailing silence are kept.
+ */
+export function withShortPauses(pcm: Uint8Array, maxPauseMs = 100, sampleRate = 16000): Uint8Array {
+  const chunkBytes = (sampleRate / 50) * 2; // 20 ms
+  const chunks: Uint8Array[] = [];
+  for (let at = 0; at < pcm.length; at += chunkBytes) {
+    chunks.push(pcm.subarray(at, at + chunkBytes));
+  }
+  const loud = chunks.map(isLoud);
+  const first = loud.indexOf(true);
+  const last = loud.lastIndexOf(true);
+  const maxQuiet = Math.floor(maxPauseMs / 20);
+  const kept: Uint8Array[] = [];
+  for (let i = 0; i < chunks.length; ) {
+    let j = i;
+    while (j < chunks.length && !loud[j]) j++;
+    const quiet = j - i;
+    if (quiet > maxQuiet && i > first && j <= last) {
+      // A pause inside the speech: keep its start and its end, where the words fade and begin.
+      const head = Math.ceil(maxQuiet / 2);
+      kept.push(...chunks.slice(i, i + head), ...chunks.slice(j - (maxQuiet - head), j));
+    } else {
+      kept.push(...chunks.slice(i, j));
+    }
+    if (j < chunks.length) kept.push(chunks[j] as Uint8Array);
+    i = j + 1;
+  }
+  const out = new Uint8Array(kept.reduce((n, c) => n + c.length, 0));
+  let offset = 0;
+  for (const chunk of kept) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+/** `withShortPauses` for a whole 16-bit mono WAV file: the same audio, as a canonical WAV. */
+export function wavWithShortPauses(wav: Uint8Array, maxPauseMs = 100): Uint8Array {
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  let rate = 0;
+  let data: Uint8Array | null = null;
+  for (let offset = 12; offset + 8 <= wav.length; ) {
+    const id = String.fromCharCode(...wav.subarray(offset, offset + 4));
+    const size = view.getUint32(offset + 4, true);
+    if (id === "fmt ") rate = view.getUint32(offset + 12, true);
+    if (id === "data") data = wav.subarray(offset + 8, offset + 8 + size);
+    offset += 8 + size + (size % 2);
+  }
+  if (!data || !rate) throw new Error("not a 16-bit mono WAV");
+  const pcm = withShortPauses(data, maxPauseMs, rate);
+  const out = new Uint8Array(44 + pcm.length);
+  const o = new DataView(out.buffer);
+  const ascii = (at: number, text: string) => out.set(new TextEncoder().encode(text), at);
+  ascii(0, "RIFF");
+  o.setUint32(4, 36 + pcm.length, true);
+  ascii(8, "WAVE");
+  ascii(12, "fmt ");
+  o.setUint32(16, 16, true);
+  o.setUint16(20, 1, true); // PCM
+  o.setUint16(22, 1, true); // mono
+  o.setUint32(24, rate, true);
+  o.setUint32(28, rate * 2, true);
+  o.setUint16(32, 2, true);
+  o.setUint16(34, 16, true);
+  ascii(36, "data");
+  o.setUint32(40, pcm.length, true);
+  out.set(pcm, 44);
+  return out;
+}
+
 /** A 440 Hz tone, 16-bit PCM at 24 kHz, fading in and out. */
 function tone(ms: number): Uint8Array {
   const samples = Math.round((24000 * ms) / 1000);

@@ -4,31 +4,29 @@
 //
 // Ported from pipecat: tests/test_evals_session.py
 
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTask, monotonic, sleep, TimeoutError } from "@pipedog/asyncio";
+import { SystemClock } from "@pipedog/core/clocks/system_clock";
+import { PerceptionSignal } from "@pipedog/core/expressive/perception";
 import {
-  BotStartedSpeakingFrame,
-  BotStoppedSpeakingFrame,
-  ExternalFunctionCallCancelFrame,
-  ExternalFunctionCallInProgressFrame,
-  ExternalFunctionCallResultFrame,
+  ErrorFrame,
   type Frame,
   FunctionCallFromLLM,
   FunctionCallInProgressFrame,
-  FunctionCallResultFrame,
+  InputAudioRawFrame,
   InputTransportMessageFrame,
   InterruptionFrame,
   LLMContextFrame,
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
-  LLMMarkerResponseFrame,
   LLMTextFrame,
   OutputTransportMessageUrgentFrame,
   TextType,
   TranscriptionFrame,
+  TranscriptionSpeaker,
   TTSAudioRawFrame,
   TTSSpeakFrame,
   TTSStartedFrame,
@@ -39,12 +37,29 @@ import {
   VADUserStartedSpeakingFrame,
   VADUserStoppedSpeakingFrame,
 } from "@pipedog/core/frames/frames";
+import { Pipeline } from "@pipedog/core/pipeline/pipeline";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
-import { FrameDirection, FrameProcessor } from "@pipedog/core/processors/frame_processor";
+import {
+  LLMUserAggregator,
+  LLMUserAggregatorParams,
+} from "@pipedog/core/processors/aggregators/llm_response_universal";
+import {
+  FrameDirection,
+  FrameProcessor,
+  FrameProcessorSetup,
+} from "@pipedog/core/processors/frame_processor";
 import * as RTVI from "@pipedog/core/processors/frameworks/rtvi/models";
 import { LLMService } from "@pipedog/core/services/llm_service";
 import { LLMSettings } from "@pipedog/core/services/settings";
-import { runTest } from "@pipedog/core/tests/utils";
+import { SegmentedSTTService, STTService } from "@pipedog/core/services/stt_service";
+import { TTSService } from "@pipedog/core/services/tts_service";
+import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
+import { Language } from "@pipedog/core/transcriptions/language";
+import { BaseTransport } from "@pipedog/core/transports/base_transport";
+import { LLMTurnCompletionUserTurnStopStrategy } from "@pipedog/core/turns/user_stop/llm_turn_completion/llm_turn_completion_user_turn_stop_strategy";
+import { SpeechTimeoutUserTurnStopStrategy } from "@pipedog/core/turns/user_stop/speech_timeout_user_turn_stop_strategy";
+import { FilterIncompleteUserTurnStrategies } from "@pipedog/core/turns/user_turn_strategies";
+import { TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
 import { base64ToBytes } from "@pipedog/core/utils/base64";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { loadUserAudio } from "../src/audio.ts";
@@ -55,13 +70,21 @@ import {
   _BotSpeechGate,
   _PersonaTurnRelay,
   _tagBotSegments,
-  type EvalClient,
+  EvalClient,
+  EvalClientParams,
+  HARNESS_ERROR_EVENT,
 } from "../src/client.ts";
-import { EvalBotEndedError, type EvalEvent, EvalEventStream } from "../src/events.ts";
+import { EvalClientInputTransport } from "../src/client_transport.ts";
+import {
+  EvalBotEndedError,
+  type EvalEvent,
+  EvalEventStream,
+  EvalHarnessError,
+} from "../src/events.ts";
 import { JudgeVerdict, RunVerdicts } from "../src/judge.ts";
 import { ExpectationMatcher } from "../src/matcher.ts";
 import { EvalPersona } from "../src/persona.ts";
-import { EvalTrace } from "../src/results.ts";
+import { type EvalAssertionFailure, type EvalScriptResult, EvalTrace } from "../src/results.ts";
 import {
   EvalExpectation,
   type EvalExpectationOptions,
@@ -72,9 +95,11 @@ import {
 } from "../src/script.ts";
 import { EvalScriptDriver } from "../src/script_driver.ts";
 import { EvalScriptSession } from "../src/script_session.ts";
+import { EVAL_CANCEL_MESSAGE_TYPE, EVAL_CONFIGURE_MESSAGE_TYPE } from "../src/serializer.ts";
 import { EvalSession, EvalSessionParams } from "../src/session.ts";
 import { EvalSimulationMetric, EvalSimulationScenario } from "../src/simulation.ts";
 import { EvalSimulationSession } from "../src/simulation_session.ts";
+import { CachingTTSService } from "../src/tts.ts";
 
 type Dict = Record<string, any>;
 
@@ -82,39 +107,164 @@ function _rtvi(msgType: string, data: Dict | null = null): string {
   return pyJsonDumps({ label: RTVI.MESSAGE_LABEL, type: msgType, data });
 }
 
-function _session(botAudio = false): EvalScriptSession {
-  return new EvalScriptSession(
-    new EvalScriptScenario({ name: "t", turns: [], botAudio }),
-    "ws://localhost:0",
-  );
-}
-
 function _stream(botAudio = false): EvalEventStream {
   return new EvalEventStream({ botAudio, trace: new EvalTrace() });
 }
 
-function _matcher(judge: any = null, botAudio = false): ExpectationMatcher {
-  return new ExpectationMatcher({ stream: _stream(botAudio), judge, trace: new EvalTrace() });
+/** One of the bot's RTVI messages. */
+function _botMessage(msgType: string, data: Dict | null = null): Dict {
+  const message: Dict = { label: RTVI.MESSAGE_LABEL, type: msgType };
+  if (data !== null) {
+    message.data = data;
+  }
+  return message;
 }
 
+/** One of the bot's RTVI messages, as the frame the client receives it in. */
+function _botReport(msgType: string, data: Dict | null = null): InputTransportMessageFrame {
+  return new InputTransportMessageFrame({ message: _botMessage(msgType, data) });
+}
+
+/** A matcher and the stream it reads the bot's events from. */
+function _matcher(judge: any = null, botAudio = false): [ExpectationMatcher, EvalEventStream] {
+  const stream = _stream(botAudio);
+  return [new ExpectationMatcher({ stream, judge, trace: new EvalTrace() }), stream];
+}
+
+/** A client for a text or audio run, reporting to `stream` when given. */
 function _client(
-  options: { scenario?: EvalScriptScenario | null; botAudio?: boolean; botUrl?: string } = {},
+  botAudio = false,
+  options: {
+    stream?: EvalEventStream | null;
+    botStt?: STTService | null;
+    persona?: EvalPersona | null;
+    userTts?: CachingTTSService | null;
+  } = {},
 ): EvalClient {
-  const scenario =
-    options.scenario ??
-    new EvalScriptScenario({ name: "t", turns: [], botAudio: options.botAudio ?? false });
-  return (new EvalScriptSession(scenario, options.botUrl ?? "ws://localhost:0") as any)._client;
+  return new EvalClient("ws://localhost:0", {
+    params: new EvalClientParams({ botAudio }),
+    stream: options.stream ?? _stream(botAudio),
+    trace: new EvalTrace(),
+    botStt: options.botStt ?? null,
+    persona: options.persona ?? null,
+    userTts: options.userTts ?? null,
+  });
 }
 
-/** Stand in for the client's sink, collecting the user-turn frames it is handed. */
-function _captureInjected(client: EvalClient): Frame[] {
-  const injected: Frame[] = [];
-  (client as any)._sink = {
-    async inject(frame: Frame) {
-      injected.push(frame);
-    },
+/** One end of a stand-in bot connection: records the frames that reach it. */
+class _Edge extends FrameProcessor {
+  frames: Frame[] = [];
+
+  override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+    await super.processFrame(frame, direction);
+    this.frames.push(frame);
+    await this.pushFrame(frame, direction);
+  }
+}
+
+/** Stands in for the client's connection to the bot, recording what the user's side sends. */
+class _FakeBotConnection extends BaseTransport {
+  _input = new _Edge();
+  _output = new _Edge();
+
+  constructor() {
+    super();
+    this._registerEventHandler("on_bot_ready");
+    this._registerEventHandler("on_disconnected");
+  }
+
+  override input(): _Edge {
+    return this._input;
+  }
+
+  override output(): _Edge {
+    return this._output;
+  }
+}
+
+// The frames a user's turn reaches the bot's side as.
+const _USER_TURN_FRAMES = [
+  TTSSpeakFrame,
+  TTSStartedFrame,
+  TTSAudioRawFrame,
+  TTSStoppedFrame,
+  InterruptionFrame,
+];
+
+/**
+ * Start `client` against a stand-in bot, await `send`, and stop it.
+ *
+ * @returns The frames of the user's turns that reached the client's output, in order.
+ */
+async function _sentBy(
+  client: EvalClient,
+  send: (() => Promise<unknown>) | null = null,
+): Promise<Frame[]> {
+  const connections: _FakeBotConnection[] = [];
+  (client as any)._transport = () => {
+    connections.push(new _FakeBotConnection());
+    return connections[connections.length - 1];
   };
-  return injected;
+  await client.start();
+  try {
+    if (send !== null) {
+      await send();
+    }
+  } finally {
+    await client.stop();
+  }
+  return connections[0]!
+    .output()
+    .frames.filter((f) => _USER_TURN_FRAMES.some((cls) => f instanceof cls));
+}
+
+/** What the bot-turn aggregator a client built was built with, and how often its turn was reset. */
+interface _RecordedAggregator {
+  builtWith: LLMUserAggregatorParams;
+  resets: number;
+}
+
+/**
+ * Record the aggregators that the clients started in `body` build for the bot's turns.
+ *
+ * Upstream swaps in a recording subclass of `LLMUserAggregator`; here the
+ * client's `_botTurnAggregator` is wrapped for the duration of `body`, and the
+ * aggregator it returns is instrumented in place.
+ */
+async function _botTurnAggregators<T>(
+  body: (built: _RecordedAggregator[]) => Promise<T>,
+): Promise<T> {
+  const built: _RecordedAggregator[] = [];
+  const original = (EvalClient.prototype as any)._botTurnAggregator;
+  (EvalClient.prototype as any)._botTurnAggregator = async function (
+    this: unknown,
+    context: LLMContext,
+    options: { persona: boolean },
+  ) {
+    const aggregator = await original.call(this, context, options);
+    const record: _RecordedAggregator = { builtWith: aggregator._params, resets: 0 };
+    const reset = aggregator.reset.bind(aggregator);
+    aggregator.reset = async () => {
+      record.resets += 1;
+      await reset();
+    };
+    built.push(record);
+    return aggregator;
+  };
+  try {
+    return await body(built);
+  } finally {
+    (EvalClient.prototype as any)._botTurnAggregator = original;
+  }
+}
+
+/** A setup for a processor used outside a pipeline (upstream's `frame_processor_setup`). */
+function frameProcessorSetup(taskManager: TaskManager): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    taskManager,
+    pipelineWorker: null,
+  });
 }
 
 /** Returns queued verdicts without calling a real LLM. */
@@ -177,8 +327,17 @@ class _Collector extends FrameProcessor {
   }
 }
 
-/** The frames of one LLM response, as the bot's (or the persona's) LLM emits them. */
-function _botResponse(texts: string[], options: { skipTts?: boolean } = {}): Frame[] {
+/** One of the bot's LLM responses, as the raw reports the serializer keeps them as. */
+function _botResponse(texts: string[]): Frame[] {
+  return [
+    _botReport("bot-llm-started"),
+    ...texts.map((t) => _botReport("bot-llm-text", { text: t })),
+    _botReport("bot-llm-stopped"),
+  ];
+}
+
+/** The frames of one LLM response, as the persona's LLM emits them. */
+function _personaResponse(texts: string[], options: { skipTts?: boolean } = {}): Frame[] {
   const frames: Frame[] = [
     new LLMFullResponseStartFrame(),
     ...texts.map((t) => new LLMTextFrame({ text: t })),
@@ -220,6 +379,8 @@ type _WS = import("bun").ServerWebSocket<unknown>;
 class _FakeRTVIServer {
   port: number;
   received: Dict[] = [];
+  // The path of each connection, its query string with it.
+  paths: string[] = [];
   script: Map<string, string[]> = new Map();
   // Sent right after bot-ready, like a bot that greets on connect.
   greeting: string[] = [];
@@ -274,6 +435,8 @@ class _FakeRTVIServer {
       hostname: "localhost",
       port: this.port,
       fetch: (req, server) => {
+        const url = new URL(req.url);
+        this.paths.push(url.pathname + url.search);
         if (server.upgrade(req, { data: undefined })) return undefined;
         return new Response("expected a websocket", { status: 400 });
       },
@@ -295,26 +458,82 @@ class _FakeRTVIServer {
 }
 
 /**
- * Record the deadline every expectation in a run is matched against.
+ * Record the deadline every expectation matched in `body` is matched against.
  *
  * A deadline is `anchor + withinMs`, so expectations anchored together
  * produce one identical float rather than a float per expectation.
  */
-function _captureDeadlines(session: EvalScriptSession): number[] {
+async function _captureDeadlines<T>(body: (deadlines: number[]) => Promise<T>): Promise<T> {
   const deadlines: number[] = [];
-  const matcher = (session as any)._driver._matcher;
-  const match = matcher.match.bind(matcher);
-  matcher.match = async (
-    expectation: unknown,
+  const match = ExpectationMatcher.prototype.match;
+  ExpectationMatcher.prototype.match = async function (
+    this: ExpectationMatcher,
+    expectation: EvalExpectation,
     anchor: number,
     budgetMs: number,
     turnIdx: number,
     expIdx: number,
-  ) => {
+  ) {
     deadlines.push(anchor + budgetMs / 1000.0);
-    return await match(expectation, anchor, budgetMs, turnIdx, expIdx);
+    return await match.call(this, expectation, anchor, budgetMs, turnIdx, expIdx);
   };
-  return deadlines;
+  try {
+    return await body(deadlines);
+  } finally {
+    ExpectationMatcher.prototype.match = match;
+  }
+}
+
+/** A user voice whose synthesis fails, reporting it as a service does. */
+class _FailingTTS extends TTSService {
+  constructor() {
+    super({ sampleRate: 16000 });
+  }
+
+  override canGenerateMetrics(): boolean {
+    return false;
+  }
+
+  override async *runTts(_text: string, _contextId: string): AsyncGenerator<Frame | null, void> {
+    yield new ErrorFrame({ error: `${this} error: synthesis failed` });
+  }
+}
+
+/** A user voice that connects to its provider as it starts, as websocket TTSs do. */
+class _VoiceThatConnects extends CachingTTSService {
+  _providerUrl: string;
+  _failure: Error | null;
+
+  constructor(providerUrl: string, failure: Error | null = null) {
+    super(new _FailingTTS(), { cacheKey: "unused", useCache: false });
+    this._providerUrl = providerUrl;
+    this._failure = failure;
+  }
+
+  override async start(frame: any): Promise<void> {
+    await super.start(frame);
+    try {
+      if (this._failure !== null) {
+        throw this._failure;
+      }
+      // DIVERGENCE: the global `WebSocket` does not expose the HTTP status of a
+      // refused upgrade, so the provider is asked for the upgrade over `fetch`,
+      // which does, and a refusal is reported as `websockets` words it.
+      const response = await fetch(this._providerUrl.replace(/^ws/, "http"), {
+        headers: {
+          Connection: "Upgrade",
+          Upgrade: "websocket",
+          "Sec-WebSocket-Version": "13",
+          "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        },
+      });
+      if (response.status !== 101) {
+        throw new Error(`server rejected WebSocket connection: HTTP ${response.status}`);
+      }
+    } catch (e) {
+      await this.pushError(`${this} connection failed: ${e}`, { exception: e });
+    }
+  }
 }
 
 /**
@@ -392,8 +611,8 @@ class _YesJudge {
   }
 }
 
-describe("TestFramesToEvents", () => {
-  // The bot's frames and reported messages map to the scenario's events.
+describe("TestRTVIMessagesToEvents", () => {
+  // The bot's RTVI messages map to the scenario's events.
 
   const _bare = (event: EvalEvent | null): Dict => {
     expect(event).not.toBeNull();
@@ -403,27 +622,27 @@ describe("TestFramesToEvents", () => {
 
   test("test_a_reply_carries_the_time_of_its_first_token", () => {
     const s = _stream(false);
-    s.frameToEvent(new LLMFullResponseStartFrame());
-    s.frameToEvent(new LLMTextFrame({ text: "Hello " }));
-    s.frameToEvent(new LLMTextFrame({ text: "world" }));
-    let event = s.frameToEvent(new LLMFullResponseEndFrame())!;
+    s.rtviMessageToEvent(_botMessage("bot-llm-started"));
+    s.rtviMessageToEvent(_botMessage("bot-llm-text", { text: "Hello " }));
+    s.rtviMessageToEvent(_botMessage("bot-llm-text", { text: "world" }));
+    let event = s.rtviMessageToEvent(_botMessage("bot-llm-stopped"))!;
     expect("started_at" in event).toBe(true);
     expect(event.started_at as number).toBeLessThanOrEqual(s.elapsed());
     // A response with no text carries no time.
-    s.frameToEvent(new LLMFullResponseStartFrame());
-    event = s.frameToEvent(new LLMFullResponseEndFrame())!;
+    s.rtviMessageToEvent(_botMessage("bot-llm-started"));
+    event = s.rtviMessageToEvent(_botMessage("bot-llm-stopped"))!;
     expect("started_at" in event).toBe(false);
   });
 
   test("test_llm_marker_is_its_own_event", () => {
     const s = _stream(false);
-    s.frameToEvent(new LLMFullResponseStartFrame());
-    s.frameToEvent(new LLMTextFrame({ text: "Hello" }));
+    s.rtviMessageToEvent(_botMessage("bot-llm-started"));
+    s.rtviMessageToEvent(_botMessage("bot-llm-text", { text: "Hello" }));
     expect(
-      s.frameToEvent(
-        new LLMMarkerResponseFrame({
+      s.rtviMessageToEvent(
+        _botMessage("bot-llm-marker", {
           raw: "● Hello",
-          marker: "●",
+          text: "●",
           kind: "complete",
           markers: ["●", "◐", "○"],
         }),
@@ -436,7 +655,7 @@ describe("TestFramesToEvents", () => {
       markers: ["●", "◐", "○"],
     });
     // The marker is not part of the reply's text.
-    expect(_bare(s.frameToEvent(new LLMFullResponseEndFrame()))).toEqual({
+    expect(_bare(s.rtviMessageToEvent(_botMessage("bot-llm-stopped")))).toEqual({
       type: "llm_response",
       text: "Hello",
     });
@@ -445,19 +664,19 @@ describe("TestFramesToEvents", () => {
   test("test_llm_marker_before_the_reply_starts_is_dropped", () => {
     const s = _stream(false);
     s.inputSent();
-    expect(s.frameToEvent(new LLMMarkerResponseFrame({ raw: "◐", marker: "◐" }))).toBeNull();
-    s.frameToEvent(new LLMFullResponseStartFrame());
+    expect(s.rtviMessageToEvent(_botMessage("bot-llm-marker", { raw: "◐", text: "◐" }))).toBeNull();
+    s.rtviMessageToEvent(_botMessage("bot-llm-started"));
     expect(
-      s.frameToEvent(new LLMMarkerResponseFrame({ raw: "◐", marker: "◐", kind: "short" })),
+      s.rtviMessageToEvent(_botMessage("bot-llm-marker", { raw: "◐", text: "◐", kind: "short" })),
     ).toEqual({ type: "llm_marker", text: "◐", kind: "short", raw: "◐", markers: [] });
   });
 
   test("test_llm_lifecycle_aggregates_text", () => {
     const s = _stream(false);
-    expect(s.frameToEvent(new LLMFullResponseStartFrame())).toEqual({ type: "llm_started" });
-    expect(s.frameToEvent(new LLMTextFrame({ text: "Hello " }))).toBeNull();
-    expect(s.frameToEvent(new LLMTextFrame({ text: "world" }))).toBeNull();
-    expect(_bare(s.frameToEvent(new LLMFullResponseEndFrame()))).toEqual({
+    expect(s.rtviMessageToEvent(_botMessage("bot-llm-started"))).toEqual({ type: "llm_started" });
+    expect(s.rtviMessageToEvent(_botMessage("bot-llm-text", { text: "Hello " }))).toBeNull();
+    expect(s.rtviMessageToEvent(_botMessage("bot-llm-text", { text: "world" }))).toBeNull();
+    expect(_bare(s.rtviMessageToEvent(_botMessage("bot-llm-stopped")))).toEqual({
       type: "llm_response",
       text: "Hello world",
     });
@@ -465,51 +684,67 @@ describe("TestFramesToEvents", () => {
 
   test("test_interruption_suppresses_straggler", () => {
     const s = _stream(false);
-    const interrupt = new InputTransportMessageFrame({
-      message: { label: RTVI.MESSAGE_LABEL, type: "bot-interrupted" },
-    });
-    s.frameToEvent(new LLMFullResponseStartFrame());
-    s.frameToEvent(new LLMTextFrame({ text: "Tell me about Paris" }));
-    expect(s.frameToEvent(interrupt)).toEqual({ type: "bot_interrupted" });
+    const interrupt = _botMessage("bot-interrupted");
+    s.rtviMessageToEvent(_botMessage("bot-llm-started"));
+    s.rtviMessageToEvent(_botMessage("bot-llm-text", { text: "Tell me about Paris" }));
+    expect(s.rtviMessageToEvent(interrupt)).toEqual({ type: "bot_interrupted" });
     // Straggler from the interrupted response is dropped.
-    expect(s.frameToEvent(new LLMTextFrame({ text: " what would" }))).toBeNull();
-    expect(s.frameToEvent(new LLMFullResponseEndFrame())).toBeNull();
+    expect(s.rtviMessageToEvent(_botMessage("bot-llm-text", { text: " what would" }))).toBeNull();
+    expect(s.rtviMessageToEvent(_botMessage("bot-llm-stopped"))).toBeNull();
     // The genuinely new response.
-    s.frameToEvent(new LLMFullResponseStartFrame());
-    s.frameToEvent(new LLMTextFrame({ text: "Tokyo" }));
-    expect(_bare(s.frameToEvent(new LLMFullResponseEndFrame()))).toEqual({
+    s.rtviMessageToEvent(_botMessage("bot-llm-started"));
+    s.rtviMessageToEvent(_botMessage("bot-llm-text", { text: "Tokyo" }));
+    expect(_bare(s.rtviMessageToEvent(_botMessage("bot-llm-stopped")))).toEqual({
       type: "llm_response",
       text: "Tokyo",
     });
+  });
+
+  test("test_raw_text_messages_are_no_events", () => {
+    // A bot that turned raw text on sends it alongside the bot-llm-text and
+    // bot-tts-text the stream reads, so its text isn't counted twice.
+    const s = _stream(true);
+    s.rtviMessageToEvent(_botMessage("bot-llm-started"));
+    expect(s.rtviMessageToEvent(_botMessage("llm-raw-text", { text: "Hello" }))).toBeNull();
+    s.rtviMessageToEvent(_botMessage("bot-llm-text", { text: "Hello" }));
+    expect(_bare(s.rtviMessageToEvent(_botMessage("bot-llm-stopped")))).toEqual({
+      type: "llm_response",
+      text: "Hello",
+    });
+    expect(s.rtviMessageToEvent(_botMessage("tts-raw-text", { text: "Hello" }))).toBeNull();
+  });
+
+  test("test_the_deprecated_user_transcription_is_no_event", () => {
+    // user-input carries the same transcriptions.
+    const s = _stream();
+    expect(
+      s.rtviMessageToEvent(_botMessage("user-transcription", { text: "hello", final: true })),
+    ).toBeNull();
   });
 
   test("test_user_transcription_from_message", () => {
     // The bot's reported user-input arrives as a raw RTVI message frame,
     // not a TranscriptionFrame (which the eval reserves for the bot's response).
     const s = _stream();
-    const msg = (data: Dict) =>
-      new InputTransportMessageFrame({
-        message: { label: RTVI.MESSAGE_LABEL, type: "user-input", data },
-      });
+    const msg = (data: Dict) => _botMessage("user-input", data);
 
     expect(
-      s.frameToEvent(msg({ text: "hello", input_type: "transcription", final: true })),
+      s.rtviMessageToEvent(msg({ text: "hello", input_type: "transcription", final: true })),
     ).toEqual({ type: "user_transcription", transcript: "hello" });
     // Interim transcriptions and chat text are ignored.
     expect(
-      s.frameToEvent(msg({ text: "hel", input_type: "transcription", final: false })),
+      s.rtviMessageToEvent(msg({ text: "hel", input_type: "transcription", final: false })),
     ).toBeNull();
-    expect(s.frameToEvent(msg({ text: "hello", input_type: "chat", final: true }))).toBeNull();
+    expect(
+      s.rtviMessageToEvent(msg({ text: "hello", input_type: "chat", final: true })),
+    ).toBeNull();
   });
 
   test("test_backchannels_from_messages", () => {
     // The bot's backchannel counts once it was spoken to the end; the user's
     // counts as soon as the bot reports it.
     const s = _stream(true);
-    const msg = (msgType: string, data: Dict) =>
-      new InputTransportMessageFrame({
-        message: { label: RTVI.MESSAGE_LABEL, type: msgType, data },
-      });
+    const msg = (msgType: string, data: Dict) => _botMessage(msgType, data);
     const botOutput = (outputType: string, status: string, accumulated = "Mm-hmm.") =>
       msg("bot-output", {
         text: "Mm-hmm.",
@@ -518,18 +753,20 @@ describe("TestFramesToEvents", () => {
         spoken_progress: { accumulated_text: accumulated, remaining_text: "" },
       });
 
-    expect(s.frameToEvent(botOutput("backchannel", "new", ""))).toBeNull();
-    expect(s.frameToEvent(botOutput("backchannel", "completed"))).toEqual({
+    expect(s.rtviMessageToEvent(botOutput("backchannel", "new", ""))).toBeNull();
+    expect(s.rtviMessageToEvent(botOutput("backchannel", "completed"))).toEqual({
       type: "bot_backchannel",
       text: "Mm-hmm.",
     });
-    expect(s.frameToEvent(botOutput("sentence", "completed"))).toBeNull();
-    expect(s.frameToEvent(msg("user-input", { text: "mhm", input_type: "backchannel" }))).toEqual({
+    expect(s.rtviMessageToEvent(botOutput("sentence", "completed"))).toBeNull();
+    expect(
+      s.rtviMessageToEvent(msg("user-input", { text: "mhm", input_type: "backchannel" })),
+    ).toEqual({
       type: "user_backchannel",
       text: "mhm",
     });
     expect(
-      s.frameToEvent(msg("user-input", { text: "hello", input_type: "transcription" })),
+      s.rtviMessageToEvent(msg("user-input", { text: "hello", input_type: "transcription" })),
     ).toBeNull();
   });
 
@@ -557,17 +794,15 @@ describe("TestFramesToEvents", () => {
       if (options.delivery !== undefined && options.delivery !== null) {
         data.delivery = options.delivery;
       }
-      return new InputTransportMessageFrame({
-        message: { label: RTVI.MESSAGE_LABEL, type: "bot-output", data },
-      });
+      return _botMessage("bot-output", data);
     };
 
-    const expression = (frame: Frame) => {
-      const event = s.frameToEvent(frame);
+    const expression = (message: Dict) => {
+      const event = s.rtviMessageToEvent(message);
       return event ? event.text : event;
     };
 
-    s.frameToEvent(new LLMFullResponseStartFrame());
+    s.rtviMessageToEvent(_botMessage("bot-llm-started"));
     // Spoken text counts as it is spoken, not when it is announced.
     expect(expression(botOutput(1, { delivery: ["excited"], status: "new" }))).toBeNull();
     expect(expression(botOutput(1, { delivery: ["excited"] }))).toBe("<<excited>>");
@@ -600,77 +835,57 @@ describe("TestFramesToEvents", () => {
     // Without expressive conversation, spoken text carries no delivery.
     expect(expression(botOutput(8))).toBeNull();
     // Each response starts from the baseline.
-    s.frameToEvent(new LLMFullResponseStartFrame());
+    s.rtviMessageToEvent(_botMessage("bot-llm-started"));
     expect(expression(botOutput(9, { delivery: [] }))).toBeNull();
-  });
-
-  test("test_transcription_frame_is_ignored_by_the_sink", () => {
-    // The user aggregator consumes the STT's TranscriptionFrames to build the
-    // bot's turn; the response is emitted from on_user_turn_stopped, not here.
-    const frame = new TranscriptionFrame({ text: "Paris", userId: "bot", timestamp: "t" });
-    expect(_stream(true).frameToEvent(frame)).toBeNull();
   });
 
   test("test_reported_speaking_and_vad_events_from_messages", () => {
     // The bot's reports about the harness (its raw VAD and turn-level speaking)
     // arrive as raw messages and map to the matching scenario events.
     const s = _stream(true);
-    const msg = (msgType: string) =>
-      new InputTransportMessageFrame({ message: { label: RTVI.MESSAGE_LABEL, type: msgType } });
+    const msg = (msgType: string) => _botMessage(msgType);
 
-    expect(s.frameToEvent(msg("user-started-speaking"))).toEqual({
+    expect(s.rtviMessageToEvent(msg("user-started-speaking"))).toEqual({
       type: "user_started_speaking",
     });
-    expect(s.frameToEvent(msg("user-stopped-speaking"))).toEqual({
+    expect(s.rtviMessageToEvent(msg("user-stopped-speaking"))).toEqual({
       type: "user_stopped_speaking",
     });
-    expect(s.frameToEvent(msg("vad-user-started-speaking"))).toEqual({
+    expect(s.rtviMessageToEvent(msg("vad-user-started-speaking"))).toEqual({
       type: "vad_user_started_speaking",
     });
-    expect(s.frameToEvent(msg("vad-user-stopped-speaking"))).toEqual({
+    expect(s.rtviMessageToEvent(msg("vad-user-stopped-speaking"))).toEqual({
       type: "vad_user_stopped_speaking",
     });
-    expect(s.frameToEvent(msg("bot-interrupted"))).toEqual({ type: "bot_interrupted" });
+    expect(s.rtviMessageToEvent(msg("bot-interrupted"))).toEqual({ type: "bot_interrupted" });
   });
 
-  test("test_computed_vad_and_speaking_frames_are_ignored", () => {
-    // The user aggregator's own VAD/speaking/interruption frames (computed from
-    // the bot's audio) are internal plumbing, not scenario events.
+  test("test_user_started_speaking_message_discards_the_unfinished_response", () => {
+    // A new user turn drops the bot's response in progress, and what the
+    // bot still says of it is not its reply. The queue is left as it is.
     const s = _stream(true);
-    for (const frame of [
-      new VADUserStartedSpeakingFrame(),
-      new VADUserStoppedSpeakingFrame(),
-      new UserStartedSpeakingFrame(),
-      new UserStoppedSpeakingFrame(),
-      new InterruptionFrame(),
-    ]) {
-      expect(s.frameToEvent(frame)).toBeNull();
-    }
-  });
-
-  test("test_user_started_speaking_message_discards_interrupted_output", () => {
-    // A new user turn drops the bot's leftover output (but keeps a queued
-    // user_transcription, which is the turn's input).
-    const s = _stream(true) as any;
-    s._textBuffer = ["greeting"];
-    s._queue.putNowait({ type: "response", text: "greeting" });
-    s._queue.putNowait({ type: "user_transcription", transcript: "hi" });
-    const msg = new InputTransportMessageFrame({
-      message: { label: RTVI.MESSAGE_LABEL, type: "user-started-speaking" },
+    s.rtviMessageToEvent(_botMessage("bot-llm-started"));
+    s.rtviMessageToEvent(_botMessage("bot-llm-text", { text: "greeting" }));
+    const msg = _botMessage("user-started-speaking");
+    expect(s.rtviMessageToEvent(msg)).toEqual({ type: "user_started_speaking" });
+    expect(s.rtviMessageToEvent(_botMessage("bot-llm-text", { text: " and welcome" }))).toBeNull();
+    expect(s.rtviMessageToEvent(_botMessage("bot-llm-stopped"))).toBeNull();
+    // The bot's next response holds none of the dropped one's text.
+    s.rtviMessageToEvent(_botMessage("bot-llm-started"));
+    s.rtviMessageToEvent(_botMessage("bot-llm-text", { text: "Hi!" }));
+    expect(_bare(s.rtviMessageToEvent(_botMessage("bot-llm-stopped")))).toEqual({
+      type: "llm_response",
+      text: "Hi!",
     });
-    expect(s.frameToEvent(msg)).toEqual({ type: "user_started_speaking" });
-    expect(s._textBuffer).toEqual([]);
-    expect(s._queue.getNowait()).toEqual({ type: "user_transcription", transcript: "hi" });
-    expect(s._queue.empty()).toBe(true);
   });
 
   test("test_function_call", () => {
     const s = _stream();
     const event = _bare(
-      s.frameToEvent(
-        new FunctionCallInProgressFrame({
-          functionName: "get_weather",
-          toolCallId: "c",
+      s.rtviMessageToEvent(
+        _botMessage("llm-function-call-in-progress", {
+          function_name: "get_weather",
+          tool_call_id: "c",
           arguments: { city: "Paris" },
         }),
       ),
@@ -679,9 +894,9 @@ describe("TestFramesToEvents", () => {
   });
 
   test("test_tts_text_only_in_audio_mode", () => {
-    const tts = (text: string) => new TTSTextFrame({ text, textType: TextType.SENTENCE });
-    expect(_stream(false).frameToEvent(tts("x"))).toBeNull();
-    expect(_stream(true).frameToEvent(tts("spoken"))).toEqual({
+    const tts = (text: string) => _botMessage("bot-tts-text", { text });
+    expect(_stream(false).rtviMessageToEvent(tts("x"))).toBeNull();
+    expect(_stream(true).rtviMessageToEvent(tts("spoken"))).toEqual({
       type: "tts_response",
       text: "spoken",
     });
@@ -691,18 +906,16 @@ describe("TestFramesToEvents", () => {
     // An interrupted response (no text) emits an empty llm_response; the
     // matcher's aggregation decides whether that should pass or fail.
     const s = _stream(false);
-    expect(s.frameToEvent(new LLMFullResponseStartFrame())).toEqual({ type: "llm_started" });
-    expect(_bare(s.frameToEvent(new LLMFullResponseEndFrame()))).toEqual({
+    expect(s.rtviMessageToEvent(_botMessage("bot-llm-started"))).toEqual({ type: "llm_started" });
+    expect(_bare(s.rtviMessageToEvent(_botMessage("bot-llm-stopped")))).toEqual({
       type: "llm_response",
       text: "",
     });
   });
 
   test("test_unmapped_message_ignored", () => {
-    const msg = new InputTransportMessageFrame({
-      message: { label: RTVI.MESSAGE_LABEL, type: "metrics", data: {} },
-    });
-    expect(_stream().frameToEvent(msg)).toBeNull();
+    const msg = _botMessage("bot-ready", {});
+    expect(_stream().rtviMessageToEvent(msg)).toBeNull();
   });
 });
 
@@ -714,13 +927,13 @@ describe("TestBotSpeaking", () => {
     expect(stream.botSpeaking).toBe(false);
     expect(await stream.waitBotQuiet(0.01)).toBe(true);
 
-    expect(stream.frameToEvent(new BotStartedSpeakingFrame())).toEqual({
+    expect(stream.rtviMessageToEvent(_botMessage("bot-started-speaking"))).toEqual({
       type: "bot_started_speaking",
     });
     expect(stream.botSpeaking).toBe(true);
     expect(await stream.waitBotQuiet(0.05)).toBe(false);
 
-    expect(stream.frameToEvent(new BotStoppedSpeakingFrame())).toEqual({
+    expect(stream.rtviMessageToEvent(_botMessage("bot-stopped-speaking"))).toEqual({
       type: "bot_stopped_speaking",
     });
     expect(stream.botSpeaking).toBe(false);
@@ -729,35 +942,87 @@ describe("TestBotSpeaking", () => {
 
   test("test_an_interruption_counts_as_the_bot_going_quiet", () => {
     const stream = _stream();
-    stream.frameToEvent(new BotStartedSpeakingFrame());
-    (stream as any)._interrupted();
+    stream.rtviMessageToEvent(_botMessage("bot-started-speaking"));
+    stream.rtviMessageToEvent(_botMessage("bot-interrupted"));
     expect(stream.botSpeaking).toBe(false);
   });
 });
 
+/** A client that notes when each user turn went out, and sends nothing anywhere. */
+class _SendsClient {
+  hasUserTts = false;
+  sentAt: number[] = [];
+
+  async sendText(_text: string): Promise<void> {
+    this.sentAt.push(monotonic());
+  }
+}
+
+/** A driver playing `turns` over `stream`, sending through `client`. */
+function _driver(
+  stream: EvalEventStream,
+  turns: EvalScriptTurn[],
+  options: { client?: any; progress?: any[] | null } = {},
+): EvalScriptDriver {
+  const progress = options.progress ?? null;
+  const onProgress = async (p: unknown) => {
+    if (progress !== null) {
+      progress.push(p);
+    }
+  };
+
+  return new EvalScriptDriver({
+    scenario: new EvalScriptScenario({ name: "t", turns }),
+    defaultTimeoutMs: 5000,
+    client: options.client ?? null,
+    stream,
+    judge: null,
+    trace: new EvalTrace(),
+    progress: onProgress,
+  });
+}
+
 describe("TestSendWaitsForTheBot", () => {
   // A turn is not sent over a speaking bot.
 
+  /** How long after the run began the driver sent its one turn. */
+  const _sendDelay = async (stream: EvalEventStream): Promise<number> => {
+    const client = new _SendsClient();
+    const driver = _driver(stream, [new EvalScriptTurn({ user: "hi" })], { client });
+    const started = monotonic();
+    await driver.run();
+    return client.sentAt[0]! - started;
+  };
+
+  /** Run an observing turn after a first one while `finish` ends the bot's previous reply. */
+  const _observeAfterReply = async (
+    stream: EvalEventStream,
+    finish: () => Promise<void>,
+  ): Promise<void> => {
+    const driver = _driver(stream, [
+      new EvalScriptTurn({ user: null }),
+      new EvalScriptTurn({ user: null }),
+    ]);
+    const task = createTask(() => finish());
+    await driver.run();
+    await task;
+  };
+
   test("test_the_send_waits_until_the_bot_stops_speaking", async () => {
-    const session = _session() as any;
-    const driver = session._driver;
-    const stream: EvalEventStream = session._stream;
-    stream.frameToEvent(new BotStartedSpeakingFrame());
+    const stream = _stream();
+    stream.rtviMessageToEvent(_botMessage("bot-started-speaking"));
 
     const task = createTask(async () => {
       await sleep(0.15);
-      stream.frameToEvent(new BotStoppedSpeakingFrame());
+      stream.rtviMessageToEvent(_botMessage("bot-stopped-speaking"));
     });
-    const started = monotonic();
-    await driver._awaitBotQuiet();
+    const delay = await _sendDelay(stream);
     await task;
-    expect(monotonic() - started).toBeGreaterThanOrEqual(0.15);
+    expect(delay).toBeGreaterThanOrEqual(0.15);
   });
 
   test("test_the_send_waits_until_the_bot_speech_is_transcribed", async () => {
-    const session = _session(true) as any;
-    const driver = session._driver;
-    const stream: EvalEventStream = session._stream;
+    const stream = _stream(true);
     // The bot is quiet, but the last segment of what it said is still with the STT.
     stream.botSegmentEnded();
 
@@ -765,28 +1030,25 @@ describe("TestSendWaitsForTheBot", () => {
       await sleep(0.15);
       stream.botSegmentTranscribed();
     });
-    const started = monotonic();
-    await driver._awaitBotQuiet();
+    const delay = await _sendDelay(stream);
     await task;
-    expect(monotonic() - started).toBeGreaterThanOrEqual(0.15);
+    expect(delay).toBeGreaterThanOrEqual(0.15);
   });
 
   test("test_an_observing_turn_lets_the_previous_reply_end_first", async () => {
     // The bot is still speaking turn 1's reply when turn 2, which only
     // listens for the bot's next move, begins: the rest of that reply,
     // however late its transcription lands, is not turn 2's response.
-    const session = _session(true) as any;
-    const driver = session._driver;
-    const stream: EvalEventStream = session._stream;
-    stream.frameToEvent(new BotStartedSpeakingFrame());
+    const stream = _stream(true);
+    stream.rtviMessageToEvent(_botMessage("bot-started-speaking"));
     await stream.append({ type: "response", text: "Spring in Japan is gorgeous." });
 
-    const task = createTask(async () => {
+    const finishReply = async () => {
       await sleep(0.1);
-      stream.frameToEvent(new BotStoppedSpeakingFrame());
-    });
-    await driver._awaitPreviousReply();
-    await task;
+      stream.rtviMessageToEvent(_botMessage("bot-stopped-speaking"));
+    };
+
+    await _observeAfterReply(stream, finishReply);
     // The queued tail is gone, and one transcribed after the wait is stale.
     await expect(stream.nextEvent("response", monotonic() + 0.05)).rejects.toBeInstanceOf(
       TimeoutError,
@@ -800,18 +1062,16 @@ describe("TestSendWaitsForTheBot", () => {
   test("test_an_observing_turn_takes_the_bots_next_speech_without_its_llm", async () => {
     // Once the previous reply is over, what the bot says next is the
     // observing turn's, even when its LLM did not produce it.
-    const session = _session(true) as any;
-    const driver = session._driver;
-    const stream: EvalEventStream = session._stream;
-    stream.frameToEvent(new BotStartedSpeakingFrame());
+    const stream = _stream(true);
+    stream.rtviMessageToEvent(_botMessage("bot-started-speaking"));
 
-    const task = createTask(async () => {
+    const finishReply = async () => {
       await sleep(0.1);
-      stream.frameToEvent(new BotStoppedSpeakingFrame());
-    });
-    await driver._awaitPreviousReply();
-    await task;
-    stream.frameToEvent(new BotStartedSpeakingFrame());
+      stream.rtviMessageToEvent(_botMessage("bot-stopped-speaking"));
+    };
+
+    await _observeAfterReply(stream, finishReply);
+    stream.rtviMessageToEvent(_botMessage("bot-started-speaking"));
     await stream.botTurnStopped("Are you still there?");
     const event = await stream.nextEvent("response", monotonic() + 0.05);
     expect(event.text).toBe("Are you still there?");
@@ -821,29 +1081,24 @@ describe("TestSendWaitsForTheBot", () => {
     // The bot has finished turn 1's reply when turn 2, which only listens
     // for the bot's next move, begins, but the reply's last sentence is
     // still being transcribed: it is not turn 2's response.
-    const session = _session(true) as any;
-    const driver = session._driver;
-    const stream: EvalEventStream = session._stream;
+    const stream = _stream(true);
     stream.botTurnStarted();
     stream.botSegmentEnded();
 
-    const task = createTask(async () => {
+    const transcribeSoon = async () => {
       await sleep(0.1);
       stream.botSegmentTranscribed();
       await stream.botTurnStopped("Spring in Japan is gorgeous.");
-    });
-    await driver._awaitPreviousReply();
-    await task;
+    };
+
+    await _observeAfterReply(stream, transcribeSoon);
     await expect(stream.nextEvent("response", monotonic() + 0.05)).rejects.toBeInstanceOf(
       TimeoutError,
     );
   });
 
   test("test_a_quiet_bot_holds_nothing_up", async () => {
-    const session = _session() as any;
-    const started = monotonic();
-    await session._driver._awaitBotQuiet();
-    expect(monotonic() - started).toBeLessThan(0.05);
+    expect(await _sendDelay(_stream())).toBeLessThan(0.05);
   });
 });
 
@@ -856,13 +1111,13 @@ describe("TestJudgeNoIsProvisional", () => {
 
   test("test_a_no_while_the_bot_speaks_waits_for_the_rest", async () => {
     const judge = new _FakeJudge(["no", "yes"]);
-    const s = _matcher(judge, true) as any;
-    s._stream.frameToEvent(new BotStartedSpeakingFrame());
-    await s._stream.append({ type: "response", text: "Sure. Why don't skeletons fight?" });
+    const [s, stream] = _matcher(judge, true);
+    stream.rtviMessageToEvent(_botMessage("bot-started-speaking"));
+    await stream.append({ type: "response", text: "Sure. Why don't skeletons fight?" });
 
     const task = createTask(async () => {
       await sleep(0.1);
-      await s._stream.append({ type: "response", text: "The weather is 75 degrees." });
+      await stream.append({ type: "response", text: "The weather is 75 degrees." });
     });
     expect(await _match(s)).toBeNull();
     await task;
@@ -871,12 +1126,12 @@ describe("TestJudgeNoIsProvisional", () => {
 
   test("test_a_no_after_the_bot_stopped_waits_out_the_transcription", async () => {
     const judge = new _FakeJudge(["no", "yes"]);
-    const s = _matcher(judge, true) as any;
-    await s._stream.append({ type: "response", text: "Transferring you now." });
+    const [s, stream] = _matcher(judge, true);
+    await stream.append({ type: "response", text: "Transferring you now." });
 
     const task = createTask(async () => {
       await sleep(0.1);
-      await s._stream.append({ type: "response", text: "The boots cost $299." });
+      await stream.append({ type: "response", text: "The boots cost $299." });
     });
     expect(await _match(s)).toBeNull();
     await task;
@@ -887,30 +1142,153 @@ describe("TestJudgeNoIsProvisional", () => {
   // 2s grace (still well inside the 5s budget) with the same assertions.
   test("test_a_no_on_a_finished_reply_fails", async () => {
     const judge = new _FakeJudge(["no"]);
-    const s = _matcher(judge, true) as any;
-    await s._stream.append({ type: "response", text: "I like turtles." });
+    const [s, stream] = _matcher(judge, true);
+    await stream.append({ type: "response", text: "I like turtles." });
     const failure = await _match(s);
     expect(failure).not.toBeNull();
     expect(failure!.kind).toBe("judge_no");
+  });
+
+  test("test_a_failed_judge_call_is_no_verdict_at_once", async () => {
+    // A provider out of credits, say: nothing was decided about the reply.
+    const judge = new _FakeJudge(["none"]);
+    const [s, stream] = _matcher(judge, true);
+    await stream.append({ type: "response", text: "I like turtles." });
+    const failure = await _match(s);
+    expect(failure).not.toBeNull();
+    expect(failure!.kind).toBe("judge_no_verdict");
+    expect(failure!.reason).toContain("judge said none: (none)");
+  });
+
+  test("test_a_failed_judge_call_on_a_single_event_is_no_verdict", async () => {
+    const judge = new _FakeJudge(["none"]);
+    const [s, stream] = _matcher(judge);
+    await stream.append({ type: "user_transcription", text: "hello" });
+    const expectation = new EvalExpectation({ event: "user_transcription", eval: "says hello" });
+    const failure = await s.match(expectation, monotonic(), 1000, 0, 0);
+    expect(failure).not.toBeNull();
+    expect(failure!.kind).toBe("judge_no_verdict");
+    expect(failure!.reason).toContain("judge said none — (none)");
+  });
+});
+
+describe("TestBotTurnStrategies", () => {
+  // A persona's LLM also judges whether the bot finished; a scripted run's turns are smart turn's.
+
+  /** The turn strategies the client cuts the bot's transcribed speech into turns with. */
+  const _strategies = async (persona: EvalPersona | null) => {
+    const client = _client(true, { botStt: new _TwoSpeakerSTT(), persona });
+    return await _botTurnAggregators(async (built) => {
+      await _sentBy(client);
+      expect(built.length).toBe(1);
+      return built[0]!.builtWith.userTurnStrategies;
+    });
+  };
+
+  test("test_a_simulation_waits_for_the_persona_to_judge_the_bot_done", async () => {
+    // Smart turn hears a finished turn at the end of each sentence the bot's
+    // TTS speaks; the turn ends once the persona's LLM marks it complete.
+    const persona = new EvalPersona("A caller.", "A goal.", new _ScriptedPersonaLLM({}));
+    expect(await _strategies(persona)).toBeInstanceOf(FilterIncompleteUserTurnStrategies);
+  });
+
+  test("test_a_scripted_run_keeps_the_default_strategies", async () => {
+    expect(await _strategies(null)).toBeNull();
+  });
+});
+
+describe("TestClosingBotTurn", () => {
+  // The bot's turn after the persona hangs up ends once the bot stopped speaking.
+
+  /** The strategy and text of each turn the aggregator ends after the persona hung up. */
+  const _closingTurns = async (framesToSend: Frame[]): Promise<[unknown, string][]> => {
+    const persona = _persona();
+    persona.hangUp();
+    // A speech timeout stands in for smart turn, hearing an end at every sentence.
+    const strategies = new FilterIncompleteUserTurnStrategies({
+      stop: [new SpeechTimeoutUserTurnStopStrategy({ userSpeechTimeout: 0.1 })],
+    });
+    const aggregator = new LLMUserAggregator(persona.context, {
+      params: new LLMUserAggregatorParams({ userTurnStrategies: strategies }),
+    });
+    const turns: [unknown, string][] = [];
+
+    aggregator.eventHandler(
+      "on_user_turn_stopped",
+      async (_aggregator: unknown, strategy: unknown, message: { content: string }) => {
+        turns.push([strategy, message.content]);
+      },
+    );
+
+    const sink = new _BotFrameSink(_stream(true), { persona });
+    await runTest(new Pipeline([aggregator, sink]), {
+      // Well short of the controller's 5 s stop timeout.
+      framesToSend: [...framesToSend, new SleepFrame({ sleep: 1.0 })],
+    });
+    return turns;
+  };
+
+  test("test_the_closing_turn_ends_when_the_bot_stopped_speaking", async () => {
+    const turns = await _closingTurns([
+      _botReport("bot-started-speaking"),
+      new VADUserStartedSpeakingFrame(),
+      new TranscriptionFrame({ text: "Goodbye!", userId: "bot", timestamp: "t" }),
+      new VADUserStoppedSpeakingFrame(),
+      _botReport("bot-stopped-speaking"),
+    ]);
+    // The completion gate ended the turn, not the stop timeout or the EndFrame.
+    expect(turns.length).toBe(1);
+    expect(turns[0]![0]).toBeInstanceOf(LLMTurnCompletionUserTurnStopStrategy);
+  });
+
+  test("test_a_pause_between_sentences_does_not_end_the_closing_turn", async () => {
+    const turns = await _closingTurns([
+      _botReport("bot-started-speaking"),
+      new VADUserStartedSpeakingFrame(),
+      new TranscriptionFrame({
+        text: "Your table for two is booked.",
+        userId: "bot",
+        timestamp: "t",
+      }),
+      new VADUserStoppedSpeakingFrame(),
+      // Past the speech timeout, with the bot still speaking.
+      new SleepFrame({ sleep: 0.3 }),
+      new VADUserStartedSpeakingFrame(),
+      new TranscriptionFrame({ text: "See you Friday at seven.", userId: "bot", timestamp: "t" }),
+      new VADUserStoppedSpeakingFrame(),
+      new SleepFrame({ sleep: 0.3 }),
+      _botReport("bot-stopped-speaking"),
+    ]);
+    expect(turns.length).toBe(1);
+    const [strategy, text] = turns[0]!;
+    expect(strategy).toBeInstanceOf(LLMTurnCompletionUserTurnStopStrategy);
+    expect(text).toBe("Your table for two is booked. See you Friday at seven.");
   });
 });
 
 describe("TestBotTurn", () => {
   // The bot's finished spoken turn is the reply only once its LLM has answered the input.
 
+  /** The responses an expectation can match, in order. */
   const _responses = async (s: EvalEventStream): Promise<string[]> => {
-    const queue = (s as any)._queue;
     const out: string[] = [];
-    while (!queue.empty()) {
-      out.push(queue.getNowait().text);
+    while (true) {
+      try {
+        const event = await s.nextEvent("response", monotonic() + 0.01);
+        out.push(event.text as string);
+      } catch (e) {
+        if (e instanceof TimeoutError) {
+          return out;
+        }
+        throw e;
+      }
     }
-    return out;
   };
 
   test("test_turn_after_input_and_llm_restart_is_the_reply", async () => {
     const s = _stream(true);
     s.inputSent();
-    s.frameToEvent(new LLMFullResponseStartFrame()); // the bot's new response
+    s.rtviMessageToEvent(_botMessage("bot-llm-started")); // the bot's new response
     await s.botTurnStopped("Tokyo.");
     expect(await _responses(s)).toEqual(["Tokyo."]);
   });
@@ -933,40 +1311,119 @@ describe("TestBotTurn", () => {
     await s.botTurnStopped("");
     expect(await _responses(s)).toEqual([]);
   });
+
+  const _bot = (s: EvalEventStream, ...msgTypes: string[]): void => {
+    for (const msgType of msgTypes) {
+      s.rtviMessageToEvent(_botMessage(msgType));
+    }
+  };
+
+  test("test_a_send_that_cuts_into_a_reply_drops_its_tail", async () => {
+    // The rest of the reply the send talked over is not the reply to it,
+    // however late its turn ends.
+    const s = _stream(true);
+    _bot(s, "bot-llm-started", "bot-started-speaking");
+    s.botTurnStarted();
+    s.inputSent();
+    _bot(s, "user-started-speaking", "bot-interrupted", "bot-stopped-speaking");
+    await s.botTurnStopped("We're open Monday to Friday, nine to");
+    _bot(s, "bot-llm-started", "bot-started-speaking");
+    s.botTurnStarted();
+    await s.botTurnStopped("On weekends we're open ten to four.");
+    expect(await _responses(s)).toEqual(["On weekends we're open ten to four."]);
+  });
+
+  test("test_a_reply_the_bot_cuts_short_itself_is_matched_from_its_next_response", async () => {
+    // The bot's turn detection starts a user turn while nobody speaks, and
+    // the bot starts its reply over: the scripted turn's reply is the new one.
+    const s = _stream(true);
+    s.inputSent();
+    _bot(s, "bot-llm-started", "bot-started-speaking");
+    s.botTurnStarted();
+    _bot(s, "user-started-speaking", "bot-interrupted", "bot-stopped-speaking");
+    await s.botTurnStopped("Yes, on Fridays we're open a bit later, from");
+    _bot(s, "user-stopped-speaking", "bot-llm-started", "bot-started-speaking");
+    s.botTurnStarted();
+    await s.botTurnStopped("Sorry, I missed that. On Fridays we're open until eleven.");
+    expect(await _responses(s)).toEqual([
+      "Sorry, I missed that. On Fridays we're open until eleven.",
+    ]);
+  });
+});
+
+describe("TestInterruptionKeepsTheUsersTurn", () => {
+  // The bot's reports of the user's turn starting survive the interruption sent right behind them.
+
+  /** Feed the bot's messages as the sink does, back to back, to a turn waiting for `event`. */
+  const _expect = async (messages: string[], event: string): Promise<EvalEvent> => {
+    const s = _stream(true);
+    s.inputSent();
+    const waiting = createTask(() => s.nextEvent(event, monotonic() + 1));
+    await sleep(0);
+    for (const msgType of messages) {
+      const message = { label: RTVI.MESSAGE_LABEL, type: msgType };
+      const reported = s.rtviMessageToEvent(message);
+      if (reported !== null) {
+        await s.append(reported);
+      }
+    }
+    return await waiting;
+  };
+
+  test("test_user_started_speaking_survives_the_interruption_behind_it", async () => {
+    const matched = await _expect(
+      ["user-started-speaking", "bot-interrupted"],
+      "user_started_speaking",
+    );
+    expect(matched.type).toBe("user_started_speaking");
+  });
+
+  test("test_vad_user_started_speaking_survives_both_reports_behind_it", async () => {
+    const matched = await _expect(
+      ["vad-user-started-speaking", "user-started-speaking", "bot-interrupted"],
+      "vad_user_started_speaking",
+    );
+    expect(matched.type).toBe("vad_user_started_speaking");
+  });
+
+  test("test_bot_interrupted_still_matches", async () => {
+    const matched = await _expect(["user-started-speaking", "bot-interrupted"], "bot_interrupted");
+    expect(matched.type).toBe("bot_interrupted");
+  });
+
+  test("test_a_send_still_drops_the_turn_befores_reports", async () => {
+    // Left queued, they would match the next turn's expectation.
+    const s = _stream(true);
+    for (const kind of ["vad_user_started_speaking", "user_started_speaking", "bot_interrupted"]) {
+      await s.append({ type: kind });
+    }
+    s.dropPendingBotOutput("before send");
+    await expect(s.nextAny(monotonic() + 0.05)).rejects.toBeInstanceOf(TimeoutError);
+  });
 });
 
 describe("TestInterruptingSendDropsOpenBotTurn", () => {
   // A send over a speaking bot drops what its open turn holds of the bot's earlier speech.
 
-  class _Turns {
-    resets = 0;
-
-    async reset(): Promise<void> {
-      this.resets += 1;
+  /** How often saying `text` resets the bot's turn. */
+  const _resets = async (text: string, options: { botSpeaking: boolean }): Promise<number> => {
+    const stream = _stream(true);
+    const client = _client(true, { stream, botStt: new _TwoSpeakerSTT() });
+    if (options.botSpeaking) {
+      stream.rtviMessageToEvent(_botMessage("bot-started-speaking"));
     }
-  }
+    return await _botTurnAggregators(async (built) => {
+      await _sentBy(client, () => client.say(text));
+      return built[0]!.resets;
+    });
+  };
 
   test("test_a_send_over_a_speaking_bot_resets_its_turn", async () => {
-    const client = _client({ botAudio: true }) as any;
-    _captureInjected(client);
-    const turns = new _Turns();
-    client._botTurns = turns;
-    client._stream.frameToEvent(new BotStartedSpeakingFrame());
-
-    await client.say("Actually, tell me a joke instead.");
-
-    expect(turns.resets).toBe(1);
+    expect(await _resets("Actually, tell me a joke instead.", { botSpeaking: true })).toBe(1);
   });
 
   test("test_a_send_to_a_quiet_bot_leaves_its_turn_alone", async () => {
-    const client = _client({ botAudio: true }) as any;
-    _captureInjected(client);
-    const turns = new _Turns();
-    client._botTurns = turns;
-
-    await client.say("What is the capital of Germany?");
-
-    expect(turns.resets).toBe(0);
+    expect(await _resets("What is the capital of Germany?", { botSpeaking: false })).toBe(0);
   });
 });
 
@@ -987,10 +1444,10 @@ describe("TestBotSpeechGate", () => {
     const stream = _stream(true);
     const gate = new _BotSpeechGate(stream, new EvalTrace(), []);
     const before = monotonic();
-    stream.frameToEvent(new BotStartedSpeakingFrame()); // the send talks over the bot
+    stream.rtviMessageToEvent(_botMessage("bot-started-speaking")); // the send talks over the bot
     stream.inputSent();
-    stream.frameToEvent(new BotStoppedSpeakingFrame());
-    stream.frameToEvent(new BotStartedSpeakingFrame()); // the reply
+    stream.rtviMessageToEvent(_botMessage("bot-stopped-speaking"));
+    stream.rtviMessageToEvent(_botMessage("bot-started-speaking")); // the reply
     const after = monotonic();
     const stale = new _BotSegmentTranscriptionFrame({
       text: "He had seen sunken,",
@@ -1012,11 +1469,11 @@ describe("TestBotSpeechGate", () => {
     // The bot goes on speaking until it notices the user talking over it.
     const stream = _stream(true);
     const gate = new _BotSpeechGate(stream, new EvalTrace(), []);
-    stream.frameToEvent(new BotStartedSpeakingFrame());
+    stream.rtviMessageToEvent(_botMessage("bot-started-speaking"));
     stream.inputSent();
     const stillSpeaking = monotonic();
-    stream.frameToEvent(new BotStoppedSpeakingFrame());
-    stream.frameToEvent(new BotStartedSpeakingFrame()); // the reply
+    stream.rtviMessageToEvent(_botMessage("bot-stopped-speaking"));
+    stream.rtviMessageToEvent(_botMessage("bot-started-speaking")); // the reply
     const reply = monotonic();
     const stale = new _BotSegmentTranscriptionFrame({
       text: "She swam past",
@@ -1041,7 +1498,7 @@ describe("TestBotSpeechGate", () => {
     const gate = new _BotSpeechGate(stream, new EvalTrace(), []);
     const before = monotonic();
     stream.observingBoundary();
-    stream.frameToEvent(new BotStartedSpeakingFrame()); // a presence check
+    stream.rtviMessageToEvent(_botMessage("bot-started-speaking")); // a presence check
     const after = monotonic();
     const stale = new _BotSegmentTranscriptionFrame({
       text: "Do you have cities in mind?",
@@ -1078,24 +1535,12 @@ describe("TestBotSpeechGate", () => {
 
   test("test_a_plain_transcript_passes", async () => {
     const stream = _stream(true);
-    stream.frameToEvent(new BotStartedSpeakingFrame());
+    stream.rtviMessageToEvent(_botMessage("bot-started-speaking"));
     stream.inputSent();
     const gate = new _BotSpeechGate(stream, new EvalTrace(), []);
     const plain = new TranscriptionFrame({ text: "untagged", userId: "", timestamp: "" });
     const [down] = await _run(gate, [plain]);
     expect(_texts(down)).toEqual(["untagged"]);
-  });
-
-  test("test_with_an_unsegmented_stt_the_gate_keeps_no_account_of_segments", async () => {
-    const stream = _stream(true);
-    const gate = new _BotSpeechGate(stream, new EvalTrace(), null);
-    await _run(
-      gate,
-      [new VADUserStartedSpeakingFrame(), new VADUserStoppedSpeakingFrame()],
-      FrameDirection.UPSTREAM,
-    );
-    // Nothing awaits a transcription that will never be paired with a segment.
-    expect(await stream.waitBotTranscribed(0.01)).toBe(true);
   });
 
   test("test_the_gate_records_when_each_segment_began_as_it_ends", async () => {
@@ -1161,6 +1606,144 @@ describe("TestTagBotSegments", () => {
   });
 });
 
+class _StreamingSTT extends STTService {
+  override async *runStt(_audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
+    yield null;
+  }
+}
+
+/** A `judge.transcription` factory that returns a streaming STT. */
+export function _streamingSttFactory(_config: Dict): STTService {
+  return new _StreamingSTT();
+}
+
+/** A segmented STT whose every segment holds two diarized speaker runs. */
+class _TwoSpeakerSTT extends SegmentedSTTService {
+  override async *runStt(_audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
+    yield new TranscriptionFrame({
+      text: "Hi there.",
+      userId: "",
+      timestamp: "",
+      speaker: new TranscriptionSpeaker({ label: "0", number: 1 }),
+    });
+    yield new TranscriptionFrame({
+      text: "Hello.",
+      userId: "",
+      timestamp: "",
+      speaker: new TranscriptionSpeaker({ label: "1", number: 2 }),
+    });
+  }
+}
+
+describe("TestBotSTTMustBeSegmented", () => {
+  // The bot's speech is transcribed by a segmented STT or not at all.
+
+  const _clientWith = (botStt: STTService | null) =>
+    new EvalClient("ws://localhost:0", {
+      stream: _stream(),
+      trace: new EvalTrace(),
+      botStt,
+    });
+
+  test("test_a_streaming_stt_is_refused_by_name", () => {
+    expect(() => _clientWith(new _StreamingSTT())).toThrow(/_StreamingSTT is not one/);
+  });
+
+  test("test_a_segmented_stt_or_none_is_accepted", () => {
+    _clientWith(new _TwoSpeakerSTT());
+    _clientWith(null);
+  });
+
+  test("test_a_transcription_factory_returning_a_streaming_stt_is_refused", async () => {
+    const scenario = new EvalScriptScenario({
+      name: "t",
+      turns: [
+        new EvalScriptTurn({ user: "hi", expect: [new EvalExpectation({ event: "response" })] }),
+      ],
+      botAudio: true,
+      transcriber: { factory: `${import.meta.path}._streamingSttFactory` },
+    });
+    await expect(EvalSession.fromScenario(scenario, "ws://localhost:0")).rejects.toThrow(
+      /_StreamingSTT is not one/,
+    );
+  });
+
+  test("test_a_session_given_a_streaming_stt_is_refused_before_it_runs", async () => {
+    const scenario = new EvalScriptScenario({ name: "t", turns: [], botAudio: true });
+    await expect(
+      EvalSession.fromScenario(scenario, "ws://localhost:0", { botStt: new _StreamingSTT() }),
+    ).rejects.toThrow(Error);
+  });
+});
+
+describe("TestTagBotSegmentsKeepsSpeakers", () => {
+  // A tagged segment's speaker runs keep their speakers, so only the last is finalized.
+
+  test("test_two_speaker_runs_keep_their_speakers_and_only_the_last_is_finalized", async () => {
+    const stt = new _TwoSpeakerSTT();
+    _tagBotSegments(stt, [1.0]);
+
+    const [pushed] = await runTest(stt, {
+      framesToSend: [
+        new VADUserStartedSpeakingFrame(),
+        new InputAudioRawFrame({
+          audio: Uint8Array.from({ length: 320 }, (_, i) => (i % 2 === 0 ? 1 : 0)),
+          sampleRate: 16000,
+          numChannels: 1,
+        }),
+        new VADUserStoppedSpeakingFrame(),
+      ],
+    });
+
+    const runs = pushed.filter((f) => f instanceof TranscriptionFrame) as TranscriptionFrame[];
+    expect(runs.map((f) => [f.text, f.speaker ? f.speaker.label : null, f.finalized])).toEqual([
+      ["Hi there.", "0", false],
+      ["Hello.", "1", true],
+    ]);
+  });
+
+  test("test_a_tagged_transcript_keeps_every_field_it_was_built_with", async () => {
+    const original = new TranscriptionFrame({
+      text: "Hi there.",
+      userId: "bot",
+      timestamp: "2026-11-14T00:00:00Z",
+      language: Language.EN,
+      result: { raw: true },
+      finalized: true,
+      speaker: new TranscriptionSpeaker({ label: "0", number: 1 }),
+      perception: [new PerceptionSignal({ name: "tone", labels: [["calm", 0.9]] })],
+    });
+
+    class _OneFrameSTT extends SegmentedSTTService {
+      override async *runStt(_audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
+        yield original;
+      }
+    }
+
+    const stt = new _OneFrameSTT();
+    _tagBotSegments(stt, [1.0]);
+    const frames: any[] = [];
+    for await (const f of stt.runStt(new TextEncoder().encode("audio"))) frames.push(f);
+    const tagged = frames[0];
+
+    expect(tagged).toBeInstanceOf(_BotSegmentTranscriptionFrame);
+    expect(tagged.segmentStartedAt).toBe(1.0);
+    // Every field `TranscriptionFrame` is built with (upstream's `init` fields).
+    for (const field of [
+      "text",
+      "userId",
+      "timestamp",
+      "language",
+      "result",
+      "finalized",
+      "speaker",
+      "perception",
+    ]) {
+      expect(tagged[field], field).toEqual((original as any)[field]);
+    }
+  });
+});
+
 describe("TestBotTranscribed", () => {
   // The bot's speech is accounted for once nothing awaits transcription and no turn is open.
 
@@ -1187,7 +1770,7 @@ describe("TestBotEnded", () => {
 
   test("test_a_wait_fails_at_once_once_the_bot_ended_the_call", async () => {
     const s = _stream();
-    s.frameToEvent(new BotStartedSpeakingFrame());
+    s.rtviMessageToEvent(_botMessage("bot-started-speaking"));
     s.botEnded();
     await s.append({ type: "bot_ended" });
     expect(s.botSpeaking).toBe(false);
@@ -1229,27 +1812,14 @@ describe("TestBotEnded", () => {
   });
 
   test("test_an_empty_reply_then_the_bot_ending_fails_at_once", async () => {
-    const m = _matcher() as any;
-    await m._stream.append({ type: "llm_response", text: "" });
-    m._stream.botEnded();
+    const [m, stream] = _matcher();
+    await stream.append({ type: "llm_response", text: "" });
+    stream.botEnded();
     const expectation = new EvalExpectation({ event: "llm_response", textContains: "Berlin" });
     await expect(m.match(expectation, monotonic(), 5000, 0, 0)).rejects.toBeInstanceOf(
       EvalBotEndedError,
     );
   });
-
-  const _driver = (stream: EvalEventStream, turn: EvalScriptTurn, progress: any[]): any =>
-    new EvalScriptDriver({
-      scenario: new EvalScriptScenario({ name: "t", turns: [turn] }),
-      defaultTimeoutMs: 5000,
-      client: null as any,
-      stream,
-      judge: null,
-      trace: new EvalTrace(),
-      progress: async (p) => {
-        progress.push(p);
-      },
-    });
 
   test("test_the_driver_fails_the_turn_as_the_bot_ended_it", async () => {
     const progress: any[] = [];
@@ -1258,14 +1828,14 @@ describe("TestBotEnded", () => {
       user: "hi",
       expect: [new EvalExpectation({ event: "llm_response" })],
     });
-    const driver = _driver(stream, turn, progress);
+    const driver = _driver(stream, [turn], { client: new _SendsClient(), progress });
     stream.botEnded();
 
-    const failures = await driver._matchExpectations(turn, 0);
+    const failures = await driver.run();
 
     expect(failures.map((f: any) => f.kind)).toEqual(["bot_ended"]);
-    expect(failures[0].reason).toContain("the bot ended the call");
-    expect(driver.turns[0].expectations[0].passed).toBe(false);
+    expect(failures[0]!.reason).toContain("the bot ended the call");
+    expect(driver.turns[0]!.expectations[0]!.passed).toBe(false);
     expect(progress[progress.length - 1].status).toBe("failed");
   });
 
@@ -1273,12 +1843,15 @@ describe("TestBotEnded", () => {
     const progress: any[] = [];
     const stream = _stream();
     const sendAfter = new EvalSendAfter({ event: "bot_started_speaking", delayMs: 0 });
-    const driver = _driver(stream, new EvalScriptTurn({ user: "hi", sendAfter }), progress);
+    const turn = new EvalScriptTurn({ user: "hi", sendAfter });
+    const driver = _driver(stream, [turn], { client: new _SendsClient(), progress });
     stream.botEnded();
 
     const started = monotonic();
-    const failure = await driver._awaitSendAfter(sendAfter, 0);
+    const failures = await driver.run();
 
+    expect(failures.length).toBe(1);
+    const failure = failures[0]!;
     expect(monotonic() - started).toBeLessThan(1);
     expect(failure.kind).toBe("bot_ended");
     expect(failure.reason).toContain("the bot ended the call");
@@ -1286,11 +1859,95 @@ describe("TestBotEnded", () => {
   });
 });
 
+/** A client whose bot answers each line sent with the events listed for it. */
+class _RepliesClient {
+  hasUserTts = false;
+  _stream: EvalEventStream;
+  _replies: Record<string, Dict[]>;
+
+  constructor(stream: EvalEventStream, replies: Record<string, Dict[]>) {
+    this._stream = stream;
+    this._replies = replies;
+  }
+
+  async sendText(text: string): Promise<void> {
+    for (const event of this._replies[text] ?? []) {
+      // As the client reports its own pipeline's errors.
+      if (event.type === HARNESS_ERROR_EVENT) {
+        this._stream.harnessFailed(event.text);
+      }
+      await this._stream.append(event as EvalEvent);
+    }
+  }
+}
+
+describe("TestHarnessError", () => {
+  // A failure in the harness's own pipeline fails the run as an error, not the bot.
+
+  const _harnessDriver = (
+    turns: EvalScriptTurn[],
+    replies: Record<string, Dict[]>,
+  ): EvalScriptDriver => {
+    const stream = _stream();
+    return new EvalScriptDriver({
+      scenario: new EvalScriptScenario({ name: "t", turns }),
+      defaultTimeoutMs: 5000,
+      client: new _RepliesClient(stream, replies) as any,
+      stream,
+      judge: null,
+      trace: new EvalTrace(),
+      progress: async () => {},
+    });
+  };
+
+  test("test_a_harness_error_fails_the_turn_at_once_as_an_error", async () => {
+    const turn = new EvalScriptTurn({
+      user: "hi",
+      expect: [new EvalExpectation({ event: "llm_response", withinMs: 5000 })],
+    });
+    const error = { type: HARNESS_ERROR_EVENT, text: "TTS failed" };
+    const driver = _harnessDriver([turn], { hi: [error] });
+
+    const started = monotonic();
+    const failures = await driver.run();
+
+    expect(monotonic() - started).toBeLessThan(1);
+    expect(failures.map((f) => [f.kind, f.reason])).toEqual([["error", "TTS failed"]]);
+  });
+
+  test("test_dropping_the_queued_harness_error_keeps_the_run_failed", async () => {
+    // A send drops the bot's queued output, a queued harness_error with it.
+    const s = _stream();
+    s.harnessFailed("STT failed");
+    await s.append({ type: HARNESS_ERROR_EVENT, text: "STT failed" });
+    s.dropPendingBotOutput("before send");
+    await expect(s.nextEvent("llm_response", monotonic() + 5)).rejects.toBeInstanceOf(
+      EvalHarnessError,
+    );
+  });
+
+  test("test_a_send_after_wait_fails_at_once_as_an_error", async () => {
+    const sendAfter = new EvalSendAfter({ event: "bot_started_speaking", delayMs: 0 });
+    const stream = _stream();
+    const turn = new EvalScriptTurn({ user: "hi", sendAfter });
+    const driver = _driver(stream, [turn], { client: new _RepliesClient(stream, {}) });
+    stream.harnessFailed("TTS failed");
+
+    const started = monotonic();
+    const failures = await driver.run();
+
+    expect(failures.length).toBe(1);
+    const failure = failures[0]!;
+    expect(monotonic() - started).toBeLessThan(1);
+    expect([failure.kind, failure.reason]).toEqual(["error", "TTS failed"]);
+  });
+});
+
 describe("TestMatchAbsent", () => {
   // An `absent: true` expectation passes on a quiet window, fails on arrival.
 
   test("test_absent_passes_when_no_event_arrives", async () => {
-    const s = _matcher();
+    const [s] = _matcher();
     const expectation = new EvalExpectation({ event: "llm_response", absent: true });
     const failure = await s.match(expectation, monotonic(), 100, 0, 0);
     expect(failure).toBeNull();
@@ -1298,8 +1955,8 @@ describe("TestMatchAbsent", () => {
   });
 
   test("test_absent_passes_when_the_bot_ends_the_call", async () => {
-    const s = _matcher() as any;
-    s._stream.botEnded();
+    const [s, stream] = _matcher();
+    stream.botEnded();
     const expectation = new EvalExpectation({ event: "llm_response", absent: true });
     const failure = await s.match(expectation, monotonic(), 5000, 0, 0);
     expect(failure).toBeNull();
@@ -1307,45 +1964,52 @@ describe("TestMatchAbsent", () => {
   });
 
   test("test_absent_fails_when_event_arrives", async () => {
-    const s = _matcher() as any;
-    s._stream._queue.putNowait({ type: "llm_response", text: "I repeat myself" });
+    const [s, stream] = _matcher();
+    await stream.append({ type: "llm_response", text: "I repeat myself" });
     const expectation = new EvalExpectation({ event: "llm_response", absent: true });
     const failure = await s.match(expectation, monotonic(), 100, 3, 2);
     expect(failure).not.toBeNull();
-    expect(failure.turnIndex).toBe(3);
-    expect(failure.expectationIndex).toBe(2);
-    expect(failure.reason).toContain("I repeat myself");
+    expect(failure!.turnIndex).toBe(3);
+    expect(failure!.expectationIndex).toBe(2);
+    expect(failure!.reason).toContain("I repeat myself");
   });
 
   test("test_absent_ignores_the_rest_of_the_matched_reply", async () => {
-    const s = _matcher() as any;
+    const stream = _stream();
+    const s = new ExpectationMatcher({ stream, judge: null, trace: new EvalTrace() });
     // The bot began one reply, and the previous expectation matched its
     // first segment; a later segment of the same reply is not a new response.
-    await s._stream.append({ type: "bot_started_speaking" });
-    s.lastMatchText = "first sentence";
-    s._lastMatchAt = monotonic();
-    s._stream._queue.putNowait({ type: "response", text: "second sentence" });
+    await stream.append({ type: "bot_started_speaking" });
+    await stream.append({ type: "response", text: "first sentence" });
+    expect(
+      await s.match(new EvalExpectation({ event: "response" }), monotonic(), 100, 0, 0),
+    ).toBeNull();
+    await stream.append({ type: "response", text: "second sentence" });
     const expectation = new EvalExpectation({ event: "response", absent: true });
     const failure = await s.match(expectation, monotonic(), 100, 0, 1);
     expect(failure).toBeNull();
   });
 
   test("test_absent_fails_on_a_reply_begun_after_the_match", async () => {
-    const s = _matcher() as any;
-    s._lastMatchAt = monotonic();
-    await s._stream.append({ type: "bot_started_speaking" });
-    s._stream._queue.putNowait({ type: "response", text: "I repeat myself" });
+    const stream = _stream();
+    const s = new ExpectationMatcher({ stream, judge: null, trace: new EvalTrace() });
+    await stream.append({ type: "response", text: "first sentence" });
+    expect(
+      await s.match(new EvalExpectation({ event: "response" }), monotonic(), 100, 0, 0),
+    ).toBeNull();
+    await stream.append({ type: "bot_started_speaking" });
+    await stream.append({ type: "response", text: "I repeat myself" });
     const expectation = new EvalExpectation({ event: "response", absent: true });
     const failure = await s.match(expectation, monotonic(), 100, 0, 1);
     expect(failure).not.toBeNull();
-    expect(failure.reason).toContain("I repeat myself");
+    expect(failure!.reason).toContain("I repeat myself");
   });
 
   test("test_absent_ignores_other_event_types", async () => {
-    const s = _matcher() as any;
+    const [s, stream] = _matcher();
     // Unrelated events in the window must not trip the absence check.
-    s._stream._queue.putNowait({ type: "user_stopped_speaking" });
-    s._stream._queue.putNowait({ type: "tts_response", text: "spoken" });
+    await stream.append({ type: "user_stopped_speaking" });
+    await stream.append({ type: "tts_response", text: "spoken" });
     const expectation = new EvalExpectation({ event: "llm_response", absent: true });
     const failure = await s.match(expectation, monotonic(), 100, 0, 0);
     expect(failure).toBeNull();
@@ -1367,8 +2031,8 @@ describe("TestFunctionCallEval", () => {
 
   test("test_yes_passes_and_the_ask_carries_the_args", async () => {
     const judge = new _FakeJudge(["yes"]);
-    const s = _matcher(judge);
-    await (s as any)._stream.append(_call("submit_session_suggestion", ARGS));
+    const [s, stream] = _matcher(judge);
+    await stream.append(_call("submit_session_suggestion", ARGS));
     expect(await _match(s, _exp(["submit_session_suggestion"]))).toBeNull();
     expect(judge.callAsks).toEqual([["submit_session_suggestion", ARGS, CRITERION]]);
     expect(s.lastMatchText).toBe("submit_session_suggestion");
@@ -1376,8 +2040,8 @@ describe("TestFunctionCallEval", () => {
 
   test("test_no_fails_with_the_judges_reason", async () => {
     const judge = new _FakeJudge(["no"]);
-    const s = _matcher(judge);
-    await (s as any)._stream.append(_call("submit_session_suggestion", ARGS));
+    const [s, stream] = _matcher(judge);
+    await stream.append(_call("submit_session_suggestion", ARGS));
     const failure = await _match(s, _exp(["submit_session_suggestion"]));
     expect(failure).not.toBeNull();
     expect(failure!.kind).toBe("judge_no");
@@ -1387,19 +2051,29 @@ describe("TestFunctionCallEval", () => {
 
   test("test_continue_counts_as_no", async () => {
     const judge = new _FakeJudge(["continue"]);
-    const s = _matcher(judge);
-    await (s as any)._stream.append(_call("submit_session_suggestion", ARGS));
+    const [s, stream] = _matcher(judge);
+    await stream.append(_call("submit_session_suggestion", ARGS));
     const failure = await _match(s, _exp(["submit_session_suggestion"]));
     expect(failure).not.toBeNull();
     expect(failure!.kind).toBe("judge_no");
     expect(failure!.reason).toContain("judge said continue");
   });
 
+  test("test_a_failed_judge_call_is_no_verdict", async () => {
+    const judge = new _FakeJudge(["none"]);
+    const [s, stream] = _matcher(judge);
+    await stream.append(_call("submit_session_suggestion", ARGS));
+    const failure = await _match(s, _exp(["submit_session_suggestion"]));
+    expect(failure).not.toBeNull();
+    expect(failure!.kind).toBe("judge_no_verdict");
+    expect(failure!.reason).toContain("judge said none — (none)");
+  });
+
   test("test_every_listed_call_is_judged", async () => {
     const judge = new _FakeJudge(["yes", "no"]);
-    const s = _matcher(judge);
-    await (s as any)._stream.append(_call("lookup", { q: "a" }));
-    await (s as any)._stream.append(_call("submit", { q: "b" }));
+    const [s, stream] = _matcher(judge);
+    await stream.append(_call("lookup", { q: "a" }));
+    await stream.append(_call("submit", { q: "b" }));
     const failure = await _match(s, _exp(["lookup", "submit"]));
     expect(failure).not.toBeNull();
     expect(failure!.kind).toBe("judge_no");
@@ -1408,8 +2082,8 @@ describe("TestFunctionCallEval", () => {
 
   test("test_verbatim_args_are_checked_before_the_judge", async () => {
     const judge = new _FakeJudge([]); // would fail if the judge were asked
-    const s = _matcher(judge);
-    await (s as any)._stream.append(_call("submit", { speaker: "someone else" }));
+    const [s, stream] = _matcher(judge);
+    await stream.append(_call("submit", { speaker: "someone else" }));
     const exp = new EvalExpectation({
       event: "function_call",
       calls: [new EvalFunctionCall({ name: "submit", args: { speaker: "Jennifer Smith" } })],
@@ -1422,8 +2096,8 @@ describe("TestFunctionCallEval", () => {
   });
 
   test("test_no_judge_fails_before_matching", async () => {
-    const s = _matcher(null);
-    await (s as any)._stream.append(_call("submit", ARGS));
+    const [s, stream] = _matcher(null);
+    await stream.append(_call("submit", ARGS));
     const failure = await _match(s, _exp(["submit"]));
     expect(failure).not.toBeNull();
     expect(failure!.kind).toBe("no_judge");
@@ -1432,32 +2106,50 @@ describe("TestFunctionCallEval", () => {
 
 describe("TestEvaluateAggregate", () => {
   // The pass/fail/continue decision over accumulated response text.
-  const agg = (s: ExpectationMatcher, text: string, exp: EvalExpectation) =>
-    (s as any)._evaluateAggregate(text, exp) as Promise<[string, string]>;
+
+  /** Match `exp` against the bot's reply arriving as `texts`. */
+  const _match = async (
+    exp: EvalExpectation,
+    texts: string[],
+    options: { judge?: any; budgetMs?: number } = {},
+  ): Promise<[EvalAssertionFailure | null, ExpectationMatcher]> => {
+    const stream = _stream();
+    for (const text of texts) {
+      await stream.append({ type: "llm_response", text });
+    }
+    const matcher = new ExpectationMatcher({
+      stream,
+      judge: options.judge ?? null,
+      trace: new EvalTrace(),
+    });
+    return [await matcher.match(exp, monotonic(), options.budgetMs ?? 100, 0, 0), matcher];
+  };
 
   test("test_text_contains_present_passes", async () => {
-    const s = _matcher(null, false);
     const exp = new EvalExpectation({ event: "llm_response", textContains: "Paris" });
-    expect(await agg(s, "The capital is Paris.", exp)).toEqual(["pass", ""]);
+    const [failure, matcher] = await _match(exp, ["The capital is Paris."]);
+    expect(failure).toBeNull();
+    expect(matcher.lastMatchText).toBe("The capital is Paris.");
   });
 
   test("test_text_contains_absent_continues", async () => {
-    const s = _matcher();
+    // A reply without the text waits for more, and the rest completes it.
     const exp = new EvalExpectation({ event: "llm_response", textContains: "Paris" });
-    const [status] = await agg(s, "Let me check on that.", exp);
-    expect(status).toBe("continue");
+    let [failure] = await _match(exp, ["Let me check on that.", "It's Paris."]);
+    expect(failure).toBeNull();
+    [failure] = await _match(exp, ["Let me check on that."]);
+    expect(failure).not.toBeNull();
+    expect(failure!.kind).toBe("text_mismatch");
   });
 
   test("test_text_excludes_fails_the_reply_as_soon_as_it_appears", async () => {
-    const s = _matcher(null, false);
-    (s as any)._stream._queue.putNowait({ type: "llm_response", text: "Berlin.●" });
-    (s as any)._stream._queue.putNowait({ type: "llm_response", text: "The capital of Germany." });
     const exp = new EvalExpectation({
       event: "llm_response",
       textContains: "Germany",
       textExcludes: "●",
     });
-    const failure = await s.match(exp, monotonic(), 100, 0, 0);
+    const [failure] = await _match(exp, ["Berlin.●", "The capital of Germany."]);
+    expect(failure).not.toBeNull();
     expect(failure!.kind).toBe("text_present");
     expect(failure!.reason).toContain("'Berlin.●'");
   });
@@ -1472,51 +2164,50 @@ describe("TestEvaluateAggregate", () => {
       ["● Berlin.", null],
       ["Berlin. ●", "text_unmatched"],
     ] as const) {
-      const s = _matcher(null, false);
-      (s as any)._stream._queue.putNowait({ type: "llm_response", text: first });
-      (s as any)._stream._queue.putNowait({
-        type: "llm_response",
-        text: "The capital of Germany.",
-      });
-      const failure = await s.match(exp, monotonic(), 100, 0, 0);
+      const [failure] = await _match(exp, [first, "The capital of Germany."]);
       expect(failure ? failure.kind : null).toBe(kind);
     }
   });
 
   test("test_eval_yes_passes", async () => {
-    const s = _matcher();
-    (s as any)._judge = new _FakeJudge(["yes"]);
     const exp = new EvalExpectation({ event: "llm_response", eval: "describes the weather" });
-    const [status, reason] = await agg(s, "It's 75 and sunny.", exp);
-    expect(status).toBe("pass");
-    expect(reason).toContain("judge said yes");
+    const [failure, matcher] = await _match(exp, ["It's 75 and sunny."], {
+      judge: new _FakeJudge(["yes"]),
+    });
+    expect(failure).toBeNull();
+    expect(matcher.lastMatchText).toBe("It's 75 and sunny.");
   });
 
+  // NOTE: upstream patches `matcher.JUDGE_NO_GRACE_S` down to 0.05s; an ES
+  // module's exported const cannot be patched. The 100 ms budget is shorter
+  // than the real grace, and the grace never outlasts the deadline, so the
+  // reply fails at the deadline all the same.
   test("test_eval_no_fails", async () => {
-    const s = _matcher();
-    (s as any)._judge = new _FakeJudge(["no"]);
     const exp = new EvalExpectation({ event: "llm_response", eval: "describes the weather" });
-    const [status, reason] = await agg(s, "I like turtles.", exp);
-    expect(status).toBe("fail");
-    expect(reason).toContain("judge said no");
+    const [failure] = await _match(exp, ["I like turtles."], { judge: new _FakeJudge(["no"]) });
+    expect(failure).not.toBeNull();
+    expect(failure!.kind).toBe("judge_no");
+    expect(failure!.reason).toContain("judge said no");
   });
 
   test("test_eval_continue_waits_for_more", async () => {
-    const s = _matcher();
-    (s as any)._judge = new _FakeJudge(["continue"]);
+    const judge = new _FakeJudge(["continue", "yes"]);
     const exp = new EvalExpectation({ event: "llm_response", eval: "describes the weather" });
-    const [status] = await agg(s, "Let me check on that.", exp);
-    expect(status).toBe("continue");
+    const [failure, matcher] = await _match(exp, ["Let me check on that.", "It's 75 and sunny."], {
+      judge,
+    });
+    expect(failure).toBeNull();
+    expect(judge.calls).toEqual(["describes the weather", "describes the weather"]);
+    expect(matcher.lastMatchText).toBe("Let me check on that. It's 75 and sunny.");
   });
 
   test("test_eval_empty_aggregate_skips_judge", async () => {
-    const s = _matcher();
-    const judge = new _FakeJudge([]); // would fail if the judge were called
-    (s as any)._judge = judge;
+    const judge = new _FakeJudge(["yes"]);
     const exp = new EvalExpectation({ event: "llm_response", eval: "describes the weather" });
-    const [status] = await agg(s, "   ", exp);
-    expect(status).toBe("continue");
-    expect(judge.calls).toEqual([]);
+    const [failure, matcher] = await _match(exp, ["   ", "It's 75 and sunny."], { judge });
+    expect(failure).toBeNull();
+    expect(judge.calls).toEqual(["describes the weather"]);
+    expect(matcher.lastMatchText).toContain("It's 75 and sunny.");
   });
 });
 
@@ -1587,6 +2278,81 @@ describe("TestRequiredReportLevel", () => {
         new EvalExpectation({ event: "llm_response", eval: "confirms what it submitted" }),
       ),
     ).toBe("name");
+  });
+});
+
+/** What the harness asked the fake bot to report, empty when it asked nothing. */
+function _configured(server: _FakeRTVIServer): Dict {
+  for (const message of server.received) {
+    const data = message.data ?? {};
+    if (message.type === "client-message" && data.t === EVAL_CONFIGURE_MESSAGE_TYPE) {
+      return data.d;
+    }
+  }
+  return {};
+}
+
+/** Run the session `build` makes for a fake bot's URL; return its result and the bot. */
+async function _runAgainstFakeBot(
+  build: (url: string) => { run(): Promise<EvalScriptResult> },
+): Promise<[EvalScriptResult, _FakeRTVIServer]> {
+  const server = new _FakeRTVIServer(_freePort());
+  await server.start();
+  try {
+    const result = await build(server.url).run();
+    return [result, server];
+  } finally {
+    await server.stop();
+  }
+}
+
+describe("TestFunctionCallReportLevelParam", () => {
+  // A run can ask for more function-call detail than its expectations need.
+
+  const _asked = async (
+    level: "name" | "full" | null,
+    ...expects: EvalExpectation[]
+  ): Promise<string | null> => {
+    const scenario = new EvalScriptScenario({
+      name: "t",
+      turns: [new EvalScriptTurn({ user: "x", expect: [...expects] })],
+    });
+    // The fake bot never answers, so a short timeout ends the turn soon.
+    const params = new EvalSessionParams({ defaultTimeoutMs: 50, functionCallReportLevel: level });
+    const [, server] = await _runAgainstFakeBot(
+      (url) => new EvalScriptSession(scenario, url, { params }),
+    );
+    return _configured(server).function_call_report_level?.["*"] ?? null;
+  };
+
+  test("test_nothing_asked_by_default", async () => {
+    expect(await _asked(null, new EvalExpectation({ event: "llm_response" }))).toBeNull();
+  });
+
+  test("test_the_run_asks_without_a_function_call_expectation", async () => {
+    for (const level of ["name", "full"] as const) {
+      expect(await _asked(level, new EvalExpectation({ event: "llm_response" }))).toBe(level);
+    }
+  });
+
+  test("test_the_more_detailed_of_the_run_and_the_expectations_wins", async () => {
+    const named = new EvalExpectation({
+      event: "function_call",
+      calls: [new EvalFunctionCall({ name: "f" })],
+    });
+    const withArgs = new EvalExpectation({
+      event: "function_call",
+      calls: [new EvalFunctionCall({ name: "f", args: { a: 1 } })],
+    });
+    expect(await _asked("full", named)).toBe("full");
+    expect(await _asked("name", withArgs)).toBe("full");
+    expect(await _asked(null, named)).toBe("name");
+  });
+
+  test("test_an_unknown_level_is_rejected", () => {
+    for (const level of ["none", "arguments"]) {
+      expect(() => new EvalSessionParams({ functionCallReportLevel: level as any })).toThrow(Error);
+    }
   });
 });
 
@@ -1663,25 +2429,31 @@ describe("TestNeedsBotImages", () => {
 
 describe("TestConnectURL", () => {
   // The harness signals skip-TTS via the connect URL in text mode.
-  const _connectUrlOf = (scenario: EvalScriptScenario, botUrl: string): string =>
-    (_client({ scenario, botUrl }) as any)._connectUrl();
 
-  const _url = (botAudio: boolean, base = "ws://localhost:7860"): string =>
-    _connectUrlOf(new EvalScriptScenario({ name: "t", turns: [], botAudio }), base);
+  /** The path and query the session connected to the bot with. */
+  const _path = async (scenario: EvalScriptScenario, query = ""): Promise<string> => {
+    const [, server] = await _runAgainstFakeBot(
+      (url) => new EvalScriptSession(scenario, url + query),
+    );
+    return server.paths[0]!;
+  };
 
-  test("test_text_mode_adds_skip_tts", () => {
-    expect(_url(false)).toBe("ws://localhost:7860?skip_tts=true");
+  const _barePath = async (botAudio: boolean, query = ""): Promise<string> =>
+    await _path(new EvalScriptScenario({ name: "t", turns: [], botAudio }), query);
+
+  test("test_text_mode_adds_skip_tts", async () => {
+    expect(await _barePath(false)).toBe("/?skip_tts=true");
   });
 
-  test("test_audio_mode_is_plain", () => {
-    expect(_url(true)).toBe("ws://localhost:7860");
+  test("test_audio_mode_is_plain", async () => {
+    expect(await _barePath(true)).toBe("/");
   });
 
-  test("test_appends_to_existing_query", () => {
-    expect(_url(false, "ws://localhost:7860?x=1")).toBe("ws://localhost:7860?x=1&skip_tts=true");
+  test("test_appends_to_existing_query", async () => {
+    expect(await _barePath(false, "/?x=1")).toBe("/?x=1&skip_tts=true");
   });
 
-  test("test_response_adds_capture_audio", () => {
+  test("test_response_adds_capture_audio", async () => {
     const scenario = new EvalScriptScenario({
       name: "t",
       botAudio: true,
@@ -1692,29 +2464,29 @@ describe("TestConnectURL", () => {
         }),
       ],
     });
-    const url = _connectUrlOf(scenario, "ws://localhost:7860");
-    expect(url).toContain("capture_bot_audio=true");
-    expect(url).not.toContain("skip_tts"); // audio mode, so no skip
+    const path = await _path(scenario);
+    expect(path).toContain("capture_bot_audio=true");
+    expect(path).not.toContain("skip_tts"); // audio mode, so no skip
   });
 
-  test("test_image_expectation_adds_capture_images", () => {
+  test("test_image_expectation_adds_capture_images", async () => {
     const scenario = new EvalScriptScenario({
       name: "t",
       turns: [
-        new EvalScriptTurn({ user: null, expect: [new EvalExpectation({ event: "image" })] }),
+        new EvalScriptTurn({
+          user: null,
+          expect: [new EvalExpectation({ event: "image", withinMs: 100 })],
+        }),
       ],
     });
-    const url = _connectUrlOf(scenario, "ws://localhost:7860");
-    expect(url).toContain("capture_bot_images=true");
+    expect(await _path(scenario)).toContain("capture_bot_images=true");
   });
 
-  test("test_skip_tts_flag_in_text_mode", () => {
+  test("test_skip_tts_flag_in_text_mode", async () => {
     // Text-mode scenarios silence the bot (skip_tts before any greeting);
     // audio-mode scenarios let it speak.
-    const text = new EvalScriptScenario({ name: "t", turns: [], botAudio: false });
-    expect(_connectUrlOf(text, "ws://localhost:7860")).toContain("skip_tts=true");
-    const audio = new EvalScriptScenario({ name: "t", turns: [], botAudio: true });
-    expect(_connectUrlOf(audio, "ws://localhost:7860")).not.toContain("skip_tts");
+    expect(await _barePath(false)).toContain("skip_tts=true");
+    expect(await _barePath(true)).not.toContain("skip_tts");
   });
 });
 
@@ -1751,58 +2523,69 @@ describe("TestResponseTranscriptionSkip", () => {
   });
 });
 
+/** Match `exp` against the bot sending only `event`, within 100 ms. */
+async function _matchEvent(
+  event: Dict,
+  exp: EvalExpectation,
+): Promise<EvalAssertionFailure | null> {
+  const stream = _stream();
+  await stream.append(event as EvalEvent);
+  const matcher = new ExpectationMatcher({ stream, judge: null, trace: new EvalTrace() });
+  return await matcher.match(exp, monotonic(), 100, 0, 0);
+}
+
 describe("TestTextContainsResolution", () => {
   // text_contains resolves against whichever event carries the text.
-  const _check = (event: Dict, exp: EvalExpectation) =>
-    (_matcher() as any)._checkPayload(event, exp, 0, 0);
+  const _check = async (event: Dict, exp: EvalExpectation): Promise<any> =>
+    await _matchEvent(event, exp);
 
-  test("test_on_one_event_text", () => {
+  test("test_on_one_event_text", async () => {
     const exp = new EvalExpectation({ event: "llm_response", textContains: "Paris" });
-    expect(_check({ type: "llm_response", text: "It's Paris." }, exp)).toBeNull();
-    expect(_check({ type: "llm_response", text: "London." }, exp)).not.toBeNull();
+    expect(await _check({ type: "llm_response", text: "It's Paris." }, exp)).toBeNull();
+    expect(await _check({ type: "llm_response", text: "London." }, exp)).not.toBeNull();
   });
 
-  test("test_on_user_transcription_ignores_spacing", () => {
+  test("test_on_user_transcription_ignores_spacing", async () => {
     const exp = new EvalExpectation({
       event: "user_transcription",
       textContains: "the capital of",
     });
     const ok = { type: "user_transcription", transcript: " What  is the  capital  of Germany?" };
-    expect(_check(ok, exp)).toBeNull();
+    expect(await _check(ok, exp)).toBeNull();
   });
 
-  test("test_on_user_transcription_transcript", () => {
+  test("test_on_user_transcription_transcript", async () => {
     const exp = new EvalExpectation({ event: "user_transcription", textContains: "hello" });
     const ok = { type: "user_transcription", transcript: "hello world" };
-    expect(_check(ok, exp)).toBeNull();
-    const failure = _check({ type: "user_transcription", transcript: "bye" }, exp);
+    expect(await _check(ok, exp)).toBeNull();
+    const failure = await _check({ type: "user_transcription", transcript: "bye" }, exp);
     expect(failure).not.toBeNull();
     expect(failure.reason).toContain("does not contain");
   });
 
-  test("test_text_excludes", () => {
+  test("test_text_excludes", async () => {
     let exp = new EvalExpectation({ event: "llm_response", textExcludes: "●" });
-    expect(_check({ type: "llm_response", text: "Berlin." }, exp)).toBeNull();
-    const failure = _check({ type: "llm_response", text: "Berlin.● The capital." }, exp);
+    expect(await _check({ type: "llm_response", text: "Berlin." }, exp)).toBeNull();
+    const failure = await _check({ type: "llm_response", text: "Berlin.● The capital." }, exp);
     expect(failure.kind).toBe("text_present");
     expect(failure.reason).toContain("contains '●'");
     // Spacing is ignored, as for text_contains.
     exp = new EvalExpectation({ event: "llm_response", textExcludes: "not sure" });
-    expect(_check({ type: "llm_response", text: "I'm not  sure." }, exp)).not.toBeNull();
+    expect(await _check({ type: "llm_response", text: "I'm not  sure." }, exp)).not.toBeNull();
   });
 
-  test("test_text_matches", () => {
+  test("test_text_matches", async () => {
     const exp = new EvalExpectation({
       event: "llm_response",
       textMatches: [String.raw`^\[\[voice:[^\]]*\]\]`, String.raw`\]\]\s*\S`],
     });
     const ok = { type: "llm_response", text: "[[voice: emotion=warm]] Sure thing." };
-    expect(_check(ok, exp)).toBeNull();
-    let failure = _check({ type: "llm_response", text: "Sure. [[voice: x]]" }, exp);
+    expect(await _check(ok, exp)).toBeNull();
+    let failure = await _check({ type: "llm_response", text: "Sure. [[voice: x]]" }, exp);
     expect(failure.kind).toBe("text_unmatched");
     expect(failure.reason).toContain("does not match '^");
     // Each pattern must match; the failure names the first that did not.
-    failure = _check({ type: "llm_response", text: "[[voice: emotion=warm]]" }, exp);
+    failure = await _check({ type: "llm_response", text: "[[voice: emotion=warm]]" }, exp);
     expect(failure.kind).toBe("text_unmatched");
     // repr(r"\]\]\s*\S")
     expect(failure.reason).toContain(String.raw`'\\]\\]\\s*\\S'`);
@@ -1811,29 +2594,29 @@ describe("TestTextContainsResolution", () => {
 
 describe("TestMarkerCheck", () => {
   // `marker:` matches the kind the bot stamped on the marker, not its text.
-  const _check = (kind: string | null, exp: EvalExpectation) => {
+  const _check = async (kind: string | null, exp: EvalExpectation): Promise<any> => {
     const event = { type: "llm_marker", text: "?", kind };
-    return (_matcher() as any)._checkPayload(event, exp, 0, 0);
+    return await _matchEvent(event, exp);
   };
 
-  test("test_exact_kind", () => {
+  test("test_exact_kind", async () => {
     const exp = new EvalExpectation({ event: "llm_marker", marker: "complete" });
-    expect(_check("complete", exp)).toBeNull();
-    const failure = _check("short", exp);
+    expect(await _check("complete", exp)).toBeNull();
+    const failure = await _check("short", exp);
     expect(failure).not.toBeNull();
     expect(failure.kind).toBe("marker_mismatch");
   });
 
-  test("test_incomplete_accepts_short_or_long", () => {
+  test("test_incomplete_accepts_short_or_long", async () => {
     const exp = new EvalExpectation({ event: "llm_marker", marker: "incomplete" });
-    expect(_check("short", exp)).toBeNull();
-    expect(_check("long", exp)).toBeNull();
-    expect(_check("complete", exp)).not.toBeNull();
+    expect(await _check("short", exp)).toBeNull();
+    expect(await _check("long", exp)).toBeNull();
+    expect(await _check("complete", exp)).not.toBeNull();
   });
 
-  test("test_marker_of_no_kind_fails", () => {
+  test("test_marker_of_no_kind_fails", async () => {
     const exp = new EvalExpectation({ event: "llm_marker", marker: "complete" });
-    const failure = _check(null, exp);
+    const failure = await _check(null, exp);
     expect(failure).not.toBeNull();
     expect(failure.reason).toContain("no known kind");
   });
@@ -1841,7 +2624,10 @@ describe("TestMarkerCheck", () => {
 
 describe("TestMarkerFormatChecks", () => {
   // Checks on how the raw LLM text was laid out around its markers.
-  const _check = (raw: string, fields: Partial<EvalExpectationOptions> = {}) => {
+  const _check = async (
+    raw: string,
+    fields: Partial<EvalExpectationOptions> = {},
+  ): Promise<any> => {
     const event = {
       type: "llm_marker",
       text: "●",
@@ -1849,56 +2635,61 @@ describe("TestMarkerFormatChecks", () => {
       raw,
       markers: ["●", "◐", "○"],
     };
-    return (_matcher() as any)._checkPayload(
-      event,
-      new EvalExpectation({ event: "llm_marker", ...fields }),
-      0,
-      0,
-    );
+    return await _matchEvent(event, new EvalExpectation({ event: "llm_marker", ...fields }));
   };
 
-  test("test_no_format_fields_means_no_check", () => {
-    expect(_check("Hi ● there ○")).toBeNull();
+  test("test_no_format_fields_means_no_check", async () => {
+    expect(await _check("Hi ● there ○")).toBeNull();
   });
 
-  test("test_marker_first", () => {
-    expect(_check("● Hi", { markerFirst: true })).toBeNull();
-    expect(_check("  ● Hi", { markerFirst: true })).toBeNull();
-    const failure = _check("Hi ●", { markerFirst: true });
+  test("test_marker_first", async () => {
+    expect(await _check("● Hi", { markerFirst: true })).toBeNull();
+    expect(await _check("  ● Hi", { markerFirst: true })).toBeNull();
+    const failure = await _check("Hi ●", { markerFirst: true });
     expect(failure.kind).toBe("marker_format");
     expect(failure.reason).toContain("does not start");
-    expect(_check("Hi ●", { markerFirst: false })).toBeNull();
-    expect(_check("● Hi", { markerFirst: false })).not.toBeNull();
+    expect(await _check("Hi ●", { markerFirst: false })).toBeNull();
+    expect(await _check("● Hi", { markerFirst: false })).not.toBeNull();
     // No marker at all cannot be marker-first.
-    expect(_check("Hi", { markerFirst: true })).not.toBeNull();
+    expect(await _check("Hi", { markerFirst: true })).not.toBeNull();
   });
 
-  test("test_marker_count", () => {
-    expect(_check("● Hi", { markers: 1 })).toBeNull();
-    expect(_check("Hi", { markers: 0 })).toBeNull();
-    expect(_check("● Hi ◐ ○", { markers: 3 })).toBeNull();
-    const failure = _check("● Hi ●", { markers: 1 });
+  test("test_marker_count", async () => {
+    expect(await _check("● Hi", { markers: 1 })).toBeNull();
+    expect(await _check("Hi", { markers: 0 })).toBeNull();
+    expect(await _check("● Hi ◐ ○", { markers: 3 })).toBeNull();
+    const failure = await _check("● Hi ●", { markers: 1 });
     expect(failure.kind).toBe("marker_format");
     expect(failure.reason).toContain("holds 2 marker(s)");
   });
 
-  test("test_text_after", () => {
-    expect(_check("● Hi", { textAfter: true })).toBeNull();
-    expect(_check("●", { textAfter: false })).toBeNull();
-    expect(_check("● ", { textAfter: false })).toBeNull();
-    expect(_check("● Hi", { textAfter: false })).not.toBeNull();
-    expect(_check("●", { textAfter: true })).not.toBeNull();
+  test("test_text_after", async () => {
+    expect(await _check("● Hi", { textAfter: true })).toBeNull();
+    expect(await _check("●", { textAfter: false })).toBeNull();
+    expect(await _check("● ", { textAfter: false })).toBeNull();
+    expect(await _check("● Hi", { textAfter: false })).not.toBeNull();
+    expect(await _check("●", { textAfter: true })).not.toBeNull();
     // No marker means nothing follows one.
-    expect(_check("Hi", { textAfter: true })).not.toBeNull();
+    expect(await _check("Hi", { textAfter: true })).not.toBeNull();
   });
 });
 
 describe("TestBotFrameSink", () => {
   // The sink is the boundary between the bot's side of the pipeline and the user's.
-  const _sink = (
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    for (const cleanup of cleanups.splice(0)) {
+      await cleanup();
+    }
+  });
+
+  const _sink = async (
     options: ConstructorParameters<typeof _BotFrameSink>[1] = {},
-  ): [_BotFrameSink, _Collector] => {
-    const sink = new _BotFrameSink(_stream(true), options);
+    stream: EvalEventStream | null = null,
+  ): Promise<[_BotFrameSink, _Collector]> => {
+    const sink = new _BotFrameSink(stream ?? _stream(true), options);
+    await sink.setup(frameProcessorSetup(new TaskManager()));
+    cleanups.push(() => sink.cleanup());
     const nxt = new _Collector();
     sink.link(nxt);
     return [sink, nxt];
@@ -1910,28 +2701,46 @@ describe("TestBotFrameSink", () => {
     }
   };
 
+  test("test_frames_that_are_not_the_bots_messages_make_no_events", async () => {
+    // The STT's transcriptions build the bot's turn in the aggregator, and the
+    // aggregator's own VAD, speaking and interruption frames, computed from the
+    // bot's audio, are internal plumbing: none of them is a scenario event.
+    const stream = _stream(true);
+    const [sink] = await _sink({}, stream);
+    await _push(
+      sink,
+      new TranscriptionFrame({ text: "Paris", userId: "bot", timestamp: "t" }),
+      new VADUserStartedSpeakingFrame(),
+      new VADUserStoppedSpeakingFrame(),
+      new UserStartedSpeakingFrame(),
+      new UserStoppedSpeakingFrame(),
+      new InterruptionFrame(),
+    );
+    expect(stream.eventsSeen).toEqual([]);
+  });
+
   test("test_inject_pushes_downstream", async () => {
-    const [sink, nxt] = _sink();
+    const [sink, nxt] = await _sink();
     const frame = new TTSSpeakFrame({ text: "hello" });
     await sink.inject(frame);
     expect(nxt.frames).toEqual([frame]);
   });
 
   test("test_the_bots_frames_stop_at_the_sink", async () => {
-    const [sink, nxt] = _sink();
+    const [sink, nxt] = await _sink();
     await _push(
       sink,
       ..._botResponse(["Hello"]),
-      new TTSTextFrame({ text: "Hello", textType: TextType.SENTENCE }),
-      new BotStartedSpeakingFrame(),
-      new FunctionCallInProgressFrame({ functionName: "f", toolCallId: "c", arguments: {} }),
+      _botReport("bot-tts-text", { text: "Hello" }),
+      _botReport("bot-started-speaking"),
+      _botReport("llm-function-call-in-progress", { function_name: "f", tool_call_id: "c" }),
       new InputTransportMessageFrame({ message: { label: RTVI.MESSAGE_LABEL, type: "x" } }),
     );
     expect(nxt.frames).toEqual([]);
   });
 
   test("test_a_scripted_run_swallows_the_computed_interruption", async () => {
-    const [sink, nxt] = _sink();
+    const [sink, nxt] = await _sink();
     await _push(sink, new InterruptionFrame(), new LLMContextFrame({ context: new LLMContext() }));
     expect(nxt.frames).toEqual([]); // no persona: nothing to interrupt or run
   });
@@ -1939,7 +2748,7 @@ describe("TestBotFrameSink", () => {
   test("test_a_persona_is_interrupted_and_runs_per_context_frame", async () => {
     const persona = _persona();
     const context = persona.context;
-    const [sink, nxt] = _sink({ persona });
+    const [sink, nxt] = await _sink({ persona });
     const interruption = new InterruptionFrame();
     const run = new LLMContextFrame({ context });
     await _push(sink, interruption, run);
@@ -1948,10 +2757,18 @@ describe("TestBotFrameSink", () => {
     expect(nxt.frames[1]).toBe(run);
   });
 
+  test("test_handing_the_persona_a_turn_notes_the_reply_it_owes", async () => {
+    const persona = _persona();
+    const stream = _stream(true);
+    const [sink] = await _sink({ persona }, stream);
+    await _push(sink, new LLMContextFrame({ context: persona.context }));
+    expect(stream.personaAskedAt).not.toBeNull();
+  });
+
   test("test_hang_up_silences_the_persona", async () => {
     const persona = _persona();
     const context = persona.context;
-    const [sink, nxt] = _sink({ persona, personaHears: true });
+    const [sink, nxt] = await _sink({ persona, personaHears: true });
     persona.hangUp();
     await _push(sink, new LLMContextFrame({ context }), ..._botResponse(["Anything else?"]));
     expect(nxt.frames).toEqual([]);
@@ -1961,7 +2778,7 @@ describe("TestBotFrameSink", () => {
   test("test_text_feed_hands_the_bots_response_to_the_persona", async () => {
     const persona = _persona();
     const context = persona.context;
-    const [sink, nxt] = _sink({ persona, personaHears: true });
+    const [sink, nxt] = await _sink({ persona, personaHears: true });
     await _push(sink, ..._botResponse(["Hello ", "there"]));
     expect(context.getMessages()).toEqual([{ role: "user", content: "Hello there" }]);
     expect(nxt.frames.length).toBe(1);
@@ -1972,23 +2789,18 @@ describe("TestBotFrameSink", () => {
   test("test_text_feed_waits_for_the_bots_function_call", async () => {
     const persona = _persona();
     const context = persona.context;
-    const [sink, nxt] = _sink({ persona, personaHears: true });
+    const [sink, nxt] = await _sink({ persona, personaHears: true });
     await _push(
       sink,
-      new LLMFullResponseStartFrame(),
-      new LLMTextFrame({ text: "Let me check." }),
-      new FunctionCallInProgressFrame({ functionName: "f", toolCallId: "c", arguments: {} }),
-      new LLMFullResponseEndFrame(),
+      _botReport("bot-llm-started"),
+      _botReport("bot-llm-text", { text: "Let me check." }),
+      _botReport("llm-function-call-in-progress", { function_name: "f", tool_call_id: "c" }),
+      _botReport("bot-llm-stopped"),
     );
     expect(context.getMessages()).toEqual([]); // held: the call is still running
     await _push(
       sink,
-      new FunctionCallResultFrame({
-        functionName: "f",
-        toolCallId: "c",
-        arguments: {},
-        result: 1,
-      }),
+      _botReport("llm-function-call-stopped", { function_name: "f", tool_call_id: "c" }),
       ..._botResponse(["It's sunny."]),
     );
     expect(context.getMessages()).toEqual([{ role: "user", content: "Let me check. It's sunny." }]);
@@ -1998,7 +2810,8 @@ describe("TestBotFrameSink", () => {
   test("test_upstream_frames_are_not_the_bots", async () => {
     // The persona's own function call travels upstream through the sink; it
     // is neither an event nor held back.
-    const [sink] = _sink();
+    const stream = _stream(true);
+    const [sink] = await _sink({}, stream);
     const prev = new _Collector();
     prev.link(sink);
     const call = new FunctionCallInProgressFrame({
@@ -2009,13 +2822,13 @@ describe("TestBotFrameSink", () => {
     await sink.processFrame(call, FrameDirection.UPSTREAM);
     expect(prev.frames.length).toBe(1);
     expect(prev.frames[0]).toBe(call);
-    expect((sink as any)._stream.eventsSeen).toEqual([]);
+    expect(stream.eventsSeen).toEqual([]);
   });
 
   test("test_text_feed_ignores_an_empty_response", async () => {
     const persona = _persona();
     const context = persona.context;
-    const [sink, nxt] = _sink({ persona, personaHears: true });
+    const [sink, nxt] = await _sink({ persona, personaHears: true });
     await _push(sink, ..._botResponse([]));
     expect(context.getMessages()).toEqual([]);
     expect(nxt.frames).toEqual([]);
@@ -2024,16 +2837,23 @@ describe("TestBotFrameSink", () => {
 
 describe("TestPersonaTurnRelay", () => {
   // The persona's text-mode responses become one send-text each.
-  const _relay = (): [_PersonaTurnRelay, _Collector, EvalTrace] => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    for (const cleanup of cleanups.splice(0)) {
+      await cleanup();
+    }
+  });
+
+  const _relay = async (): Promise<[_PersonaTurnRelay, _Collector, EvalTrace, EvalEventStream]> => {
     const trace = new EvalTrace();
     const stream = _stream(true);
     const relay = new _PersonaTurnRelay((text) => ({ type: "send-text", text }), trace, stream);
+    await relay.setup(frameProcessorSetup(new TaskManager()));
+    cleanups.push(() => relay.cleanup());
     const nxt = new _Collector();
     relay.link(nxt);
-    return [relay, nxt, trace];
+    return [relay, nxt, trace, stream];
   };
-
-  const _seen = (relay: _PersonaTurnRelay): Dict[] => (relay as any)._stream.eventsSeen;
 
   const _feed = async (relay: _PersonaTurnRelay, ...frames: Frame[]) => {
     for (const frame of frames) {
@@ -2042,8 +2862,8 @@ describe("TestPersonaTurnRelay", () => {
   };
 
   test("test_skip_tts_response_is_sent_as_one_text_turn", async () => {
-    const [relay, nxt, trace] = _relay();
-    const frames = _botResponse(["Hi ", "there."], { skipTts: true });
+    const [relay, nxt, trace, stream] = await _relay();
+    const frames = _personaResponse(["Hi ", "there."], { skipTts: true });
     await _feed(relay, ...frames);
     const messages = nxt.frames.filter(
       (f) => f instanceof OutputTransportMessageUrgentFrame,
@@ -2054,11 +2874,11 @@ describe("TestPersonaTurnRelay", () => {
     expect(passed.length).toBe(frames.length);
     for (const [i, f] of passed.entries()) expect(f).toBe(frames[i]!);
     expect(trace.lines.some((line) => line.includes("'Hi there.' (persona, text)"))).toBe(true);
-    expect(_untimed(_seen(relay))).toEqual([{ type: "persona_turn", text: "Hi there." }]);
+    expect(_untimed(stream.eventsSeen)).toEqual([{ type: "persona_turn", text: "Hi there." }]);
   });
 
   test("test_spoken_response_is_only_traced", async () => {
-    const [relay, nxt, trace] = _relay();
+    const [relay, nxt, trace, stream] = await _relay();
     // In audio mode the TTS speaks the text and forwards the end frame after it.
     await _feed(
       relay,
@@ -2069,12 +2889,12 @@ describe("TestPersonaTurnRelay", () => {
     );
     expect(nxt.frames.some((f) => f instanceof OutputTransportMessageUrgentFrame)).toBe(false);
     expect(trace.lines.some((line) => line.includes("'Hi' (persona, audio)"))).toBe(true);
-    expect(_untimed(_seen(relay))).toEqual([{ type: "persona_turn", text: "Hi" }]);
+    expect(_untimed(stream.eventsSeen)).toEqual([{ type: "persona_turn", text: "Hi" }]);
   });
 
   test("test_a_response_without_words_is_not_a_turn", async () => {
     // An end_call-only response, or one cut off before any word went out.
-    const [relay] = _relay();
+    const [relay, , , stream] = await _relay();
     await _feed(relay, new LLMFullResponseStartFrame(), new LLMFullResponseEndFrame());
     await _feed(
       relay,
@@ -2082,29 +2902,39 @@ describe("TestPersonaTurnRelay", () => {
       new InterruptionFrame(),
       new LLMFullResponseEndFrame(),
     );
-    expect(_seen(relay)).toEqual([]);
+    expect(stream.eventsSeen).toEqual([]);
+  });
+
+  test("test_a_finished_or_cut_off_response_is_no_longer_owed", async () => {
+    const [relay, , , stream] = await _relay();
+    stream.personaAsked();
+    await _feed(relay, ..._personaResponse(["Hi."], { skipTts: true }));
+    expect(stream.personaAskedAt).toBeNull();
+    stream.personaAsked();
+    await _feed(relay, new LLMFullResponseStartFrame(), new InterruptionFrame());
+    expect(stream.personaAskedAt).toBeNull();
   });
 
   test("test_an_end_call_made_while_the_response_is_spoken_follows_its_turn", async () => {
     // In audio mode the persona calls end_call before the TTS has spoken
     // the response it came with.
-    const [relay] = _relay();
+    const [relay, , , stream] = await _relay();
     await relay.processFrame(new LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM);
     await relay.endCall({ type: "end_call", text: "done" });
-    expect(_seen(relay)).toEqual([]);
+    expect(stream.eventsSeen).toEqual([]);
     await _feed(
       relay,
       new TTSTextFrame({ text: "Goodbye!", textType: TextType.SENTENCE }),
       new LLMFullResponseEndFrame(),
     );
-    expect(_untimed(_seen(relay))).toEqual([
+    expect(_untimed(stream.eventsSeen)).toEqual([
       { type: "persona_turn", text: "Goodbye!" },
       { type: "end_call", text: "done" },
     ]);
   });
 
   test("test_an_end_call_with_no_response_going_out_is_appended_at_once", async () => {
-    const [relay] = _relay();
+    const [relay, , , stream] = await _relay();
     // The response already went out.
     await _feed(relay, new LLMFullResponseStartFrame(), new LLMFullResponseEndFrame());
     await relay.endCall({ type: "end_call", text: "first" });
@@ -2112,22 +2942,22 @@ describe("TestPersonaTurnRelay", () => {
     await relay.processFrame(new LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM);
     await relay.endCall({ type: "end_call", text: "second" });
     await relay.processFrame(new InterruptionFrame(), FrameDirection.DOWNSTREAM);
-    expect(_seen(relay).map((e) => e.text)).toEqual(["first", "second"]);
+    expect(stream.eventsSeen.map((e) => e.text)).toEqual(["first", "second"]);
   });
 
   test("test_a_response_interrupted_before_a_word_went_out_is_not_a_turn", async () => {
-    const [relay] = _relay();
+    const [relay, , , stream] = await _relay();
     await _feed(
       relay,
       new LLMFullResponseStartFrame(),
       new LLMTextFrame({ text: "Could you" }),
       new InterruptionFrame(),
     );
-    expect(_seen(relay)).toEqual([]);
+    expect(stream.eventsSeen).toEqual([]);
   });
 
   test("test_an_interrupted_response_is_a_turn_of_the_words_that_went_out", async () => {
-    const [relay] = _relay();
+    const [relay, , , stream] = await _relay();
     await relay.processFrame(new LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM);
     await relay.endCall({ type: "end_call", text: "done" });
     await _feed(
@@ -2135,19 +2965,42 @@ describe("TestPersonaTurnRelay", () => {
       new TTSTextFrame({ text: "No thanks,", textType: TextType.SENTENCE }),
       new InterruptionFrame(),
     );
-    expect(_untimed(_seen(relay))).toEqual([
+    expect(_untimed(stream.eventsSeen)).toEqual([
       { type: "persona_turn", text: "No thanks," },
       { type: "end_call", text: "done" },
     ]);
   });
 });
 
+describe("TestCutOffPersona", () => {
+  // The end of a simulation cancels a reply the persona's LLM still owes, and nothing else.
+
+  /** What cutting off the persona sends the bot's way. */
+  const _cutOff = async (options: { owed: boolean }): Promise<Frame[]> => {
+    const stream = _stream();
+    const persona = new EvalPersona("A caller.", "A goal.", new _ScriptedPersonaLLM({}));
+    const client = _client(false, { stream, persona });
+    if (options.owed) {
+      stream.personaAsked();
+    }
+    return await _sentBy(client, () => client.cutOffPersona());
+  };
+
+  test("test_a_reply_still_owed_is_interrupted", async () => {
+    const frames = await _cutOff({ owed: true });
+    expect(frames.map((f) => f.constructor)).toEqual([InterruptionFrame]);
+  });
+
+  test("test_no_reply_owed_pushes_nothing", async () => {
+    expect(await _cutOff({ owed: false })).toEqual([]);
+  });
+});
+
 describe("TestAudioSender", () => {
   // User audio is spoken by pushing a TTSSpeakFrame into the pipeline at the sink.
   test("test_send_user_audio_injects_tts_speak_frame", async () => {
-    const s = _client({ botAudio: true });
-    const injected = _captureInjected(s);
-    await s.say("hello world");
+    const s = _client(true);
+    const injected = await _sentBy(s, () => s.say("hello world"));
 
     expect(injected.length).toBe(1);
     expect(injected[0]).toBeInstanceOf(TTSSpeakFrame);
@@ -2219,9 +3072,8 @@ describe("TestAudioFileSender", () => {
     const d = await _sessionPartBTempDir();
     const tone = await _sessionPartBWriteTone(`${d}/hi.wav`, { sampleRate: 16000, seconds: 2.0 });
 
-    const s = _client({ botAudio: true });
-    const injected = _captureInjected(s);
-    await s.play(`${d}/hi.wav`);
+    const s = _client(true);
+    const injected = await _sentBy(s, () => s.play(`${d}/hi.wav`));
 
     // Bracketed like the user TTS's output, so the output transport flushes
     // the utterance's final partial chunk on the stop frame.
@@ -2237,20 +3089,24 @@ describe("TestAudioFileSender", () => {
   });
 
   test("test_pauses_are_silence_between_the_spoken_parts", async () => {
-    class _Voice {
-      sampleRate = 16000;
+    class _Voice extends CachingTTSService {
+      constructor() {
+        super(new _FailingTTS(), { cacheKey: "voice", useCache: false });
+      }
 
-      async synthesize(text: string): Promise<Uint8Array> {
+      override get sampleRate(): number {
+        return 16000;
+      }
+
+      override async synthesize(text: string): Promise<Uint8Array> {
         const out = new Uint8Array(text.length * 2);
         for (let i = 0; i < text.length; i++) out[i * 2] = 1;
         return out;
       }
     }
 
-    const s = _client({ botAudio: true });
-    (s as any)._userTts = new _Voice();
-    const injected = _captureInjected(s);
-    await s.sayWithPauses(["Hi", 250, "there"]);
+    const s = _client(true, { userTts: new _Voice() });
+    const injected = await _sentBy(s, () => s.sayWithPauses(["Hi", 250, "there"]));
 
     // Spoken as one utterance, the 250 ms pause as 4000 silent samples.
     expect(injected.map((f) => f.constructor)).toEqual([
@@ -2277,9 +3133,8 @@ describe("TestAudioFileSender", () => {
     const d = await _sessionPartBTempDir();
     await _sessionPartBWriteTone(`${d}/hi.wav`, { sampleRate: 44100, seconds: 0.5 });
 
-    const s = _client({ botAudio: true });
-    const injected = _captureInjected(s);
-    await s.play(`${d}/hi.wav`);
+    const s = _client(true);
+    const injected = await _sentBy(s, () => s.play(`${d}/hi.wav`));
 
     expect(injected.length).toBe(3);
     expect((injected[1] as TTSAudioRawFrame).sampleRate).toBe(44100);
@@ -2304,30 +3159,6 @@ describe("TestAudioFileSender", () => {
     await writeFile(`${d}/x.txt`, "not audio", "utf8");
     // Upstream raises ValueError; the port throws a plain Error.
     await expect(loadUserAudio(`${d}/x.txt`)).rejects.toThrow("x.txt");
-  });
-});
-
-describe("TestAudioFileEnablesUserAudio", () => {
-  test("test_audio_turn_enables_user_audio_output", () => {
-    // The harness streams user audio only when audio output is enabled, so
-    // a turn that plays a file must enable it even though the scenario
-    // names no TTS.
-    const scenario = new EvalScriptScenario({
-      name: "t",
-      botAudio: true,
-      userAudio: true,
-      turns: [new EvalScriptTurn({ user: "hi", audio: "hi.wav", expect: [] })],
-    });
-    expect(_client({ scenario }).sendsUserAudio).toBe(true);
-  });
-
-  test("test_text_turns_do_not", () => {
-    const scenario = new EvalScriptScenario({
-      name: "t",
-      botAudio: true,
-      turns: [new EvalScriptTurn({ user: "hi", expect: [] })],
-    });
-    expect(_client({ scenario }).sendsUserAudio).toBe(false);
   });
 });
 
@@ -2440,6 +3271,54 @@ describe("TestEvalsHarnessIntegration", () => {
     });
     const result = await _run(scenario);
     expect(result.passed, _failures(result)).toBe(true);
+  });
+
+  test("test_a_user_voice_that_fails_is_the_runs_error", async () => {
+    const scenario = new EvalScriptScenario({
+      name: "voice",
+      botAudio: false,
+      userAudio: true,
+      turns: [
+        new EvalScriptTurn({
+          user: "a table for two",
+          expect: [new EvalExpectation({ event: "llm_response", withinMs: 5000 })],
+        }),
+      ],
+    });
+    const userTts = new CachingTTSService(new _FailingTTS(), {
+      cacheKey: "failing",
+      useCache: false,
+    });
+
+    const result = await (
+      await EvalScriptSession.fromScenario(scenario, server.url, { userTts })
+    ).run();
+
+    expect(result.failures.map((f) => f.kind)).toEqual(["error"]);
+    expect(result.failures[0]!.reason).toContain("synthesis failed");
+  });
+
+  test("test_a_user_voice_that_fails_on_a_turn_expecting_nothing_is_the_runs_error", async () => {
+    // Nothing waits on the turn, so the failure only surfaces as the run ends.
+    const scenario = new EvalScriptScenario({
+      name: "voice",
+      botAudio: false,
+      userAudio: true,
+      turns: [new EvalScriptTurn({ user: "hi" })],
+    });
+    const userTts = new CachingTTSService(new _FailingTTS(), {
+      cacheKey: "failing",
+      useCache: false,
+    });
+
+    const result = await (
+      await EvalScriptSession.fromScenario(scenario, server.url, { userTts })
+    ).run();
+
+    expect(result.passed).toBe(false);
+    expect(result.failures.map((f) => f.kind)).toEqual(["error"]);
+    expect(result.failures[0]!.reason).toContain("synthesis failed");
+    expect(result.turns[0]!.status).toBe("failed");
   });
 
   test("test_one_event_aggregates_past_filler", async () => {
@@ -2670,6 +3549,47 @@ describe("TestEvalsHarnessIntegration", () => {
     const result = await _run(scenario);
     expect(result.passed).toBe(false);
     expect(result.failures[0]!.kind).toBe("missing_function_call");
+  });
+
+  test("test_cancelled_call_stops_after_the_cancel_tool_starts", async () => {
+    // The bot reports the cancel tool running, then the call it cancelled
+    // stopping, back to back. The events keep that order, so a scenario can
+    // expect the cancel tool first and the cancelled call after it.
+    server.onText(
+      "never mind that one",
+      _rtvi("llm-function-call-in-progress", {
+        function_name: "cancel_write_report",
+        arguments: { tool_call_id: "call_turtles" },
+        tool_call_id: "call_cancel",
+      }),
+      _rtvi("llm-function-call-stopped", {
+        function_name: "write_report",
+        tool_call_id: "call_turtles",
+        cancelled: true,
+      }),
+    );
+    const scenario = new EvalScriptScenario({
+      name: "cancel_then_stopped",
+      turns: [
+        new EvalScriptTurn({
+          user: "never mind that one",
+          expect: [
+            new EvalExpectation({
+              event: "function_call",
+              withinMs: 2000,
+              calls: [new EvalFunctionCall({ name: "cancel_write_report" })],
+            }),
+            new EvalExpectation({
+              event: "function_call_stopped",
+              withinMs: 2000,
+              calls: [new EvalFunctionCall({ name: "write_report", args: { cancelled: true } })],
+            }),
+          ],
+        }),
+      ],
+    });
+    const result = await _run(scenario);
+    expect(result.passed, _failures(result)).toBe(true);
   });
 
   test("test_text_mismatch_fails_clearly", async () => {
@@ -2912,13 +3832,13 @@ describe("TestEvalsHarnessIntegration", () => {
         }),
       ],
     });
-    const session = await EvalScriptSession.fromScenario(scenario, server.url);
-    const deadlines = _captureDeadlines(session);
-    const result = await session.run();
-    expect(result.passed).toBe(false);
-    // Both expectations wait against one 400ms deadline, not 400ms each.
-    expect(deadlines.length).toBe(2);
-    expect(new Set(deadlines).size).toBe(1);
+    await _captureDeadlines(async (deadlines) => {
+      const result = await (await EvalScriptSession.fromScenario(scenario, server.url)).run();
+      expect(result.passed).toBe(false);
+      // Both expectations wait against one 400ms deadline, not 400ms each.
+      expect(deadlines.length).toBe(2);
+      expect(new Set(deadlines).size).toBe(1);
+    });
   });
 
   test("test_send_after_delays_run", async () => {
@@ -3003,7 +3923,7 @@ describe("TestEvalsHarnessIntegration", () => {
 
       addAssistantMessage(_text: string): void {}
 
-      async evaluate(_criterion: string): Promise<never> {
+      async evaluate(_criterion: string, _options?: unknown): Promise<never> {
         throw new Error("unreachable");
       }
     }
@@ -3124,6 +4044,7 @@ describe("TestEvalsHarnessIntegration", () => {
 
 type _UnavailableHandler = {
   open?: (ws: import("bun").ServerWebSocket<unknown>) => void;
+  message?: (ws: import("bun").ServerWebSocket<unknown>, raw: string | Buffer) => void;
   refuse?: boolean;
 };
 
@@ -3131,9 +4052,14 @@ describe("TestBotUnavailableBeforeReady", () => {
   // A bot that refuses the run, or never answers, before `bot-ready`.
 
   /** Run a one-turn scenario against `handler`; return the result and how long it took. */
-  const _run = async (handler: _UnavailableHandler, botReadyTimeoutS = 5.0) => {
+  const _run = async (
+    handler: _UnavailableHandler,
+    botReadyTimeoutS = 5.0,
+    userTts: CachingTTSService | null = null,
+  ) => {
     const scenario = new EvalScriptScenario({
       name: "refused",
+      userAudio: userTts !== null,
       turns: [
         new EvalScriptTurn({ user: "x", expect: [new EvalExpectation({ event: "llm_started" })] }),
       ],
@@ -3150,7 +4076,7 @@ describe("TestBotUnavailableBeforeReady", () => {
       },
       websocket: {
         open: (ws) => handler.open?.(ws),
-        message: () => {},
+        message: (ws, raw) => handler.message?.(ws, raw),
       },
     });
     try {
@@ -3158,7 +4084,7 @@ describe("TestBotUnavailableBeforeReady", () => {
       const session = await EvalScriptSession.fromScenario(
         scenario,
         `ws://localhost:${server.port}`,
-        { params: new EvalSessionParams({ botReadyTimeoutS }) },
+        { params: new EvalSessionParams({ botReadyTimeoutS }), userTts },
       );
       const result = await session.run();
       return { result, elapsed: monotonic() - started };
@@ -3197,6 +4123,76 @@ describe("TestBotUnavailableBeforeReady", () => {
   test("test_a_bot_that_accepts_but_never_says_ready_still_times_out", async () => {
     const { result } = await _run({}, 0.5);
     expect(result.failures[0]!.kind).toBe("handshake_timeout");
+  });
+
+  test("test_a_harness_service_failing_before_bot_ready_is_the_harness_error_at_once", async () => {
+    // The bot never says ready, so only the voice's failure can end the run early.
+    const provider = Bun.serve({
+      hostname: "localhost",
+      port: 0,
+      fetch: () => new Response("insufficient credits\n", { status: 402 }),
+    });
+    try {
+      const providerUrl = `ws://localhost:${provider.port}`;
+      // A provider's refusal is a connection error too, but not the bot's.
+      for (const [failure, named] of [
+        [null, "HTTP 402"],
+        [new RuntimeError("bad voice"), "bad voice"],
+      ] as const) {
+        const voice = new _VoiceThatConnects(providerUrl, failure);
+        const { result, elapsed } = await _run({}, 30.0, voice);
+        expect(elapsed, named).toBeLessThan(2);
+        expect(result.failures.length, named).toBe(1);
+        const failed = result.failures[0]!;
+        expect(failed.kind).toBe("error");
+        expect(failed.eventName).toBe("<harness>");
+        expect(failed.reason).toContain(named);
+      }
+    } finally {
+      await provider.stop(true);
+    }
+  });
+
+  test("test_only_a_connection_error_from_the_bot_connection_is_connect_failed", async () => {
+    // A bug in the harness's own transport code is the harness's error, not the bot's.
+    const connectionReset = Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
+    const cases: [Error, string, string][] = [
+      [connectionReset, "connect_failed", "<connect>"],
+      [new Error("bad frame"), "error", "<harness>"],
+    ];
+    for (const [exception, kind, eventName] of cases) {
+      const start = EvalClientInputTransport.prototype.start;
+      EvalClientInputTransport.prototype.start = async function (
+        this: EvalClientInputTransport,
+        frame: any,
+      ) {
+        await start.call(this, frame);
+        await this.pushError(`${this}: ${exception}`, { exception });
+      };
+      try {
+        const { result, elapsed } = await _run({}, 30.0);
+        expect(elapsed).toBeLessThan(2);
+        expect(result.failures.map((f) => [f.kind, f.eventName])).toEqual([[kind, eventName]]);
+        expect(result.failures[0]!.reason).toContain(exception.message);
+      } finally {
+        EvalClientInputTransport.prototype.start = start;
+      }
+    }
+  });
+
+  test("test_the_first_startup_failure_is_the_one_reported", async () => {
+    // The voice fails as the run starts; the bot closes before bot-ready after.
+    const closeAfterAMoment = {
+      message: (ws: import("bun").ServerWebSocket<unknown>) => {
+        // client-ready
+        setTimeout(() => ws.close(1011, "Concurrency limit reached"), 300);
+      },
+    };
+    const voice = new _VoiceThatConnects("ws://unused", new RuntimeError("bad voice"));
+    const { result } = await _run(closeAfterAMoment, 5.0, voice);
+
+    expect(result.failures.map((f) => [f.kind, f.eventName])).toEqual([["error", "<harness>"]]);
+    expect(result.failures[0]!.reason).toContain("bad voice");
   });
 });
 
@@ -3274,12 +4270,13 @@ describe("TestProgressEvent", () => {
 
 describe("TestSessionTeardown", () => {
   test("test_stop_ends_the_bots_session", async () => {
-    const client = _client() as any;
-    client._sendCancel = mock(async () => {});
+    const scenario = new EvalScriptScenario({ name: "t", turns: [] });
+    const [, server] = await _runAgainstFakeBot((url) => new EvalScriptSession(scenario, url));
 
-    await client.stop();
-
-    expect(client._sendCancel).toHaveBeenCalledTimes(1);
+    const cancels = server.received.filter(
+      (m) => m.type === "client-message" && m.data.t === EVAL_CANCEL_MESSAGE_TYPE,
+    );
+    expect(cancels.length).toBe(1);
   });
 });
 
@@ -3341,6 +4338,7 @@ describe("TestSimulationIntegration", () => {
     }).run();
 
     expect(result.error, result.debugLog.join("\n")).toBeNull();
+    expect(result.failureKind).toBeNull();
     expect(result.succeeded).toBe(true);
     expect(result.endedBy).toBe("end_call");
     expect(result.endCall).toEqual({ success: true, reason: "I learned it" });
@@ -3359,6 +4357,88 @@ describe("TestSimulationIntegration", () => {
     expect(judge.runCriteria).toEqual({ politeness: "stayed polite" });
     // Two bot turns, the greeting and the answer, reached the judge.
     expect(judge.transcript.filter((e) => e.role === "assistant").length).toBe(2);
+  });
+
+  // DIVERGENCE: the client connects with the global `WebSocket`, which does not
+  // expose the HTTP status of a refused upgrade, so the error never contains
+  // "HTTP 403" (see TestBotUnavailableBeforeReady). The run still ends as
+  // `connect_failed`.
+  test.skip("test_a_simulation_keeps_the_kind_of_the_failure_that_ended_it", async () => {
+    const bot = Bun.serve({
+      hostname: "localhost",
+      port: 0,
+      fetch: () => new Response("forbidden\n", { status: 403 }),
+    });
+    try {
+      const simulation = new EvalSimulationScenario({
+        name: "refused",
+        persona: "A caller.",
+        goal: "Book a table.",
+        simulator: { service: "scripted" },
+        success: "the bot booked a table",
+        maxTurns: 1,
+        maxDurationS: 5.0,
+      });
+      const result = await new EvalSimulationSession(simulation, `ws://localhost:${bot.port}`, {
+        personaLlm: new _ScriptedPersonaLLM({}),
+        judge: new _YesJudge() as any,
+      }).run();
+
+      expect(result.error ?? "").toContain("HTTP 403");
+      expect(result.failureKind).toBe("connect_failed");
+    } finally {
+      await bot.stop(true);
+    }
+  });
+
+  test("test_a_harness_error_while_judging_fails_the_run", async () => {
+    // The conversation is over; a service in the harness's pipeline fails
+    // as the judge decides.
+    class _FailingWhileJudging extends _YesJudge {
+      failing: FrameProcessor;
+
+      constructor(failing: FrameProcessor) {
+        super();
+        this.failing = failing;
+      }
+
+      override async evaluateRun(
+        criteria: Record<string, string>,
+        success: string,
+      ): Promise<RunVerdicts> {
+        await this.failing.pushError("the caller voice failed");
+        return await super.evaluateRun(criteria, success);
+      }
+    }
+
+    server.greeting = [
+      _rtvi("bot-llm-started"),
+      _rtvi("bot-llm-text", { text: "Hello!" }),
+      _rtvi("bot-llm-stopped"),
+    ];
+    const persona = new _ScriptedPersonaLLM({
+      "Hello!": ["end_call", { success: true, reason: "ok" }],
+    });
+    const simulation = new EvalSimulationScenario({
+      name: "greeting",
+      persona: "A caller.",
+      goal: "Be greeted.",
+      simulator: { service: "scripted" },
+      success: "the bot greeted the caller",
+      maxTurns: 3,
+      maxDurationS: 10.0,
+    });
+    const judge = new _FailingWhileJudging(persona);
+    const session = new EvalSimulationSession(simulation, server.url, {
+      personaLlm: persona,
+      judge: judge as any,
+    });
+
+    const result = await session.run();
+
+    expect(result.succeeded).toBe(false);
+    expect(result.error).toBe("the caller voice failed");
+    expect(result.failureKind).toBe("error");
   });
 
   test("test_the_bot_hanging_up_ends_the_run", async () => {
@@ -3396,6 +4476,207 @@ describe("TestSimulationIntegration", () => {
     expect(result.error, result.debugLog.join("\n")).toBeNull();
     expect(result.endedBy).toBe("bot");
     expect(result.succeeded).toBe(true);
+  });
+});
+
+describe("TestAudioSupportCheck", () => {
+  // An audio run checks the audio the bot's `bot-ready` reports its transport carries.
+
+  const CALLER_AUDIO_OFF = { audio_in: false, audio_out: true };
+  const BOT_AUDIO_OFF = { audio_in: true, audio_out: false };
+  const BOTH_OFF = { audio_in: false, audio_out: false };
+  const BOTH_ON = { audio_in: true, audio_out: true };
+
+  /** A bot that reports `capabilities` in `bot-ready`, then greets. */
+  const _bot = (capabilities: Dict | null) => ({
+    fetch: (req: Request, srv: any) => {
+      if (srv.upgrade(req)) return undefined;
+      return new Response("expected a websocket", { status: 400 });
+    },
+    websocket: {
+      message: (ws: import("bun").ServerWebSocket<unknown>, raw: string | Buffer) => {
+        const msg = pyJsonLoads(
+          typeof raw === "string" ? raw : new TextDecoder().decode(raw),
+        ) as Dict;
+        if (msg.type === "client-ready") {
+          const data: Dict = { version: RTVI.PROTOCOL_VERSION };
+          if (capabilities !== null) {
+            data.capabilities = capabilities;
+          }
+          ws.send(_rtvi("bot-ready", data));
+          ws.send(_rtvi("bot-llm-started"));
+          ws.send(_rtvi("bot-llm-text", { text: "Welcome!" }));
+          ws.send(_rtvi("bot-llm-stopped"));
+        }
+      },
+    },
+  });
+
+  const _params = (check: "off" | "when_advertised" | null): EvalSessionParams => {
+    if (check === null) {
+      return new EvalSessionParams();
+    }
+    return new EvalSessionParams({ audioSupportCheck: check });
+  };
+
+  // The caller never speaks; the voice only makes the run send caller audio.
+  const _voice = (): CachingTTSService =>
+    new CachingTTSService(new _FailingTTS(), { cacheKey: "unused", useCache: false });
+
+  /** Run `scenario` against a bot reporting `capabilities`; return its result and time. */
+  const _runScenario = async (
+    scenario: EvalScriptScenario,
+    capabilities: Dict | null,
+    options: { check?: "off" | "when_advertised" | null; userTts?: CachingTTSService | null } = {},
+  ): Promise<{ result: EvalScriptResult; elapsed: number }> => {
+    const server = Bun.serve({ hostname: "localhost", port: 0, ..._bot(capabilities) });
+    try {
+      const started = monotonic();
+      const result = await (
+        await EvalScriptSession.fromScenario(scenario, `ws://localhost:${server.port}`, {
+          params: _params(options.check === undefined ? "when_advertised" : options.check),
+          userTts: options.userTts ?? null,
+        })
+      ).run();
+      return { result, elapsed: monotonic() - started };
+    } finally {
+      await server.stop(true);
+    }
+  };
+
+  /** Run a scenario that expects the bot's greeting; return the result and how long it took. */
+  const _run = async (
+    capabilities: Dict | null,
+    options: {
+      userAudio?: boolean;
+      botAudio?: boolean;
+      check?: "off" | "when_advertised" | null;
+    } = {},
+  ) => {
+    const userAudio = options.userAudio ?? true;
+    const scenario = new EvalScriptScenario({
+      name: "greeting",
+      botAudio: options.botAudio ?? false,
+      userAudio,
+      turns: [
+        new EvalScriptTurn({
+          user: null,
+          expect: [new EvalExpectation({ event: "llm_response", withinMs: 2000 })],
+        }),
+      ],
+    });
+    return await _runScenario(scenario, capabilities, {
+      check: options.check,
+      userTts: userAudio ? _voice() : null,
+    });
+  };
+
+  test("test_a_transport_off_for_audio_the_run_uses_is_refused_at_once", async () => {
+    // (userAudio, botAudio, what the bot reports, the settings the refusal names)
+    const cases: [boolean, boolean, Dict, string[]][] = [
+      [true, false, CALLER_AUDIO_OFF, ["audio_in_enabled"]],
+      [false, true, BOTH_OFF, ["audio_out_enabled"]],
+      [true, true, BOTH_OFF, ["audio_in_enabled", "audio_out_enabled"]],
+    ];
+    for (const [userAudio, botAudio, capabilities, named] of cases) {
+      const label = `userAudio=${userAudio} botAudio=${botAudio}`;
+      const { result, elapsed } = await _run(capabilities, { userAudio, botAudio });
+
+      expect(elapsed, label).toBeLessThan(2);
+      expect(
+        result.failures.map((f) => f.kind),
+        label,
+      ).toEqual(["audio_unsupported"]);
+      const failure = result.failures[0]!;
+      expect(failure.eventName).toBe("<bot-ready>");
+      for (const setting of ["audio_in_enabled", "audio_out_enabled"]) {
+        if (named.includes(setting)) {
+          expect(failure.reason).toContain(setting);
+        } else {
+          expect(failure.reason).not.toContain(setting);
+        }
+      }
+      expect(result.turns.map((t) => t.status)).toEqual(["not_run"]);
+    }
+  });
+
+  test("test_a_run_goes_ahead_when_the_audio_it_uses_is_on_or_unreported", async () => {
+    // (userAudio, botAudio, what the bot reports)
+    const cases: [boolean, boolean, Dict | null][] = [
+      [true, false, BOTH_ON],
+      [true, true, BOTH_ON],
+      // Bots on Pipecat before 1.13 send bot-ready without capabilities.
+      [true, true, null],
+      // A direction the run doesn't use is off.
+      [false, true, CALLER_AUDIO_OFF],
+      [true, false, BOT_AUDIO_OFF],
+      [false, false, BOTH_OFF],
+    ];
+    for (const [userAudio, botAudio, capabilities] of cases) {
+      const { result } = await _run(capabilities, { userAudio, botAudio });
+
+      expect(result.passed, result.failures.map(String).join(", ")).toBe(true);
+    }
+  });
+
+  test("test_a_turn_that_plays_a_file_sends_the_callers_audio", async () => {
+    // The harness streams user audio only when audio output is enabled, so
+    // a turn that plays a file must enable it even though the scenario
+    // names no TTS; text turns do not.
+    const cases: [EvalScriptTurn, string[]][] = [
+      [new EvalScriptTurn({ user: "hi", audio: "hi.wav", expect: [] }), ["audio_unsupported"]],
+      [new EvalScriptTurn({ user: "hi", expect: [] }), []],
+    ];
+    for (const [turn, failures] of cases) {
+      const scenario = new EvalScriptScenario({
+        name: "t",
+        botAudio: true,
+        userAudio: turn.audio !== null,
+        turns: [turn],
+      });
+      const { result } = await _runScenario(scenario, CALLER_AUDIO_OFF);
+
+      expect(
+        result.failures.map((f) => f.kind),
+        String(turn.audio),
+      ).toEqual(failures);
+    }
+  });
+
+  test("test_the_check_is_off_by_default", async () => {
+    const { result } = await _run(CALLER_AUDIO_OFF, { check: null });
+
+    expect(result.passed, result.failures.map(String).join(", ")).toBe(true);
+  });
+
+  test("test_a_refused_simulation_is_an_error_the_persona_never_answers", async () => {
+    // The bot greets right after bot-ready, while the refused run is torn down.
+    const persona = new _ScriptedPersonaLLM({ "Welcome!": "A table for two, please." });
+    const simulation = new EvalSimulationScenario({
+      name: "table",
+      persona: "A diner.",
+      goal: "Book a table for two.",
+      simulator: { service: "scripted" },
+      success: "a table was booked",
+      maxTurns: 5,
+      maxDurationS: 10.0,
+    });
+    const server = Bun.serve({ hostname: "localhost", port: 0, ..._bot(CALLER_AUDIO_OFF) });
+    try {
+      const result = await new EvalSimulationSession(simulation, `ws://localhost:${server.port}`, {
+        params: _params("when_advertised"),
+        personaLlm: persona,
+        judge: new _YesJudge() as any,
+        userTts: _voice(),
+      }).run();
+
+      expect(result.succeeded).toBe(false);
+      expect(result.error ?? "").toContain("audio_in_enabled");
+      expect(result.failureKind).toBe("audio_unsupported");
+      expect(persona.seen).toEqual([]);
+    } finally {
+      await server.stop(true);
+    }
   });
 });
 
@@ -3437,10 +4718,18 @@ describe("TestSessionFromScenario", () => {
   test("test_params_reach_the_driver_and_the_client", async () => {
     // Upstream also sets the deprecated `trigger_disconnect=True` and asserts
     // it reaches the client's connect URL; that param is deprecated since
-    // 1.13.0 and not ported, so only the driver half is checked here.
-    const params = new EvalSessionParams({ defaultTimeoutMs: 1234 });
-    const session = await EvalSession.fromScenario(_script(), "ws://localhost:0", { params });
-    expect((session as any)._driver._defaultTimeoutMs).toBe(1234);
+    // 1.13.0 and not ported, so only the default timeout is checked here.
+    const params = new EvalSessionParams({ defaultTimeoutMs: 300 });
+    const [result] = await _runAgainstFakeBot((url) => {
+      return {
+        run: async () =>
+          await (
+            (await EvalSession.fromScenario(_script(), url, { params })) as EvalScriptSession
+          ).run(),
+      };
+    });
+    // The bot never answers, so the turn fails once the default timeout is up.
+    expect(result.failures[0]!.reason).toContain("within 300ms");
   });
 
   // The deprecated knob keyword arguments of `from_scenario` (deprecated since
@@ -3466,6 +4755,168 @@ describe("TestSessionFromScenario", () => {
   });
 });
 
+/** A metrics report as the bot sends it: each kind of measurement under `data`. */
+function _metrics(kinds: Dict): EvalEvent {
+  return { type: "metrics", data: kinds };
+}
+
+describe("TestMetricsEvent", () => {
+  // The bot's metrics reach the harness as sent, kept apart from its other events.
+
+  test("test_a_metrics_message_becomes_an_event_with_its_data", () => {
+    const data = { ttfb: [{ processor: "DeepgramSTTService#0", value: 0.31 }] };
+    const message = _botMessage("metrics", data);
+    expect(_stream().rtviMessageToEvent(message)).toEqual({ type: "metrics", data });
+  });
+
+  test("test_metrics_are_recorded_apart_from_the_events_seen", async () => {
+    const s = _stream();
+    await s.append({ type: "llm_started" });
+    await s.append(_metrics({ ttfb: [{ processor: "LLM#0", value: 0.2 }] }));
+    expect(s.eventsSeen.map((e) => e.type)).toEqual(["llm_started"]);
+    expect(s.metrics.map((e) => e.type)).toEqual(["metrics"]);
+    expect("at" in s.metrics[0]!).toBe(true);
+  });
+
+  test("test_the_result_carries_every_report_with_its_time", async () => {
+    const stream = _stream();
+    const driver = new EvalScriptDriver({
+      scenario: new EvalScriptScenario({ name: "t", turns: [] }),
+      defaultTimeoutMs: 5000,
+      client: null as any,
+      stream,
+      judge: null,
+      trace: new EvalTrace(),
+      progress: async () => {},
+    });
+    const data = { ttfb: [{ processor: "STT#0", value: 0.3 }] };
+    await stream.append({ type: "metrics", data, at: 1.5 });
+    const result = driver.result({ failures: [], durationMs: 0, eventsSeen: [], debugLog: [] });
+    expect(result.botMetrics).toEqual([{ at: 1.5, data }]);
+  });
+
+  test("test_an_expectation_takes_the_report_holding_its_metric", async () => {
+    const [m, stream] = _matcher();
+    await stream.append(_metrics({ processing: [{ processor: "STT#0", value: 0.01 }] }));
+    await stream.append(_metrics({ ttfb: [{ processor: "LLM#0", value: 0.4 }] }));
+    await stream.append(
+      _metrics({
+        ttfb: [{ processor: "DeepgramSTTService#0", value: 0.31 }],
+        processing: [{ processor: "DeepgramSTTService#0", value: 0.02 }],
+      }),
+    );
+    const expectation = new EvalExpectation({ event: "metrics", metric: "ttfb", processor: "STT" });
+    const failure = await m.match(expectation, monotonic(), 1000, 0, 0);
+    expect(failure).toBeNull();
+    expect(pyJsonLoads(m.lastMatchText)).toEqual({
+      ttfb: [{ processor: "DeepgramSTTService#0", value: 0.31 }],
+    });
+  });
+
+  test("test_the_zero_reported_at_start_is_not_a_measurement", async () => {
+    const [m, stream] = _matcher();
+    await stream.append(_metrics({ ttfb: [{ processor: "STT#0", value: 0.0 }] }));
+    const expectation = new EvalExpectation({ event: "metrics", metric: "ttfb" });
+    await expect(m.match(expectation, monotonic(), 50, 0, 0)).rejects.toBeInstanceOf(TimeoutError);
+  });
+
+  test("test_a_bare_expectation_takes_any_report", async () => {
+    const [m, stream] = _matcher();
+    await stream.append(_metrics({ tokens: [{ prompt_tokens: 12, completion_tokens: 3 }] }));
+    const failure = await m.match(
+      new EvalExpectation({ event: "metrics" }),
+      monotonic(),
+      1000,
+      0,
+      0,
+    );
+    expect(failure).toBeNull();
+  });
+
+  test("test_a_report_from_earlier_in_the_turn_is_found_from_turn_start", async () => {
+    const [m, stream] = _matcher();
+    m.resetTurn();
+    await stream.append(_metrics({ ttfb: [{ processor: "STT#0", value: 0.3 }] }));
+    await stream.append({ type: "user_transcription", transcript: "hello" });
+    const first = new EvalExpectation({ event: "user_transcription" });
+    expect(await m.match(first, monotonic(), 1000, 0, 0)).toBeNull();
+    const lookingBack = new EvalExpectation({
+      event: "metrics",
+      metric: "ttfb",
+      checkFrom: "turn_start",
+    });
+    expect(await m.match(lookingBack, monotonic(), 1000, 0, 1)).toBeNull();
+  });
+});
+
+describe("TestFlowNodeEvent", () => {
+  // The bot's flow entering a node is an event named by the node.
+
+  const _message = (data: Dict): Dict => _botMessage("flow-node-entered", data);
+
+  test("test_a_node_entered_becomes_an_event_with_its_data_and_the_node_as_text", () => {
+    const data = { node: "verify.ask", previous_node: "start", parent: "verify" };
+    expect(_stream().rtviMessageToEvent(_message(data))).toEqual({
+      type: "flow_node",
+      data,
+      text: "verify.ask",
+    });
+  });
+
+  test("test_an_expectation_matches_the_node", async () => {
+    const [m, stream] = _matcher();
+    await stream.append(stream.rtviMessageToEvent(_message({ node: "verify.ask" }))!);
+    const expectation = new EvalExpectation({ event: "flow_node", textMatches: ["^verify[.]"] });
+    expect(await m.match(expectation, monotonic(), 1000, 0, 0)).toBeNull();
+    expect(m.lastMatchText).toBe("verify.ask");
+  });
+});
+
+describe("TestServerMessageEvent", () => {
+  // A message of the bot's own making is an event a scenario can read.
+
+  const _message = (data: unknown): Dict => _botMessage("server-message", data as Dict);
+
+  test("test_a_server_message_becomes_an_event_with_its_data_and_its_text", () => {
+    const data = { done: true, transcript: "héllo" };
+    expect(_stream().rtviMessageToEvent(_message(data))).toEqual({
+      type: "server_message",
+      data,
+      text: '{"done": true, "transcript": "héllo"}',
+    });
+  });
+
+  test("test_string_data_is_its_own_text", () => {
+    const event = _stream().rtviMessageToEvent(_message("finished"))!;
+    expect([event.data, event.text]).toEqual(["finished", "finished"]);
+  });
+
+  test("test_an_expectation_reads_the_data_and_records_it", async () => {
+    const [m, stream] = _matcher();
+    const data = { kind: "result", ttfb: 0.31 };
+    await stream.append(stream.rtviMessageToEvent(_message(data))!);
+    const expectation = new EvalExpectation({
+      event: "server_message",
+      textContains: '"kind": "result"',
+    });
+    expect(await m.match(expectation, monotonic(), 1000, 0, 0)).toBeNull();
+    expect(pyJsonLoads(m.lastMatchText)).toEqual(data);
+  });
+
+  test("test_a_content_check_judges_the_next_message", async () => {
+    // As for any event: the next one of the type is the one checked.
+    const [m, stream] = _matcher();
+    await stream.append(stream.rtviMessageToEvent(_message({ kind: "progress" }))!);
+    const expectation = new EvalExpectation({
+      event: "server_message",
+      textContains: '"kind": "result"',
+    });
+    const failure = await m.match(expectation, monotonic(), 1000, 0, 0);
+    expect(failure).not.toBeNull();
+    expect(failure!.kind).toBe("text_mismatch");
+  });
+});
+
 describe("TestBotImageEvent", () => {
   // An image the bot reports becomes an `image` event.
 
@@ -3475,7 +4926,7 @@ describe("TestBotImageEvent", () => {
       type: "eval-bot-image",
       data: { width: 64, height: 32, format: "RGB" },
     };
-    expect(_stream().frameToEvent(new InputTransportMessageFrame({ message }))).toEqual({
+    expect(_stream().rtviMessageToEvent(message)).toEqual({
       type: "image",
       width: 64,
       height: 32,
@@ -3484,56 +4935,12 @@ describe("TestBotImageEvent", () => {
   });
 });
 
-describe("TestExternalFunctionCallEvents", () => {
-  // A call made outside the pipeline and reported into it is an event like the pipeline's own.
-
-  test("test_an_external_call_starts_and_stops_like_the_pipelines_own", () => {
-    const s = _stream();
-    const started = s.frameToEvent(
-      new ExternalFunctionCallInProgressFrame({
-        functionName: "run_tests",
-        toolCallId: "toolu_1",
-        arguments: { path: "x" },
-      }),
-    );
-    const progress = s.frameToEvent(
-      new ExternalFunctionCallResultFrame({
-        functionName: "run_tests",
-        toolCallId: "toolu_1",
-        arguments: {},
-        result: "1 of 3",
-        isFinal: false,
-      }),
-    );
-    const cancelled = s.frameToEvent(
-      new ExternalFunctionCallCancelFrame({ functionName: "run_tests", toolCallId: "toolu_1" }),
-    );
-    const done = s.frameToEvent(
-      new ExternalFunctionCallResultFrame({
-        functionName: "run_tests",
-        toolCallId: "toolu_2",
-        arguments: {},
-        result: "ok",
-      }),
-    );
-
-    expect(started).toEqual({ type: "function_call", name: "run_tests", args: { path: "x" } });
-    expect(progress).toBeNull();
-    expect(cancelled).toEqual({
-      type: "function_call_stopped",
-      name: "run_tests",
-      args: { tool_call_id: "toolu_1", cancelled: true },
-    });
-    expect(done!.args).toEqual({ tool_call_id: "toolu_2", cancelled: false });
-  });
-});
-
 describe("TestCheckFrom", () => {
   // Expectations match in order unless one says `check_from: turn_start`.
 
-  const _queue = (m: ExpectationMatcher, ...events: Record<string, unknown>[]): void => {
+  const _append = async (stream: EvalEventStream, ...events: Record<string, unknown>[]) => {
     for (const event of events) {
-      (m as any)._stream._queue.putNowait(event);
+      await stream.append(event as EvalEvent);
     }
   };
 
@@ -3549,9 +4956,9 @@ describe("TestCheckFrom", () => {
 
   test("test_an_ordered_expectation_passes_over_an_earlier_reply", async () => {
     // The default: a reply that came before the call is not the reply after it.
-    const m = _matcher();
-    _queue(
-      m,
+    const [m, stream] = _matcher();
+    await _append(
+      stream,
       { type: "llm_response", text: "Why did the duck cross?" },
       { type: "function_call", name: "delegate", args: {} },
       { type: "llm_response", text: "I'll let you know." },
@@ -3567,9 +4974,9 @@ describe("TestCheckFrom", () => {
   });
 
   test("test_a_flagged_expectation_claims_the_earlier_reply", async () => {
-    const m = _matcher();
-    _queue(
-      m,
+    const [m, stream] = _matcher();
+    await _append(
+      stream,
       { type: "llm_response", text: "Why did the duck cross?" },
       { type: "function_call", name: "delegate", args: {} },
       { type: "llm_response", text: "I'll let you know." },
@@ -3592,9 +4999,9 @@ describe("TestCheckFrom", () => {
 
   test("test_the_expectations_after_a_flagged_one_are_still_ordered_after_it", async () => {
     // The handoff shape: call and first reply in either order, second reply after both.
-    const m = _matcher();
-    _queue(
-      m,
+    const [m, stream] = _matcher();
+    await _append(
+      stream,
       { type: "llm_response", text: "Transferring you now." },
       { type: "function_call", name: "transfer_to_agent", args: {} },
       { type: "llm_response", text: "The Rocket Boots do 500 mph." },
@@ -3619,9 +5026,9 @@ describe("TestCheckFrom", () => {
 
   test("test_a_flagged_call_is_found_from_before_the_reply_it_follows", async () => {
     // A backend's call lands while the turn waits on the reply listed before it.
-    const m = _matcher();
-    _queue(
-      m,
+    const [m, stream] = _matcher();
+    await _append(
+      stream,
       { type: "function_call", name: "delegate", args: {} },
       {
         type: "function_call_stopped",
@@ -3647,9 +5054,9 @@ describe("TestCheckFrom", () => {
   });
 
   test("test_a_flagged_expectation_looks_back_no_further_than_its_turn", async () => {
-    const m = _matcher();
-    _queue(m, { type: "function_call", name: "check_ci_status", args: {} });
-    await (m as any)._stream.nextEvent("function_call", monotonic() + 1); // the previous turn's
+    const [m, stream] = _matcher();
+    await _append(stream, { type: "function_call", name: "check_ci_status", args: {} });
+    await stream.nextEvent("function_call", monotonic() + 1); // the previous turn's
     m.resetTurn();
     const reason = await _match(m, 0, {
       event: "function_call",
@@ -3660,8 +5067,8 @@ describe("TestCheckFrom", () => {
   });
 
   test("test_a_call_claimed_by_one_expectation_is_not_matched_again", async () => {
-    const m = _matcher();
-    _queue(m, { type: "function_call", name: "delegate", args: {} });
+    const [m, stream] = _matcher();
+    await _append(stream, { type: "function_call", name: "delegate", args: {} });
     expect(
       await _match(m, 0, {
         event: "function_call",

@@ -5,7 +5,7 @@
 // Ported from pipecat: src/pipecat/evals/scenario.py
 
 /**
- * Scenario files for Pipecat behavioral evaluations, of either kind.
+ * Scenario files for Pipecat behavioral evaluations, of every kind.
  *
  * A scenario describes one conversation to hold with a bot and how to judge it.
  * A file holds one or more of them under `scenarios:`, each with a `name:`,
@@ -16,12 +16,16 @@
  * - `persona:`: a *simulated* scenario, a simulation for short: an LLM plays a
  *   caller with a goal, and a judge reads the whole conversation
  *   (`simulation.ts`).
+ * - `success:`, with neither of the above: a *rubric*: what a simulation is
+ *   judged on, without the caller, to judge a conversation the harness didn't
+ *   drive, such as a production call (`EvalRubric` in `simulation.ts`). It has
+ *   nothing to run, so `pipedog-eval run` and `pipedog-eval suite` skip it.
  *
- * Both carry the same `user:` and `judge:` blocks (`scenario_config.ts`). A
- * file is read by a `SafeLoader` that resolves only plain-decimal integers, so
- * a DTMF `012` keeps its digits, with an `!include <path>` tag that splices in
- * another YAML file relative to the including one, so files can share their
- * `user:` and `judge:` blocks.
+ * They carry the same `user:` and `judge:` blocks (`scenario_config.ts`), a
+ * rubric only the judge's. A file is read by a `SafeLoader` that resolves only
+ * plain-decimal integers, so a DTMF `012` keeps its digits, with an
+ * `!include <path>` tag that splices in another YAML file relative to the
+ * including one, so files can share their `user:` and `judge:` blocks.
  *
  * Any key a scenario can have may also sit at the top of the file. There it is
  * the default for every scenario in the file. A scenario that sets the same key
@@ -103,7 +107,11 @@
  * The scenarios of a file are independent: each runs on its own, against its
  * own bot.
  *
- * This module gathers the public names of both kinds, `EvalScenarioFile`
+ * A rubric takes the file's defaults like any entry, so a `persona:` at the top
+ * of a file makes every entry in it a simulation. Of the file's `metrics:`, a
+ * rubric takes the judged ones: a measured metric is scored only in a simulation.
+ *
+ * This module gathers the public names of every kind, `EvalScenarioFile`
  * loads a file as the scenarios it holds, and `isScenarioFile` tells a
  * scenario from a fragment it includes.
  *
@@ -116,10 +124,16 @@
  */
 
 import { rethrowIfCancelled } from "@pipedog/asyncio";
-import { addImplicitResolver, includeLoader, load, SafeLoader } from "@pipedog/core/utils/yaml";
+import {
+  addImplicitResolver,
+  includeLoader,
+  load,
+  SafeLoader,
+  YAMLError,
+} from "@pipedog/core/utils/yaml";
 import { _get, _isDict, _pyRepr, _pyTruthy } from "./scenario_config.ts";
 import { _parseScript, type EvalScriptScenario } from "./script.ts";
-import { _parseSimulation, type EvalSimulationScenario } from "./simulation.ts";
+import { _parseSimulation, EvalRubric, type EvalSimulationScenario } from "./simulation.ts";
 
 export {
   describeConfig,
@@ -136,6 +150,7 @@ export {
 } from "./script.ts";
 export {
   describeSimulation,
+  EvalRubric,
   EvalSimulationMetric,
   EvalSimulationScenario,
 } from "./simulation.ts";
@@ -165,14 +180,14 @@ addImplicitResolver(INT_TAG, /^[-+]?(?:0|[1-9][0-9_]*)$/, [..."-+0123456789"], {
   Loader: _ScenarioLoader,
 });
 
-/** The two kinds of scenario, as a run, a session, and a results record name them. */
+/** The kinds of scenario, as a run, a session, and a results record name them. */
 export const EvalKind = {
   SCRIPT: "script",
   SIMULATION: "simulation",
 } as const;
 export type EvalKind = (typeof EvalKind)[keyof typeof EvalKind];
 
-export type EvalLoadedScenario = EvalScriptScenario | EvalSimulationScenario;
+export type EvalLoadedScenario = EvalScriptScenario | EvalSimulationScenario | EvalRubric;
 
 export interface EvalScenarioFileOptions {
   name: string;
@@ -183,8 +198,8 @@ export interface EvalScenarioFileOptions {
 /**
  * A scenario file: what it is called, where it is, and the scenarios it holds.
  *
- * Manifests and `pipedog-eval run` load files through `load`, so the two kinds
- * of scenario mix in one list. `file.get(name)` picks a scenario by its
+ * Manifests and `pipedog-eval run` load files through `load`, so every kind
+ * of scenario mixes in one list. `file.get(name)` picks a scenario by its
  * `<file name>/<scenario name>`.
  */
 export class EvalScenarioFile implements Iterable<EvalLoadedScenario> {
@@ -206,8 +221,8 @@ export class EvalScenarioFile implements Iterable<EvalLoadedScenario> {
    *
    * @param path Path to a scenario YAML file.
    * @returns The loaded file.
-   * @throws Error If the file is malformed, or a scenario is neither kind,
-   *   claims to be both, or is invalid for its kind (upstream: ValueError); or
+   * @throws Error If the file is malformed, or a scenario is of no kind,
+   *   claims to be two, or is invalid for its kind (upstream: ValueError); or
    *   the path doesn't exist (`ENOENT`, upstream: FileNotFoundError).
    */
   static async load(path: string): Promise<EvalScenarioFile> {
@@ -239,7 +254,7 @@ export class EvalScenarioFile implements Iterable<EvalLoadedScenario> {
         throw new Error(`${path}: scenario #${idx} needs a 'name:'`);
       }
       const merged = { ...defaults, ...entry, name: `${name}/${entryName}` };
-      scenarios.push(await _scenarioFromMapping(merged, path));
+      scenarios.push(await _scenarioFromMapping(merged, path, entry));
     }
 
     const names = scenarios.map((scenario) => scenario.name);
@@ -277,28 +292,43 @@ export class EvalScenarioFile implements Iterable<EvalLoadedScenario> {
 /**
  * Load a scenario file's top-level mapping, resolving `!include` tags relative to the file.
  *
- * @throws Error If the top level is not a mapping (upstream: ValueError).
+ * @throws Error If the file isn't valid YAML, or its top level is not a mapping
+ * (upstream: ValueError).
  */
 export async function _loadMapping(path: string): Promise<Record<string, unknown>> {
   const { readFile } = await import("node:fs/promises");
   const { readFileSync } = await import("node:fs");
   const { dirname } = await import("node:path");
   const text = await readFile(path, "utf8");
-  const data = load(
-    text,
-    includeLoader(dirname(path), {
-      base: _ScenarioLoader,
-      readFile: (p) => readFileSync(p, "utf8"),
-    }),
-  );
+  let data: unknown;
+  try {
+    data = load(
+      text,
+      includeLoader(dirname(path), {
+        base: _ScenarioLoader,
+        readFile: (p) => readFileSync(p, "utf8"),
+      }),
+    );
+  } catch (e) {
+    if (e instanceof YAMLError) throw new Error(`${path}: not valid YAML: ${e.message}`);
+    throw e;
+  }
   if (!_isDict(data)) throw new Error(`${path}: top level must be a mapping`);
   return data;
 }
 
-/** Parse one scenario's mapping as a simulation (`persona:`) or a script (`turns:`). */
+/**
+ * Parse one scenario's mapping as a simulation (`persona:`), a script (`turns:`), or a rubric (`success:`).
+ *
+ * `own` is the entry's keys without the file's defaults, `null` when the
+ * mapping is all the entry's own. A rubric that takes its `metrics:` from
+ * the file leaves out the measured ones, which only a simulation can score; a
+ * measured metric the rubric lists itself is refused.
+ */
 async function _scenarioFromMapping(
   data: Record<string, unknown>,
   path: string,
+  own: Record<string, unknown> | null = null,
 ): Promise<EvalLoadedScenario> {
   const hasPersona = Object.hasOwn(data, "persona");
   const hasTurns = Object.hasOwn(data, "turns");
@@ -309,11 +339,33 @@ async function _scenarioFromMapping(
   }
   if (hasPersona) return _parseSimulation(data, path);
   if (hasTurns) return await _parseScript(data, path);
-  throw new Error(`${path}: a scenario needs 'turns:' (scripted) or 'persona:' (a simulation)`);
+  if (Object.hasOwn(data, "success")) {
+    if (own !== null && !Object.hasOwn(own, "metrics")) {
+      // Python's `data.get("metrics") or []`, iterated: a mapping yields its keys,
+      // which the rubric's own validation then refuses.
+      const metrics = _get(data, "metrics");
+      const listed: unknown[] = !_pyTruthy(metrics)
+        ? []
+        : Array.isArray(metrics)
+          ? metrics
+          : _isDict(metrics)
+            ? Object.keys(metrics)
+            : typeof metrics === "string"
+              ? [...metrics]
+              : [metrics];
+      const judged = listed.filter((m) => !(_isDict(m) && Object.hasOwn(m, "measure")));
+      data = { ...data, metrics: judged };
+    }
+    return EvalRubric.fromDict(data, path);
+  }
+  throw new Error(
+    `${path}: a scenario needs 'turns:' (scripted), 'persona:' (a simulation), or ` +
+      "'success:' (a rubric)",
+  );
 }
 
 /**
- * Whether a YAML file is a scenario of either kind, rather than a fragment one includes.
+ * Whether a YAML file is a scenario of any kind, rather than a fragment one includes.
  *
  * Every scenario has a `name:`; an included fragment has none. A file that
  * does not parse counts as a scenario, so loading it reports the error
@@ -326,8 +378,16 @@ export async function isScenarioFile(path: string): Promise<boolean> {
   try {
     return Object.hasOwn(await _loadMapping(path), "name");
   } catch (e) {
-    // Upstream catches ValueError, OSError and YAMLError: everything loading can raise.
     rethrowIfCancelled(e);
-    return true;
+    // Upstream catches ValueError (what `_loadMapping` raises, a plain Error
+    // here) and OSError (a filesystem error, with a `code`); anything else is a
+    // bug and propagates.
+    if (
+      e instanceof Error &&
+      (e.constructor === Error || typeof (e as { code?: unknown }).code === "string")
+    ) {
+      return true;
+    }
+    throw e;
   }
 }

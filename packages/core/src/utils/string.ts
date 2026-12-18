@@ -32,6 +32,9 @@ import { segment } from "@pipedog/sentencex-wasm";
 export type SentenceSegmenter = (language: string, text: string) => Iterable<string>;
 
 const QUOTED_WORD_END = /(?<![\p{L}\p{N}_])(["'“‘«‹„‟「『]+)[\p{L}\p{N}_.]+\.$/u;
+// A numbered-list marker such as "1." at the start of a line. (`(?<![^\n])` is
+// Python's multiline `^`, which, unlike JS's, only follows "\n".)
+const LIST_MARKER = /(?<![^\n])[ \t]*\p{Nd}+\.(?=[ \t])/gu;
 
 /**
  * Normalize a language code for sentencex's language fallback map.
@@ -220,20 +223,32 @@ export const SENTENCE_ENDING_PUNCTUATION: ReadonlySet<string> = new Set([
   // Khmer
   "។", // Khmer sign khan
   "៕", // Khmer sign bariyoosan
-  // Lao
-  "໌", // Lao cancellation mark (used as period)
   // Tibetan
   "།", // Tibetan mark intersyllabic tsheg
   "༎", // Tibetan mark delimiter tsheg bstar
   // Armenian
   "։", // Armenian full stop
-  "՜", // Armenian exclamation mark
-  "՞", // Armenian question mark
   // Ethiopic script (Amharic)
   "።", // Ethiopic full stop
   "፧", // Ethiopic question mark
   "፨", // Ethiopic paragraph separator
 ]);
+
+/** Escape `text` for use inside a `u`-flag regular expression (`re.escape`). */
+function escapeRegex(text: string): string {
+  return text.replace(/[\\^$.*+?()[\]{}|/-]/g, (ch) => (ch === "-" ? "\\x2d" : `\\${ch}`));
+}
+
+// Closing emphasis markers (group 1) and any sentence punctuation after them, before
+// whitespace, as in "*Hi!*. Next". Strikethrough is left out: a struck sentence kept whole
+// transforms to nothing, which TTSService leaves out of the context.
+// Sticky, so `lastIndex` anchors it like Python's `pattern.match(text, pos)`.
+const EMPHASIS_CLOSER = new RegExp(
+  `([*_]+)[${escapeRegex([...SENTENCE_ENDING_PUNCTUATION].join(""))}]*(?=\\s)`,
+  "uy",
+);
+// A run of one emphasis marker: "**_" is the run "**" and then "_".
+const EMPHASIS_RUN = /\*+|_+/g;
 
 // Latin punctuation that sentencex handles well — these need sentencex's disambiguation
 // because "." can appear in abbreviations, decimals, etc.
@@ -268,6 +283,59 @@ export function replaceMatch(
   return text.slice(0, start) + replaced + text.slice(end);
 }
 
+// Python's `str.isalnum()` for one character.
+function isAlnum(ch: string): boolean {
+  return /^[\p{L}\p{N}]$/u.test(ch);
+}
+
+/** The code point ending at UTF-16 index `end` (Python's `text[i - 1 : i]`), or "". */
+function charBefore(text: string, end: number): string {
+  if (end <= 0) return "";
+  const low = text.charCodeAt(end - 1);
+  if (end >= 2 && low >= 0xdc00 && low <= 0xdfff) {
+    const high = text.charCodeAt(end - 2);
+    if (high >= 0xd800 && high <= 0xdbff) return text.slice(end - 2, end);
+  }
+  return text.slice(end - 1, end);
+}
+
+/** The code point starting at UTF-16 index `start` (Python's `text[i : i + 1]`), or "". */
+function charAfter(text: string, start: number): string {
+  const cp = text.codePointAt(start);
+  return cp === undefined ? "" : String.fromCodePoint(cp);
+}
+
+/**
+ * Find the Markdown emphasis runs that the text opens and leaves open.
+ *
+ * A run touching the text after it, with no letter or digit before it, opens
+ * (`*Hi`). A run touching the text before it, with no letter or digit after
+ * it, closes the innermost open runs it matches (`Hi*`). Bullets
+ * (`* item`), `2*3` and `my_var` neither open nor close.
+ *
+ * @param text The text to scan for `*` and `_` runs.
+ * @returns The open runs, outermost first: `["**", "_"]` for `**Note: _this`.
+ */
+export function openEmphasisRuns(text: string): string[] {
+  const runs: string[] = [];
+  for (const match of text.matchAll(EMPHASIS_RUN)) {
+    let run = match[0];
+    const start = match.index;
+    const end = start + match[0].length;
+    const before = charBefore(text, start);
+    const after = charAfter(text, end);
+    if (before && !isSpace(before) && !isAlnum(after)) {
+      while (runs.length > 0 && run.startsWith(runs[runs.length - 1] as string)) {
+        run = run.slice((runs.pop() as string).length);
+      }
+    }
+    if (run && after && !isSpace(after) && !isAlnum(before)) {
+      runs.push(run);
+    }
+  }
+  return runs;
+}
+
 /**
  * Find the position of the end of a sentence in the provided text.
  *
@@ -291,7 +359,13 @@ export function matchEndofsentence(
     return 0;
   }
 
-  let sentences = sentTokenizer(resolveSentenceTokenizerLanguage(language))(text);
+  // Sentencex splits after a list marker ("1. The" -> "1.", "The"). Blank the
+  // marker with equal-width spaces so it stays with its item; boundary offsets
+  // still refer to the original text. The digits are blanked too because some
+  // languages' rules (German, Finnish, Czech, ...) never start a sentence at a
+  // digit, which would merge each item into the one before it.
+  let tokenizerText = text.replace(LIST_MARKER, (m) => " ".repeat(m.length));
+  let sentences = sentTokenizer(resolveSentenceTokenizerLanguage(language))(tokenizerText);
 
   if (sentences.length === 0) {
     return 0;
@@ -299,7 +373,6 @@ export function matchEndofsentence(
 
   let firstSentence = sentences[0] as string;
 
-  let tokenizerText = text;
   // With an unfinished quote such as 'She said, "Dr. S', the segmenter can
   // split after '"Dr.'. Recheck a proposed split after a quoted word ending in
   // a period, letting the segmenter decide whether that word is an
@@ -312,7 +385,8 @@ export function matchEndofsentence(
     // its quotes.
     const start = quote.index;
     const end = start + (quote[1] as string).length;
-    tokenizerText = text.slice(0, start) + " ".repeat(end - start) + text.slice(end);
+    tokenizerText =
+      tokenizerText.slice(0, start) + " ".repeat(end - start) + tokenizerText.slice(end);
     sentences = sentTokenizer(resolveSentenceTokenizerLanguage(language))(tokenizerText);
     firstSentence = sentences[0] as string;
   }
@@ -332,7 +406,18 @@ export function matchEndofsentence(
   }
 
   if (sentences.length > 1) {
-    return firstSentence.length;
+    let end = firstSentence.length;
+    // Sentencex gives a span's closing markers to the next sentence ("**Hi!", "** Next").
+    // Keep them here when they close a span this sentence left open.
+    EMPHASIS_CLOSER.lastIndex = end;
+    const closer = EMPHASIS_CLOSER.exec(text);
+    if (closer) {
+      const stillOpen = openEmphasisRuns(text.slice(0, end + (closer[1] as string).length));
+      if (stillOpen.length < openEmphasisRuns(text.slice(0, end)).length) {
+        end += closer[0].length;
+      }
+    }
+    return end;
   }
 
   return 0;
@@ -519,4 +604,37 @@ export function concatenateAggregatedText(textParts: readonly TextPartForConcate
   result = result.trim();
 
   return result;
+}
+
+// Characters of scripts that are written without spaces between words (Chinese,
+// Japanese kana, Thai). A word boundary can't be required next to them: in
+// "你好小助手今天天气怎么样" there is no boundary between "手" and "今", because both
+// are word characters.
+const UNSPACED_SCRIPT_CHAR_RE =
+  /^[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u{20000}-\u{2fa1f}]/u;
+
+// Python's (Unicode) `\b`: JS's `\b` only knows ASCII word characters.
+const WORD_BOUNDARY =
+  "(?:(?<=[\\p{L}\\p{N}_])(?![\\p{L}\\p{N}_])|(?<![\\p{L}\\p{N}_])(?=[\\p{L}\\p{N}_]))";
+
+/**
+ * Compile a case-insensitive pattern that finds a spoken phrase in text.
+ *
+ * The words of the phrase may be separated by any amount of whitespace
+ * (including none). The match must start and end on a word boundary, except
+ * next to characters of scripts written without spaces (Chinese, Japanese,
+ * Thai), where speech-to-text output has no boundaries between words.
+ *
+ * @param phrase The phrase to find, for example "hey pipecat" or "小助手".
+ * @returns The compiled pattern.
+ */
+export function compilePhrasePattern(phrase: string): RegExp {
+  const words = phrase.split(/\s+/u).filter((w) => w !== "");
+  const body = words.map((word) => escapeRegex(word)).join("\\s*");
+  const first = words.length > 0 ? charAfter(words[0] as string, 0) : "";
+  const lastWord = words[words.length - 1] ?? "";
+  const last = charBefore(lastWord, lastWord.length);
+  const start = words.length > 0 && UNSPACED_SCRIPT_CHAR_RE.test(first) ? "" : WORD_BOUNDARY;
+  const end = words.length > 0 && UNSPACED_SCRIPT_CHAR_RE.test(last) ? "" : WORD_BOUNDARY;
+  return new RegExp(start + body + end, "iu");
 }

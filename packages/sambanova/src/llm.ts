@@ -62,14 +62,14 @@ export class SambaNovaLLMService extends OpenAILLMService {
    * @param options.baseUrl The base URL for SambaNova API. Defaults to
    *   "https://api.sambanova.ai/v1".
    * @param options.settings Runtime-updatable settings. Its given fields
-   *   override the defaults (model "Meta-Llama-3.3-70B-Instruct").
+   *   override the defaults (model "gemma-4-31B-it").
    *   Other options are passed to OpenAILLMService.
    */
   constructor(options: SambaNovaLLMServiceOptions) {
     const cls = new.target as typeof SambaNovaLLMService;
 
     // 1. Initialize default_settings with hardcoded defaults
-    const defaultSettings = new cls.Settings({ model: "Meta-Llama-3.3-70B-Instruct" });
+    const defaultSettings = new cls.Settings({ model: "gemma-4-31B-it" });
 
     // 2. Apply settings delta (canonical API, always wins)
     if (options.settings !== undefined && options.settings !== null) {

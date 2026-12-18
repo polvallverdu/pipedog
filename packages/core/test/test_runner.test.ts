@@ -7,6 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import { CancelledError, Event, sleep, waitFor } from "@pipedog/asyncio";
 import {
+  AsyncQueueBus,
   BusAddWorkerMessage,
   BusCancelMessage,
   BusCancelWorkerMessage,
@@ -34,9 +35,24 @@ class StubTask extends BaseWorker {
   }
 }
 
-/** Test-only access to protected members, as the Python test pokes privates. */
-type Internals = { _parent: string | null };
-type RunnerInternals = { _cancelSpawnedWorkers(): Promise<void> };
+/** A bus that records every message sent on it. */
+class CaptureBus extends AsyncQueueBus {
+  sent: BusMessage[] = [];
+
+  override async send(message: BusMessage): Promise<void> {
+    this.sent.push(message);
+    await super.send(message);
+  }
+}
+
+/** Add a root worker and its child, both registered with the runner. */
+async function addRootAndChild(runner: WorkerRunner): Promise<void> {
+  const root = new StubTask("root");
+  const child = new StubTask("child");
+  await root.addWorkers(child, { watch: false });
+  await runner.addWorkers(root);
+  await runner.addWorkers(child);
+}
 
 describe("TestWorkerRunner", () => {
   // Deprecated: `PipelineRunner` is a deprecated alias of `WorkerRunner` and
@@ -108,27 +124,14 @@ describe("TestWorkerRunner", () => {
 
   test("test_end_sends_end_task_message_to_root_tasks_only", async () => {
     // end() sends BusEndWorkerMessage only to root tasks (no parent).
-    const runner = new WorkerRunner({ handleSigint: false });
-    const root = new StubTask("root");
-    const child = new StubTask("child");
-    // Manually mark child as having root as parent
-    (child as unknown as Internals)._parent = root.name;
-    await runner.addWorkers(root);
-    await runner.addWorkers(child);
-
-    const sent: BusMessage[] = [];
-    const bus = runner.bus;
-    const originalSend = bus.send.bind(bus);
-
-    bus.send = async (message: BusMessage) => {
-      sent.push(message);
-      await originalSend(message);
-    };
+    const bus = new CaptureBus();
+    const runner = new WorkerRunner({ bus, handleSigint: false });
+    await addRootAndChild(runner);
 
     // Call end() directly — no need to run the full pipeline lifecycle
     await runner.end();
 
-    const endMsgs = sent.filter((m) => m instanceof BusEndWorkerMessage);
+    const endMsgs = bus.sent.filter((m) => m instanceof BusEndWorkerMessage);
     const targets = new Set(endMsgs.map((m) => m.target));
     expect(targets.has("root")).toBe(true);
     expect(targets.has("child")).toBe(false);
@@ -137,29 +140,21 @@ describe("TestWorkerRunner", () => {
   test("test_cancel_sends_cancel_task_message_to_root_tasks_only", async () => {
     // Cancelling reaches root tasks only, and carries the caller's reason.
     //
-    // `cancel()` signals shutdown; the messages go out as the runner exits,
-    // which is why that step is driven here directly.
-    const runner = new WorkerRunner({ handleSigint: false });
-    const root = new StubTask("root");
-    const child = new StubTask("child");
-    (child as unknown as Internals)._parent = root.name;
-    await runner.addWorkers(root);
-    await runner.addWorkers(child);
+    // `cancel()` signals shutdown; the messages go out as the runner exits.
+    const bus = new CaptureBus();
+    const runner = new WorkerRunner({ bus, handleSigint: false });
+    await addRootAndChild(runner);
 
-    const sent: BusMessage[] = [];
-    const bus = runner.bus;
-    const originalSend = bus.send.bind(bus);
+    runner.eventHandler("on_ready", async (runner: WorkerRunner) => {
+      await runner.cancel("stop now");
+    });
 
-    bus.send = async (message: BusMessage) => {
-      sent.push(message);
-      await originalSend(message);
-    };
+    await waitFor(() => runner.run(), 5.0);
 
-    await runner.cancel("stop now");
-    // What `run()` does once the shutdown signal reaches it.
-    await (runner as unknown as RunnerInternals)._cancelSpawnedWorkers();
-
-    const cancelMsgs = sent.filter((m) => m instanceof BusCancelWorkerMessage);
+    const cancelMsgs = bus.sent.filter(
+      (m): m is BusCancelWorkerMessage =>
+        m instanceof BusCancelWorkerMessage && m.source === runner.name,
+    );
     const targets = new Set(cancelMsgs.map((m) => m.target));
     expect(targets.has("root")).toBe(true);
     expect(targets.has("child")).toBe(false);

@@ -116,11 +116,6 @@ function _developerMessages(context: LLMContext): string[] {
     .map((m) => m.content);
 }
 
-// Python reads the protected `_params` directly.
-function _paramsOf(user: LLMUserAggregator): LLMUserAggregatorParams {
-  return (user as unknown as { _params: LLMUserAggregatorParams })._params;
-}
-
 describe("TestEmptyUserTurn", () => {
   async function _run(
     frames: Frame[],
@@ -314,25 +309,39 @@ describe("TestEmptyUserTurnIdle", () => {
 
 describe("TestEmptyUserTurnRealtime", () => {
   test("test_disabled_in_explicit_realtime_mode", async () => {
-    const pair = new LLMContextAggregatorPair(new LLMContext(), { realtimeServiceMode: true });
-    expect(_paramsOf(pair.user()).emptyUserTurn).toBeNull();
+    const params = _userParams();
+    new LLMContextAggregatorPair(new LLMContext(), {
+      userParams: params,
+      realtimeServiceMode: true,
+    });
+    expect(params.emptyUserTurn).toBeNull();
   });
 
   test("test_disabled_when_realtime_service_announces_itself", async () => {
-    const pair = new LLMContextAggregatorPair(new LLMContext(), { userParams: _userParams() });
-    await runTest(new Pipeline([pair.user(), pair.assistant()]), {
+    const params = _userParams();
+    const [user, assistant] = new LLMContextAggregatorPair(new LLMContext(), {
+      userParams: params,
+    });
+    await runTest(new Pipeline([user, assistant]), {
       framesToSend: [
         new LLMServiceMetadataFrame({ serviceName: "FakeRealtimeLLM", isRealtimeService: true }),
       ],
     });
-    expect(_paramsOf(pair.user()).emptyUserTurn).toBeNull();
+    expect(params.emptyUserTurn).toBeNull();
   });
 
   test("test_kept_for_a_non_realtime_service", async () => {
-    const pair = new LLMContextAggregatorPair(new LLMContext(), { userParams: _userParams() });
-    await runTest(new Pipeline([pair.user(), pair.assistant()]), {
-      framesToSend: [new LLMServiceMetadataFrame({ serviceName: "FakeLLM" })],
+    const context = new LLMContext();
+    const [user, assistant] = new LLMContextAggregatorPair(context, {
+      userParams: _userParams(),
     });
-    expect(_paramsOf(pair.user()).emptyUserTurn).not.toBeNull();
+    await runTest(new Pipeline([user, assistant]), {
+      framesToSend: [
+        new LLMServiceMetadataFrame({ serviceName: "FakeLLM" }),
+        ..._botSpeaking(),
+        ..._emptyTurn(),
+      ],
+    });
+    expect(_developerMessages(context)).toEqual([DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT]);
   });
 });

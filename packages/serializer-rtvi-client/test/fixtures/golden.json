@@ -101,165 +101,148 @@
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-started\", \"id\": \"x\"}",
       "frame": {
-        "type": "LLMFullResponseStartFrame"
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-started\", \"id\": \"x\"}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-text\", \"id\": \"x\", \"data\": {\"text\": \"Hi \\ud83d\\udc4b\"}}",
       "frame": {
-        "type": "LLMTextFrame",
-        "text": "Hi 👋"
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-text\", \"id\": \"x\", \"data\": {\"text\": \"Hi \\ud83d\\udc4b\"}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-text\", \"id\": \"x\", \"data\": {}}",
       "frame": {
-        "type": "LLMTextFrame",
-        "text": ""
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-text\", \"id\": \"x\", \"data\": {}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-marker\", \"id\": \"x\", \"data\": {\"raw\": \"<x/>\", \"text\": \"x\", \"kind\": \"complete\", \"markers\": [\"a\", \"b\"]}}",
       "frame": {
-        "type": "LLMMarkerResponseFrame",
-        "raw": "<x/>",
-        "marker": "x",
-        "kind": "complete",
-        "markers": ["a", "b"]
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-marker\", \"id\": \"x\", \"data\": {\"raw\": \"<x/>\", \"text\": \"x\", \"kind\": \"complete\", \"markers\": [\"a\", \"b\"]}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-marker\", \"id\": \"x\", \"data\": {\"raw\": \"r\", \"text\": \"\", \"markers\": null}}",
       "frame": {
-        "type": "LLMMarkerResponseFrame",
-        "raw": "r",
-        "marker": null,
-        "kind": null,
-        "markers": []
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-marker\", \"id\": \"x\", \"data\": {\"raw\": \"r\", \"text\": \"\", \"markers\": null}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-stopped\", \"id\": \"x\"}",
       "frame": {
-        "type": "LLMFullResponseEndFrame"
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-stopped\", \"id\": \"x\"}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-tts-text\", \"id\": \"x\", \"data\": {\"text\": \"Spoken \\u00fc\"}}",
       "frame": {
-        "type": "TTSTextFrame",
-        "text": "Spoken ü",
-        "text_type": "sentence"
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-tts-text\", \"id\": \"x\", \"data\": {\"text\": \"Spoken \\u00fc\"}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-started-speaking\", \"id\": \"x\"}",
       "frame": {
-        "type": "BotStartedSpeakingFrame"
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-started-speaking\", \"id\": \"x\"}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-stopped-speaking\", \"id\": \"x\"}",
       "frame": {
-        "type": "BotStoppedSpeakingFrame"
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-stopped-speaking\", \"id\": \"x\"}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-interrupted\", \"id\": \"x\"}",
       "frame": {
-        "type": "InterruptionFrame"
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-interrupted\", \"id\": \"x\"}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-in-progress\", \"id\": \"x\", \"data\": {\"function_name\": \"get_weather\", \"tool_call_id\": \"t1\", \"arguments\": {\"city\": \"Z\\u00fcrich\", \"n\": 1.5}}}",
       "frame": {
-        "type": "FunctionCallInProgressFrame",
-        "function_name": "get_weather",
-        "tool_call_id": "t1",
-        "arguments": {
-          "city": "Zürich",
-          "n": 1.5
-        }
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-in-progress\", \"id\": \"x\", \"data\": {\"function_name\": \"get_weather\", \"tool_call_id\": \"t1\", \"arguments\": {\"city\": \"Z\\u00fcrich\", \"n\": 1.5}}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-in-progress\", \"id\": \"x\", \"data\": {\"tool_call_id\": \"t2\"}}",
       "frame": {
-        "type": "FunctionCallInProgressFrame",
-        "function_name": "",
-        "tool_call_id": "t2",
-        "arguments": {}
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-in-progress\", \"id\": \"x\", \"data\": {\"tool_call_id\": \"t2\"}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-stopped\", \"id\": \"x\", \"data\": {\"function_name\": \"f\", \"tool_call_id\": \"t3\", \"cancelled\": true}}",
       "frame": {
-        "type": "FunctionCallCancelFrame",
-        "function_name": "f",
-        "tool_call_id": "t3"
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-stopped\", \"id\": \"x\", \"data\": {\"function_name\": \"f\", \"tool_call_id\": \"t3\", \"cancelled\": true}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-stopped\", \"id\": \"x\", \"data\": {\"function_name\": \"f\", \"tool_call_id\": \"t4\", \"cancelled\": false, \"result\": {\"ok\": [1, 2]}}}",
       "frame": {
-        "type": "FunctionCallResultFrame",
-        "function_name": "f",
-        "tool_call_id": "t4",
-        "arguments": {},
-        "result": {
-          "ok": [1, 2]
-        }
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-stopped\", \"id\": \"x\", \"data\": {\"function_name\": \"f\", \"tool_call_id\": \"t4\", \"cancelled\": false, \"result\": {\"ok\": [1, 2]}}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-stopped\", \"id\": \"x\", \"data\": {\"tool_call_id\": \"t5\"}}",
       "frame": {
-        "type": "FunctionCallResultFrame",
-        "function_name": "",
-        "tool_call_id": "t5",
-        "arguments": {},
-        "result": null
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-stopped\", \"id\": \"x\", \"data\": {\"tool_call_id\": \"t5\"}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"user-transcription\", \"id\": \"x\", \"data\": {\"text\": \"hola qu\\u00e9 tal\", \"user_id\": \"u\", \"timestamp\": \"2026\", \"final\": true}}",
       "frame": {
-        "type": "TranscriptionFrame",
-        "text": "hola qué tal",
-        "user_id": "u",
-        "timestamp": "2026"
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"user-transcription\", \"id\": \"x\", \"data\": {\"text\": \"hola qu\\u00e9 tal\", \"user_id\": \"u\", \"timestamp\": \"2026\", \"final\": true}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"user-transcription\", \"id\": \"x\", \"data\": {\"text\": \"hol\", \"user_id\": \"u\", \"timestamp\": \"2026\", \"final\": false}}",
       "frame": {
-        "type": "InterimTranscriptionFrame",
-        "text": "hol",
-        "user_id": "u",
-        "timestamp": "2026"
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"user-transcription\", \"id\": \"x\", \"data\": {\"text\": \"hol\", \"user_id\": \"u\", \"timestamp\": \"2026\", \"final\": false}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"user-transcription\", \"id\": \"x\", \"data\": {\"text\": \"x\"}}",
       "frame": {
-        "type": "TranscriptionFrame",
-        "text": "x",
-        "user_id": "",
-        "timestamp": ""
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"user-transcription\", \"id\": \"x\", \"data\": {\"text\": \"x\"}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-ready\", \"id\": \"x\", \"data\": {\"version\": \"1.0.0\"}}",
-      "frame": null
+      "frame": {
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-ready\", \"id\": \"x\", \"data\": {\"version\": \"1.0.0\"}}"
+      }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"metrics\", \"id\": \"x\", \"data\": {\"processing\": []}}",
-      "frame": null
+      "frame": {
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"metrics\", \"id\": \"x\", \"data\": {\"processing\": []}}"
+      }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-started\", \"id\": \"x\", \"data\": \"not a dict\"}",
       "frame": {
-        "type": "LLMFullResponseStartFrame"
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-started\", \"id\": \"x\", \"data\": \"not a dict\"}"
       }
     },
     {
@@ -280,72 +263,65 @@
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-text\", \"id\": \"x\", \"data\": \"a string payload\"}",
-      "error": "AttributeError"
+      "frame": {
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-text\", \"id\": \"x\", \"data\": \"a string payload\"}"
+      }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-text\", \"id\": \"x\", \"data\": []}",
       "frame": {
-        "type": "LLMTextFrame",
-        "text": ""
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-text\", \"id\": \"x\", \"data\": []}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-marker\", \"id\": \"x\", \"data\": {\"raw\": \"r\", \"markers\": {\"k1\": 1, \"k2\": 2}}}",
       "frame": {
-        "type": "LLMMarkerResponseFrame",
-        "raw": "r",
-        "marker": null,
-        "kind": null,
-        "markers": ["k1", "k2"]
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-marker\", \"id\": \"x\", \"data\": {\"raw\": \"r\", \"markers\": {\"k1\": 1, \"k2\": 2}}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-marker\", \"id\": \"x\", \"data\": {\"raw\": \"r\", \"markers\": \"ab\"}}",
       "frame": {
-        "type": "LLMMarkerResponseFrame",
-        "raw": "r",
-        "marker": null,
-        "kind": null,
-        "markers": ["a", "b"]
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-marker\", \"id\": \"x\", \"data\": {\"raw\": \"r\", \"markers\": \"ab\"}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-marker\", \"id\": \"x\", \"data\": {\"raw\": \"r\", \"markers\": 5}}",
-      "error": "TypeError"
+      "frame": {
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"bot-llm-marker\", \"id\": \"x\", \"data\": {\"raw\": \"r\", \"markers\": 5}}"
+      }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"user-transcription\", \"id\": \"x\", \"data\": {\"text\": \"t\", \"final\": 0}}",
       "frame": {
-        "type": "InterimTranscriptionFrame",
-        "text": "t",
-        "user_id": "",
-        "timestamp": ""
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"user-transcription\", \"id\": \"x\", \"data\": {\"text\": \"t\", \"final\": 0}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"user-transcription\", \"id\": \"x\", \"data\": {\"text\": \"t\", \"final\": null}}",
       "frame": {
-        "type": "InterimTranscriptionFrame",
-        "text": "t",
-        "user_id": "",
-        "timestamp": ""
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"user-transcription\", \"id\": \"x\", \"data\": {\"text\": \"t\", \"final\": null}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-stopped\", \"id\": \"x\", \"data\": {\"tool_call_id\": \"t6\", \"cancelled\": \"yes\"}}",
       "frame": {
-        "type": "FunctionCallCancelFrame",
-        "function_name": "",
-        "tool_call_id": "t6"
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-stopped\", \"id\": \"x\", \"data\": {\"tool_call_id\": \"t6\", \"cancelled\": \"yes\"}}"
       }
     },
     {
       "input": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-in-progress\", \"id\": \"x\", \"data\": {\"tool_call_id\": \"t7\", \"arguments\": []}}",
       "frame": {
-        "type": "FunctionCallInProgressFrame",
-        "function_name": "",
-        "tool_call_id": "t7",
-        "arguments": {}
+        "type": "InputTransportMessageFrame",
+        "message": "{\"label\": \"rtvi-ai\", \"type\": \"llm-function-call-in-progress\", \"id\": \"x\", \"data\": {\"tool_call_id\": \"t7\", \"arguments\": []}}"
       }
     }
   ]

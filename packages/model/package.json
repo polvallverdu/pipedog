@@ -1,0 +1,60 @@
+{
+  "name": "@pipedog/model",
+  "version": "0.11.0",
+  "description": "Pipecat Tone's and Pipecat Voice Reader's ONNX models for pipedog, running locally through @pipedog/onnx.",
+  "keywords": [
+    "pipecat",
+    "pipedog",
+    "voice-ai",
+    "conversational-ai",
+    "realtime",
+    "tone",
+    "voice",
+    "onnx"
+  ],
+  "license": "BSD-2-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polvallverdu/pipedog.git",
+    "directory": "packages/model"
+  },
+  "homepage": "https://github.com/polvallverdu/pipedog/tree/main/packages/model#readme",
+  "bugs": {
+    "url": "https://github.com/polvallverdu/pipedog/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@huggingface/tokenizers": "^0.2.0",
+    "@pipedog/asyncio": "workspace:*",
+    "@pipedog/core": "workspace:*",
+    "@pipedog/onnx": "workspace:*"
+  },
+  "pipecat": {
+    "runtimes": [
+      "bun",
+      "node"
+    ],
+    "upstream": [
+      "src/pipecat/classifiers/tone/model.py",
+      "src/pipecat/classifiers/voice/model.py"
+    ],
+    "compat": {
+      "usesOptionalPeers": [
+        "onnxruntime-node",
+        "onnxruntime-web"
+      ]
+    }
+  }
+}

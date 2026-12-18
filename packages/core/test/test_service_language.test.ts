@@ -13,10 +13,15 @@
 
 import { afterEach, describe, expect, type Mock, spyOn, test } from "bun:test";
 
-import type { Frame } from "../src/frames/frames.ts";
+import {
+  type Frame,
+  STTUpdateSettingsFrame,
+  TTSUpdateSettingsFrame,
+} from "../src/frames/frames.ts";
 import { STTSettings, TTSSettings } from "../src/services/settings.ts";
 import { STTService } from "../src/services/stt_service.ts";
 import { TTSService } from "../src/services/tts_service.ts";
+import { runTest } from "../src/tests/utils.ts";
 import { Language, resolveLanguage } from "../src/transcriptions/language.ts";
 import { logger } from "../src/utils/logger.ts";
 
@@ -59,6 +64,18 @@ class _TestSTTService extends STTService {
   }
 }
 
+/** Send `svc` a settings update that changes only its language. */
+async function _updateLanguage(
+  svc: _TestTTSService | _TestSTTService,
+  language: Language | string,
+): Promise<void> {
+  const frame =
+    svc instanceof TTSService
+      ? new TTSUpdateSettingsFrame({ delta: new _TestTTSService.Settings({ language }) })
+      : new STTUpdateSettingsFrame({ delta: new _TestSTTService.Settings({ language }) });
+  await runTest(svc, { framesToSend: [frame] });
+}
+
 // Python patches the service module's logger; here the logger is shared, so
 // spy on its debug method for the duration of a test.
 let mockDebug: Mock<(...args: unknown[]) => void> | null = null;
@@ -74,6 +91,12 @@ afterEach(() => {
   mockDebug?.mockRestore();
   mockDebug = null;
 });
+
+/** Exactly one debug message mentions `text`. */
+function expectDebugMentionsOnce(mock: Mock<(...args: unknown[]) => void>, text: string): void {
+  const messages = mock.mock.calls.map((c) => String(c[0]));
+  expect(messages.filter((m) => m.includes(text)).length).toBe(1);
+}
 
 function expectDebugOnceWith(mock: Mock<(...args: unknown[]) => void>, text: string): void {
   expect(mock).toHaveBeenCalledTimes(1);
@@ -91,7 +114,7 @@ describe("TestTTSLanguageInit", () => {
     const svc = new _TestTTSService({
       settings: new _TestTTSService.Settings({ language: Language.DE }),
     });
-    expect(svc["_settings"].language).toBe("de");
+    expect(svc.settings.language).toBe("de");
   });
 
   test("test_language_enum_regional_code", () => {
@@ -99,13 +122,13 @@ describe("TestTTSLanguageInit", () => {
     const svc = new _TestTTSService({
       settings: new _TestTTSService.Settings({ language: Language.DE_DE }),
     });
-    expect(svc["_settings"].language).toBe("de");
+    expect(svc.settings.language).toBe("de");
   });
 
   test("test_raw_string_base_code", () => {
     // Raw string 'de' is converted to Language.DE then resolved to 'de'.
     const svc = new _TestTTSService({ settings: new _TestTTSService.Settings({ language: "de" }) });
-    expect(svc["_settings"].language).toBe("de");
+    expect(svc.settings.language).toBe("de");
   });
 
   test("test_raw_string_regional_code", () => {
@@ -113,7 +136,7 @@ describe("TestTTSLanguageInit", () => {
     const svc = new _TestTTSService({
       settings: new _TestTTSService.Settings({ language: "de-DE" }),
     });
-    expect(svc["_settings"].language).toBe("de");
+    expect(svc.settings.language).toBe("de");
   });
 
   test("test_raw_string_other_regional", () => {
@@ -121,7 +144,7 @@ describe("TestTTSLanguageInit", () => {
     const svc = new _TestTTSService({
       settings: new _TestTTSService.Settings({ language: "en-US" }),
     });
-    expect(svc["_settings"].language).toBe("en");
+    expect(svc.settings.language).toBe("en");
   });
 
   test("test_raw_string_unrecognized", () => {
@@ -130,14 +153,14 @@ describe("TestTTSLanguageInit", () => {
     const svc = new _TestTTSService({
       settings: new _TestTTSService.Settings({ language: "klingon" }),
     });
-    expect(svc["_settings"].language).toBe("klingon");
+    expect(svc.settings.language).toBe("klingon");
     expectDebugOnceWith(mock, "klingon");
   });
 
   test("test_language_none", () => {
     // None language is left as None.
     const svc = new _TestTTSService({ settings: new _TestTTSService.Settings({ language: null }) });
-    expect(svc["_settings"].language).toBeNull();
+    expect(svc.settings.language).toBeNull();
   });
 });
 
@@ -152,7 +175,7 @@ describe("TestSTTLanguageInit", () => {
     const svc = new _TestSTTService({
       settings: new _TestSTTService.Settings({ language: Language.FR }),
     });
-    expect(svc["_settings"].language).toBe("fr");
+    expect(svc.settings.language).toBe("fr");
   });
 
   test("test_language_enum_regional_code", () => {
@@ -160,13 +183,13 @@ describe("TestSTTLanguageInit", () => {
     const svc = new _TestSTTService({
       settings: new _TestSTTService.Settings({ language: Language.FR_FR }),
     });
-    expect(svc["_settings"].language).toBe("fr");
+    expect(svc.settings.language).toBe("fr");
   });
 
   test("test_raw_string_base_code", () => {
     // Raw string 'fr' is converted to Language.FR then resolved to 'fr'.
     const svc = new _TestSTTService({ settings: new _TestSTTService.Settings({ language: "fr" }) });
-    expect(svc["_settings"].language).toBe("fr");
+    expect(svc.settings.language).toBe("fr");
   });
 
   test("test_raw_string_regional_code", () => {
@@ -174,7 +197,7 @@ describe("TestSTTLanguageInit", () => {
     const svc = new _TestSTTService({
       settings: new _TestSTTService.Settings({ language: "de-DE" }),
     });
-    expect(svc["_settings"].language).toBe("de");
+    expect(svc.settings.language).toBe("de");
   });
 
   test("test_raw_string_unrecognized", () => {
@@ -183,14 +206,14 @@ describe("TestSTTLanguageInit", () => {
     const svc = new _TestSTTService({
       settings: new _TestSTTService.Settings({ language: "klingon" }),
     });
-    expect(svc["_settings"].language).toBe("klingon");
+    expect(svc.settings.language).toBe("klingon");
     expectDebugOnceWith(mock, "klingon");
   });
 
   test("test_language_none", () => {
     // None language is left as None.
     const svc = new _TestSTTService({ settings: new _TestSTTService.Settings({ language: null }) });
-    expect(svc["_settings"].language).toBeNull();
+    expect(svc.settings.language).toBeNull();
   });
 });
 
@@ -203,38 +226,38 @@ describe("TestTTSLanguageUpdate", () => {
   test("test_update_language_enum_base_code", async () => {
     // Updating with Language.EN resolves to 'en'.
     const svc = new _TestTTSService({ settings: new _TestTTSService.Settings({ language: null }) });
-    await svc["_updateSettings"](new _TestTTSService.Settings({ language: Language.EN }));
-    expect(svc["_settings"].language).toBe("en");
+    await _updateLanguage(svc, Language.EN);
+    expect(svc.settings.language).toBe("en");
   });
 
   test("test_update_language_enum_regional_code", async () => {
     // Updating with Language.DE_DE falls back to base code 'de'.
     const svc = new _TestTTSService({ settings: new _TestTTSService.Settings({ language: null }) });
-    await svc["_updateSettings"](new _TestTTSService.Settings({ language: Language.DE_DE }));
-    expect(svc["_settings"].language).toBe("de");
+    await _updateLanguage(svc, Language.DE_DE);
+    expect(svc.settings.language).toBe("de");
   });
 
   test("test_update_raw_string_base_code", async () => {
     // Updating with raw string 'de' resolves to 'de'.
     const svc = new _TestTTSService({ settings: new _TestTTSService.Settings({ language: null }) });
-    await svc["_updateSettings"](new _TestTTSService.Settings({ language: "de" }));
-    expect(svc["_settings"].language).toBe("de");
+    await _updateLanguage(svc, "de");
+    expect(svc.settings.language).toBe("de");
   });
 
   test("test_update_raw_string_regional_code", async () => {
     // Updating with raw string 'de-DE' resolves to 'de'.
     const svc = new _TestTTSService({ settings: new _TestTTSService.Settings({ language: null }) });
-    await svc["_updateSettings"](new _TestTTSService.Settings({ language: "de-DE" }));
-    expect(svc["_settings"].language).toBe("de");
+    await _updateLanguage(svc, "de-DE");
+    expect(svc.settings.language).toBe("de");
   });
 
   test("test_update_raw_string_unrecognized", async () => {
     // Updating with unrecognized string logs debug message and passes through.
     const svc = new _TestTTSService({ settings: new _TestTTSService.Settings({ language: null }) });
     const mock = patchDebug();
-    await svc["_updateSettings"](new _TestTTSService.Settings({ language: "klingon" }));
-    expect(svc["_settings"].language).toBe("klingon");
-    expectDebugOnceWith(mock, "klingon");
+    await _updateLanguage(svc, "klingon");
+    expect(svc.settings.language).toBe("klingon");
+    expectDebugMentionsOnce(mock, "klingon");
   });
 });
 
@@ -247,38 +270,38 @@ describe("TestSTTLanguageUpdate", () => {
   test("test_update_language_enum_base_code", async () => {
     // Updating with Language.EN resolves to 'en'.
     const svc = new _TestSTTService({ settings: new _TestSTTService.Settings({ language: null }) });
-    await svc["_updateSettings"](new _TestSTTService.Settings({ language: Language.EN }));
-    expect(svc["_settings"].language).toBe("en");
+    await _updateLanguage(svc, Language.EN);
+    expect(svc.settings.language).toBe("en");
   });
 
   test("test_update_language_enum_regional_code", async () => {
     // Updating with Language.FR_FR falls back to base code 'fr'.
     const svc = new _TestSTTService({ settings: new _TestSTTService.Settings({ language: null }) });
-    await svc["_updateSettings"](new _TestSTTService.Settings({ language: Language.FR_FR }));
-    expect(svc["_settings"].language).toBe("fr");
+    await _updateLanguage(svc, Language.FR_FR);
+    expect(svc.settings.language).toBe("fr");
   });
 
   test("test_update_raw_string_base_code", async () => {
     // Updating with raw string 'fr' resolves to 'fr'.
     const svc = new _TestSTTService({ settings: new _TestSTTService.Settings({ language: null }) });
-    await svc["_updateSettings"](new _TestSTTService.Settings({ language: "fr" }));
-    expect(svc["_settings"].language).toBe("fr");
+    await _updateLanguage(svc, "fr");
+    expect(svc.settings.language).toBe("fr");
   });
 
   test("test_update_raw_string_regional_code", async () => {
     // Updating with raw string 'fr-FR' resolves to 'fr'.
     const svc = new _TestSTTService({ settings: new _TestSTTService.Settings({ language: null }) });
-    await svc["_updateSettings"](new _TestSTTService.Settings({ language: "fr-FR" }));
-    expect(svc["_settings"].language).toBe("fr");
+    await _updateLanguage(svc, "fr-FR");
+    expect(svc.settings.language).toBe("fr");
   });
 
   test("test_update_raw_string_unrecognized", async () => {
     // Updating with unrecognized string logs debug message and passes through.
     const svc = new _TestSTTService({ settings: new _TestSTTService.Settings({ language: null }) });
     const mock = patchDebug();
-    await svc["_updateSettings"](new _TestSTTService.Settings({ language: "klingon" }));
-    expect(svc["_settings"].language).toBe("klingon");
-    expectDebugOnceWith(mock, "klingon");
+    await _updateLanguage(svc, "klingon");
+    expect(svc.settings.language).toBe("klingon");
+    expectDebugMentionsOnce(mock, "klingon");
   });
 });
 

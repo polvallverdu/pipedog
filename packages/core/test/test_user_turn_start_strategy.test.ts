@@ -137,6 +137,34 @@ describe("TestMinWordsInterruptionStrategy", () => {
     );
     expect(shouldStart.value).toBeTruthy();
   });
+
+  test("test_bot_speaking_cjk_counts_each_character", async () => {
+    const strategy = new MinWordsUserTurnStartStrategy({ minWords: 3 });
+    const shouldStart = captureShouldStart(strategy);
+
+    await strategy.processFrame(new BotStartedSpeakingFrame());
+    await strategy.processFrame(
+      new TranscriptionFrame({ text: "你好", userId: "cat", timestamp: "" }),
+    );
+    expect(shouldStart.value).toBeFalsy();
+
+    await strategy.processFrame(
+      new TranscriptionFrame({
+        text: "等一下，这辆车的价格是多少？",
+        userId: "cat",
+        timestamp: "",
+      }),
+    );
+    expect(shouldStart.value).toBeTruthy();
+
+    shouldStart.value = null;
+    await strategy.handleUserTurnStarted();
+    await strategy.processFrame(new BotStartedSpeakingFrame());
+    await strategy.processFrame(
+      new TranscriptionFrame({ text: "こんにちは", userId: "cat", timestamp: "" }),
+    );
+    expect(shouldStart.value).toBeTruthy();
+  });
 });
 
 describe("TestVADUserTurnStartStrategy", () => {

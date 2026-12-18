@@ -44,13 +44,17 @@ function makeCountingSTTService(options: STTServiceOptions = {}) {
   return new CountingSTTService(options);
 }
 
-/** Segmented STT service that counts how often it's asked to transcribe. */
+/** Segmented STT service that records the segments it's asked to transcribe. */
 function makeCountingSegmentedSTTService(options: SegmentedSTTServiceOptions = {}) {
   class CountingSegmentedSTTService extends SegmentedSTTService {
-    transcribeCalls = 0;
+    segments: Uint8Array[] = [];
 
-    async *runStt(_audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
-      this.transcribeCalls += 1;
+    get transcribeCalls(): number {
+      return this.segments.length;
+    }
+
+    async *runStt(audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
+      this.segments.push(audio);
       yield null;
     }
   }
@@ -75,8 +79,23 @@ function makeCountingTTSService(options: TTSServiceOptions = {}) {
   return new CountingTTSService(options);
 }
 
-function audioFrame(): InputAudioRawFrame {
-  return new InputAudioRawFrame({ audio: new Uint8Array(320), sampleRate: 16000, numChannels: 1 });
+function audioFrame(sample = 0x00): InputAudioRawFrame {
+  return new InputAudioRawFrame({
+    audio: new Uint8Array(320).fill(sample),
+    sampleRate: 16000,
+    numChannels: 1,
+  });
+}
+
+/** Whether `needle` occurs as a contiguous run inside `haystack` (Python's `in` on bytes). */
+function containsBytes(haystack: Uint8Array, needle: Uint8Array): boolean {
+  outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
 }
 
 describe("TestSTTStatusGating", () => {
@@ -126,9 +145,27 @@ describe("TestSegmentedSTTStatusGating", () => {
     });
 
     expect(service.transcribeCalls).toEqual(0);
-    // The buffered audio is released rather than growing for the rest of
-    // the session.
-    expect((service as unknown as { _audioBuffer: Uint8Array })._audioBuffer.length).toEqual(0);
+  });
+
+  test("test_a_dropped_segment_is_not_kept", async () => {
+    // The dropped audio is released, not carried into the next segment.
+    const service = makeCountingSegmentedSTTService();
+    await service.setUsable(false);
+    await runTest(service, {
+      framesToSend: [audioFrame(0x11), new VADUserStoppedSpeakingFrame()],
+      expectedDownFrames: null,
+    });
+
+    await service.setUsable(true);
+    await runTest(service, {
+      framesToSend: [audioFrame(0x22), new VADUserStoppedSpeakingFrame()],
+      expectedDownFrames: null,
+    });
+
+    expect(service.segments).toHaveLength(1);
+    const segment = service.segments[0] as Uint8Array;
+    expect(containsBytes(segment, new Uint8Array(320).fill(0x22))).toBe(true);
+    expect(containsBytes(segment, new Uint8Array([0x11, 0x11]))).toBe(false);
   });
 });
 

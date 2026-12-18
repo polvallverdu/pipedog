@@ -6,33 +6,42 @@
 
 /** Tests for RTVIObserver cleanup. */
 
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { RTVIObserver, RTVIObserverParams } from "../src/processors/frameworks/rtvi/observer.ts";
+import type { RTVIModelLike } from "../src/processors/frameworks/rtvi/processor.ts";
 import { logger } from "../src/utils/logger.ts";
+
+/** An RTVIObserver that records the messages it sends. */
+class _RecordingObserver extends RTVIObserver {
+  sent: RTVIModelLike[] = [];
+
+  override async sendRtviMessage(model: RTVIModelLike, _excludeNone = true): Promise<void> {
+    this.sent.push(model);
+  }
+}
+
+// loguru's `logger.complete()`: let the scheduled coroutine-sink tasks run.
+async function loggerComplete(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
 
 describe("TestRTVIObserverCleanup", () => {
   test("test_cleanup_can_run_twice_with_system_logs", async () => {
     // An observer removed from a worker and added back is cleaned up on
     // removal and again at shutdown.
-    const observer = new RTVIObserver(null, {
+    const observer = new _RecordingObserver(null, {
       params: new RTVIObserverParams({ systemLogsEnabled: true }),
     });
-    // The TS logger hands back a remove function instead of a loguru sink id.
-    const internals = observer as unknown as {
-      _systemLoggerRemove: (() => void) | null;
-      _loggerSink: (message: string) => Promise<void>;
-    };
-    expect(internals._systemLoggerRemove).not.toBeNull();
-    const sinkSpy = spyOn(internals, "_loggerSink").mockImplementation(async () => {});
+    logger.info("Before cleanup");
+    await loggerComplete();
+    expect(observer.sent.some((m) => (m as { type?: string }).type === "system-log")).toBe(true);
 
     await observer.cleanup();
     await observer.cleanup();
 
-    // loguru's `logger.remove(sink_id)` raising ValueError means the sink is
-    // gone; here, the sink no longer receives records.
-    logger.error("after cleanup");
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(sinkSpy).not.toHaveBeenCalled();
-    sinkSpy.mockRestore();
+    observer.sent.length = 0;
+    logger.info("After cleanup");
+    await loggerComplete();
+    expect(observer.sent).toEqual([]);
   });
 });

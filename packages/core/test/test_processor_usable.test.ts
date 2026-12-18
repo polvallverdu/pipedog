@@ -47,9 +47,6 @@ class ValueError extends Error {
   }
 }
 
-/** Test access to protected members, as the Python test reads them. */
-const internals = (s: AIService): any => s;
-
 interface ReportingServiceOptions extends AIServiceOptions {
   exception?: unknown;
 }
@@ -71,6 +68,11 @@ class ReportingService extends AIService {
     } else {
       await this.pushFrame(frame, direction);
     }
+  }
+
+  /** Apply a settings change, as a service does for its update-settings frame. */
+  async applySettings(delta: ServiceSettings): Promise<void> {
+    await this._updateSettings(delta);
   }
 }
 
@@ -142,6 +144,7 @@ describe("TestErrorClassification", () => {
       ErrorCategory.QUOTA,
       ErrorCategory.CONNECTIVITY,
       ErrorCategory.SERVER,
+      ErrorCategory.CONTENT_FILTERED,
     ]) {
       expect(category.isPermanent).toBe(false);
     }
@@ -385,7 +388,7 @@ describe("TestProcessorUsable", () => {
     const service = new ReportingService({ exception: websocketRejection(401) });
     await service.setUsable(false);
 
-    await internals(service)._updateSettings(new ServiceSettings({ model: "another-model" }));
+    await service.applySettings(new ServiceSettings({ model: "another-model" }));
 
     expect(service.isUsable).toBe(true);
   });
@@ -394,7 +397,7 @@ describe("TestProcessorUsable", () => {
     const service = new ReportingService({ exception: websocketRejection(401) });
     await service.setUsable(false);
 
-    await internals(service)._updateSettings(new ServiceSettings());
+    await service.applySettings(new ServiceSettings());
 
     expect(service.isUsable).toBe(false);
   });

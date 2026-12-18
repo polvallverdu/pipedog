@@ -38,8 +38,9 @@
  * OpenAI-compatible, a `BaseOpenAILLMService` subclass; the user's TTS must
  * be a local or HTTP service, since the cache around it drives `runTts`
  * directly and a WebSocket-streaming one yields nothing there; the bot's STT
- * can be any pipeline STT. Provider imports stay inside the functions, so
- * importing this module is cheap.
+ * must be a `SegmentedSTTService`, such as `DeepgramSegmentedSTTService`,
+ * since only its transcripts can be traced to when their audio began. Provider
+ * imports stay inside the functions, so importing this module is cheap.
  *
  * DIVERGENCE: a `factory` is resolved with a dynamic `import()`, so every
  * builder here is async. The part before the last dot is a module specifier
@@ -61,7 +62,7 @@ import type { TTSService } from "@pipedog/core/services/tts_service";
 import { isLanguage, type Language } from "@pipedog/core/transcriptions/language";
 import { NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 
-import { pyRepr, pyStr } from "./_pyutil.ts";
+import { pyFloat, pyRepr, pyStr } from "./_pyutil.ts";
 import type { CachingTTSService, VoiceConfig } from "./tts.ts";
 
 /** A service config mapping, as a scenario file gives it. */
@@ -69,6 +70,11 @@ export type ServiceConfig = Record<string, unknown>;
 
 /** A factory: takes the config mapping and returns what the block names. */
 export type ServiceFactory = (config: ServiceConfig) => unknown;
+
+/** Python's `dict.get(key, default)`: the default only when the key is absent (not when null). */
+function _get(cfg: ServiceConfig, key: string, fallback: unknown): unknown {
+  return Object.hasOwn(cfg, key) ? cfg[key] : fallback;
+}
 
 /** Python's `str.rpartition(".")`: the text before the last dot, and after it. */
 function _rpartition(value: string): [string, string] {
@@ -150,7 +156,8 @@ export function _cfgLanguage(cfg: ServiceConfig): Language | NotGiven {
  * Build the STT that transcribes the bot's audio, from a `judge.transcription:` mapping.
  *
  * A `factory` builds it; otherwise the `service` name picks one, `moonshine`
- * by default. Any pipeline STT works; the pipeline sets its sample rate.
+ * by default. A factory must return a `SegmentedSTTService`, as the built-in
+ * ones are; the pipeline sets its sample rate.
  *
  * @param config The `transcription` mapping, or `null` for the Moonshine default.
  * @returns A constructed `STTService` (model loaded), ready to add to the pipeline.
@@ -164,7 +171,7 @@ export async function sttServiceFromConfig(config: ServiceConfig | null): Promis
     return factory(cfg) as STTService;
   }
 
-  const name = pyStr(cfg.service ?? "moonshine").toLowerCase();
+  const name = pyStr(_get(cfg, "service", "moonshine")).toLowerCase();
   if (name === "whisper") {
     return await whisperService(cfg);
   }
@@ -174,7 +181,8 @@ export async function sttServiceFromConfig(config: ServiceConfig | null): Promis
 
   throw new Error(
     `Unknown STT service: ${pyRepr(name)}. Known: moonshine, whisper. ` +
-      "For any other, set transcription.factory to a 'module.func' returning an STTService.",
+      "For any other, set transcription.factory to a 'module.func' returning a " +
+      "SegmentedSTTService, such as DeepgramSegmentedSTTService.",
   );
 }
 
@@ -211,8 +219,8 @@ export async function ttsServiceFromConfig(
     const factory = await _factory(custom, "user_audio");
     inner = factory(voiceCfg) as TTSService;
   } else {
-    const name = pyStr(voiceCfg.service ?? "").toLowerCase();
-    const voice = pyStr(voiceCfg.voice ?? "");
+    const name = pyStr(_get(voiceCfg, "service", "")).toLowerCase();
+    const voice = pyStr(_get(voiceCfg, "voice", ""));
     if (!name || !voice) {
       throw new Error("user_audio config requires at least 'service' and 'voice'");
     }
@@ -256,11 +264,11 @@ export async function kokoroService(voiceCfg: VoiceConfig): Promise<TTSService> 
   const { KokoroTTSService } = await import("@pipedog/kokoro/tts");
 
   const settings = new KokoroTTSService.Settings({
-    voice: pyStr(voiceCfg.voice ?? ""),
+    voice: pyStr(_get(voiceCfg, "voice", "")),
     language: _cfgLanguage(voiceCfg),
   });
   if (voiceCfg.speed !== undefined && voiceCfg.speed !== null) {
-    settings.speed = Number(voiceCfg.speed);
+    settings.speed = pyFloat(voiceCfg.speed);
   }
   return new KokoroTTSService({ settings });
 }
@@ -296,17 +304,17 @@ export async function kokoroService(voiceCfg: VoiceConfig): Promise<TTSService> 
 export async function whisperService(config: ServiceConfig): Promise<STTService> {
   const { WhisperSTTService } = await import("@pipedog/whisper/stt");
 
-  const device = pyStr(config.device ?? "cpu");
+  const device = pyStr(_get(config, "device", "cpu"));
   // int8 keeps CPU transcription reasonably fast with negligible accuracy loss;
   // the default ("default") would pick float32 on CPU, which is much slower.
-  const computeType = pyStr(config.compute_type ?? (device === "cpu" ? "int8" : "default"));
+  const computeType = pyStr(_get(config, "compute_type", device === "cpu" ? "int8" : "default"));
   // NOT_GIVEN (not null) leaves the model unset so Whisper uses its own default.
   return new WhisperSTTService({
     device,
     computeType,
     settings: new WhisperSTTService.Settings({
       noSpeechProb: 1.0,
-      model: config.model === undefined ? NOT_GIVEN : (config.model as string),
+      model: _get(config, "model", NOT_GIVEN) as string | NotGiven,
       language: _cfgLanguage(config),
     }),
   });
@@ -423,7 +431,7 @@ export async function llmServiceFromConfig(
     const factory = await _factory(custom, where);
     return factory(cfg) as LLMService;
   }
-  const serviceName = pyStr(cfg.service ?? "ollama").toLowerCase();
+  const serviceName = pyStr(_get(cfg, "service", "ollama")).toLowerCase();
   if (serviceName === "ollama") {
     return await ollamaService(cfg);
   }

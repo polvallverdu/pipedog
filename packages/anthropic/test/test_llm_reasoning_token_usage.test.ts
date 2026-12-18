@@ -18,12 +18,17 @@
  * - Provider SDK models (`CompletionUsage`, `UsageMetadata`, `BetaUsage`, ...)
  *   are built as plain objects; fields pydantic would default are `null`.
  *   Gemini fields use the JS SDK's camelCase names.
- * - `patch.object(service, name, fake)` → the fake is assigned on the instance.
+ * - `patch.object(...)` → `spyOn(...)` for the OpenAI client; other fakes are assigned on the instance.
+ * - The Gemini Live client is replaced on the service; the fake session delivers
+ *   its messages through the SDK callbacks.
  */
 
-import { expect, mock, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
+import type { LiveServerMessage, UsageMetadata } from "@google/genai";
+import { LLMContextFrame } from "@pipedog/core/frames/frames";
 import type { LLMTokenUsage } from "@pipedog/core/metrics/metrics";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
+import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
 import { GeminiLiveLLMService } from "../../google/src/gemini_live/llm.ts";
 import { OpenAILLMService } from "../../openai/src/llm.ts";
 import { GrokLLMService } from "../../xai/src/llm.ts";
@@ -41,9 +46,41 @@ function _usage(fields: Record<string, unknown>): Internals {
 
 // -- OpenAI-compatible ------------------------------------------------------
 
-test("test_openai_reasoning_is_part_of_completion_tokens", () => {
-  const service = new OpenAILLMService({ apiKey: "test-key" }) as Internals;
-  const tokens: LLMTokenUsage = service._tokenUsage(
+/** Stream a completion carrying `usage` through the service and return what it reported. */
+async function _openaiReportedUsage(
+  serviceClass: typeof OpenAILLMService,
+  usage: Internals,
+): Promise<LLMTokenUsage> {
+  async function* stream() {
+    yield {
+      id: "chunk",
+      choices: [],
+      created: 0,
+      model: "model",
+      object: "chat.completion.chunk",
+      usage,
+    };
+  }
+
+  const client = { chat: { completions: { create: mock(async () => stream()) } } };
+  const patch = spyOn(serviceClass.prototype, "createClient").mockReturnValue(client as any);
+  let service: Internals;
+  try {
+    service = new serviceClass({ apiKey: "test-key" });
+  } finally {
+    patch.mockRestore();
+  }
+  const startLlmUsageMetrics = mock(async (_tokens: LLMTokenUsage) => {});
+  service.startLlmUsageMetrics = startLlmUsageMetrics;
+
+  await runTest(service, { framesToSend: [new LLMContextFrame({ context: new LLMContext() })] });
+
+  return startLlmUsageMetrics.mock.lastCall![0];
+}
+
+test("test_openai_reasoning_is_part_of_completion_tokens", async () => {
+  const tokens = await _openaiReportedUsage(
+    OpenAILLMService,
     _usage({
       prompt_tokens: 40,
       completion_tokens: 130,
@@ -55,9 +92,9 @@ test("test_openai_reasoning_is_part_of_completion_tokens", () => {
   expect(tokens.reasoningTokens).toBe(120);
 });
 
-test("test_grok_adds_reasoning_reported_apart_from_completion_tokens", () => {
-  const service = new GrokLLMService({ apiKey: "test-key" }) as Internals;
-  const tokens: LLMTokenUsage = service._tokenUsage(
+test("test_grok_adds_reasoning_reported_apart_from_completion_tokens", async () => {
+  const tokens = await _openaiReportedUsage(
+    GrokLLMService,
     _usage({
       prompt_tokens: 32,
       completion_tokens: 9,
@@ -70,9 +107,9 @@ test("test_grok_adds_reasoning_reported_apart_from_completion_tokens", () => {
   expect(tokens.totalTokens).toBe(135);
 });
 
-test("test_grok_keeps_reasoning_already_in_completion_tokens", () => {
-  const service = new GrokLLMService({ apiKey: "test-key" }) as Internals;
-  const tokens: LLMTokenUsage = service._tokenUsage(
+test("test_grok_keeps_reasoning_already_in_completion_tokens", async () => {
+  const tokens = await _openaiReportedUsage(
+    GrokLLMService,
     _usage({
       prompt_tokens: 32,
       completion_tokens: 103,
@@ -85,20 +122,62 @@ test("test_grok_keeps_reasoning_already_in_completion_tokens", () => {
 
 // -- Gemini Live ------------------------------------------------------------
 
-test("test_gemini_live_adds_thoughts_to_completion_tokens", async () => {
-  const service = new GeminiLiveLLMService({ apiKey: "test-key" }) as Internals;
-  service.startLlmUsageMetrics = mock(async () => {});
+/** A Gemini Live session that delivers `messages` once opened and then stays open. */
+class _LiveSession {
+  constructor(private _messages: LiveServerMessage[]) {}
 
-  await service._handleMsgUsageMetadata({
-    usageMetadata: {
-      promptTokenCount: 40,
-      responseTokenCount: 10,
-      thoughtsTokenCount: 120,
-      totalTokenCount: 170,
+  /** Deliver the messages through the SDK callbacks, as the socket would. */
+  deliver(onmessage: (message: LiveServerMessage) => void): void {
+    setTimeout(() => {
+      while (this._messages.length > 0) {
+        onmessage(this._messages.shift()!);
+      }
+    }, 0);
+  }
+
+  sendClientContent(_params: unknown): void {}
+
+  sendRealtimeInput(_params: unknown): void {}
+
+  close(): void {}
+}
+
+/** Finish a turn carrying `usage` over a Live session and return what the service reported. */
+async function _geminiLiveReportedUsage(usage: UsageMetadata): Promise<LLMTokenUsage> {
+  const session = new _LiveSession([
+    { serverContent: { turnComplete: true }, usageMetadata: usage },
+  ]);
+
+  const live = {
+    connect: async (params: {
+      model: string;
+      config?: unknown;
+      callbacks: { onmessage: (message: LiveServerMessage) => void };
+    }) => {
+      session.deliver(params.callbacks.onmessage);
+      return session;
     },
+  };
+
+  const service = new GeminiLiveLLMService({ apiKey: "test-key" }) as Internals;
+  service._client = { live };
+  const startLlmUsageMetrics = mock(async (_tokens: LLMTokenUsage) => {});
+  service.startLlmUsageMetrics = startLlmUsageMetrics;
+
+  // The session delivers the turn in the background once the service connects.
+  await runTest(service, { framesToSend: [new SleepFrame({ sleep: 0.5 })] });
+
+  return startLlmUsageMetrics.mock.lastCall![0];
+}
+
+test("test_gemini_live_adds_thoughts_to_completion_tokens", async () => {
+  const tokens = await _geminiLiveReportedUsage({
+    promptTokenCount: 40,
+    responseTokenCount: 10,
+    thoughtsTokenCount: 120,
+    totalTokenCount: 170,
   });
 
-  const tokens: LLMTokenUsage = service.startLlmUsageMetrics.mock.lastCall[0];
   expect(tokens.completionTokens).toBe(130);
   expect(tokens.reasoningTokens).toBe(120);
   expect(tokens.totalTokens).toBe(170);
@@ -106,20 +185,14 @@ test("test_gemini_live_adds_thoughts_to_completion_tokens", async () => {
 
 test("test_gemini_live_computes_the_total_from_input_and_output", async () => {
   // Gemini Live's own total sometimes leaves the thinking tokens out.
-  const service = new GeminiLiveLLMService({ apiKey: "test-key" }) as Internals;
-  service.startLlmUsageMetrics = mock(async () => {});
-
-  await service._handleMsgUsageMetadata({
-    usageMetadata: {
-      promptTokenCount: 2921,
-      responseTokenCount: 41,
-      thoughtsTokenCount: 176,
-      toolUsePromptTokenCount: 33,
-      totalTokenCount: 2962,
-    },
+  const tokens = await _geminiLiveReportedUsage({
+    promptTokenCount: 2921,
+    responseTokenCount: 41,
+    thoughtsTokenCount: 176,
+    toolUsePromptTokenCount: 33,
+    totalTokenCount: 2962,
   });
 
-  const tokens: LLMTokenUsage = service.startLlmUsageMetrics.mock.lastCall[0];
   expect(tokens.promptTokens).toBe(2954);
   expect(tokens.completionTokens).toBe(217);
   expect(tokens.totalTokens).toBe(3171);
@@ -129,20 +202,21 @@ test("test_gemini_live_computes_the_total_from_input_and_output", async () => {
 
 /** Stream canned events through the service and return the usage it reported. */
 async function _anthropicReportedUsage(...events: unknown[]): Promise<LLMTokenUsage> {
-  const service = new AnthropicLLMService({ apiKey: "test-key" }) as Internals;
-  const startLlmUsageMetrics = mock(async (_tokens: LLMTokenUsage) => {});
-  service.startLlmUsageMetrics = startLlmUsageMetrics;
-
-  async function* generator() {
+  async function* stream() {
     for (const event of events) {
       yield event;
     }
   }
 
-  service.pushFrame = async (_frame: unknown, _direction?: unknown) => {};
-  service._createMessageStream = async (_apiCall: unknown, _params: unknown) => generator();
+  const client = { beta: { messages: { create: mock(async () => stream()) } } };
+  const service = new AnthropicLLMService({
+    apiKey: "test-key",
+    client: client as any,
+  }) as Internals;
+  const startLlmUsageMetrics = mock(async (_tokens: LLMTokenUsage) => {});
+  service.startLlmUsageMetrics = startLlmUsageMetrics;
 
-  await service._processContext(new LLMContext());
+  await runTest(service, { framesToSend: [new LLMContextFrame({ context: new LLMContext() })] });
 
   return startLlmUsageMetrics.mock.lastCall![0];
 }

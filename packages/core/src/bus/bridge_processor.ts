@@ -46,10 +46,16 @@ function isInstanceOfAny(frame: Frame, types: readonly FrameClass[]): boolean {
 }
 
 export interface BusBridgeProcessorOptions extends FrameProcessorOptions {
-  /** The `WorkerBus` to exchange frames with. */
-  bus: WorkerBus;
-  /** Name of the owning worker, used as message source. */
-  workerName: string;
+  /**
+   * The `WorkerBus` to exchange frames with. When null, the bus of the worker
+   * running the pipeline.
+   */
+  bus?: WorkerBus | null;
+  /**
+   * Name of the owning worker, used as message source. When null, the name
+   * of the worker running the pipeline.
+   */
+  workerName?: string | null;
   /** When set, only exchange frames with this worker. */
   targetWorker?: string | null;
   /**
@@ -71,10 +77,14 @@ export interface BusBridgeProcessorOptions extends FrameProcessorOptions {
  * Placed in a transport or session worker's pipeline to exchange frames with
  * other workers via the `WorkerBus`. Lifecycle and excluded frames pass
  * through locally without crossing the bus.
+ *
+ * Without a `bus` or `workerName`, the bridge uses those of the worker
+ * running its pipeline, from setup on, so it can be built before the worker
+ * is added to a runner.
  */
 export class BusBridgeProcessor extends BusSubscriber(FrameProcessor) {
-  protected _bus: WorkerBus;
-  protected _workerName: string;
+  protected _bus: WorkerBus | null;
+  protected _workerName: string | null;
   protected _targetWorker: string | null;
   protected _bridge: string | null;
   protected _excludeFrames: readonly FrameClass[];
@@ -84,10 +94,10 @@ export class BusBridgeProcessor extends BusSubscriber(FrameProcessor) {
    *
    * The deprecated `target_task` parameter is not ported; use `targetWorker`.
    */
-  constructor(options: BusBridgeProcessorOptions) {
+  constructor(options: BusBridgeProcessorOptions = {}) {
     super(options);
-    this._bus = options.bus;
-    this._workerName = options.workerName;
+    this._bus = options.bus ?? null;
+    this._workerName = options.workerName ?? null;
     this._targetWorker = options.targetWorker ?? null;
     this._bridge = options.bridge ?? null;
     this._excludeFrames = options.excludeFrames ?? [];
@@ -96,13 +106,21 @@ export class BusBridgeProcessor extends BusSubscriber(FrameProcessor) {
   /** Subscribe to the bus during processor setup. */
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
+    if (this._bus === null) {
+      this._bus = (setup.pipelineWorker as PipelineWorker).bus;
+    }
+    if (this._workerName === null) {
+      this._workerName = (setup.pipelineWorker as PipelineWorker).name;
+    }
     await this._bus.subscribe(this);
   }
 
   /** Unsubscribe from the bus on cleanup. */
   override async cleanup(): Promise<void> {
     await super.cleanup();
-    await this._bus.unsubscribe(this);
+    if (this._bus) {
+      await this._bus.unsubscribe(this);
+    }
   }
 
   /**
@@ -133,7 +151,10 @@ export class BusBridgeProcessor extends BusSubscriber(FrameProcessor) {
       return;
     }
 
-    // Send to bus
+    // Send to bus. Both are set by setup() at the latest.
+    if (this._bus === null || this._workerName === null) {
+      throw new Error(`${this} received a frame before it was set up`);
+    }
     const msg = new BusFrameMessage({
       source: this._workerName,
       frame,

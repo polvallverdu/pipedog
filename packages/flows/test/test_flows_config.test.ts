@@ -85,6 +85,37 @@ function minimal(overrides: Record<string, unknown> = {}): Record<string, any> {
   };
 }
 
+function node(...functions: Record<string, unknown>[]): Record<string, any> {
+  const n: Record<string, any> = { task_messages: [{ role: "developer", content: "hi" }] };
+  if (functions.length > 0) n.functions = [...functions];
+  return n;
+}
+
+function go(name: string, target: string): Record<string, unknown> {
+  return { name, transition_only: true, description: "Go.", transition_to: target };
+}
+
+/** A flow whose `verify` node runs a verification subflow and comes back to `book`. */
+function composed(): Record<string, any> {
+  return {
+    initial_node: "start",
+    flows: {
+      verification: {
+        initial_node: "ask",
+        nodes: {
+          ask: node({ name: "check", transition_to: "confirm" }),
+          confirm: node(go("verified", "return")),
+        },
+      },
+    },
+    nodes: {
+      start: node(go("begin", "verify")),
+      verify: { flow: "verification", return_to: "book" },
+      book: node(),
+    },
+  };
+}
+
 describe("TestFlowConfigLoading", () => {
   test("test_loads_food_ordering_yaml", () => {
     const config = FlowConfig.fromYaml(FOOD_ORDERING);
@@ -179,6 +210,31 @@ describe("TestFlowConfigLoading", () => {
     const schema = FlowConfig.modelJsonSchema() as any;
     expect(schema.required).toEqual(["initial_node", "nodes"]);
     expect(Object.keys(schema.$defs)).toContain("Branch");
+  });
+
+  test("test_json_schema_has_optional_metadata", () => {
+    const schema = FlowConfig.modelJsonSchema() as any;
+    expect(schema.required).toEqual(["initial_node", "nodes"]);
+    for (const model of ["Node", "Function"]) {
+      expect(Object.keys(schema.$defs[model].properties)).toContain("metadata");
+      expect(schema.$defs[model].required ?? []).not.toContain("metadata");
+    }
+  });
+
+  test("test_json_schema_has_optional_subflows", () => {
+    const schema = FlowConfig.modelJsonSchema() as any;
+    // The root stays an inline object schema, not a reference.
+    expect(schema).not.toHaveProperty("$ref");
+    expect(schema.type).toBe("object");
+    expect(schema.required).toEqual(["initial_node", "nodes"]);
+    expect(Object.keys(schema.properties)).toContain("flows");
+    expect(schema.$defs.Subflow.required).toEqual(["initial_node", "nodes"]);
+    const n = schema.$defs.Node;
+    expect(Object.keys(n.properties)).toContain("flow");
+    expect(Object.keys(n.properties)).toContain("return_to");
+    // A node needs task_messages unless it runs a flow.
+    expect(n).not.toHaveProperty("required");
+    expect(n.else.required).toEqual(["task_messages"]);
   });
 
   test("test_shipped_schema_file_is_current", () => {
@@ -327,6 +383,41 @@ describe("TestFlowConfigValidation", () => {
     assertInvalid(data, "must name the node it transitions to");
   });
 
+  test("test_metadata_on_node_and_function", () => {
+    const data = minimal();
+    const n = data.nodes.a;
+    n.metadata = { graph_node: "n1", position: { x: 1, y: 2.5 }, tags: ["a"] };
+    n.functions = [{ name: "f", metadata: { exit: "chosen" } }];
+    const cfg = FlowConfig.modelValidate(data);
+    expect(cfg.nodes.a!.metadata).toEqual(n.metadata);
+    expect(cfg.nodes.a!.functions[0]!.metadata).toEqual({ exit: "chosen" });
+
+    expect(FlowConfig.fromJson(JSON.stringify(cfg.modelDump()))).toEqual(cfg);
+  });
+
+  test("test_metadata_defaults_to_none", () => {
+    const data = minimal();
+    data.nodes.a.functions = [{ name: "f" }];
+    const cfg = FlowConfig.modelValidate(data);
+    expect(cfg.nodes.a!.metadata).toBeNull();
+    expect(cfg.nodes.a!.functions[0]!.metadata).toBeNull();
+  });
+
+  test("test_metadata_must_be_json", () => {
+    // A function is the TypeScript counterpart of Python's `object()`: not JSON.
+    let data = minimal();
+    data.nodes.a.metadata = { handle: () => {} };
+    assertInvalid(data, "metadata");
+
+    data = minimal();
+    data.nodes.a.functions = [{ name: "f", metadata: { handle: () => {} } }];
+    assertInvalid(data, "metadata");
+
+    data = minimal();
+    data.nodes.a.metadata = ["not", "a", "mapping"];
+    assertInvalid(data, "metadata");
+  });
+
   test("test_transition_only_function", () => {
     const data = minimal();
     data.nodes.a.functions = [
@@ -369,5 +460,305 @@ describe("TestFlowConfigValidation", () => {
     const data = minimal();
     data.nodes.a.context_strategy = "reset_with_summary";
     assertInvalid(data, "context_strategy");
+  });
+});
+
+describe("TestSubflows", () => {
+  function assertInvalid(data: Record<string, unknown>, ...messages: string[]): void {
+    let error: unknown;
+    try {
+      FlowConfig.modelValidate(data);
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(ValidationError);
+    for (const message of messages) {
+      expect(String((error as Error).message)).toContain(message);
+    }
+  }
+
+  test("test_composed_config", () => {
+    const cfg = FlowConfig.modelValidate(composed());
+    expect(cfg.nodes.verify!.flow).toBe("verification");
+    expect(cfg.nodes.verify!.returnTo).toBe("book");
+    expect(cfg.nodes.verify!.taskMessages).toEqual([]);
+    expect(new Set(Object.keys(cfg.flows.verification!.nodes))).toEqual(
+      new Set(["ask", "confirm"]),
+    );
+    expect(FlowConfig.fromJson(JSON.stringify(cfg.modelDump()))).toEqual(cfg);
+    expect(FlowConfig.modelValidate(cfg.modelDump())).toEqual(cfg);
+  });
+
+  test("test_defaults_to_no_subflows", () => {
+    const cfg = FlowConfig.modelValidate(minimal());
+    expect(cfg.flows).toEqual({});
+    expect(cfg.nodes.a!.flow).toBeNull();
+    expect(cfg.nodes.a!.returnTo).toBeNull();
+  });
+
+  test("test_subflow_from_an_included_file", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "flows-"));
+    const subflow = composed().flows.verification;
+    // JSON is YAML.
+    writeFileSync(join(tmp, "verification.yaml"), JSON.stringify(subflow));
+    const data = composed();
+    delete data.flows;
+    const text = `${JSON.stringify(data)}\n`.replace(
+      /\}\n$/,
+      ', "flows": {"verification": !include verification.yaml}}\n',
+    );
+    writeFileSync(join(tmp, "flow.yaml"), text);
+    const cfg = FlowConfig.fromFile(join(tmp, "flow.yaml"), { readFile });
+    expect(cfg).toEqual(FlowConfig.modelValidate(composed()));
+  });
+
+  // A node prompts the LLM or runs a flow, not both.
+
+  test("test_node_that_runs_a_flow_takes_nothing_else", () => {
+    const extras: Record<string, unknown> = {
+      task_messages: [{ role: "developer", content: "hi" }],
+      role_message: "You are helpful.",
+      functions: [go("skip", "book")],
+      pre_actions: [{ type: "tts_say", text: "One moment." }],
+      post_actions: [{ type: "end_conversation" }],
+      context_strategy: "reset",
+      respond_immediately: false,
+    };
+    for (const [key, value] of Object.entries(extras)) {
+      const data = composed();
+      data.nodes.verify[key] = value;
+      assertInvalid(data, "a node that runs flow 'verification' takes only 'flow', 'return_to'");
+    }
+  });
+
+  test("test_node_that_runs_a_flow_may_have_metadata", () => {
+    const data = composed();
+    data.nodes.verify.metadata = { graph_node: "n7" };
+    const cfg = FlowConfig.modelValidate(data);
+    expect(cfg.nodes.verify!.metadata).toEqual({ graph_node: "n7" });
+  });
+
+  test("test_return_to_needs_a_flow", () => {
+    const data = composed();
+    data.nodes.book.return_to = "start";
+    assertInvalid(data, "'return_to' applies only to a node that runs a 'flow'");
+  });
+
+  test("test_node_needs_task_messages_or_a_flow", () => {
+    const data = composed();
+    data.nodes.book = {};
+    assertInvalid(data, "a node needs 'task_messages', or a 'flow' to run");
+  });
+
+  // A node runs a flow the config has.
+
+  test("test_node_runs_unknown_flow", () => {
+    const data = composed();
+    data.nodes.verify.flow = "nope";
+    assertInvalid(data, "node 'verify' runs unknown flow 'nope'");
+
+    const plain = minimal();
+    plain.nodes.b = { flow: "verification" };
+    assertInvalid(plain, "node 'b' runs unknown flow 'verification'");
+  });
+
+  // return_to names a node, and is needed only when the flow returns.
+
+  test("test_return_to_unknown_node", () => {
+    const data = composed();
+    data.nodes.verify.return_to = "nope";
+    assertInvalid(data, "node 'verify' returns to unknown node 'nope'");
+  });
+
+  test("test_return_to_a_node_that_runs_a_flow", () => {
+    const data = composed();
+    data.nodes.verify_again = { flow: "verification", return_to: "book" };
+    data.nodes.verify.return_to = "verify_again";
+    FlowConfig.modelValidate(data);
+  });
+
+  test("test_nodes_may_return_to_each_other", () => {
+    const data = composed();
+    data.nodes.verify_again = { flow: "verification", return_to: "verify" };
+    data.nodes.verify.return_to = "verify_again";
+    FlowConfig.modelValidate(data);
+  });
+
+  test("test_return_to_is_needed_when_the_flow_returns", () => {
+    const data = composed();
+    delete data.nodes.verify.return_to;
+    assertInvalid(
+      data,
+      "node 'verify' runs flow 'verification', which returns, and needs a 'return_to'",
+    );
+  });
+
+  test("test_return_to_may_be_omitted_when_the_flow_never_returns", () => {
+    const data = composed();
+    data.flows.closing = { initial_node: "bye", nodes: { bye: node(go("again", "bye")) } };
+    data.nodes.goodbye = { flow: "closing" };
+    const cfg = FlowConfig.modelValidate(data);
+    expect(cfg.nodes.goodbye!.returnTo).toBeNull();
+
+    data.nodes.goodbye.return_to = "start";
+    FlowConfig.modelValidate(data);
+  });
+
+  // A node that runs a flow is a node: a target, or where the flow starts.
+
+  test("test_initial_node_may_run_a_flow", () => {
+    const data = composed();
+    data.initial_node = "verify";
+    expect(FlowConfig.modelValidate(data).initialNode).toBe("verify");
+  });
+
+  test("test_initial_node_must_exist", () => {
+    const data = composed();
+    data.initial_node = "verification";
+    assertInvalid(data, "initial_node 'verification' is not a defined node");
+  });
+
+  test("test_global_function_may_enter_a_flow", () => {
+    const data = composed();
+    data.global_functions = [go("reverify", "verify")];
+    FlowConfig.modelValidate(data);
+  });
+
+  test("test_branch_may_enter_a_flow", () => {
+    const data = composed();
+    data.nodes.book = node({
+      name: "book_slot",
+      transition_to: { field: "booked", cases: { true: "verify" }, default: "book" },
+    });
+    FlowConfig.modelValidate(data);
+  });
+
+  test("test_target_cannot_name_a_flow_or_one_of_its_nodes", () => {
+    for (const target of ["verification", "ask", "verify.ask"]) {
+      const data = composed();
+      data.nodes.book = node(go("again", target));
+      assertInvalid(data, `transitions to unknown node '${target}'`);
+    }
+  });
+
+  test("test_return_is_an_ordinary_name_outside_a_subflow", () => {
+    const data = composed();
+    data.nodes.book = node(go("back", "return"));
+    assertInvalid(data, "node 'book' function 'back' transitions to unknown node 'return'");
+
+    data.nodes.return = node();
+    FlowConfig.modelValidate(data);
+
+    const plain = minimal();
+    plain.nodes.a.functions = [go("back", "return")];
+    assertInvalid(plain, "transitions to unknown node 'return'");
+    plain.nodes.return = node();
+    FlowConfig.modelValidate(plain);
+  });
+
+  // A target in a subflow names one of its nodes or is `return`.
+
+  test("test_subflow_target_must_be_its_own_node_or_return", () => {
+    for (const target of ["book", "verify", "nope"]) {
+      const data = composed();
+      data.flows.verification.nodes.confirm = node(go("verified", target));
+      assertInvalid(
+        data,
+        "flows.verification",
+        `node 'confirm' function 'verified' transitions to unknown node '${target}'`,
+      );
+    }
+  });
+
+  test("test_subflow_branch_targets", () => {
+    const data = composed();
+    const branch: Record<string, unknown> = {
+      field: "ok",
+      cases: { true: "return", false: "ask" },
+    };
+    data.flows.verification.nodes.confirm = node({ name: "check_again", transition_to: branch });
+    FlowConfig.modelValidate(data);
+
+    branch.default = "book";
+    assertInvalid(data, "transitions to unknown node 'book'");
+  });
+
+  test("test_subflow_cannot_have_a_node_named_return", () => {
+    const data = composed();
+    data.flows.verification.nodes.return = node();
+    assertInvalid(data, "flows.verification", "cannot have a node named 'return'");
+  });
+
+  test("test_subflow_initial_node_must_exist", () => {
+    const data = composed();
+    data.flows.verification.initial_node = "start";
+    assertInvalid(data, "flows.verification", "initial_node 'start' is not a defined node");
+  });
+
+  test("test_subflows_do_not_nest", () => {
+    let data = composed();
+    data.flows.verification.nodes.inner = { flow: "verification" };
+    assertInvalid(
+      data,
+      "flows.verification",
+      "node 'inner' runs a flow, which a subflow's nodes cannot do",
+    );
+    for (const [key, value] of [
+      ["flows", {}],
+      ["global_functions", []],
+    ] as const) {
+      data = composed();
+      data.flows.verification[key] = value;
+      assertInvalid(data, `flows.verification.${key}`);
+    }
+  });
+
+  test("test_subflow_function_cannot_share_a_global_function_name", () => {
+    const data = composed();
+    data.global_functions = [{ name: "check" }];
+    assertInvalid(
+      data,
+      "flow 'verification' node 'ask' function 'check' is also a global function",
+    );
+  });
+
+  // Node names have no dots in a config that has subflows.
+
+  test("test_no_dots_in_node_names_with_subflows", () => {
+    let data = composed();
+    data.nodes["book.slot"] = node();
+    assertInvalid(data, "node 'book.slot' has a '.' in its name");
+
+    data = composed();
+    data.nodes["verify.caller"] = { flow: "verification", return_to: "book" };
+    assertInvalid(data, "node 'verify.caller' has a '.' in its name");
+
+    data = composed();
+    data.flows.verification.nodes["ask.again"] = node();
+    assertInvalid(data, "node 'ask.again' has a '.' in its name");
+  });
+
+  test("test_dots_are_allowed_without_subflows", () => {
+    const data = minimal();
+    data.nodes["scheduling.find_slot"] = node(go("back", "a"));
+    data.nodes.a.functions = [go("find", "scheduling.find_slot")];
+    FlowConfig.modelValidate(data);
+  });
+
+  // Every subflow is run.
+
+  test("test_unused_flow", () => {
+    const data = composed();
+    data.flows.closing = { initial_node: "bye", nodes: { bye: node() } };
+    assertInvalid(data, "flow 'closing' is not run by any node");
+
+    data.nodes.goodbye = { flow: "closing" };
+    FlowConfig.modelValidate(data);
+  });
+
+  test("test_one_flow_run_by_two_nodes", () => {
+    const data = composed();
+    data.nodes.verify_again = { flow: "verification", return_to: "start" };
+    FlowConfig.modelValidate(data);
   });
 });

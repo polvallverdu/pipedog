@@ -103,6 +103,9 @@ describe("AssemblyAISTTService against a mock server", () => {
     const service = new AssemblyAISTTService({
       apiKey: "secret",
       apiEndpointBaseUrl: mock.url,
+      // The default model is now assemblyai-stt-3-7-realtime-agent (manual turn mode);
+      // pin U3 Pro so this still checks its pipecat turn-mode query.
+      settings: new AssemblyAISTTService.Settings({ model: "universal-3-6-pro" }),
     });
 
     await runTest(service, { framesToSend: [new SleepFrame({ sleep: 0.2 })] });

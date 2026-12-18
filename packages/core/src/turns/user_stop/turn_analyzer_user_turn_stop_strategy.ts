@@ -17,6 +17,7 @@ import {
   SpeechControlParamsFrame,
   STTMetadataFrame,
   StartFrame,
+  TranscriptionFinalizedFrame,
   TranscriptionFrame,
   VADUserStartedSpeakingFrame,
   VADUserStoppedSpeakingFrame,
@@ -85,6 +86,11 @@ export class TurnAnalyzerUserTurnStopStrategy extends BaseUserTurnStopStrategy {
     this._waitForTranscript = options.waitForTranscript ?? true;
   }
 
+  /** This strategy decides from VAD frames, so it needs VAD. */
+  override get requiresVad(): boolean {
+    return true;
+  }
+
   /** Whether transcripts gate end-of-turn signalling. */
   get waitForTranscript(): boolean {
     return this._waitForTranscript;
@@ -124,7 +130,6 @@ export class TurnAnalyzerUserTurnStopStrategy extends BaseUserTurnStopStrategy {
    * the user next stops.
    */
   protected async _reset(): Promise<void> {
-    this._text = "";
     await this._discardPendingEndOfTurn();
   }
 
@@ -132,9 +137,12 @@ export class TurnAnalyzerUserTurnStopStrategy extends BaseUserTurnStopStrategy {
    * Drop any end-of-turn conclusion reached so far.
    *
    * Runs at a turn boundary, and whenever VAD reports the user speaking
-   * again — which makes an earlier conclusion stale mid-turn.
+   * again — which makes an earlier conclusion stale mid-turn. The speech
+   * that follows needs a transcript of its own before the turn can end, so
+   * the transcript seen so far is dropped too.
    */
   protected async _discardPendingEndOfTurn(): Promise<void> {
+    this._text = "";
     this._turnComplete = false;
     this._transcriptFinalized = false;
     this._timeoutExpired = false;
@@ -186,6 +194,8 @@ export class TurnAnalyzerUserTurnStopStrategy extends BaseUserTurnStopStrategy {
       await this._handleInputAudio(frame);
     } else if (frame instanceof TranscriptionFrame) {
       await this._handleTranscription(frame);
+    } else if (frame instanceof TranscriptionFinalizedFrame) {
+      await this._handleTranscriptionFinalized();
     } else if (frame instanceof InterimTranscriptionFrame) {
       // An interim means more transcription is still on the way, so an
       // earlier finalized transcript no longer covers all of the user's
@@ -295,9 +305,7 @@ export class TurnAnalyzerUserTurnStopStrategy extends BaseUserTurnStopStrategy {
     // We don't really care about the content.
     this._text = frame.text;
     if (frame.finalized) {
-      this._transcriptFinalized = true;
-      // For finalized transcripts, trigger immediately if turn is complete
-      await this._maybeReportUserTurnStopped();
+      await this._handleTranscriptionFinalized();
     } else if (this._timeoutExpired && this._turnComplete) {
       // The p99 timeout already elapsed without a transcript. Now that
       // we have one, trigger the turn stop immediately. This handles the
@@ -323,6 +331,18 @@ export class TurnAnalyzerUserTurnStopStrategy extends BaseUserTurnStopStrategy {
         `${this}::_timeout_handler`,
       );
     }
+  }
+
+  /**
+   * Handle the STT confirming that no more transcription is coming.
+   *
+   * The confirmation arrives on the last transcript or, when the text came
+   * before it, as a `TranscriptionFinalizedFrame` of its own.
+   */
+  protected async _handleTranscriptionFinalized(): Promise<void> {
+    this._transcriptFinalized = true;
+    // Trigger immediately if the turn is complete.
+    await this._maybeReportUserTurnStopped();
   }
 
   /** Handle a prediction result event from the turn analyzer. */

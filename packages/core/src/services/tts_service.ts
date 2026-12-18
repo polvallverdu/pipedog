@@ -63,7 +63,12 @@ import { FrameDirection, type FrameProcessorSetup } from "../processors/frame_pr
 import { isLanguage, type Language } from "../transcriptions/language.ts";
 import { AggregatedFrameSequencer } from "../utils/context/aggregated_frame_sequencer.ts";
 import { AudioContextFrame, AudioContextManager } from "../utils/context/audio_context_manager.ts";
-import { WordTimestamp, WordTimestampTracker } from "../utils/context/word_timestamp_tracker.ts";
+import {
+  type WordTime,
+  WordTimestamp,
+  WordTimestampTracker,
+  wordTimeEnd,
+} from "../utils/context/word_timestamp_tracker.ts";
 import { ErrorCategory } from "../utils/errors.ts";
 import { logger } from "../utils/logger.ts";
 import { resolveSentenceTokenizerLanguage } from "../utils/string.ts";
@@ -150,6 +155,13 @@ export class TTSContext {
 export class _AudioContextPlayback {
   receivedAudio = false;
   stopFrameDue = false;
+  // TTSTextFrames, and any frames queued behind them that arrived before audio,
+  // are held until the audio confirms that the text was actually spoken.
+  heldFrames: Frame[] = [];
+  // The rate of the context's latest audio, and the resampler converting it
+  // when it isn't the service's rate.
+  audioRate = 0;
+  resampler: BaseAudioResampler | null = null;
 }
 
 // The text types an LLM writes its replies in, where expressive conversation
@@ -321,7 +333,6 @@ export abstract class TTSService extends AIService {
   protected _skippingPronunciations = false;
   protected _transportDestination: string | null;
   protected _aggregatedFrameSequencer: AggregatedFrameSequencer;
-  protected _resampler: BaseAudioResampler;
   protected _ttsContexts = new Map<string, TTSContext>();
   protected _streamedText = "";
   protected _sentNonWhitespaceInContext = false;
@@ -332,6 +343,9 @@ export abstract class TTSService extends AIService {
   protected _audioContextManager: AudioContextManager;
   protected _audioContextTask: Task<unknown> | null = null;
   protected _isYieldingFramesSynchronously = false;
+  // Contexts with a runTts generator still running. A context isn't idle
+  // while its audio is still being synthesized, however long that takes.
+  protected _synthesizingContextIds = new Set<string>();
   protected _audioCache: TTSAudioCacheStore | null;
   protected _cacheSynthesizedAudio: boolean | ((text: string) => boolean);
   protected _audioCacheNamespace: string;
@@ -415,8 +429,6 @@ export abstract class TTSService extends AIService {
       name: String(this),
       streaming: this._isStreamingTokens,
     });
-
-    this._resampler = createStreamResampler();
 
     // Turns provider word times into the PTS of word frames, and gives
     // TTSStoppedFrame and LLMFullResponseEndFrame the PTS of the last word.
@@ -585,6 +597,8 @@ export abstract class TTSService extends AIService {
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
     this._sampleRate = this._initSampleRate || setup.audioOutSampleRate;
+    const source = this._initSampleRate ? "service" : "pipeline";
+    logger.debug(`${this}: TTS sample rate ${this._sampleRate} Hz (from ${source})`);
     if (setup.enableExpressiveConversation) {
       this._expressionFormatter = new ExpressionFormatter(() => this.getExpressionAdapter(), {
         owner: this,
@@ -636,6 +650,7 @@ export abstract class TTSService extends AIService {
     await super.cancel(frame);
     // Prompt stop of audio production. cleanup() repeats this idempotently.
     await this._stopAudioContextTask();
+    await this._reportStreamedTextUsage();
   }
 
   /** Release TTS resources at teardown. */
@@ -769,6 +784,9 @@ export abstract class TTSService extends AIService {
    * functionality. The base class logs the synthesized text before invoking
    * this method, so implementations should not log it again.
    *
+   * Audio frames can carry the provider's own sample rate: the base class
+   * resamples them to `sampleRate` as they play.
+   *
    * @param text The text to synthesize into speech.
    * @param contextId Unique identifier for this TTS context.
    * @returns Audio frames containing the synthesized speech.
@@ -834,13 +852,20 @@ export abstract class TTSService extends AIService {
     generator: AsyncIterable<Frame | null | undefined>,
   ): Promise<void> {
     let isYieldingFrames = false;
-    for await (const frame of generator) {
-      if (frame) {
-        await this.appendToAudioContext(contextId, frame);
-        if (frame instanceof TTSAudioRawFrame) {
-          isYieldingFrames = true;
+    this._synthesizingContextIds.add(contextId);
+    try {
+      for await (const frame of generator) {
+        if (frame) {
+          await this.appendToAudioContext(contextId, frame);
+          if (frame instanceof TTSAudioRawFrame) {
+            isYieldingFrames = true;
+          }
         }
       }
+    } finally {
+      this._synthesizingContextIds.delete(contextId);
+      // The context's idle timeout starts once its request ends.
+      this._refreshAudioContext(contextId);
     }
 
     this._isYieldingFramesSynchronously = isYieldingFrames;
@@ -923,9 +948,11 @@ export abstract class TTSService extends AIService {
   /** Start tracking word timestamps from the current time. */
   async startWordTimestamps(): Promise<void> {
     for (const cached of this._wordTimestampTracker.start(this.getClock().getTime())) {
-      await this._addWordTimestamps([[cached.word, cached.timestamp]], cached.contextId, {
-        includesInterFrameSpaces: cached.includesInterFrameSpaces,
-      });
+      await this._addWordTimestamps(
+        [[cached.word, cached.timestamp, cached.end]],
+        cached.contextId,
+        { includesInterFrameSpaces: cached.includesInterFrameSpaces },
+      );
     }
   }
 
@@ -943,7 +970,9 @@ export abstract class TTSService extends AIService {
    * are processed immediately via _addWordTimestamps.
    *
    * @param wordTimes List of [word, timestamp] tuples where timestamp is in
-   *   seconds.
+   *   seconds, or [word, timestamp, end] tuples when the provider reports
+   *   where each word ends. Word ends let the next context's words start where
+   *   this context's words end, rather than where its last word starts.
    * @param contextId Unique identifier for the TTS context.
    * @param options.includesInterFrameSpaces When true, each emitted
    *   TTSTextFrame carries `includesInterFrameSpaces=true` so downstream
@@ -958,25 +987,26 @@ export abstract class TTSService extends AIService {
    *   default).
    */
   async addWordTimestamps(
-    wordTimes: (readonly [string, number])[],
+    wordTimes: readonly WordTime[],
     contextId: string | null = null,
     options: { includesInterFrameSpaces?: boolean | null; preMergeTokens?: boolean } = {},
   ): Promise<void> {
-    let times: (readonly [string, number])[] = wordTimes;
+    let times: readonly WordTime[] = wordTimes;
     if (options.preMergeTokens) {
       times = mergePunctTokens(times);
     }
 
     const ifs = Boolean(options.includesInterFrameSpaces);
     if (contextId && this.audioContextAvailable(contextId)) {
-      for (const [word, timestamp] of times) {
+      for (const wordTime of times) {
         await this.appendToAudioContext(
           contextId,
           new WordTimestamp({
-            word,
-            timestamp,
+            word: wordTime[0],
+            timestamp: wordTime[1],
             contextId,
             includesInterFrameSpaces: ifs,
+            end: wordTimeEnd(wordTime),
           }),
         );
       }
@@ -1447,7 +1477,7 @@ export abstract class TTSService extends AIService {
       this._ttsContexts.has(contextId) &&
       !this.audioContextAvailable(contextId)
     ) {
-      await this._applyForceComplete(contextId);
+      await this._applyForceComplete(contextId, false);
       this._ttsContexts.delete(contextId);
     }
 
@@ -1456,9 +1486,8 @@ export abstract class TTSService extends AIService {
     // Log accumulated streamed text and emit aggregated usage metric.
     if (this._streamedText) {
       logger.debug(`${this}: Generating TTS [${this._streamedText}]`);
-      await super.startTtsUsageMetrics(this._streamedText);
-      this._streamedText = "";
     }
+    await this._reportStreamedTextUsage();
 
     // Reset aggregator state
     this._sentNonWhitespaceInContext = false;
@@ -1572,7 +1601,7 @@ export abstract class TTSService extends AIService {
     _direction: FrameDirection,
   ): Promise<void> {
     this._sentNonWhitespaceInContext = false;
-    this._streamedText = "";
+    await this._reportStreamedTextUsage();
     this._textAggregationMetricsStarted = false;
 
     await this._textAggregator.handleInterruption();
@@ -1602,8 +1631,10 @@ export abstract class TTSService extends AIService {
     if (interruptPlaying) {
       await this._stopAudioContextTask();
       await this.resetWordTimestamps();
-      // Next words follow the uninterruptible words still to play.
+      // Next words follow the uninterruptible words still to play, not the
+      // end of the words just dropped.
       this._wordTimestampTracker.lastPts = this._wordTimestampTracker.uninterruptibleLastPts;
+      this._wordTimestampTracker.lastEndPts = 0;
     }
 
     this._audioContextManager.reset();
@@ -1716,7 +1747,7 @@ export abstract class TTSService extends AIService {
     // order). Only on the word-timestamp path (pushTextFrames services have no
     // progress frames).
     if (frame.willBeSpoken && frame.pts === null && !this._pushTextFrames) {
-      frame.pts = Math.max(this._wordTimestampTracker.lastPts, this.getClock().getTime());
+      frame.pts = this._wordTimestampTracker.baseline(this.getClock().getTime());
     }
   }
 
@@ -1727,6 +1758,17 @@ export abstract class TTSService extends AIService {
   /** Whether the service is streaming tokens directly without sentence aggregation. */
   protected get _isStreamingTokens(): boolean {
     return this._textAggregationMode === TextAggregationMode.TOKEN;
+  }
+
+  /** Report the usage of the text streamed since the last report. */
+  protected async _reportStreamedTextUsage(): Promise<void> {
+    // Cleared before the await: an interruption or cancel handled while the
+    // push is suspended must not report the same text again.
+    const streamedText = this._streamedText;
+    this._streamedText = "";
+    if (streamedText) {
+      await super.startTtsUsageMetrics(streamedText);
+    }
   }
 
   /** Aggregate LLM text and speak each aggregation. */
@@ -2348,12 +2390,12 @@ export abstract class TTSService extends AIService {
   }
 
   /**
-   * Stream audio frames from an async byte iterator with optional resampling.
+   * Stream audio frames from an async byte iterator.
    *
    * For WAV data, use `stripWavHeader: true` to strip the header and
    * auto-detect the source sample rate. For raw PCM data, pass `inSampleRate`
-   * directly. Audio is resampled to `this.sampleRate` when the source rate
-   * differs.
+   * directly. Frames carry the source sample rate, and audio at another rate
+   * than `this.sampleRate` is resampled as it plays.
    *
    * @param iterator Async iterator yielding audio bytes.
    * @param options.stripWavHeader Strip WAV header and parse source sample
@@ -2375,13 +2417,6 @@ export abstract class TTSService extends AIService {
     let needToStripWavHeader = options.stripWavHeader ?? false;
     const contextId = options.contextId ?? null;
 
-    const maybeResample = async (audio: Uint8Array): Promise<Uint8Array> => {
-      if (sourceSampleRate && sourceSampleRate !== this.sampleRate) {
-        return await this._resampler.resample(audio, sourceSampleRate, this.sampleRate);
-      }
-      return audio;
-    };
-
     for await (let chunk of iterator) {
       if (needToStripWavHeader && startsWithRiff(chunk)) {
         // Parse sample rate from WAV header (bytes 24-28, little-endian uint32).
@@ -2401,17 +2436,10 @@ export abstract class TTSService extends AIService {
       // Round to nearest even number.
       const alignedLength = buffer.length & ~1; // 111111111...11110
       if (alignedLength > 0) {
-        const alignedChunk = await maybeResample(buffer.slice(0, alignedLength));
+        const alignedChunk = buffer.slice(0, alignedLength);
         buffer = buffer.slice(alignedLength); // keep any leftover byte
-
-        if (alignedChunk.length > 0) {
-          yield new TTSAudioRawFrame({
-            audio: alignedChunk,
-            sampleRate: this.sampleRate,
-            numChannels: 1,
-            contextId,
-          });
-        }
+        const sampleRate = sourceSampleRate || this.sampleRate;
+        yield new TTSAudioRawFrame({ audio: alignedChunk, sampleRate, numChannels: 1, contextId });
       }
     }
 
@@ -2420,13 +2448,8 @@ export abstract class TTSService extends AIService {
       if (buffer.length % 2 === 1) {
         buffer = concatBytes(buffer, new Uint8Array(1));
       }
-      const audio = await maybeResample(buffer);
-      yield new TTSAudioRawFrame({
-        audio,
-        sampleRate: this.sampleRate,
-        numChannels: 1,
-        contextId,
-      });
+      const sampleRate = sourceSampleRate || this.sampleRate;
+      yield new TTSAudioRawFrame({ audio: buffer, sampleRate, numChannels: 1, contextId });
     }
   }
 
@@ -2444,15 +2467,18 @@ export abstract class TTSService extends AIService {
    * first audio chunk is received).
    */
   protected async _addWordTimestamps(
-    wordTimes: readonly (readonly [string, number])[],
+    wordTimes: readonly WordTime[],
     contextId: string | null = null,
     options: { includesInterFrameSpaces?: boolean } = {},
   ): Promise<void> {
     const includesInterFrameSpaces = options.includesInterFrameSpaces ?? false;
-    for (const [word, timestamp] of wordTimes) {
+    for (const wordTime of wordTimes) {
+      const word = wordTime[0];
+      const timestamp = wordTime[1];
+      const end = wordTimeEnd(wordTime);
       if (!this._wordTimestampTracker.started) {
         this._wordTimestampTracker.cache(
-          new WordTimestamp({ word, timestamp, contextId, includesInterFrameSpaces }),
+          new WordTimestamp({ word, timestamp, contextId, includesInterFrameSpaces, end }),
         );
         continue;
       }
@@ -2466,6 +2492,9 @@ export abstract class TTSService extends AIService {
           includesInterFrameSpaces,
         ),
       );
+      if (end !== null) {
+        this._wordTimestampTracker.endWord(end);
+      }
     }
   }
 
@@ -2491,11 +2520,60 @@ export abstract class TTSService extends AIService {
    * untouched.
    *
    * @param contextId The audio context that has ended.
+   * @param receivedAudio Whether any audio arrived for the context. Without
+   *   audio nothing was spoken, so the remaining text is dropped.
    */
-  protected async _applyForceComplete(contextId: string): Promise<void> {
+  protected async _applyForceComplete(contextId: string, receivedAudio: boolean): Promise<void> {
     await this._pushWordFrames(
-      this._aggregatedFrameSequencer.forceComplete(contextId, this._wordTimestampTracker.lastPts),
+      this._aggregatedFrameSequencer.forceComplete(contextId, this._wordTimestampTracker.lastPts, {
+        emitRemaining: receivedAudio,
+      }),
     );
+  }
+
+  /** Whether a frame waits for the context's first audio before being pushed. */
+  protected _shouldHoldFrame(item: Frame, playback: _AudioContextPlayback): boolean {
+    if (
+      playback.receivedAudio ||
+      item instanceof TTSAudioRawFrame ||
+      item instanceof TTSStoppedFrame
+    ) {
+      return false;
+    }
+    // Spoken text is queued as soon as it is sent for synthesis, often
+    // before its audio, and only belongs in the context once audio shows it
+    // was spoken. Frames queued behind it wait too, so they keep their order.
+    return item instanceof TTSTextFrame || playback.heldFrames.length > 0;
+  }
+
+  /** Push the frames held back until the context's first audio. */
+  protected async _pushHeldFrames(playback: _AudioContextPlayback): Promise<void> {
+    for (const frame of playback.heldFrames) {
+      await this.pushFrame(frame);
+    }
+    playback.heldFrames.length = 0;
+  }
+
+  /** Drop the held spoken text of a context without audio, and push the rest. */
+  protected async _releaseHeldFramesWithoutAudio(
+    contextId: string,
+    playback: _AudioContextPlayback,
+  ): Promise<void> {
+    let droppedText = "";
+    for (const frame of playback.heldFrames) {
+      if (frame instanceof TTSTextFrame) {
+        droppedText += frame.text;
+      } else {
+        await this.pushFrame(frame);
+      }
+    }
+    playback.heldFrames.length = 0;
+    if (droppedText) {
+      logger.warning(
+        `${this} audio context ${contextId} produced no audio, ` +
+          `not adding [${droppedText}] to the context`,
+      );
+    }
   }
 
   //
@@ -2570,19 +2648,26 @@ export abstract class TTSService extends AIService {
 
   /** Wait for the context's next item, or null once it ends or goes quiet. */
   protected async _nextAudioContextItem(contextId: string): Promise<AudioContextItem | null> {
-    let item: AudioContextItem | null = null;
-    try {
-      item =
-        ((await this._audioContextManager.get(
-          contextId,
-          this._stopFrameTimeoutS,
-        )) as AudioContextItem | null) ?? null;
-    } catch (e) {
-      if (!(e instanceof TimeoutError)) throw e;
-      // We didn't get audio, so let's consider this context finished.
-      logger.trace(`${this} time out on audio context ${contextId}`);
+    while (true) {
+      try {
+        return (
+          ((await this._audioContextManager.get(
+            contextId,
+            this._stopFrameTimeoutS,
+          )) as AudioContextItem | null) ?? null
+        );
+      } catch (e) {
+        if (!(e instanceof TimeoutError)) throw e;
+        // A slow request (e.g. a local model synthesizing a long sentence)
+        // can take longer than the timeout to produce its first audio, so a
+        // context with a request running never goes quiet.
+        // ttsProcessGenerator restarts this wait when the request ends.
+        if (!this._synthesizingContextIds.has(contextId)) {
+          logger.trace(`${this} time out on audio context ${contextId}`);
+          return null;
+        }
+      }
     }
-    return item;
   }
 
   /** Push one item of the playing audio context. */
@@ -2594,17 +2679,21 @@ export abstract class TTSService extends AIService {
     if (item instanceof WordTimestamp) {
       // Route word timestamps through _addWordTimestamps so they are
       // processed in playback order alongside audio frames.
-      await this._addWordTimestamps([[item.word, item.timestamp]], item.contextId, {
+      await this._addWordTimestamps([[item.word, item.timestamp, item.end]], item.contextId, {
         includesInterFrameSpaces: item.includesInterFrameSpaces,
       });
     } else if (item instanceof ErrorFrame) {
       await this.pushErrorFrame(item);
+    } else if (this._shouldHoldFrame(item, playback)) {
+      playback.heldFrames.push(item);
     } else {
       if (item instanceof TTSAudioRawFrame) {
+        await this._resampleContextAudio(contextId, item, playback);
         // Set the word-timestamp baseline once, on the first audio chunk.
         if (!playback.receivedAudio) {
           await this.stopTtfbMetrics();
           await this.startWordTimestamps();
+          await this._pushHeldFrames(playback);
         }
         playback.receivedAudio = true;
         await this.processTtfaMetrics(item);
@@ -2618,9 +2707,11 @@ export abstract class TTSService extends AIService {
           item.appendToContext = ttsContext.appendToContext;
         }
       } else if (item instanceof TTSStoppedFrame) {
+        await this._pushResamplerTail(contextId, playback);
         // Checking if we have any remaining spoken slots before pushing the
         // TTSStoppedFrame
-        await this._applyForceComplete(contextId);
+        await this._releaseHeldFramesWithoutAudio(contextId, playback);
+        await this._applyForceComplete(contextId, playback.receivedAudio);
         playback.stopFrameDue = false;
         // Setting the last word timestamp as the TTSStoppedFrame PTS
         if (!item.pts) {
@@ -2631,13 +2722,65 @@ export abstract class TTSService extends AIService {
     }
   }
 
+  /**
+   * Convert an audio frame of the playing context to the service's sample rate.
+   *
+   * One resampler converts all of a context's audio at a rate, so the audio
+   * stays continuous across frames however far apart the provider sends them.
+   */
+  protected async _resampleContextAudio(
+    contextId: string,
+    frame: TTSAudioRawFrame,
+    playback: _AudioContextPlayback,
+  ): Promise<void> {
+    if (frame.sampleRate !== playback.audioRate) {
+      // Audio at another rate, the service's included, ends the audio the
+      // resampler was converting.
+      await this._pushResamplerTail(contextId, playback);
+      playback.audioRate = frame.sampleRate;
+      if (frame.sampleRate !== this.sampleRate) {
+        logger.debug(
+          `${this}: resampling TTS audio from ${frame.sampleRate} Hz to ${this.sampleRate} Hz`,
+        );
+        playback.resampler = createStreamResampler({ clearAfterSecs: null });
+      }
+    }
+    if (playback.resampler) {
+      frame.audio = await playback.resampler.resample(
+        frame.audio,
+        frame.sampleRate,
+        this.sampleRate,
+      );
+      frame.sampleRate = this.sampleRate;
+      frame.numFrames = Math.trunc(frame.audio.length / (2 * frame.numChannels));
+    }
+  }
+
+  /** Push the audio the context's resampler still holds, and drop the resampler. */
+  protected async _pushResamplerTail(
+    contextId: string,
+    playback: _AudioContextPlayback,
+  ): Promise<void> {
+    if (!playback.resampler) return;
+    const audio = await playback.resampler.flush();
+    playback.resampler = null;
+    playback.audioRate = 0;
+    if (audio.length > 0) {
+      await this.pushFrame(
+        new TTSAudioRawFrame({ audio, sampleRate: this.sampleRate, numChannels: 1, contextId }),
+      );
+    }
+  }
+
   /** Finish the playing audio context once it ends or goes quiet. */
   protected async _endAudioContext(
     contextId: string,
     playback: _AudioContextPlayback,
   ): Promise<void> {
+    await this._pushResamplerTail(contextId, playback);
     // Words the provider never timed come before the stop frame.
-    await this._applyForceComplete(contextId);
+    await this._releaseHeldFramesWithoutAudio(contextId, playback);
+    await this._applyForceComplete(contextId, playback.receivedAudio);
     if (playback.stopFrameDue) {
       await this.pushFrame(new TTSStoppedFrame({ contextId }));
     }

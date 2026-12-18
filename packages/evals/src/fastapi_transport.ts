@@ -83,8 +83,16 @@ export class EvalFastAPIWebsocketOutputTransport extends FastAPIWebsocketOutputT
   override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
     await super.processFrame(frame, direction);
     if (frame instanceof OutputImageRawFrame) {
-      await this._writeFrame(frame);
+      await this._sendFrame(frame);
     }
+  }
+
+  /** Write a frame, except an image, which was reported as it arrived. */
+  override async writeFrame(frame: Frame): Promise<boolean> {
+    if (frame instanceof OutputImageRawFrame) {
+      return false;
+    }
+    return await super.writeFrame(frame);
   }
 }
 
@@ -118,7 +126,7 @@ export class EvalFastAPIWebsocketTransport extends FastAPIWebsocketTransport {
     flags: EvalConnectionFlags,
     options: FastAPIWebsocketTransportOptions = {},
   ) {
-    // Upstream: `FastAPIWebsocketParams(**params.model_dump())`.
+    // Upstream: `FastAPIWebsocketParams(**params.model_dump(exclude_unset=True))`.
     super(websocket, new FastAPIWebsocketParams({ ...params }), {
       inputName: options.inputName ?? null,
       outputName: options.outputName ?? null,

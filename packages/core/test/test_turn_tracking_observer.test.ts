@@ -5,7 +5,7 @@
 // Ported from pipecat: tests/test_turn_tracking_observer.py
 
 import { describe, expect, test } from "bun:test";
-import { sleep, type Task } from "@pipedog/asyncio";
+import { sleep } from "@pipedog/asyncio";
 import {
   BotStartedSpeakingFrame,
   BotStoppedSpeakingFrame,
@@ -20,8 +20,6 @@ import { TurnTrackingObserver } from "../src/observers/turn_tracking_observer.ts
 import { IdentityFilter } from "../src/processors/filters/identity_filter.ts";
 import { FrameDirection } from "../src/processors/frame_processor.ts";
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
-
-const internals = (o: TurnTrackingObserver): any => o;
 
 /** Record start/end events with turn numbers. */
 function recordTurnEvents(turnObserver: TurnTrackingObserver): string[] {
@@ -96,7 +94,6 @@ describe("TestTurnTrackingObserver", () => {
       "Turn 2 ended (interrupted: False)",
     ];
     expect(turnEvents).toEqual(expectedEvents);
-    expect(internals(turnObserver)._turnCount).toEqual(2);
   });
 
   /** Test when user speaks twice before bot responds, should be same turn. */
@@ -153,7 +150,6 @@ describe("TestTurnTrackingObserver", () => {
       "Turn 2 ended (interrupted: False)",
     ];
     expect(turnEvents).toEqual(expectedEvents);
-    expect(internals(turnObserver)._turnCount).toEqual(2);
   });
 
   /**
@@ -201,7 +197,6 @@ describe("TestTurnTrackingObserver", () => {
       "Turn 2 ended (interrupted: True)", // Second turn ends due to EndFrame
     ];
     expect(turnEvents).toEqual(expectedEvents);
-    expect(internals(turnObserver)._turnCount).toEqual(2);
   });
 
   /** Test that multiple bot start/stop frames in the same turn work correctly. */
@@ -245,7 +240,6 @@ describe("TestTurnTrackingObserver", () => {
     // Should only be one turn with a normal end
     const expectedEvents = ["Turn 1 started", "Turn 1 ended (interrupted: False)"];
     expect(turnEvents).toEqual(expectedEvents);
-    expect(internals(turnObserver)._turnCount).toEqual(1);
   });
 
   /** Test that CancelFrame properly flushes an active turn. */
@@ -287,7 +281,6 @@ describe("TestTurnTrackingObserver", () => {
       "Turn 1 ended (interrupted: True)", // Should be interrupted due to CancelFrame
     ];
     expect(turnEvents).toEqual(expectedEvents);
-    expect(internals(turnObserver)._turnCount).toEqual(1);
   });
 
   /** Test that EndFrame doesn't cause issues when no turn is active. */
@@ -330,7 +323,6 @@ describe("TestTurnTrackingObserver", () => {
       "Turn 1 ended (interrupted: False)", // Ends due to timeout, not EndFrame
     ];
     expect(turnEvents).toEqual(expectedEvents);
-    expect(internals(turnObserver)._turnCount).toEqual(1);
   });
 
   /**
@@ -340,7 +332,7 @@ describe("TestTurnTrackingObserver", () => {
    * or CancelFrame, so cleanup is the last chance to cancel the timer.
    */
   test("test_cleanup_cancels_pending_turn_end_timer", async () => {
-    const turnObserver = new TurnTrackingObserver({ turnEndTimeoutSecs: 10 });
+    const turnObserver = new TurnTrackingObserver({ turnEndTimeoutSecs: 0.1 });
     const processor = new IdentityFilter();
 
     const turnEnded: number[] = [];
@@ -378,23 +370,20 @@ describe("TestTurnTrackingObserver", () => {
       return ref;
     })();
 
-    const timer: Task<void> | null = internals(turnObserver)._endTurnTimer;
-    expect(timer).not.toBeNull();
-
     await turnObserver.cleanup();
 
-    // Unlike a `call_later` handle, a task settles as cancelled once it has
-    // unwound, so let it finish before checking.
-    await timer?.promise.catch(() => {});
-    expect(timer?.cancelled()).toBe(true);
-    expect(internals(turnObserver)._endTurnTimer).toBeNull();
     // The timer's callback no longer holds the frame data (and the pipeline).
     // A weak reference read in a job stays alive until that job ends, so
-    // collect from a fresh one.
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    Bun.gc(true);
+    // collect from a fresh one. Bun scans the native stack conservatively, so
+    // a stale pointer can keep it alive through one collection: collect again
+    // from another fresh job.
+    for (let i = 0; i < 2; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      Bun.gc(true);
+    }
     expect(stoppedRef.deref()).toBeUndefined();
-    await sleep(0);
+    // The turn would have ended by now if the timer were still running.
+    await sleep(0.3);
     expect(turnEnded).toEqual([]);
   });
 });

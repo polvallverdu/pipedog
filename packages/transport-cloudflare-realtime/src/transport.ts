@@ -43,9 +43,9 @@ import {
   InputAudioRawFrame,
   InputTransportMessageFrame,
   InterruptionFrame,
-  type OutputAudioRawFrame,
-  type OutputTransportMessageFrame,
-  type OutputTransportMessageUrgentFrame,
+  OutputAudioRawFrame,
+  OutputTransportMessageFrame,
+  OutputTransportMessageUrgentFrame,
   type StartFrame,
 } from "@pipedog/core/frames/frames";
 import type {
@@ -533,7 +533,7 @@ export class CloudflareRealtimeOutputTransport extends BaseOutputTransport {
   protected _sequenceNumber = 0;
   protected _timestamp = 0;
 
-  // writeAudioFrame() is called as soon as audio is available (e.g. from the TTS), and this is
+  // writeFrame() is called as soon as audio is available (e.g. from the TTS), and this is
   // just a network connection, so it would send audio faster than real time. Block to emulate
   // an audio device instead; the interval is computed in setup().
   protected _sendInterval = 0;
@@ -623,10 +623,19 @@ export class CloudflareRealtimeOutputTransport extends BaseOutputTransport {
     }
   }
 
-  override async sendMessage(
-    frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame,
-  ): Promise<void> {
-    await this._client.sendMessage(frame.message);
+  /** Write the frames this transport supports: audio to the SFU, messages over the data channel. */
+  override async writeFrame(frame: Frame): Promise<boolean> {
+    if (frame instanceof OutputAudioRawFrame) {
+      return await this._writeAudioFrame(frame);
+    }
+    if (
+      frame instanceof OutputTransportMessageFrame ||
+      frame instanceof OutputTransportMessageUrgentFrame
+    ) {
+      await this._client.sendMessage(frame.message);
+      return true;
+    }
+    return false;
   }
 
   /** Convert the bot's audio to the SFU's 48 kHz stereo PCM. */
@@ -640,7 +649,7 @@ export class CloudflareRealtimeOutputTransport extends BaseOutputTransport {
     return monoToStereo(await this._resampler.resample(mono, rate, SFU_SAMPLE_RATE));
   }
 
-  override async writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
+  protected async _writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
     const socket = this._client.outputSocket;
     if (this._client.isClosing || !socket || socket.state !== State.OPEN) {
       return false;

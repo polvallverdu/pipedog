@@ -29,22 +29,16 @@ import {
 } from "@pipedog/asyncio";
 import { VADParams } from "@pipedog/core/audio/vad/vad_analyzer";
 import {
-  BotStartedSpeakingFrame,
-  BotStoppedSpeakingFrame,
   DataFrame,
   EndFrame,
   type ErrorFrame,
   type Frame,
-  FunctionCallCancelFrame,
-  FunctionCallInProgressFrame,
-  FunctionCallResultFrame,
   InputTransportMessageFrame,
   InterruptionFrame,
   LLMConfigureOutputFrame,
   LLMContextFrame,
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
-  LLMMarkerResponseFrame,
   LLMTextFrame,
   LLMUpdateSettingsFrame,
   OutputTransportMessageUrgentFrame,
@@ -55,9 +49,11 @@ import {
   TTSStartedFrame,
   TTSStoppedFrame,
   TTSTextFrame,
+  UserTurnCompletionFrame,
   VADUserStartedSpeakingFrame,
   VADUserStoppedSpeakingFrame,
 } from "@pipedog/core/frames/frames";
+import type { BotCapabilities } from "@pipedog/core/pipeline/capabilities";
 import { Pipeline } from "@pipedog/core/pipeline/pipeline";
 import { PipelineParams, PipelineWorker } from "@pipedog/core/pipeline/worker";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
@@ -74,6 +70,7 @@ import {
 } from "@pipedog/core/processors/frameworks/rtvi/models";
 import { LLMSettings } from "@pipedog/core/services/settings";
 import { SegmentedSTTService, type STTService } from "@pipedog/core/services/stt_service";
+import { FilterIncompleteUserTurnStrategies } from "@pipedog/core/turns/user_turn_strategies";
 import { bytesToBase64 } from "@pipedog/core/utils/base64";
 import { logger } from "@pipedog/core/utils/logger";
 import { WorkerRunner } from "@pipedog/core/workers/runner";
@@ -101,24 +98,6 @@ type Dict = Record<string, unknown>;
 
 // NOTE: upstream's `BOT_READY_TIMEOUT_S` alias exists only for the deprecated
 // `pipecat.evals.harness` re-export and is not ported.
-
-// Frames the bot produced: the sink turns them into events and stops them here.
-// Everything downstream of the sink speaks for the user (a persona LLM, the user
-// TTS, the output) and must never see the bot's text or reports as its own
-// input. The aggregator's context frame and lifecycle frames pass.
-const _BOT_FRAMES = [
-  LLMFullResponseStartFrame,
-  LLMTextFrame,
-  LLMMarkerResponseFrame,
-  LLMFullResponseEndFrame,
-  TTSTextFrame,
-  BotStartedSpeakingFrame,
-  BotStoppedSpeakingFrame,
-  FunctionCallInProgressFrame,
-  FunctionCallResultFrame,
-  FunctionCallCancelFrame,
-  InputTransportMessageFrame,
-] as const;
 
 function _directionName(direction: FrameDirection): string {
   return direction === FrameDirection.DOWNSTREAM ? "DOWNSTREAM" : "UPSTREAM";
@@ -229,6 +208,7 @@ export function _tagBotSegments(stt: SegmentedSTTService, starts: number[]): voi
     try {
       for await (let frame of runStt(audio)) {
         if (frame instanceof TranscriptionFrame) {
+          // Every field the frame was built with, so none is dropped.
           frame = new _BotSegmentTranscriptionFrame({
             text: frame.text,
             userId: frame.userId,
@@ -236,6 +216,8 @@ export function _tagBotSegments(stt: SegmentedSTTService, starts: number[]): voi
             language: frame.language,
             result: frame.result,
             finalized: frame.finalized,
+            speaker: frame.speaker,
+            perception: frame.perception,
             segmentStartedAt: startedAt,
           });
         }
@@ -263,14 +245,13 @@ export function _tagBotSegments(stt: SegmentedSTTService, starts: number[]): voi
  * into it. A turn that sends nothing drops the same way what the bot says
  * before it starts speaking again.
  *
- * Both need a segmented STT, which transcribes one segment at a time. With
- * any other STT the gate keeps no account of segments and drops nothing, and
- * a send waits only for the bot to stop speaking and its open turn to close.
+ * Both need a segmented STT, which transcribes one segment at a time, so the
+ * client accepts no other.
  */
 export class _BotSpeechGate extends FrameProcessor {
   protected _stream: EvalEventStream;
   protected _trace: EvalTrace;
-  protected _starts: number[] | null;
+  protected _starts: number[];
   protected _segmentStartedAt: number | null = null;
 
   /**
@@ -279,9 +260,9 @@ export class _BotSpeechGate extends FrameProcessor {
    * @param stream The event stream, for when the user's input was sent.
    * @param trace The run's trace, for what the gate drops.
    * @param starts Where the start of each ended segment goes, for the STT's
-   *   tagging; `null` with an STT that is not segmented.
+   *   tagging.
    */
-  constructor(stream: EvalEventStream, trace: EvalTrace, starts: number[] | null) {
+  constructor(stream: EvalEventStream, trace: EvalTrace, starts: number[]) {
     super();
     this._stream = stream;
     this._trace = trace;
@@ -290,9 +271,7 @@ export class _BotSpeechGate extends FrameProcessor {
 
   override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
     await super.processFrame(frame, direction);
-    if (this._starts === null) {
-      // Nothing to account for.
-    } else if (frame instanceof VADUserStartedSpeakingFrame) {
+    if (frame instanceof VADUserStartedSpeakingFrame) {
       logger.debug(`bot speech: segment began (${_directionName(direction)})`);
       this._segmentStartedAt = monotonic();
       this._stream.botSegmentStarted();
@@ -328,8 +307,8 @@ export interface BotFrameSinkOptions {
 /**
  * Where the bot's output stops and the user's turns start.
  *
- * The bot's frames become events on the stream and go no further. The user's
- * turns are injected here, past the bot's side of the pipeline, so an
+ * The bot's RTVI messages become events on the stream and go no further. The
+ * user's turns are injected here, past the bot's side of the pipeline, so an
  * interruption there cannot drop them.
  *
  * Two rules apply. The aggregator's interruption, raised when the bot speaks,
@@ -338,16 +317,24 @@ export interface BotFrameSinkOptions {
  * And the persona answers from here: in text mode it hears each finished bot
  * response through the sink, in audio mode the aggregator hands it the bot's
  * turn; either way nothing reaches it once it hung up.
+ *
+ * Once the persona has hung up, its LLM no longer marks the bot's turns
+ * complete. The sink marks the closing turn complete in its place once the
+ * bot reports it stopped speaking, so a pause between two of the bot's
+ * sentences doesn't end it.
  */
 export class _BotFrameSink extends FrameProcessor {
   protected _stream: EvalEventStream;
   protected _persona: EvalPersona | null;
   protected _personaHears: boolean;
+  // The closing turn's latest inference, marked complete once the bot
+  // stopped speaking.
+  protected _closingInference: LLMContextFrame | null = null;
 
   /**
    * Initialize the sink.
    *
-   * @param stream Where the bot's frames go as events.
+   * @param stream Where the bot's RTVI messages go as events.
    * @param options.persona The simulated caller, else `null`.
    * @param options.personaHears Whether the persona hears the bot's responses
    *   through the sink (text mode, with no aggregator to hand it the turn).
@@ -371,30 +358,42 @@ export class _BotFrameSink extends FrameProcessor {
 
   override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
     await super.processFrame(frame, direction);
-    // The bot's frames arrive downstream, from the input transport. What
+    // The bot's side arrives downstream, from the input transport. What
     // travels upstream is the user side's own (a persona's function call, a
     // TTS's lifecycle), not bot output, and passes through as is.
     if (direction !== FrameDirection.DOWNSTREAM) {
       await this.pushFrame(frame, direction);
       return;
     }
-    const event = this._stream.frameToEvent(frame);
-    if (event !== null) {
-      await this._stream.append(event);
-      if (this._personaHears && this._persona !== null) {
-        await this._answer(this._persona.hear(event));
+    if (frame instanceof InputTransportMessageFrame) {
+      // The bot's RTVI messages become events and stop here. Everything
+      // downstream of the sink speaks for the user (a persona LLM, the
+      // user TTS, the output) and must never take them as its own input.
+      const event = this._stream.rtviMessageToEvent(frame.message);
+      if (event !== null) {
+        await this._stream.append(event);
+        if (this._personaHears && this._persona !== null) {
+          await this._answer(this._persona.hear(event));
+        }
+        await this._maybeCompleteClosingTurn();
       }
+      return;
     }
+    // Not one of the bot's RTVI messages, but activity on its side all the same.
+    this._stream.touch();
     if (frame instanceof _BotSegmentTranscribedFrame) {
       this._stream.botSegmentTranscribed();
       return;
     }
-    if (_BOT_FRAMES.some((cls) => frame instanceof cls)) {
-      return;
-    } else if (frame instanceof InterruptionFrame && this._persona === null) {
+    if (frame instanceof InterruptionFrame && this._persona === null) {
       return;
     } else if (frame instanceof LLMContextFrame) {
       // The aggregator handing the persona the bot's turn (audio mode).
+      if (this._persona?.hungUp) {
+        this._closingInference = frame;
+        await this._maybeCompleteClosingTurn();
+        return;
+      }
       await this._answer(frame);
       return;
     }
@@ -406,7 +405,22 @@ export class _BotFrameSink extends FrameProcessor {
     if (frame === null || this._persona === null || this._persona.hungUp) {
       return;
     }
+    // Noted before the push, so a reply can't finish before it is owed.
+    this._stream.personaAsked();
     await this.pushFrame(frame);
+  }
+
+  /** Mark the closing turn complete for the persona once the bot stopped speaking. */
+  protected async _maybeCompleteClosingTurn(): Promise<void> {
+    if (this._closingInference === null || this._stream.botSpeaking) {
+      return;
+    }
+    const frame = this._closingInference;
+    this._closingInference = null;
+    await this.pushFrame(
+      new UserTurnCompletionFrame({ kind: "complete", contextFrameId: frame.id }),
+      FrameDirection.UPSTREAM,
+    );
   }
 }
 
@@ -504,6 +518,7 @@ export class _PersonaTurnRelay extends FrameProcessor {
 
   /** Append what went out of the reply as a turn, then the end_call event held for it. */
   protected async _endReply(): Promise<void> {
+    this._stream.personaAnswered();
     if (this._spoken.length > 0) {
       await this._stream.append({ type: PERSONA_TURN_EVENT, text: this._spoken.join(" ") });
     }
@@ -570,12 +585,13 @@ export class EvalClientParams {
   }
 }
 
-/** The bot refused the connection, or closed it, before sending `bot-ready`. */
+/** The bot refused the connection, closed it before `bot-ready`, or can't carry the run's audio. */
 export class EvalBotUnavailableError extends Error {
   /**
    * The failure kind the run records: `connect_failed` when the bot refused
    * the connection, `closed_before_ready` when it closed the connection before
-   * `bot-ready`.
+   * `bot-ready`, `audio_unsupported` when its `bot-ready` reported that its
+   * transport is off for audio the run uses.
    */
   kind: string;
 
@@ -607,7 +623,7 @@ export interface EvalClientOptions {
   trace: EvalTrace;
   /** The `CachingTTSService` that synthesizes spoken user turns, or `null` for text mode. */
   userTts?: CachingTTSService | null;
-  /** The `STTService` that transcribes the bot's audio into the `response` event, or `null`. */
+  /** The `SegmentedSTTService` that transcribes the bot's audio into the `response` event, or `null`. */
   botStt?: STTService | null;
   /**
    * A simulation's `EvalPersona`, whose LLM rides in the pipeline and whose
@@ -642,7 +658,7 @@ export class EvalClient {
   protected _params: EvalClientParams;
   protected _sessionParams: EvalSessionParams;
   protected _userTts: CachingTTSService | null;
-  protected _botStt: STTService | null;
+  protected _botStt: SegmentedSTTService | null;
   protected _persona: EvalPersona | null;
   // The aggregator that turns the bot's transcribed speech into turns (audio
   // mode), kept so a send that talks over the bot can drop what it holds of
@@ -672,15 +688,25 @@ export class EvalClient {
    *
    * @param botUrl WebSocket URL of the bot's eval transport.
    * @param options See {@link EvalClientOptions}.
+   * @throws Error If `options.botStt` is not a `SegmentedSTTService`.
    */
   constructor(botUrl: string, options: EvalClientOptions) {
+    // Only a segmented STT's transcripts can be traced to when their audio
+    // began, which is how _BotSpeechGate tells the speech the user talked
+    // over from the bot's reply.
+    const botStt = options.botStt ?? null;
+    if (botStt !== null && !(botStt instanceof SegmentedSTTService)) {
+      throw new Error(
+        `The bot's speech must be transcribed by a SegmentedSTTService, and ${(botStt as object).constructor.name} is not one. Use the built-in moonshine or whisper, or have judge.transcription's factory return a SegmentedSTTService, such as DeepgramSegmentedSTTService, or pass one as botStt.`,
+      );
+    }
     this._botUrl = botUrl;
     this._stream = options.stream;
     this._trace = options.trace;
     this._params = options.params ?? new EvalClientParams();
     this._sessionParams = options.sessionParams ?? new EvalSessionParams();
     this._userTts = options.userTts ?? null;
-    this._botStt = options.botStt ?? null;
+    this._botStt = botStt;
     this._persona = options.persona ?? null;
   }
 
@@ -752,12 +778,24 @@ export class EvalClient {
     });
     this._worker = worker;
 
+    const botConnection: unknown[] = [transport.input(), transport.output()];
+
     worker.eventHandler("on_pipeline_error", async (_worker: PipelineWorker, frame: ErrorFrame) => {
-      // The transport connects as it starts, so a refused connection (an
-      // HTTP 403 for a spent token, nothing listening) surfaces here.
-      if (_isConnectError(frame.exception)) {
+      // An error before bot-ready ends the handshake. The transport connects
+      // to the bot as it starts, so a refused connection (an HTTP 403 for a
+      // spent token, nothing listening) surfaces here. Any other error is the
+      // harness's: a service failing, such as the caller's voice refused by
+      // its provider, or a bug in the harness's own transport code.
+      if (
+        frame.processor !== null &&
+        botConnection.includes(frame.processor) &&
+        _isConnectError(frame.exception)
+      ) {
         this._refuse("connect_failed", String(frame.exception));
+      } else {
+        this._refuse("error", String(frame.error));
       }
+      this._stream.harnessFailed(String(frame.error));
       await this._stream.append({ type: HARNESS_ERROR_EVENT, text: String(frame.error) });
     });
 
@@ -778,8 +816,9 @@ export class EvalClient {
    * A bot that never says ready is not a usable eval target, so this throws
    * instead of sending turns to a half-started bot.
    *
-   * @throws EvalBotUnavailableError If the bot refuses the connection or closes
-   *   it before sending `bot-ready`.
+   * @throws EvalBotUnavailableError If the bot refuses the connection, closes
+   *   it before sending `bot-ready`, or reports that its transport is off for
+   *   audio the run uses.
    * @throws TimeoutError If the bot never sends `bot-ready`.
    */
   async handshake(): Promise<void> {
@@ -1008,6 +1047,16 @@ export class EvalClient {
     this._persona.hangUp();
   }
 
+  /** Cancel a reply the persona's LLM is still writing, so none of it reaches the bot. */
+  async cutOffPersona(): Promise<void> {
+    if (this._sink === null) {
+      throw new Error("assertion failed: pipeline built before the persona replies");
+    }
+    if (this._stream.personaAskedAt !== null) {
+      await this._sink.inject(new InterruptionFrame());
+    }
+  }
+
   /**
    * Append the persona's `end_call` event once the reply that made the call has gone out.
    *
@@ -1032,10 +1081,40 @@ export class EvalClient {
     await sink.inject(new LLMConfigureOutputFrame({ skipTts: !this._params.userAudio }));
   }
 
+  /**
+   * Refuse the run if the bot reports its transport is off for audio the run uses.
+   *
+   * A transport that drops the caller's audio, or never sends the bot's,
+   * would otherwise pass for a bot ignoring the caller and use up the run's
+   * turn budget. A bot that reports nothing (`null`) runs unchecked.
+   */
+  protected _checkAudioSupport(capabilities: BotCapabilities | null): void {
+    if (this._sessionParams.audioSupportCheck === "off" || capabilities === null) {
+      return;
+    }
+    const off: string[] = [];
+    if (this.sendsUserAudio && capabilities.audioIn === false) {
+      off.push("receive the caller's audio (audio_in_enabled)");
+    }
+    if (this._params.botAudio && capabilities.audioOut === false) {
+      off.push("send its audio (audio_out_enabled)");
+    }
+    if (off.length > 0) {
+      this._refuse(
+        "audio_unsupported",
+        `The bot's eval transport is set not to ${off.join(" or ")}`,
+      );
+    }
+  }
+
   /** End the handshake with a refusal, unless it is already over. */
   protected _refuse(kind: string, reason: string): void {
     if (!this._handshakeOver.isSet()) {
       this._refusal = new EvalBotUnavailableError(kind, reason);
+      // A bot can greet as the run is torn down; the persona mustn't answer it.
+      if (this._persona !== null) {
+        this._persona.hangUp();
+      }
       this._handshakeOver.set();
     }
   }
@@ -1116,7 +1195,8 @@ export class EvalClient {
       recorder: this._recorder,
     });
 
-    transport.eventHandler("on_bot_ready", async () => {
+    transport.eventHandler("on_bot_ready", async (_transport: EvalClientTransport) => {
+      this._checkAudioSupport(_transport.botCapabilities);
       this._handshakeOver.set();
     });
 
@@ -1132,6 +1212,11 @@ export class EvalClient {
         // bot-starter turning away a session over the agent's limit.
         this._refuse("closed_before_ready", _closeDescription(websocket));
         this._stream.botEnded();
+        // The persona has nobody left to answer, so the sink marks the bot's
+        // last turn complete in its place.
+        if (this._persona !== null) {
+          this._persona.hangUp();
+        }
         await this._stream.append({ type: BOT_ENDED_EVENT });
       },
     );
@@ -1158,12 +1243,9 @@ export class EvalClient {
 
     const inbound: FrameProcessor[] = [transport.input()];
     if (botStt !== null) {
-      let starts: number[] | null = null;
-      if (botStt instanceof SegmentedSTTService) {
-        starts = [];
-        _tagBotSegments(botStt, starts);
-      }
-      this._botTurns = await this._botTurnAggregator(context);
+      const starts: number[] = [];
+      _tagBotSegments(botStt, starts);
+      this._botTurns = await this._botTurnAggregator(context, { persona: persona !== null });
       inbound.push(botStt, new _BotSpeechGate(this._stream, this._trace, starts), this._botTurns);
     }
 
@@ -1193,14 +1275,28 @@ export class EvalClient {
    *
    * Its turn hooks give the stream the timing of the bot's replies, and its
    * finished turn is the persona's next user message.
+   *
+   * @param context The context the aggregator writes the bot's turns to.
+   * @param options.persona Whether a persona answers the bot's turns (a simulation).
+   *   Its LLM then also judges whether the bot finished what it was saying:
+   *   smart turn hears a finished turn at the end of every sentence the bot's
+   *   TTS speaks, and the persona waits for the rest of a reply that reads
+   *   unfinished. Once it hangs up, the bot's report that it stopped speaking
+   *   decides instead (see `_BotFrameSink`).
    */
-  protected async _botTurnAggregator(context: LLMContext): Promise<LLMUserAggregator> {
+  protected async _botTurnAggregator(
+    context: LLMContext,
+    options: { persona: boolean },
+  ): Promise<LLMUserAggregator> {
+    const persona = options.persona;
     // Silero is an optional peer, imported only when the harness transcribes
     // the bot's speech.
     const { SileroVADAnalyzer } = await import("@pipedog/audio-silero/silero");
+    const strategies = persona ? new FilterIncompleteUserTurnStrategies() : null;
     const aggregator = new LLMUserAggregator(context, {
       params: new LLMUserAggregatorParams({
         vadAnalyzer: new SileroVADAnalyzer({ params: new VADParams({ stopSecs: 0.4 }) }),
+        userTurnStrategies: strategies,
       }),
     });
 
@@ -1208,8 +1304,8 @@ export class EvalClient {
     // bot's turn, so the response comes from the aggregated turn text here
     // (not from a frame at the sink). Transcripts of audio from before an
     // interrupting send never reach it (see _BotSpeechGate); the stream
-    // still holds a turn back until the bot's LLM has answered the send
-    // (see EvalEventStream.botTurnStopped).
+    // marks a turn stale until the bot's LLM has answered the send (see
+    // EvalEventStream.botTurnStopped).
     aggregator.eventHandler("on_user_turn_started", async () => {
       this._stream.botTurnStarted();
     });

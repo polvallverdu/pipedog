@@ -8,38 +8,46 @@
  * Tests for the Soniox TTS service.
  *
  * Porting notes:
- * - Upstream builds services with `SonioxTTSService.__new__` to skip
- *   `__init__`; a TypeScript class cannot skip its constructor, so these tests
- *   build a real service (`apiKey` only) and overwrite the same attributes.
- * - `monkeypatch.setattr` becomes assigning the instance property.
+ * - `monkeypatch.setattr("...websocket_connect", ...)` assigns the instance's `_websocketConnect`.
+ * - `asyncio.wait_for(..., timeout=5)` is `timeout(5, ...)`.
+ * - `await __aiter__` of the fake connection is an async iterator over its queue.
  */
 
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
+import { Queue, timeout } from "@pipedog/asyncio";
+import { SystemClock } from "@pipedog/core/clocks/system_clock";
 import {
-  AggregatedTextFrame,
   AggregatedTextProgressFrame,
   ErrorFrame,
   type Frame,
-  TextType,
+  InterruptionFrame,
+  LLMFullResponseEndFrame,
+  LLMFullResponseStartFrame,
+  LLMTextFrame,
+  TTSSpeakFrame,
   TTSStoppedFrame,
   TTSTextFrame,
+  TTSUpdateSettingsFrame,
 } from "@pipedog/core/frames/frames";
-import { TTSSettings } from "@pipedog/core/services/settings";
+import { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
+import { TextAggregationMode } from "@pipedog/core/services/tts_service";
 import { State } from "@pipedog/core/services/websocket_service";
+import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
 import { Language } from "@pipedog/core/transcriptions/language";
-import { AggregatedFrameSequencer } from "@pipedog/core/utils/context/aggregated_frame_sequencer";
-import { WordCompletionTracker } from "@pipedog/core/utils/context/word_completion_tracker";
+import { TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
 import { ErrorCategory } from "@pipedog/core/utils/errors";
 import { concatenateAggregatedText, TextPartForConcatenation } from "@pipedog/core/utils/string";
 import { languageToSonioxTtsLanguage, SonioxTTSService } from "../src/tts.ts";
 
 type Dict = Record<string, any>;
+type Replies = (streamId: string, text: string) => Dict[];
 
-function service(language: string | null): SonioxTTSService {
-  const s = new SonioxTTSService({ apiKey: "test-key" });
-  (s as any)._settings = new TTSSettings({ language });
-  (s as any)._partials = new Map();
-  return s;
+function frameProcessorSetup(taskManager: TaskManager): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    taskManager,
+  });
 }
 
 function timestamps(text: string, start = 0.0): Dict {
@@ -50,59 +58,267 @@ function timestamps(text: string, start = 0.0): Dict {
   };
 }
 
-test("test_soniox_english_characters_assemble_into_words", () => {
-  const s = service("en");
+function audio(streamId: string): Dict {
+  return {
+    stream_id: streamId,
+    audio: Buffer.from(new Uint8Array(480)).toString("base64"),
+  };
+}
 
-  expect(s._toWordTimes("s1", timestamps("Hi world. "))).toEqual([
+function terminated(streamId: string): Dict {
+  return { stream_id: streamId, terminated: true };
+}
+
+/** Audio, a timestamp for every character of `text` and the stream's end. */
+function spoken(streamId: string, text: string): Dict[] {
+  return [
+    audio(streamId),
+    { stream_id: streamId, timestamps: timestamps(`${text} `) },
+    terminated(streamId),
+  ];
+}
+
+/** Answer a finished stream with audio, the given timestamp chunks and its end. */
+function replyingInChunks(...chunks: Dict[]): Replies {
+  return (streamId, _text) => [
+    audio(streamId),
+    ...chunks.map((chunk) => ({ stream_id: streamId, timestamps: chunk })),
+    terminated(streamId),
+  ];
+}
+
+function streamNotFound(streamId: string): Dict {
+  return {
+    stream_id: streamId,
+    error_code: 400,
+    error_type: "invalid_stream_state",
+    error_message: `Stream ${streamId} not found. Send a start message first.`,
+  };
+}
+
+interface FakeSonioxOptions {
+  greeting?: Dict[];
+  onTextEnd?: Replies;
+  onCancel?: (streamId: string) => Dict[];
+}
+
+/**
+ * A Soniox TTS connection that records what the service sends and answers it.
+ *
+ * `greeting` is sent as soon as the connection opens. When a stream ends
+ * (`text_end`), `onTextEnd(streamId, text)` gives the messages to send back,
+ * and when one is cancelled, `onCancel(streamId)` does.
+ */
+class FakeSoniox {
+  state: State = State.OPEN;
+  sent: Dict[] = [];
+  #onTextEnd: Replies;
+  #onCancel: (streamId: string) => Dict[];
+  #texts = new Map<string, string>();
+  #incoming = new Queue<string | null>();
+
+  constructor(options: FakeSonioxOptions = {}) {
+    this.#onTextEnd = options.onTextEnd ?? spoken;
+    this.#onCancel = options.onCancel ?? (() => []);
+    this.#reply(options.greeting ?? []);
+  }
+
+  #reply(messages: Dict[]): void {
+    for (const message of messages) {
+      this.#incoming.putNowait(JSON.stringify(message));
+    }
+  }
+
+  async send(data: string): Promise<void> {
+    const message = JSON.parse(data) as Dict;
+    this.sent.push(message);
+    const streamId = message.stream_id;
+    if ("text" in message) {
+      this.#texts.set(streamId, (this.#texts.get(streamId) ?? "") + message.text);
+    }
+    if (message.text_end) {
+      this.#reply(this.#onTextEnd(streamId, this.#texts.get(streamId) ?? ""));
+    }
+    if (message.cancel) {
+      this.#reply(this.#onCancel(streamId));
+    }
+  }
+
+  async ping(): Promise<void> {}
+
+  async close(): Promise<void> {
+    this.state = State.CLOSED;
+    this.#incoming.putNowait(null);
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<string, void, unknown> {
+    for (;;) {
+      const message = await this.#incoming.get();
+      if (message === null) return;
+      yield message;
+    }
+  }
+}
+
+class FailingSoniox extends FakeSoniox {
+  override async send(_data: string): Promise<void> {
+    throw new ConnectionError("socket closed");
+  }
+}
+
+class ConnectionError extends Error {
+  override name = "ConnectionError";
+}
+
+class TimeoutErr extends Error {
+  override name = "TimeoutError";
+}
+
+/** Have the service connect to `connections`, one per connection it opens. */
+function connectTo(service: SonioxTTSService, ...connections: FakeSoniox[]): void {
+  const pending = [...connections];
+  service._websocketConnect = async () =>
+    (pending.length > 1 ? pending.shift() : pending[0]) as never;
+}
+
+interface RunOptions extends FakeSonioxOptions {
+  language?: string;
+  textAggregationMode?: TextAggregationMode | null;
+}
+
+async function run(
+  frames: Frame[],
+  options: RunOptions = {},
+): Promise<[Frame[], Frame[], FakeSoniox]> {
+  const { language = "en", textAggregationMode = null, ...fakeOptions } = options;
+  const fake = new FakeSoniox(fakeOptions);
+  const service = new SonioxTTSService({
+    apiKey: "test-key",
+    settings: new SonioxTTSService.Settings({ language }),
+    textAggregationMode,
+  });
+  connectTo(service, fake);
+  const [down, up] = await timeout(5, () => runTest(service, { framesToSend: frames }));
+  return [down, up, fake];
+}
+
+function words(frames: Frame[]): TTSTextFrame[] {
+  return frames.filter((frame): frame is TTSTextFrame => frame instanceof TTSTextFrame);
+}
+
+/** Each word with its start, in seconds after the first word's. */
+function wordTimes(frames: Frame[]): [string, number][] {
+  const ws = words(frames);
+  const first = ws.length ? (ws[0]!.pts ?? 0) : 0;
+  return ws.map((word) => [word.text, Math.round(((word.pts ?? 0) - first) / 1e8) / 10]);
+}
+
+function errors(frames: Frame[]): ErrorFrame[] {
+  return frames.filter((frame): frame is ErrorFrame => frame instanceof ErrorFrame);
+}
+
+function speak(text: string): TTSSpeakFrame {
+  return new TTSSpeakFrame({ text });
+}
+
+test("test_soniox_english_characters_assemble_into_words", async () => {
+  const [down] = await run([speak("Hi world.")]);
+
+  expect(wordTimes(down)).toEqual([
     ["Hi", 0.0],
     ["world.", 0.3],
   ]);
 });
 
-test("test_soniox_english_partial_word_carries_across_messages", () => {
-  const s = service("en");
+test("test_soniox_audio_tag_is_one_word_with_its_spaces", async () => {
+  const [down] = await run([speak("7. [neutral][long pause] Hi")]);
 
-  expect(s._toWordTimes("s1", timestamps("Hel"))).toEqual([]);
-  expect(s._toWordTimes("s1", timestamps("lo you ", 0.3))).toEqual([
+  expect(words(down).map((word) => word.text)).toEqual(["7.", "[neutral][long pause]", "Hi"]);
+});
+
+test("test_soniox_stressed_word_is_reported_without_its_asterisks", async () => {
+  const [down] = await run([speak("*Really* good")]);
+
+  expect(wordTimes(down)).toEqual([
+    ["Really", 0.0],
+    ["good", 0.8],
+  ]);
+});
+
+test("test_soniox_english_partial_word_carries_across_messages", async () => {
+  const [down] = await run([speak("Hello you")], {
+    onTextEnd: replyingInChunks(timestamps("Hel"), timestamps("lo you ", 0.3)),
+  });
+
+  expect(wordTimes(down)).toEqual([
     ["Hello", 0.0],
     ["you", 0.6],
   ]);
 });
 
-test("test_soniox_english_final_partial_word_is_buffered_for_terminated", () => {
-  const s = service("en");
+test("test_soniox_english_final_partial_word_is_reported_when_the_stream_ends", async () => {
+  // No trailing space closes "you", so it is held until Soniox sends `terminated`.
+  const [down] = await run([speak("Hi you")], {
+    onTextEnd: replyingInChunks(timestamps("Hi you")),
+  });
 
-  expect(s._toWordTimes("s1", timestamps("Hi you"))).toEqual([["Hi", 0.0]]);
-  // The receive loop flushes this buffered word when Soniox sends `terminated`.
-  expect((s as any)._partials.get("s1")).toEqual(["you", 0.3]);
+  expect(wordTimes(down)).toEqual([
+    ["Hi", 0.0],
+    ["you", 0.3],
+  ]);
 });
 
-test("test_soniox_streams_buffer_partial_words_independently", () => {
-  const s = service("en");
+test("test_soniox_streams_buffer_partial_words_independently", async () => {
+  const finished: string[] = [];
 
-  s._toWordTimes("s1", timestamps("Hel"));
-  s._toWordTimes("s2", timestamps("wor", 1.0));
+  function interleaved(streamId: string, _text: string): Dict[] {
+    finished.push(streamId);
+    if (finished.length < 2) return [];
+    const [first, second] = finished as [string, string];
 
-  expect((s as any)._partials.get("s1")).toEqual(["Hel", 0.0]);
-  expect((s as any)._partials.get("s2")).toEqual(["wor", 1.0]);
+    const stamps = (id: string, text: string, start: number): Dict => ({
+      stream_id: id,
+      timestamps: timestamps(text, start),
+    });
 
-  expect(s._toWordTimes("s1", timestamps("lo ", 0.3))).toEqual([["Hello", 0.0]]);
-  expect(s._toWordTimes("s2", timestamps("ld ", 1.3))).toEqual([["world", 1.0]]);
+    return [
+      audio(first),
+      audio(second),
+      stamps(first, "Hel", 0.0),
+      stamps(second, "wor", 1.0),
+      stamps(first, "lo ", 0.3),
+      stamps(second, "ld ", 1.3),
+      terminated(first),
+      terminated(second),
+    ];
+  }
+
+  const [down] = await run([speak("Hello"), speak("world")], { onTextEnd: interleaved });
+
+  expect(finished.length).toBe(2);
+  expect(wordTimes(down)).toEqual([
+    ["Hello", 0.0],
+    ["world", 1.0],
+  ]);
 });
 
-test("test_soniox_timestamp_length_mismatch_returns_empty", () => {
-  const s = service("en");
+test("test_soniox_timestamp_length_mismatch_is_dropped", async () => {
+  const [down] = await run([speak("Hi there")], {
+    onTextEnd: replyingInChunks(
+      { characters: ["H", "i"], character_start_times_seconds: [0.0] },
+      timestamps(" there ", 0.2),
+    ),
+  });
 
-  expect(
-    s._toWordTimes("s1", { characters: ["H", "i"], character_start_times_seconds: [0.0] }),
-  ).toEqual([]);
-  expect((s as any)._partials.has("s1")).toBe(false);
+  // The mismatched message times no word, so "Hi" goes out with the next one.
+  expect(words(down).map((word) => word.text)).toEqual(["Hi there"]);
 });
 
-test("test_soniox_japanese_timestamps_emit_per_character", () => {
-  const s = service("ja");
+test("test_soniox_japanese_timestamps_emit_per_character", async () => {
+  const [down] = await run([speak("こんにちは、私")], { language: "ja" });
 
-  expect(s._toWordTimes("s1", timestamps("こんにちは、私"))).toEqual([
+  const ws = words(down);
+  expect(wordTimes(down)).toEqual([
     ["こ", 0.0],
     ["ん", 0.1],
     ["に", 0.2],
@@ -110,13 +326,24 @@ test("test_soniox_japanese_timestamps_emit_per_character", () => {
     ["は", 0.4],
     ["私", 0.6],
   ]);
-  expect((s as any)._partials.has("s1")).toBe(false);
+  expect(ws.every((word) => word.includesInterFrameSpaces)).toBe(true);
+  expect(
+    concatenateAggregatedText(
+      ws.map(
+        (word) =>
+          new TextPartForConcatenation({
+            text: word.text,
+            includesInterPartSpaces: word.includesInterFrameSpaces,
+          }),
+      ),
+    ),
+  ).toBe("こんにちは私");
 });
 
-test("test_soniox_chinese_timestamps_emit_per_character", () => {
-  const s = service("zh");
+test("test_soniox_chinese_timestamps_emit_per_character", async () => {
+  const [down] = await run([speak("你好，世界。")], { language: "zh" });
 
-  expect(s._toWordTimes("s1", timestamps("你好，世界。"))).toEqual([
+  expect(wordTimes(down)).toEqual([
     ["你", 0.0],
     ["好", 0.1],
     ["世", 0.3],
@@ -124,207 +351,154 @@ test("test_soniox_chinese_timestamps_emit_per_character", () => {
   ]);
 });
 
-test("test_soniox_japanese_tokens_concatenate_without_spaces", () => {
-  const s = service("ja");
-  const tokens = s._toWordTimes("s1", timestamps("こんにちは、私"));
-
-  const includesInterFrameSpaces = s._isChineseOrJapaneseLanguage();
-  expect(
-    concatenateAggregatedText(
-      tokens.map(
-        ([word]) =>
-          new TextPartForConcatenation({
-            text: word,
-            includesInterPartSpaces: includesInterFrameSpaces,
-          }),
-      ),
-    ),
-  ).toBe("こんにちは私");
-});
-
-test("test_soniox_japanese_punctuation_recovered_by_word_tracker", () => {
-  // CJK tokens drop punctuation (isalnum filter), which is safe: the frame
-  // sequencer's WordCompletionTracker matches tokens by alphanumeric content
-  // only and commits spans of the original text, sweeping adjacent punctuation
-  // into each consumed span.
+test("test_soniox_japanese_punctuation_recovered_in_the_progress", async () => {
+  // Per-character words skip punctuation, and the progress frames still cover
+  // the whole text, punctuation included.
   const text = "こんにちは、私はAIです。";
-  const s = service("ja");
-  const tokens = s._toWordTimes("s1", timestamps(text));
+  const [down] = await run([speak(text)], { language: "ja" });
 
-  const tracker = new WordCompletionTracker(text);
-  let complete = false;
-  for (const [word] of tokens) {
-    complete = tracker.addWordAndCheckComplete(word);
-  }
-
-  expect(complete).toBe(true);
-  expect(tracker.getAccumulatedUserFacingText()).toBe(text);
+  const progress = down.filter(
+    (frame): frame is AggregatedTextProgressFrame => frame instanceof AggregatedTextProgressFrame,
+  );
+  expect(progress[progress.length - 1]!.accumulatedText).toBe(text);
 });
 
-describe("TestSonioxUpdateSettingsFinalizesOldContext", () => {
-  // A mid-reply voice/model/language/speed change re-mints the turn context. The
-  // old context's still-pending sentence must be finalized first, or the
-  // already-heard prefix's word-timestamps land on no slot and drop from the
-  // transcript.
-
-  async function servicePendingPrefix(oldCtx: string) {
-    const s = new SonioxTTSService({
-      apiKey: "test-key",
-      settings: new SonioxTTSService.Settings({
-        model: "tts-rt-v2",
-        voice: "Adrian",
-        language: Language.EN,
-        speed: null,
-      }),
-    });
-    const svc = s as any;
-    // Applying a settings delta reports the service usable again.
-    svc._isUsable = true;
-    svc._expressionFormatter = null;
-    // Real streaming sequencer with a mid-sentence prefix pending on the turn ctx.
-    const seq = new AggregatedFrameSequencer({ name: s.name, streaming: true });
-    svc._aggregatedFrameSequencer = seq;
-    svc._turnContextId = oldCtx;
-    for (const token of ["Hi", " there"]) {
-      const frame = new AggregatedTextFrame({
-        text: token,
-        textType: TextType.SENTENCE,
-        rawText: token,
-      });
-      await seq.registerSpoken(frame, oldCtx, token, true);
-    }
-    expect((seq as any)._slots).toEqual([]); // nothing promoted: sentence has no boundary yet
-
-    const pushed: Frame[] = [];
-    const state: { flushed: string | null } = { flushed: null };
-    svc._pushSequencerFrames = async (frames: Frame[], _contextId: string | null) => {
-      pushed.push(...frames);
-    };
-    svc.flushAudio = async (contextId: string | null = null) => {
-      state.flushed = contextId;
-    };
-    svc.audioContextAvailable = (_contextId: string) => true;
-    svc.createContextId = () => "ctx-new";
-    return { s, svc, seq, pushed, state };
-  }
-
-  test("test_voice_change_finalizes_and_rescues_prefix", async () => {
-    const oldCtx = "ctx-old";
-    const { svc, seq, pushed, state } = await servicePendingPrefix(oldCtx);
-
-    await svc._updateSettings(new SonioxTTSService.Settings({ voice: "Emma" }));
-
-    // The old context's pending sentence was force-promoted into a real slot.
-    const slots = (seq as any)._slots;
-    expect(slots.map((sl: Dict) => sl.frame.text)).toEqual(["Hi there"]);
-    expect(slots[0].contextId).toBe(oldCtx);
-    expect(pushed.some((f) => f instanceof AggregatedTextFrame && f.text === "Hi there")).toBe(
-      true,
+for (const [id, makeDelta] of [
+  ["voice", () => new SonioxTTSService.Settings({ voice: "Emma" })],
+  ["speed", () => new SonioxTTSService.Settings({ speed: 1.2 })],
+] as const) {
+  test(`test_soniox_settings_change_finalizes_the_pending_sentence[${id}]`, async () => {
+    // A mid-reply change opens a new stream for the rest of the reply. The old
+    // stream's pending sentence is finalized first, so the words Soniox times
+    // for it still reach the transcript.
+    const delta = makeDelta();
+    const [down, , fake] = await run(
+      [
+        new LLMFullResponseStartFrame(),
+        new LLMTextFrame({ text: "Hi" }),
+        new LLMTextFrame({ text: " there" }),
+        new SleepFrame({ sleep: 0.1 }),
+        new TTSUpdateSettingsFrame({ delta }),
+        new LLMTextFrame({ text: " Bye." }),
+        new LLMFullResponseEndFrame(),
+      ],
+      { textAggregationMode: TextAggregationMode.TOKEN },
     );
-    expect(state.flushed).toBe(oldCtx);
-    expect(svc._turnContextId).toBe("ctx-new");
 
-    // A word-timestamp for the flushed prefix (on the OLD context) still finds
-    // the promoted slot and emits a progress frame.
-    const result = seq.processWord("Hi", 10, oldCtx);
-    expect(result.some((f) => f instanceof TTSTextFrame && f.text === "Hi")).toBe(true);
-    const progress = result.filter((f) => f instanceof AggregatedTextProgressFrame);
-    expect(progress).toHaveLength(1);
-    expect((progress[0] as AggregatedTextProgressFrame).accumulatedText).toBe("Hi");
+    const configs = fake.sent.filter((message) => "model" in message);
+    const old = configs[0]!.stream_id;
+    const fresh = configs[1]!.stream_id;
+    expect(old).not.toBe(fresh);
+    expect(fake.sent).toContainEqual({ text: "", text_end: true, stream_id: old });
+    if (delta.voice === "Emma") {
+      expect(configs[1]!.voice).toBe("Emma");
+    } else {
+      expect(configs[1]!.speed).toBe(1.2);
+    }
+
+    const oldWords = words(down)
+      .filter((word) => word.contextId === old)
+      .map((word) => word.text);
+    expect(oldWords).toEqual(["Hi", "there"]);
+    const oldProgress = down
+      .filter(
+        (frame): frame is AggregatedTextProgressFrame =>
+          frame instanceof AggregatedTextProgressFrame && frame.contextId === old,
+      )
+      .map((frame) => frame.accumulatedText);
+    expect(oldProgress).toEqual(["Hi", "Hi there"]);
   });
-
-  test("test_speed_change_also_finalizes", async () => {
-    // Soniox additionally re-mints on a speed change, so it must finalize too.
-    const oldCtx = "ctx-old";
-    const { svc, seq } = await servicePendingPrefix(oldCtx);
-
-    await svc._updateSettings(new SonioxTTSService.Settings({ speed: 1.2 }));
-
-    expect((seq as any)._slots.map((sl: Dict) => sl.frame.text)).toEqual(["Hi there"]);
-    expect(svc._turnContextId).toBe("ctx-new");
-  });
-});
-
-class FakeWebsocket {
-  state: State = State.OPEN;
-  sent: Dict[] = [];
-
-  async send(message: string): Promise<void> {
-    this.sent.push(JSON.parse(message));
-  }
 }
 
 test("test_soniox_run_tts_configures_a_stream_it_has_not_opened", async () => {
   // A stream ID first seen on this connection (e.g. after a reconnect) must
   // be configured before its text, or Soniox rejects it.
-  const s = new SonioxTTSService({ apiKey: "test-key" });
-  const ws = new FakeWebsocket();
-  s._websocket = ws as any;
-
-  for await (const _ of s.runTts("Hello.", "stream-1")) {
-    // drain
-  }
-  for await (const _ of s.runTts("Again.", "stream-1")) {
-    // drain
-  }
-
-  const sent = ws.sent;
-  expect(sent.map((m) => m.stream_id)).toEqual(["stream-1", "stream-1", "stream-1"]);
-  expect(sent[0]).not.toHaveProperty("text");
-  expect(sent.slice(1).map((m) => m.text)).toEqual(["Hello.", "Again."]);
-});
-
-class FakeReceivingWebsocket extends FakeWebsocket {
-  _messages: Dict[];
-
-  constructor(messages: Dict[]) {
-    super();
-    this._messages = messages;
-  }
-
-  async *[Symbol.asyncIterator](): AsyncGenerator<string, void, unknown> {
-    for (const message of this._messages) {
-      yield JSON.stringify(message);
+  const fake = new FakeSoniox({ onTextEnd: () => [] });
+  const service = new SonioxTTSService({ apiKey: "test-key" });
+  connectTo(service, fake);
+  const manager = new TaskManager();
+  await service.setup(frameProcessorSetup(manager));
+  try {
+    for await (const _ of service.runTts("Hello.", "stream-1")) {
+      // drain
+    }
+    for await (const _ of service.runTts("Again.", "stream-1")) {
+      // drain
+    }
+  } finally {
+    await service.cleanup();
+    for (const task of [...manager.currentTasks()]) {
+      await manager.cancelTask(task);
     }
   }
-}
+
+  expect(fake.sent.map((m) => m.stream_id)).toEqual(["stream-1", "stream-1", "stream-1"]);
+  expect(fake.sent[0]).not.toHaveProperty("text");
+  expect(fake.sent.slice(1).map((m) => m.text)).toEqual(["Hello.", "Again."]);
+});
 
 test("test_soniox_error_code_sets_category", async () => {
-  const s = new SonioxTTSService({ apiKey: "test-key" });
-  const categories: (ErrorCategory | null)[] = [];
+  const [, up] = await run([new SleepFrame({ sleep: 0.2 })], {
+    greeting: [
+      { error_code: 402, error_type: "organization_balance_exhausted" },
+      { error_code: 401, error_type: "unauthorized" },
+      { error_code: "oops" },
+    ],
+  });
 
-  (s as any).pushError = async (_msg: string, options: Dict = {}) => {
-    categories.push(options.category ?? null);
-  };
-  s._websocket = new FakeReceivingWebsocket([
-    { error_code: 402, error_type: "organization_balance_exhausted" },
-    { error_code: 401, error_type: "unauthorized" },
-    { error_code: "oops" },
-  ]) as any;
+  expect(errors(up).map((error) => error.category)).toEqual([
+    ErrorCategory.QUOTA,
+    ErrorCategory.AUTHENTICATION,
+    ErrorCategory.UNKNOWN,
+  ]);
+});
 
-  await s._receiveMessages();
+test("test_soniox_cancel_crossing_the_stream_end_is_not_an_error", async () => {
+  // The stream ends on Soniox's side as the interruption cancels it: Soniox's
+  // `terminated` is on its way, and the cancel then finds no stream.
+  const [, up, fake] = await run(
+    [
+      new LLMFullResponseStartFrame(),
+      new LLMTextFrame({ text: "Hello." }),
+      new SleepFrame({ sleep: 0.1 }),
+      new InterruptionFrame(),
+      new SleepFrame({ sleep: 0.1 }),
+    ],
+    {
+      textAggregationMode: TextAggregationMode.TOKEN,
+      onTextEnd: () => [],
+      onCancel: (streamId) => [terminated(streamId), streamNotFound(streamId)],
+    },
+  );
 
-  expect(categories).toEqual([ErrorCategory.QUOTA, ErrorCategory.AUTHENTICATION, null]);
+  const streamId = fake.sent[0]!.stream_id;
+  expect(fake.sent).toContainEqual({ stream_id: streamId, cancel: true });
+  expect(errors(up)).toEqual([]);
+});
+
+test("test_soniox_stream_not_found_for_a_stream_not_cancelled_is_an_error", async () => {
+  const [, up] = await run([new SleepFrame({ sleep: 0.2 })], {
+    greeting: [streamNotFound("stream-1")],
+  });
+
+  expect(errors(up).map((error) => error.category)).toEqual([ErrorCategory.INVALID_REQUEST]);
 });
 
 test("test_soniox_run_tts_send_failure_yields_error_with_exception", async () => {
-  class FailingWebsocket extends FakeWebsocket {
-    override async send(_message: string): Promise<void> {
-      throw new ConnectionError("socket closed");
-    }
-  }
-  class ConnectionError extends Error {
-    override name = "ConnectionError";
-  }
-
-  const s = new SonioxTTSService({ apiKey: "test-key" });
-  s._websocket = new FailingWebsocket() as any;
-  (s as any)._connect = async () => {};
-  (s as any)._disconnect = async () => {};
-
+  const service = new SonioxTTSService({ apiKey: "test-key" });
+  connectTo(service, new FailingSoniox(), new FakeSoniox());
+  const manager = new TaskManager();
+  await service.setup(frameProcessorSetup(manager));
   const frames: Frame[] = [];
-  for await (const frame of s.runTts("Hello.", "stream-1")) {
-    if (frame !== null) frames.push(frame);
+  try {
+    for await (const frame of service.runTts("Hello.", "stream-1")) {
+      if (frame !== null) frames.push(frame);
+    }
+  } finally {
+    await service.cleanup();
+    for (const task of [...manager.currentTasks()]) {
+      await manager.cancelTask(task);
+    }
   }
 
   expect(frames[0]).toBeInstanceOf(ErrorFrame);
@@ -332,25 +506,17 @@ test("test_soniox_run_tts_send_failure_yields_error_with_exception", async () =>
   expect(frames[1]).toBeInstanceOf(TTSStoppedFrame);
 });
 
-test("test_soniox_run_tts_connect_failure_yields_error_with_exception", async () => {
-  const s = new SonioxTTSService({ apiKey: "test-key" });
-  s._websocket = null;
-
-  class TimeoutErr extends Error {
-    override name = "TimeoutError";
-  }
-  (s as any)._connect = async () => {
+test("test_soniox_connect_failure_reports_error_with_exception", async () => {
+  const service = new SonioxTTSService({ apiKey: "test-key" });
+  service._websocketConnect = async () => {
     throw new TimeoutErr("no answer");
   };
 
-  const frames: Frame[] = [];
-  for await (const frame of s.runTts("Hello.", "stream-1")) {
-    if (frame !== null) frames.push(frame);
-  }
+  const [, up] = await timeout(5, () => runTest(service, { framesToSend: [speak("Hello.")] }));
 
-  expect(frames).toHaveLength(1);
-  expect(frames[0]).toBeInstanceOf(ErrorFrame);
-  expect((frames[0] as ErrorFrame).exception).toBeInstanceOf(TimeoutErr);
+  // The first error is the connection failing as the service starts, and it
+  // carries the exception that failed it.
+  expect(errors(up)[0]!.exception).toBeInstanceOf(TimeoutErr);
 });
 
 for (const language of [Language.NB, Language.NB_NO]) {

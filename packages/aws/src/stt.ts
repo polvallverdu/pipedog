@@ -35,7 +35,6 @@ import {
   ErrorFrame,
   type Frame,
   InterimTranscriptionFrame,
-  TranscriptionFrame,
 } from "@pipedog/core/frames/frames";
 import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import { STTSettings, type STTSettingsOptions } from "@pipedog/core/services/settings";
@@ -64,6 +63,16 @@ function errorMessage(e: unknown): string {
 export interface AWSTranscribeSTTSettingsOptions extends STTSettingsOptions {
   /** How stable interim results should be (`"high"`, `"medium"` or `"low"`). */
   partialResultsStability?: "high" | "medium" | "low" | NotGiven;
+  /** Enable speaker diarization. */
+  showSpeakerLabel?: boolean | NotGiven;
+  /** Format string for diarized speaker runs. */
+  speakerFormat?: string | null | NotGiven;
+  /** Languages AWS chooses among to identify the spoken language. */
+  languageOptions?: Language[] | null | NotGiven;
+  /** Identify the language of each segment. */
+  identifyMultipleLanguages?: boolean | NotGiven;
+  /** The most likely of `languageOptions`. */
+  preferredLanguage?: Language | null | NotGiven;
 }
 
 /**
@@ -74,9 +83,40 @@ export interface AWSTranscribeSTTSettingsOptions extends STTSettingsOptions {
  *   fastest. AWS binds this to a connection, so updating it at runtime
  *   triggers a reconnect. See
  *   https://docs.aws.amazon.com/transcribe/latest/dg/streaming.html#streaming-partial-result-stabilization.
+ * - `showSpeakerLabel`: Enable speaker diarization. Each contiguous speaker
+ *   run of a final result is emitted as its own frame with AWS's speaker
+ *   label (`"0"`, `"1"`, ...) as `speaker.label`. Interim results are not
+ *   labelled. Updating it at runtime triggers a reconnect.
+ * - `speakerFormat`: Optional format string for diarized speaker runs. Use
+ *   `{speaker}` for the speaker label, `{text}` for the transcript text, and
+ *   `{speaker_number}` for the speaker's order of first appearance in the
+ *   session (`1`, `2`, ...), e.g. `"{speaker}: {text}"`. If `null`, transcript
+ *   text is not modified. Applied locally, so changing it does not reconnect.
+ * - `languageOptions`: Languages AWS chooses among to identify the spoken
+ *   language: at least two, one locale per language (`Language.EN_US` and
+ *   `Language.EN_GB` can't both be listed), and AWS recommends no more than
+ *   five. When set, any configured `language` is ignored and each
+ *   transcription frame carries whichever language AWS identified. Updating it
+ *   at runtime triggers a reconnect. See
+ *   https://docs.aws.amazon.com/transcribe/latest/dg/lang-id-stream.html.
+ *   Defaults to `null`, which means "use `language` (or its default)".
+ * - `identifyMultipleLanguages`: Identify the language of each segment, for
+ *   speakers who switch languages mid-conversation. Turning it on requires
+ *   `languageOptions`. Updating it at runtime triggers a reconnect.
+ * - `preferredLanguage`: The most likely of `languageOptions`, which helps AWS
+ *   identify the language sooner. Setting it requires `languageOptions`.
+ *   Updating it at runtime triggers a reconnect.
  */
 export class AWSTranscribeSTTSettings extends STTSettings {
   partialResultsStability: "high" | "medium" | "low" | NotGiven = NOT_GIVEN;
+  showSpeakerLabel: boolean | NotGiven = NOT_GIVEN;
+  speakerFormat: string | null | NotGiven = NOT_GIVEN;
+  languageOptions: Language[] | null | NotGiven = NOT_GIVEN;
+  identifyMultipleLanguages: boolean | NotGiven = NOT_GIVEN;
+  preferredLanguage: Language | null | NotGiven = NOT_GIVEN;
+
+  /** Fields applied locally to transcripts: changing them needs no reconnect. */
+  static readonly LOCAL_FIELDS: ReadonlySet<string> = new Set(["speakerFormat"]);
 
   constructor(options: AWSTranscribeSTTSettingsOptions = {}) {
     super(options);
@@ -373,7 +413,6 @@ export class AWSTranscribeSTTService extends WebsocketSTTService {
 
   protected _mediaEncoding: string;
   protected _numberOfChannels: number;
-  protected _showSpeakerLabel: boolean;
   protected _enableChannelIdentification: boolean;
   protected _awsSession: AWSSession;
   protected _endpointUrl: string | null;
@@ -410,6 +449,7 @@ export class AWSTranscribeSTTService extends WebsocketSTTService {
    *   transcript in seconds. Override for your deployment. See
    *   https://github.com/pipecat-ai/stt-benchmark
    *   Other options are passed to the parent STTService class.
+   * @throws Error If the language identification settings conflict.
    */
   constructor(options: AWSTranscribeSTTServiceOptions = {}) {
     // 1. Initialize default_settings with hardcoded defaults
@@ -417,6 +457,11 @@ export class AWSTranscribeSTTService extends WebsocketSTTService {
       model: null,
       language: Language.EN,
       partialResultsStability: "high",
+      showSpeakerLabel: false,
+      speakerFormat: null,
+      languageOptions: null,
+      identifyMultipleLanguages: false,
+      preferredLanguage: null,
     });
 
     // 2. Apply settings delta (canonical API, always wins)
@@ -431,11 +476,11 @@ export class AWSTranscribeSTTService extends WebsocketSTTService {
         options.ttfsP99Latency === undefined ? AWS_TRANSCRIBE_TTFS_P99 : options.ttfsP99Latency,
       settings: defaultSettings,
     });
+    this._validateLanguageIdentification(this._settings);
 
     // Init-only connection config (not runtime-updatable).
     this._mediaEncoding = "linear16";
     this._numberOfChannels = 1;
-    this._showSpeakerLabel = false;
     this._enableChannelIdentification = false;
 
     // Explicit or environment keys. Without them, each connection is signed
@@ -463,6 +508,15 @@ export class AWSTranscribeSTTService extends WebsocketSTTService {
   }
 
   /**
+   * Get the rate audio is sent at, 16000 Hz unless the input is at 8000 or 16000 Hz.
+   *
+   * @returns The sample rate in Hz.
+   */
+  override get sendSampleRate(): number {
+    return this.sampleRate === 8000 || this.sampleRate === 16000 ? this.sampleRate : 16000;
+  }
+
+  /**
    * Convert internal encoding format to AWS Transcribe format.
    *
    * @param encoding Internal encoding format string.
@@ -475,11 +529,45 @@ export class AWSTranscribeSTTService extends WebsocketSTTService {
     return encodingMap[encoding] ?? encoding;
   }
 
-  /** Apply a settings delta and reconnect if anything changed. */
+  /**
+   * Return a diarized alternative's `[word, speaker]` pairs, or `null`.
+   *
+   * Punctuation items carry no speaker; they stay in the transcript and end
+   * up in the run of the word before them.
+   */
+  protected _speakerWords(alternative: Dict): [string, unknown][] | null {
+    if (!this._settings.showSpeakerLabel) {
+      return null;
+    }
+    return ((alternative.Items ?? []) as Dict[])
+      .filter((item) => item.Type === "pronunciation")
+      .map((item): [string, unknown] => [item.Content ?? "", item.Speaker ?? null]);
+  }
+
+  /**
+   * Apply a settings delta and reconnect if a connection setting changed.
+   *
+   * A delta whose language identification settings conflict is rejected
+   * whole, with a non-fatal error, and the current settings stay in effect.
+   */
   protected override async _updateSettings(delta: STTSettings): Promise<Record<string, unknown>> {
+    const candidate = this._settings.copy();
+    candidate.applyUpdate(delta as AWSTranscribeSTTSettings);
+    try {
+      this._validateLanguageIdentification(candidate);
+    } catch (e) {
+      rethrowIfCancelled(e);
+      await this.pushError(`AWS Transcribe settings update rejected: ${errorMessage(e)}`, {
+        exception: e,
+        category: ErrorCategory.APPLICATION,
+      });
+      return {};
+    }
+
     const changed = await super._updateSettings(delta);
 
-    if (Object.keys(changed).length > 0 && this._websocket) {
+    const local = (this.constructor as typeof AWSTranscribeSTTService).Settings.LOCAL_FIELDS;
+    if (Object.keys(changed).some((k) => !local.has(k)) && this._websocket) {
       await this._disconnect();
       await this._connect();
     }
@@ -631,18 +719,10 @@ export class AWSTranscribeSTTService extends WebsocketSTTService {
 
       logger.debug("Connecting to AWS Transcribe WebSocket");
 
-      const languageCode = assertGiven(this._settings.language);
-      if (!languageCode) {
-        throw new Error(`Unsupported language: ${languageCode}`);
-      }
-
-      // Validate sample rate — AWS Transcribe only supports 8000 or 16000 Hz
-      let connectSampleRate = this.sampleRate;
-      if (connectSampleRate !== 8000 && connectSampleRate !== 16000) {
-        logger.warning(
-          `AWS Transcribe only supports 8000 Hz or 16000 Hz sample rates. Converting from ${connectSampleRate} Hz to 16000 Hz.`,
+      if (this.sendSampleRate !== this.sampleRate) {
+        logger.debug(
+          `${this} resampling audio from ${this.sampleRate} Hz to ${this.sendSampleRate} Hz for AWS Transcribe`,
         );
-        connectSampleRate = 16000;
       }
 
       // Add required headers
@@ -655,13 +735,13 @@ export class AWSTranscribeSTTService extends WebsocketSTTService {
       let presignedUrl = await getPresignedUrl({
         region,
         credentials: await this._signingCredentials(),
-        languageCode: String(languageCode),
+        ...this._languageParams(),
         mediaEncoding: this.getServiceEncoding(this._mediaEncoding), // Convert to AWS format
-        sampleRate: connectSampleRate,
+        sampleRate: this.sendSampleRate,
         numberOfChannels: this._numberOfChannels,
         enablePartialResultsStabilization: true,
         partialResultsStability: assertGiven(this._settings.partialResultsStability),
-        showSpeakerLabel: this._showSpeakerLabel,
+        showSpeakerLabel: assertGiven(this._settings.showSpeakerLabel),
         enableChannelIdentification: this._enableChannelIdentification,
       });
       if (this._endpointUrl) {
@@ -705,15 +785,102 @@ export class AWSTranscribeSTTService extends WebsocketSTTService {
     }
   }
 
+  /** Presigned URL parameters for the configured language or language identification. */
+  protected _languageParams(): {
+    languageCode?: string;
+    identifyLanguage?: boolean;
+    identifyMultipleLanguages?: boolean;
+    languageOptions?: string[];
+    preferredLanguage?: string | null;
+  } {
+    const languageOptions = assertGiven(this._settings.languageOptions);
+    if (!languageOptions || languageOptions.length === 0) {
+      const languageCode = assertGiven(this._settings.language);
+      if (!languageCode) {
+        throw new Error(`Unsupported language: ${languageCode}`);
+      }
+      return { languageCode: String(languageCode) };
+    }
+
+    const identifyMultipleLanguages = assertGiven(this._settings.identifyMultipleLanguages);
+    const preferredLanguage = assertGiven(this._settings.preferredLanguage);
+    return {
+      identifyLanguage: !identifyMultipleLanguages,
+      identifyMultipleLanguages,
+      languageOptions: this._languageOptionCodes(languageOptions),
+      preferredLanguage: preferredLanguage
+        ? this.languageToServiceLanguage(preferredLanguage)
+        : null,
+    };
+  }
+
+  /**
+   * AWS codes for `languageOptions`, each listed once.
+   *
+   * Different languages can resolve to one code (`Language.EN` and
+   * `Language.EN_US` are both `en-US`), and AWS rejects a repeated code.
+   */
+  protected _languageOptionCodes(languageOptions: Language[]): string[] {
+    return [...new Set(languageOptions.map((l) => this.languageToServiceLanguage(l)))];
+  }
+
+  /**
+   * Throw if the language identification settings conflict.
+   *
+   * AWS rejects a conflict only once connected, so it would fail the
+   * connection and every reconnect after it. AWS's rule of one locale per
+   * language is left to AWS: some locales sharing a prefix, such as `zh-CN`
+   * and `zh-HK`, are different languages to it.
+   */
+  protected _validateLanguageIdentification(settings: AWSTranscribeSTTSettings): void {
+    const languageOptions = assertGiven(settings.languageOptions);
+    const preferredLanguage = assertGiven(settings.preferredLanguage);
+    if (!languageOptions || languageOptions.length === 0) {
+      if (assertGiven(settings.identifyMultipleLanguages)) {
+        throw new Error("identify_multiple_languages requires language_options");
+      }
+      if (preferredLanguage !== null && preferredLanguage !== undefined) {
+        throw new Error("preferred_language requires language_options");
+      }
+      return;
+    }
+
+    const codes = this._languageOptionCodes(languageOptions);
+    if (codes.length < 2) {
+      throw new Error("language_options needs at least two languages");
+    }
+    if (
+      preferredLanguage !== null &&
+      preferredLanguage !== undefined &&
+      !codes.includes(this.languageToServiceLanguage(preferredLanguage))
+    ) {
+      throw new Error("preferred_language must be one of language_options");
+    }
+  }
+
+  /**
+   * The language of a result: the one AWS identified, or the configured one.
+   *
+   * Either may be an AWS code string; `Language` is a string enum, so
+   * downstream handles both.
+   */
+  protected _resultLanguage(result: Dict): Language | null {
+    const languageOptions = assertGiven(this._settings.languageOptions);
+    if (languageOptions && languageOptions.length > 0) {
+      return (result.LanguageCode ?? null) as Language | null;
+    }
+    return assertGiven(this._settings.language) as Language | null;
+  }
+
   /**
    * Convert internal language enum to AWS Transcribe language code.
    *
    * Source: https://docs.aws.amazon.com/transcribe/latest/dg/supported-languages.html
    *
    * @param language Internal language enumeration value.
-   * @returns AWS Transcribe compatible language code, or null if unsupported.
+   * @returns AWS Transcribe compatible language code.
    */
-  override languageToServiceLanguage(language: Language): string | null {
+  override languageToServiceLanguage(language: Language): string {
     return resolveLanguage(language, LANGUAGE_MAP, false);
   }
 
@@ -759,20 +926,16 @@ export class AWSTranscribeSTTService extends WebsocketSTTService {
               const isFinal = !(result.IsPartial ?? true);
 
               if (transcript) {
-                const language = assertGiven(this._settings.language) as Language | null;
+                const language = this._resultLanguage(result);
                 if (isFinal) {
+                  const runs = this._diarizedRuns(
+                    transcript,
+                    this._speakerWords(alternatives[0] as Dict),
+                  );
                   // Report usage before the transcription frame so tracing
                   // can attach it to the STT span the frame closes.
                   await this.emitSttUsageMetrics();
-                  await this.pushFrame(
-                    new TranscriptionFrame({
-                      text: transcript,
-                      userId: this._userId,
-                      timestamp: timeNowIso8601(),
-                      language,
-                      result,
-                    }),
-                  );
+                  await this._pushTranscriptionRuns(runs, { language, result });
                   await this._handleTranscription(transcript, isFinal, language);
                 } else {
                   await this.pushFrame(

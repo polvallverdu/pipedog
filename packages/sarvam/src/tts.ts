@@ -12,22 +12,23 @@
  *
  * **Model Variants:**
  *
- * - **bulbul:v3** (default): Sarvam's current TTS model, with temperature control
- *   - Does NOT support: pitch, loudness
- *   - Supports: pace (0.5-2.0), temperature (0.01-1.0)
+ * - **bulbul:v3**: Sarvam's previous default TTS model
+ *   - Supports: pace (0.5-2.0), pitch (-0.5-0.5), loudness (0.1-2.5),
+ *     temperature (0.01-1.0)
  *   - Default sample rate: 24000 Hz
  *   - Preprocessing is always enabled
  *   - Speakers: shubh (default), aditya, ritu, priya, neha, rahul, pooja, rohan,
  *     simran, kavya, amit, dev, ishita, shreya, ratan, varun, manan, sumit, roopa,
- *     kabir, aayan, ashutosh, advait
+ *     kabir, aayan, ashutosh, advait, anand, tanya, tarun, sunny, mani, gokul,
+ *     vijay, shruti, suhani, mohit, kavitha, rehan, soham, rupali
  *
- * - **bulbul:v4-flash**: Low-latency TTS model
- *   - Supports: pitch, loudness, pace (0.5-2.0)
- *   - Does NOT support: temperature
+ * - **bulbul:v4-flash** (default): The TTS model Sarvam recommends
+ *   - Supports: pace (0.5-2.0), pitch (-0.5-0.5), loudness (0.1-2.5),
+ *     temperature (0.01-1.0)
  *   - Default sample rate: 24000 Hz
  *   - Preprocessing is always enabled
- *   - Speakers: its own catalogue, listed in Sarvam's docs; the bulbul:v3 names
- *     are not accepted
+ *   - Speakers: shubh_en_narration_gentle (default), and the rest of its own
+ *     catalogue, listed in Sarvam's docs; the bulbul:v3 names are not accepted
  *
  * See https://docs.sarvam.ai/api-reference-docs/text-to-speech/stream for full
  * API details.
@@ -83,12 +84,12 @@ function errorMessage(e: unknown): string {
  * Available Sarvam TTS models.
  *
  * - `BULBUL_V3_BETA`: Pre-GA tag of the v3 model.
- * - `BULBUL_V3`: Current TTS model, with temperature control. Does NOT support
- *   pitch/loudness. Pace range 0.5-2.0. Default sample rate 24000 Hz.
- *   Preprocessing is always enabled.
+ * - `BULBUL_V3`: Current TTS model. Supports pitch, loudness and temperature.
+ *   Pace range 0.5-2.0. Default sample rate 24000 Hz. Preprocessing is always
+ *   enabled.
  * - `BULBUL_V4_FLASH`: Low-latency TTS model, with its own speaker catalogue.
- *   Supports pitch/loudness. Pace range 0.5-2.0. Does NOT support temperature.
- *   Default sample rate 24000 Hz. Preprocessing is always enabled.
+ *   Supports pitch, loudness and temperature. Pace range 0.5-2.0. Default
+ *   sample rate 24000 Hz. Preprocessing is always enabled.
  *
  * Upstream's deprecated `BULBUL_V2` is not ported.
  */
@@ -128,6 +129,20 @@ export const SarvamTTSSpeakerV3 = {
   SHUBH: "shubh",
   ASHUTOSH: "ashutosh",
   ADVAIT: "advait",
+  ANAND: "anand",
+  TANYA: "tanya",
+  TARUN: "tarun",
+  SUNNY: "sunny",
+  MANI: "mani",
+  GOKUL: "gokul",
+  VIJAY: "vijay",
+  SHRUTI: "shruti",
+  SUHANI: "suhani",
+  MOHIT: "mohit",
+  KAVITHA: "kavitha",
+  REHAN: "rehan",
+  SOHAM: "soham",
+  RUPALI: "rupali",
   AMELIA: "amelia",
   SOPHIA: "sophia",
 } as const;
@@ -178,8 +193,8 @@ export class TTSModelConfig {
 
 export const TTS_MODEL_CONFIGS: Readonly<Record<string, TTSModelConfig>> = {
   "bulbul:v3-beta": new TTSModelConfig({
-    supportsPitch: false,
-    supportsLoudness: false,
+    supportsPitch: true,
+    supportsLoudness: true,
     supportsTemperature: true,
     defaultSampleRate: 24000,
     defaultSpeaker: "shubh",
@@ -188,8 +203,8 @@ export const TTS_MODEL_CONFIGS: Readonly<Record<string, TTSModelConfig>> = {
     speakers: Object.values(SarvamTTSSpeakerV3),
   }),
   "bulbul:v3": new TTSModelConfig({
-    supportsPitch: false,
-    supportsLoudness: false,
+    supportsPitch: true,
+    supportsLoudness: true,
     supportsTemperature: true,
     defaultSampleRate: 24000,
     defaultSpeaker: "shubh",
@@ -200,7 +215,7 @@ export const TTS_MODEL_CONFIGS: Readonly<Record<string, TTSModelConfig>> = {
   "bulbul:v4-flash": new TTSModelConfig({
     supportsPitch: true,
     supportsLoudness: true,
-    supportsTemperature: false,
+    supportsTemperature: true,
     defaultSampleRate: 24000,
     defaultSpeaker: "shubh_en_narration_gentle",
     paceRange: [0.5, 2.0],
@@ -230,6 +245,29 @@ export function getSpeakersForModel(model: string): string[] {
   }
   // Default to v3 speakers for unknown models
   return [...TTS_MODEL_CONFIGS["bulbul:v3"]!.speakers];
+}
+
+// bulbul:v4-flash shares no voice name with bulbul:v3 and refuses every v3 voice.
+const BULBUL_V3_SPEAKERS: ReadonlySet<string> = new Set(Object.values(SarvamTTSSpeakerV3));
+
+/**
+ * Pick the model for a service built without one.
+ *
+ * bulbul:v4-flash is the default, but it refuses a bulbul:v3 voice, so an app
+ * that set only a v3 voice (as before v4-flash became the default) stays on
+ * bulbul:v3 rather than failing at its first sentence.
+ */
+function defaultModelForVoice(voice: unknown): string {
+  if (typeof voice === "string" && BULBUL_V3_SPEAKERS.has(voice)) {
+    logger.warning(
+      `Voice '${voice}' is a bulbul:v3 voice and no model was set, so using ` +
+        `bulbul:v3 rather than the default bulbul:v4-flash, which refuses it. ` +
+        `Set Settings({ model: "bulbul:v3" }) to silence this warning, or pick a ` +
+        `bulbul:v4-flash voice to move to bulbul:v4-flash.`,
+    );
+    return SarvamTTSModel.BULBUL_V3;
+  }
+  return SarvamTTSModel.BULBUL_V4_FLASH;
 }
 
 /**
@@ -277,22 +315,24 @@ export interface SarvamHttpTTSSettingsOptions extends TTSSettingsOptions {
   enablePreprocessing?: boolean | null | NotGiven;
   /** Speech pace multiplier, 0.5 to 2.0. Defaults to 1.0. */
   pace?: number | null | NotGiven;
-  /**
-   * Voice pitch adjustment. Defaults to 0.0. Supported by bulbul:v4-flash;
-   * ignored by bulbul:v3.
-   */
+  /** Voice pitch adjustment, -0.5 to 0.5. Defaults to 0.0. */
   pitch?: number | null | NotGiven;
-  /**
-   * Volume multiplier. Defaults to 1.0. Supported by bulbul:v4-flash; ignored
-   * by bulbul:v3.
-   */
+  /** Volume multiplier, 0.1 to 2.5. Defaults to 1.0. */
   loudness?: number | null | NotGiven;
   /**
    * Controls output randomness (0.01 to 1.0). Lower values = more
-   * deterministic, higher = more random. Defaults to 0.6. Supported by
-   * bulbul:v3; ignored by bulbul:v4-flash.
+   * deterministic, higher = more random. Defaults to 0.6.
    */
   temperature?: number | null | NotGiven;
+  /**
+   * ID of a pronunciation dictionary to apply during synthesis. Create
+   * dictionaries with Sarvam's `/text-to-speech/pronunciation-dictionary`
+   * endpoints. Defaults to null (no dictionary). Supported by bulbul:v3 and
+   * bulbul:v4-flash. An unknown ID fails the utterance with
+   * `SarvamHttpTTSService`; with `SarvamTTSService` it is reported as an error
+   * and synthesis continues without the dictionary.
+   */
+  dictId?: string | null | NotGiven;
 }
 
 /** Settings for SarvamHttpTTSService. See `SarvamHttpTTSSettingsOptions`. */
@@ -302,6 +342,15 @@ export class SarvamHttpTTSSettings extends TTSSettings {
   pitch: number | null | NotGiven = NOT_GIVEN;
   loudness: number | null | NotGiven = NOT_GIVEN;
   temperature: number | null | NotGiven = NOT_GIVEN;
+  dictId: string | null | NotGiven = NOT_GIVEN;
+
+  static override _aliases: Record<string, string> = {
+    ...TTSSettings._aliases,
+    speaker: "voice",
+    target_language_code: "language",
+    // The option name as TypeScript callers write it.
+    targetLanguageCode: "language",
+  };
 
   constructor(options: SarvamHttpTTSSettingsOptions = {}) {
     super(options);
@@ -331,8 +380,6 @@ export class SarvamTTSSettings extends SarvamHttpTTSSettings {
   minBufferSize: number | null | NotGiven = NOT_GIVEN;
   maxChunkLength: number | null | NotGiven = NOT_GIVEN;
 
-  static override _aliases: Record<string, string> = { target_language_code: "language" };
-
   constructor(options: SarvamTTSSettingsOptions = {}) {
     super(options);
     this._assignOptions(options);
@@ -348,6 +395,11 @@ function prepareSettings(
   userSettings: SarvamHttpTTSSettings | null | undefined,
   sampleRate: number | null | undefined,
 ): { config: TTSModelConfig; sampleRate: number; model: string } {
+  // With no model set, a bulbul:v3 voice keeps bulbul:v3
+  if (userSettings === null || userSettings === undefined || !isGiven(userSettings.model)) {
+    defaultSettings.model = defaultModelForVoice(defaultSettings.voice);
+  }
+
   // Get model configuration (validates model exists)
   const resolvedModel = assertGiven(defaultSettings.model);
   const config = modelConfig(resolvedModel);
@@ -420,14 +472,18 @@ export interface SarvamHttpTTSServiceOptions extends TTSServiceOptions {
  *
  * **Models:**
  *
- * - **bulbul:v3** (default): no pitch/loudness (ignored), pace 0.5 to 2.0,
+ * - **bulbul:v3**: pace 0.5 to 2.0, pitch -0.5 to 0.5, loudness 0.1 to 2.5,
  *   temperature 0.01 to 1.0, 24000 Hz, preprocessing always enabled.
- * - **bulbul:v4-flash**: pitch, loudness and pace (0.5 to 2.0); no temperature
- *   (ignored); 24000 Hz; its own speaker catalogue.
+ * - **bulbul:v4-flash** (default): the same four controls as bulbul:v3, over
+ *   the same ranges; 24000 Hz; preprocessing always enabled; speakers:
+ *   shubh_en_narration_gentle (default) and the rest of its own catalogue,
+ *   listed in Sarvam's docs (the bulbul:v3 names are not accepted).
+ *
+ * The previous model, bulbul:v2, is deprecated: Sarvam's API rejects it.
  *
  * @example
  * ```ts
- * // Using bulbul:v3 (default) with temperature control
+ * // Using bulbul:v3 with temperature control
  * const tts = new SarvamHttpTTSService({
  *   apiKey: "your-api-key",
  *   settings: new SarvamHttpTTSService.Settings({
@@ -459,13 +515,13 @@ export class SarvamHttpTTSService extends TTSService {
    * @param options.apiKey Sarvam AI API subscription key.
    * @param options.baseUrl Sarvam AI API base URL. Defaults to
    *   "https://api.sarvam.ai".
-   * @param options.sampleRate Audio sample rate in Hz (8000, 16000, 22050,
-   *   24000, and, for bulbul:v3, 32000, 44100, 48000). If null, uses the
-   *   model-specific default.
+   * @param options.sampleRate Audio sample rate in Hz: 8000, 16000, 22050,
+   *   24000, 32000, 44100 or 48000, on both bulbul:v3 and bulbul:v4-flash. If
+   *   null, uses the model-specific default.
    * @param options.fetch `fetch` used for HTTP requests (upstream: a shared
    *   aiohttp session).
    * @param options.settings Runtime-updatable settings. Its given fields
-   *   override the defaults (model "bulbul:v3", voice "shubh", language
+   *   override the defaults (model "bulbul:v4-flash", voice "shubh_en_narration_gentle", language
    *   "en-IN").
    *   Other options are passed to `TTSService`.
    */
@@ -474,14 +530,15 @@ export class SarvamHttpTTSService extends TTSService {
 
     // 1. Initialize default_settings with hardcoded defaults
     const defaultSettings = new cls.Settings({
-      model: "bulbul:v3",
-      voice: "shubh",
+      model: "bulbul:v4-flash",
+      voice: "shubh_en_narration_gentle",
       language: "en-IN",
       enablePreprocessing: false,
       pace: 1.0,
       pitch: null,
       loudness: null,
       temperature: null,
+      dictId: null,
     });
 
     // 2. Apply settings delta (canonical API, always wins)
@@ -577,6 +634,9 @@ export class SarvamHttpTTSService extends TTSService {
         payload.temperature =
           this._settings.temperature !== null ? this._settings.temperature : 0.6;
       }
+      if (this._settings.dictId !== null) {
+        payload.dict_id = this._settings.dictId;
+      }
 
       const headers = {
         "api-subscription-key": this._apiKey,
@@ -667,7 +727,7 @@ export interface SarvamTTSServiceOptions extends InterruptibleTTSServiceOptions 
  *
  * @example
  * ```ts
- * // Using bulbul:v3 (default) with temperature control
+ * // Using bulbul:v3 with temperature control
  * const tts = new SarvamTTSService({
  *   apiKey: "your-api-key",
  *   settings: new SarvamTTSService.Settings({
@@ -708,7 +768,7 @@ export class SarvamTTSService extends InterruptibleTTSService {
    * @param options.sampleRate Output audio sample rate in Hz (8000, 16000,
    *   22050, 24000). If null, uses the model-specific default.
    * @param options.settings Runtime-updatable settings. Its given fields
-   *   override the defaults (model "bulbul:v3", voice "shubh", language
+   *   override the defaults (model "bulbul:v4-flash", voice "shubh_en_narration_gentle", language
    *   "en-IN", min buffer 50, max chunk length 150).
    *   Other options are passed to `InterruptibleTTSService`.
    *
@@ -719,8 +779,8 @@ export class SarvamTTSService extends InterruptibleTTSService {
 
     // 1. Initialize default_settings with hardcoded defaults
     const defaultSettings = new cls.Settings({
-      model: "bulbul:v3",
-      voice: "shubh",
+      model: "bulbul:v4-flash",
+      voice: "shubh_en_narration_gentle",
       language: "en-IN",
       enablePreprocessing: false,
       minBufferSize: 50,
@@ -729,6 +789,7 @@ export class SarvamTTSService extends InterruptibleTTSService {
       pitch: null,
       loudness: null,
       temperature: null,
+      dictId: null,
     });
 
     // Init-only audio format fields (not runtime-updatable)
@@ -931,6 +992,9 @@ export class SarvamTTSService extends InterruptibleTTSService {
     if (this._config.supportsTemperature && this._settings.temperature !== null) {
       configData.temperature = this._settings.temperature;
     }
+    if (this._settings.dictId !== null) {
+      configData.dict_id = this._settings.dictId;
+    }
     logger.debug(`Config being sent is ${pyJsonDumps(configData)}`);
     const configMessage = { type: "config", data: configData };
 
@@ -976,9 +1040,6 @@ export class SarvamTTSService extends InterruptibleTTSService {
         const msg = pyJsonLoads(message) as Dict;
         const contextId = this.getActiveAudioContextId();
         if (msg.type === "audio") {
-          const requestId = msg.data?.request_id ?? "N/A";
-          logger.trace(`TTS request_id=${requestId}, context_id=${contextId}`);
-
           // Check for interruption before processing audio
           await this.stopTtfbMetrics();
           const audio = base64ToBytes(msg.data.audio);
@@ -1000,7 +1061,13 @@ export class SarvamTTSService extends InterruptibleTTSService {
           }
         } else if (msg.type === "error") {
           const errorMsg: string = msg.data.message;
-          await this.pushError(`TTS Error: ${errorMsg}`);
+          await this.stopAllMetrics();
+          let error = `TTS Error: ${errorMsg}`;
+          const errRequestId = msg.data.request_id;
+          if (errRequestId) {
+            error += ` (request ID: ${errRequestId})`;
+          }
+          await this.pushError(error);
 
           // If it's a timeout error, the connection might need to be reset
           if (
@@ -1009,10 +1076,12 @@ export class SarvamTTSService extends InterruptibleTTSService {
           ) {
             logger.warning("Connection timeout detected, service may need restart");
           }
-          await this.appendToAudioContext(
-            contextId,
-            new ErrorFrame({ error: `TTS Error: ${errorMsg}` }),
-          );
+
+          // No more audio is coming for the active context, so end it now
+          // rather than waiting on stop_frame_timeout_s.
+          if (contextId && this.audioContextAvailable(contextId)) {
+            await this.removeAudioContext(contextId);
+          }
         }
       }
     }

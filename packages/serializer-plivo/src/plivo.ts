@@ -8,20 +8,18 @@
 
 import { abortable, currentSignal, rethrowIfCancelled } from "@pipedog/asyncio";
 import { KeypadEntry } from "@pipedog/core/audio/dtmf/types";
-import type { BaseAudioResampler } from "@pipedog/core/audio/resamplers/base_audio_resampler";
-import { createStreamResampler, pcmToUlaw, ulawToPcm } from "@pipedog/core/audio/utils";
+import { pcmToUlaw, ulawToPcm } from "@pipedog/core/audio/g711";
 import {
-  AudioRawFrame,
   CancelFrame,
   EndFrame,
   type Frame,
   InputAudioRawFrame,
   InputDTMFFrame,
   InterruptionFrame,
+  OutputAudioRawFrame,
   OutputTransportMessageFrame,
   OutputTransportMessageUrgentFrame,
 } from "@pipedog/core/frames/frames";
-import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import {
   FrameSerializer,
   FrameSerializerInputParams,
@@ -34,10 +32,6 @@ import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps as jsonDumps, pyJsonLoads, pyNumberRepr } from "@pipedog/core/utils/py_json";
 
 export interface PlivoFrameSerializerInputParamsOptions extends FrameSerializerInputParamsOptions {
-  /** Sample rate used by Plivo, defaults to 8000 Hz. */
-  plivoSampleRate?: number;
-  /** Optional override for pipeline input sample rate. */
-  sampleRate?: number | null;
   /** Whether to automatically terminate call on EndFrame. */
   autoHangUp?: boolean;
 }
@@ -45,20 +39,21 @@ export interface PlivoFrameSerializerInputParamsOptions extends FrameSerializerI
 /**
  * Configuration parameters for PlivoFrameSerializer.
  *
- * - `plivoSampleRate`: Sample rate used by Plivo, defaults to 8000 Hz.
- * - `sampleRate`: Optional override for pipeline input sample rate.
+ * - `audioInSampleRate`: Sample rate of the audio Plivo sends, defaults to 8000 Hz.
+ * - `audioOutSampleRate`: Sample rate of the audio sent to Plivo, defaults to 8000 Hz.
  * - `autoHangUp`: Whether to automatically terminate call on EndFrame.
  * - `ignoreRtviMessages`: Inherited from base FrameSerializer, defaults to true.
  */
+// Upstream's deprecated `plivo_sample_rate` and `sample_rate` are not ported.
 export class PlivoFrameSerializerInputParams extends FrameSerializerInputParams {
-  plivoSampleRate: number;
-  sampleRate: number | null;
   autoHangUp: boolean;
 
   constructor(options: PlivoFrameSerializerInputParamsOptions = {}) {
-    super(options);
-    this.plivoSampleRate = options.plivoSampleRate ?? 8000;
-    this.sampleRate = options.sampleRate ?? null;
+    super({
+      ...options,
+      audioInSampleRate: options.audioInSampleRate ?? 8000,
+      audioOutSampleRate: options.audioOutSampleRate ?? 8000,
+    });
     this.autoHangUp = options.autoHangUp ?? true;
   }
 }
@@ -125,10 +120,6 @@ export class PlivoFrameSerializer extends FrameSerializer {
   protected _callId: string | null;
   protected _authId: string | null;
   protected _authToken: string | null;
-  protected _plivoSampleRate: number;
-  protected _sampleRate: number;
-  protected _inputResampler: BaseAudioResampler;
-  protected _outputResampler: BaseAudioResampler;
   protected _hangupAttempted: boolean;
 
   /**
@@ -142,7 +133,7 @@ export class PlivoFrameSerializer extends FrameSerializer {
    * @throws Error If auto hang-up is on and credentials are missing.
    */
   constructor(options: PlivoFrameSerializerOptions) {
-    const params = options.params || new PlivoFrameSerializerInputParams();
+    const params = options.params ?? new PlivoFrameSerializerInputParams();
     super({ ...options, params });
     this._params = params;
 
@@ -171,26 +162,7 @@ export class PlivoFrameSerializer extends FrameSerializer {
     this._authId = options.authId ?? null;
     this._authToken = options.authToken ?? null;
 
-    this._plivoSampleRate = this._params.plivoSampleRate;
-    this._sampleRate = 0; // Pipeline input rate
-
-    this._inputResampler = createStreamResampler({
-      clearAfterSecs: this._params.resamplerClearAfterSecs,
-    });
-    this._outputResampler = createStreamResampler({
-      clearAfterSecs: this._params.resamplerClearAfterSecs,
-    });
     this._hangupAttempted = false;
-  }
-
-  /**
-   * Sets up the serializer with pipeline configuration.
-   *
-   * @param setup Configuration object containing setup parameters.
-   */
-  override async setup(setup: FrameProcessorSetup | unknown): Promise<void> {
-    // `||` on purpose: upstream uses Python `or`, so a 0 sample rate falls through.
-    this._sampleRate = this._params.sampleRate || (setup as FrameProcessorSetup).audioInSampleRate;
   }
 
   /**
@@ -200,9 +172,9 @@ export class PlivoFrameSerializer extends FrameSerializer {
    * For EndFrames, initiates call termination if `autoHangUp` is enabled.
    *
    * @param frame The Pipecat frame to serialize.
-   * @returns Serialized data as string or bytes, or null if the frame isn't handled.
+   * @returns The payloads to send, or an empty list if the frame isn't handled.
    */
-  async serialize(frame: Frame): Promise<SerializedData | null> {
+  async serialize(frame: Frame): Promise<SerializedData[]> {
     if (
       this._params.autoHangUp &&
       !this._hangupAttempted &&
@@ -210,49 +182,40 @@ export class PlivoFrameSerializer extends FrameSerializer {
     ) {
       this._hangupAttempted = true;
       await this._hangUpCall();
-      return null;
+      return [];
     } else if (frame instanceof InterruptionFrame) {
+      await this._resetAudioOut();
       const answer = { event: "clearAudio", streamId: this._streamId };
-      return jsonDumps(answer);
-    } else if (frame instanceof AudioRawFrame) {
-      const data = frame.audio;
-
-      // Output: Convert PCM at frame's rate to 8kHz μ-law for Plivo
-      const serializedData = await pcmToUlaw(
-        data,
-        frame.sampleRate,
-        this._plivoSampleRate,
-        this._outputResampler,
-      );
-      if (serializedData == null || serializedData.length === 0) {
-        // Ignoring in case we don't have audio
-        return null;
+      return [jsonDumps(answer)];
+    } else if (frame instanceof OutputAudioRawFrame) {
+      const data = await this._resampleAudioOut(frame);
+      if (data.length === 0) {
+        return [];
       }
 
-      const payload = bytesToBase64(serializedData);
+      const payload = bytesToBase64(pcmToUlaw(data));
       const answer = {
         event: "playAudio",
         media: {
           contentType: "audio/x-mulaw",
-          sampleRate: this._plivoSampleRate,
+          sampleRate: this._params.audioOutSampleRate,
           payload,
         },
         streamId: this._streamId,
       };
 
-      return jsonDumps(answer);
+      return [jsonDumps(answer)];
     } else if (
       frame instanceof OutputTransportMessageFrame ||
       frame instanceof OutputTransportMessageUrgentFrame
     ) {
       if (this.shouldIgnoreFrame(frame)) {
-        return null;
+        return [];
       }
-      return jsonDumps(frame.message);
+      return [jsonDumps(frame.message)];
     }
 
-    // Return None for unhandled frames
-    return null;
+    return [];
   }
 
   /** Hang up the Plivo call using Plivo's REST API. */
@@ -301,9 +264,9 @@ export class PlivoFrameSerializer extends FrameSerializer {
    * Handles conversion of Plivo media events to appropriate Pipecat frames.
    *
    * @param data The raw WebSocket data from Plivo.
-   * @returns A Pipecat frame corresponding to the Plivo event, or null if unhandled.
+   * @returns The Pipecat frame for the Plivo event, or an empty list if unhandled.
    */
-  async deserialize(data: SerializedData): Promise<Frame | null> {
+  async deserialize(data: SerializedData): Promise<Frame[]> {
     let message: unknown;
     try {
       const text = typeof data === "string" ? data : new TextDecoder().decode(data);
@@ -311,7 +274,7 @@ export class PlivoFrameSerializer extends FrameSerializer {
     } catch (e) {
       rethrowIfCancelled(e);
       logger.warning(`Failed to parse JSON message: ${String(data)}`);
-      return null;
+      return [];
     }
 
     // `dictGet` raises on a non-dict, as upstream's `.get()` does.
@@ -322,29 +285,17 @@ export class PlivoFrameSerializer extends FrameSerializer {
       const payloadBase64 = dictGet(media, "payload") as string | null;
 
       if (!payloadBase64) {
-        return null;
+        return [];
       }
 
       const payload = base64ToBytes(payloadBase64);
 
-      // Input: Convert Plivo's 8kHz μ-law to PCM at pipeline input rate
-      const deserializedData = await ulawToPcm(
-        payload,
-        this._plivoSampleRate,
-        this._sampleRate,
-        this._inputResampler,
-      );
-      if (deserializedData == null || deserializedData.length === 0) {
-        // Ignoring in case we don't have audio
-        return null;
+      const audio = await this._resampleAudioIn(ulawToPcm(payload));
+      if (audio.length === 0) {
+        return [];
       }
 
-      const audioFrame = new InputAudioRawFrame({
-        audio: deserializedData,
-        numChannels: 1,
-        sampleRate: this._sampleRate,
-      });
-      return audioFrame;
+      return [new InputAudioRawFrame({ audio, numChannels: 1, sampleRate: this._sampleRate })];
     } else if (event === "dtmf") {
       const dtmfData = dictGet(message, "dtmf", {});
       const digit = dictGet(dtmfData, "digit");
@@ -352,14 +303,13 @@ export class PlivoFrameSerializer extends FrameSerializer {
         if (typeof digit !== "string" || !KEYPAD_VALUES.includes(digit)) {
           // Handle case where string doesn't match any enum value
           logger.warning(`Invalid DTMF digit received: ${pyStr(digit)}`);
-          return null;
+          return [];
         }
-        return new InputDTMFFrame({ button: digit as KeypadEntry });
+        return [new InputDTMFFrame({ button: digit as KeypadEntry })];
       }
-      return null;
-    } else {
-      return null;
     }
+
+    return [];
   }
 }
 

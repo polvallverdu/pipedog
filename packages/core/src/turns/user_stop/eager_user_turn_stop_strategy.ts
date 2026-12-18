@@ -11,11 +11,13 @@ import {
   EagerTranscriptionFrame,
   type Frame,
   ProposedUserStartedSpeakingFrame,
+  TranscriptionFrame,
   UserStartedSpeakingFrame,
   UserTurnResponseCancelFrame,
   VADUserStartedSpeakingFrame,
 } from "../../frames/frames.ts";
 import { logger } from "../../utils/logger.ts";
+import { concatenateAggregatedText, TextPartForConcatenation } from "../../utils/string.ts";
 import { UserTurnSpeculation } from "../types.ts";
 import type { ReportUserTurnStoppedOptions } from "./base_user_turn_stop_strategy.ts";
 import { type EagerMatchPolicy, NormalizedMatch } from "./eager_match_policy.ts";
@@ -49,6 +51,13 @@ export interface EagerUserTurnStopStrategyOptions extends ExternalUserTurnStopSt
  * strategy starts generating a response on that prediction, so the gap between
  * it and the committed end of turn is spent generating rather than waiting.
  *
+ * A prediction covers the speech since the service last committed a
+ * transcript, and is checked against the transcript committed after it. A
+ * turn held open across several commits, such as by
+ * `LLMTurnCompletionUserTurnStopStrategy`, predicts each in turn, and the
+ * user aggregator puts any earlier transcripts the context doesn't hold yet
+ * ahead of it.
+ *
  * The prediction can be wrong in three ways, and each withdraws the response:
  *
  * - the user resumes speaking, and the service withdraws the eager end of turn
@@ -76,6 +85,9 @@ export class EagerUserTurnStopStrategy extends ExternalUserTurnStopStrategy {
   // The speculation this turn's end confirmed. Other stop strategies may
   // still be deciding, and a stop asked for again confirms it again.
   protected _confirmed: UserTurnSpeculation | null = null;
+  // Transcripts committed since the last eager end of turn, which its
+  // prediction is checked against.
+  protected _committedParts: TextPartForConcatenation[] = [];
 
   constructor(options: EagerUserTurnStopStrategyOptions = {}) {
     super(options);
@@ -86,6 +98,12 @@ export class EagerUserTurnStopStrategy extends ExternalUserTurnStopStrategy {
   /** The policy deciding whether a speculative response still applies. */
   get matchPolicy(): EagerMatchPolicy {
     return this._matchPolicy;
+  }
+
+  /** Cleanup the strategy, stopping the timer of a speculation in flight. */
+  override async cleanup(): Promise<void> {
+    await super.cleanup();
+    await this._takeSpeculation();
   }
 
   /**
@@ -108,6 +126,13 @@ export class EagerUserTurnStopStrategy extends ExternalUserTurnStopStrategy {
       // Speech voids the turn's answer, and with it the confirmation of the
       // speculation that gave it.
       this._confirmed = null;
+    } else if (frame instanceof TranscriptionFrame) {
+      this._committedParts.push(
+        new TextPartForConcatenation({
+          text: frame.text,
+          includesInterPartSpaces: frame.includesInterFrameSpaces,
+        }),
+      );
     }
 
     await super.processFrame(frame);
@@ -132,7 +157,8 @@ export class EagerUserTurnStopStrategy extends ExternalUserTurnStopStrategy {
       return;
     }
 
-    if (this._matchPolicy.matches(speculation.text, this._text)) {
+    const committed = concatenateAggregatedText(this._committedParts);
+    if (this._matchPolicy.matches(speculation.text, committed)) {
       logger.debug(`${this}: eager end of turn held, keeping the speculative response`);
       this._confirmed = speculation;
       // Inference already ran, on the eager transcript. The
@@ -148,7 +174,7 @@ export class EagerUserTurnStopStrategy extends ExternalUserTurnStopStrategy {
 
     logger.debug(
       `${this}: eager end of turn missed, discarding the speculative response ` +
-        `(eager: [${speculation.text}], committed: [${this._text}])`,
+        `(eager: [${speculation.text}], committed: [${committed}])`,
     );
     this._confirmed = null;
     await this.cancelUserTurnSpeculation();
@@ -161,6 +187,7 @@ export class EagerUserTurnStopStrategy extends ExternalUserTurnStopStrategy {
   protected override async _reset(): Promise<void> {
     const speculation = await this._takeSpeculation();
     this._confirmed = null;
+    this._committedParts = [];
     await super._reset();
     if (speculation) {
       // The turn ended without resolving the speculation — the stop
@@ -173,14 +200,13 @@ export class EagerUserTurnStopStrategy extends ExternalUserTurnStopStrategy {
 
   /** Answer an eager end of turn, leaving the turn open. */
   protected async _speculate(frame: EagerTranscriptionFrame): Promise<void> {
-    // Segments committed earlier in this turn are part of what the LLM will
-    // see, so they're part of what the committed transcript is compared to.
     const speculation = new UserTurnSpeculation({
-      text: this._text + frame.text,
+      text: frame.text,
       perception: frame.perception,
     });
     this._speculation = speculation;
     this._confirmed = null;
+    this._committedParts = [];
     this._speculationTimeoutTask = this.taskManager.createTask(
       () => this._speculationTimeoutHandler(speculation),
       `${this}::_speculation_timeout_handler`,

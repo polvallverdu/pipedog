@@ -53,9 +53,10 @@
  */
 
 import type { Language } from "../transcriptions/language.ts";
-import type { UserTurnCompletionConfig } from "../turns/user_turn_completion_mixin.ts";
+import type { UserTurnCompletionConfig } from "../turns/user_turn_completion.ts";
 import { logger } from "../utils/logger.ts";
 import { isGiven, NOT_GIVEN, type NotGiven } from "../utils/types.ts";
+import type { BaseLLMExtension } from "./base_llm_extension.ts";
 
 // In a settings object `NOT_GIVEN` means "this field was not included in the
 // delta": distinct from `null`, which is a valid stored value typically meaning
@@ -456,6 +457,16 @@ export interface LLMSettingsOptions extends ServiceSettingsOptions {
    * on its LLM. Defaults to false.
    */
   useProviderThinkingDefault?: boolean | NotGiven;
+  /**
+   * The LLM extensions attached to the service (see `BaseLLMExtension`). A
+   * delta adds to the extensions held. An entry is an extension, for the one
+   * service the settings are for, or a function that builds one for each
+   * service the delta reaches: an update marked `reachInactiveServices`
+   * reaches every LLM behind an `LLMSwitcher`, and an extension belongs to
+   * one service, which refuses one that another has. The stored value holds
+   * the extensions themselves.
+   */
+  extensions?: (BaseLLMExtension | (() => BaseLLMExtension))[] | NotGiven;
 }
 
 /**
@@ -485,6 +496,13 @@ export interface LLMSettingsOptions extends ServiceSettingsOptions {
  *   strategy, like `filterIncompleteUserTurns`.
  * - `useProviderThinkingDefault`: whether a model with no thinking configured
  *   runs at its provider's default. Defaults to false.
+ * - `extensions`: the LLM extensions attached to the service (see
+ *   `BaseLLMExtension`). A delta adds to the extensions held. An entry is an
+ *   extension, for the one service the settings are for, or a function that
+ *   builds one for each service the delta reaches: an update marked
+ *   `reachInactiveServices` reaches every LLM behind an `LLMSwitcher`, and an
+ *   extension belongs to one service, which refuses one that another has. The
+ *   stored value holds the extensions themselves.
  */
 export class LLMSettings extends ServiceSettings {
   systemInstruction: string | null | NotGiven = NOT_GIVEN;
@@ -500,10 +518,38 @@ export class LLMSettings extends ServiceSettings {
   filterIncompleteUserTurns: boolean | null | NotGiven = NOT_GIVEN;
   userTurnCompletionConfig: UserTurnCompletionConfig | null | NotGiven = NOT_GIVEN;
   useProviderThinkingDefault: boolean | NotGiven = NOT_GIVEN;
+  extensions: (BaseLLMExtension | (() => BaseLLMExtension))[] | NotGiven = NOT_GIVEN;
 
   constructor(options: LLMSettingsOptions = {}) {
     super(options);
     this._assignOptions(options);
+  }
+
+  /**
+   * Merge a delta into these settings; its `extensions` add to the ones held.
+   *
+   * A function entry builds the extension it adds. An entry held already is
+   * left as it is.
+   *
+   * @param delta A delta-mode settings object of the same type.
+   * @returns A dict mapping each changed field name to its pre-update value.
+   */
+  override applyUpdate(delta: this): Record<string, unknown> {
+    const entries = delta.extensions;
+    if (!isGiven(entries)) {
+      return super.applyUpdate(delta);
+    }
+    const held = isGiven(this.extensions) ? [...this.extensions] : [];
+    const added = entries.map((entry) => (typeof entry === "function" ? entry() : entry));
+
+    // `dataclasses.replace(delta, extensions=NOT_GIVEN)`: a shallow copy.
+    const rest = Object.assign(Object.create(Object.getPrototypeOf(delta)) as this, delta, {
+      extensions: NOT_GIVEN,
+    });
+    const changed = super.applyUpdate(rest);
+    changed.extensions = held;
+    this.extensions = [...held, ...added.filter((e) => !held.includes(e))];
+    return changed;
   }
 }
 

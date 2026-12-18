@@ -36,6 +36,7 @@ import {
   TimeoutError,
   waitFor,
 } from "@pipedog/asyncio";
+import type { BaseExpressionAdapter } from "@pipedog/core/adapters/tts/base_expression_adapter";
 import { ErrorFrame, type Frame, TTSAudioRawFrame } from "@pipedog/core/frames/frames";
 import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import { TTSSettings, type TTSSettingsOptions } from "@pipedog/core/services/settings";
@@ -45,6 +46,7 @@ import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps } from "@pipedog/core/utils/py_json";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
+import { CambExpressionAdapter } from "./camb_adapter.ts";
 
 type Dict = Record<string, any>;
 
@@ -232,6 +234,7 @@ export class CambTTSService extends TTSService {
   protected _timeout: number;
   protected _baseUrl: string;
   protected _fetch: typeof fetch;
+  protected _marsInstructExpressionAdapter: CambExpressionAdapter;
 
   /**
    * Initialize the Camb.ai TTS service.
@@ -277,6 +280,20 @@ export class CambTTSService extends TTSService {
     this._timeout = options.timeout ?? 60.0;
     this._baseUrl = (options.baseUrl ?? "https://client.camb.ai/apis").replace(/\/+$/, "");
     this._fetch = options.fetch ?? ((input, init) => fetch(input, init));
+
+    this._marsInstructExpressionAdapter = new CambExpressionAdapter();
+  }
+
+  /**
+   * The adapter for the model: mars-instruct performs expression, others none.
+   *
+   * @returns The expression adapter for the current model.
+   */
+  override getExpressionAdapter(): BaseExpressionAdapter {
+    if (this._settings.model === "mars-instruct") {
+      return this._marsInstructExpressionAdapter;
+    }
+    return super.getExpressionAdapter();
   }
 
   /** Check if this service can generate processing metrics. */

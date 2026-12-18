@@ -55,7 +55,7 @@ function _build(settings: Record<string, unknown>) {
 test("test_a_known_voice_constructs", async () => {
   const tts = _build({ voice: "af_heart" });
   await tts._loadKokoro();
-  expect((tts as unknown as { _settings: { voice: string } })._settings.voice).toBe("af_heart");
+  expect((tts.settings as unknown as { voice: string }).voice).toBe("af_heart");
 });
 
 describe("test_missing_or_blank_voice_is_rejected", () => {

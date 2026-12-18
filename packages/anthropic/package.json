@@ -40,6 +40,11 @@
     "@pipedog/asyncio": "workspace:*",
     "@pipedog/core": "workspace:*"
   },
+  "devDependencies": {
+    "@pipedog/flows": "workspace:*",
+    "@pipedog/google": "workspace:*",
+    "@pipedog/openai": "workspace:*"
+  },
   "pipecat": {
     "runtimes": [
       "bun",

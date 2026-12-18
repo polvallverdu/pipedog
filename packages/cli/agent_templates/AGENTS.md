@@ -12,7 +12,7 @@
 
 1. **Scaffold first. Never hand-write boilerplate.** Start every new app from the pipedog CLI scaffold (§1) — it generates a *runnable* bot (services + pipeline already wired), not a bare skeleton. Modify what it generates; don't rebuild it or invent your own structure.
 2. **Don't guess — learn, then verify.** pipedog follows Pipecat, whose APIs your training data knows in Python and probably not in TypeScript. When a capability is unfamiliar, **learn how it works first** (§3 `search_docs`) instead of jumping into code; then confirm every class, import path and option against a **live source** (§3) as you write. Confidently-wrong APIs are the #1 failure mode.
-3. **Make it verifiable before you make it fancy.** pipedog ships a behavioral **eval harness** (§6): scaffold with `--eval` and check every change by running scenarios headless — no live voice call. Stand up that loop before adding features.
+3. **Make it verifiable before you make it fancy.** pipedog ships a behavioral **eval harness** (§6): every scaffold includes it, so check every change by running scenarios headless — no live voice call. Stand up that loop before adding features.
 4. **Ask for credentials; don't invent them.** Model names, voice IDs, and API keys are provider-specific and change often. If you don't have one, stop and ask — list exactly which keys are needed.
 
 ---
@@ -29,8 +29,7 @@ Always begin from the deterministic CLI scaffold. It gives you a known-good stru
 # The service values below are EXAMPLES — map the user's actual choices, don't copy these.
 bunx @pipedog/cli init . \
   --transport smallwebrtc --mode cascade \
-  --stt deepgram_stt --llm openai_llm --tts cartesia_tts \
-  --eval                             # eval transport + a starter scenario, for verification (§6)
+  --stt deepgram_stt --llm openai_llm --tts cartesia_tts   # evals are on by default (§6); --no-eval leaves them out
 #   • `npx @pipedog/cli init .` does the same on Node. Add `--runtime node` for a Node project.
 #   • Don't hand-write flags from memory — discover them:
 #       pipedog init --help          # available flags
@@ -48,13 +47,13 @@ The scaffold writes this guide, registers the docs MCP server for your coding ag
 mybot/
 ├── server/
 │   ├── bot.ts            # entry point: an async `bot(runnerArgs)` function + `main({ bot })`
-│   ├── evals/            # a starter eval scenario, with --eval, cascade mode (§6)
+│   ├── evals/            # a starter eval scenario (cascade mode, unless --no-eval) (§6)
 │   ├── package.json      # @pipedog/* dependencies, pinned to one release
 │   ├── tsconfig.json
 │   ├── .env.example      # required env vars
 │   └── Dockerfile        # with --dockerfile
 ├── client/               # a Vite client, with --client-framework vanilla
-├── AGENTS.md, CLAUDE.md  # this guide
+├── AGENTS.md            # this guide
 └── README.md
 ```
 
@@ -189,7 +188,7 @@ and a **modality**: *text* (the default: the user's turns are sent as text and t
 
 > **Deep reference:** https://pipedog.polv.dev/docs/evals — look it up via `read_page("evals")` (§3).
 
-**Make your bot eval-able.** Scaffold with `--eval` whenever you intend to test the bot. The generated bot has the `eval` entry in `transportParams` and a **runnable starter scenario in `server/evals/starter_text.yaml`** (cascade). It passes against the fresh scaffold, so run it *first* to prove the loop, then edit it to match the bot you're building and copy it to grow the suite. For an **existing** bot, add the transport entry by hand (RTVI is on by default for `PipelineWorker`, so this is the only edit):
+**Your bot is eval-able from the start.** Every scaffold (unless `--no-eval`) gets the eval tooling in its dev dependencies. The generated bot has the `eval` entry in `transportParams` and a **runnable starter scenario in `server/evals/starter_text.yaml`** (cascade). It passes against the fresh scaffold, so run it *first* to prove the loop, then edit it to match the bot you're building and copy it to grow the suite. For an **existing** bot, add the transport entry by hand (RTVI is on by default for `PipelineWorker`, so this is the only edit):
 ```ts
 import { EvalTransportParams } from "@pipedog/evals/transport";
 

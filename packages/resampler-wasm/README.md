@@ -1,7 +1,9 @@
 # @pipedog/resampler-wasm
 
 High-quality PCM sample-rate conversion for pipedog, compiled to WebAssembly.
-It is the engine behind core's `SOXRAudioResampler` and `SOXRStreamAudioResampler`.
+Core's pipeline no longer uses it: `createFileResampler()` and `createStreamResampler()` return
+pure-TypeScript Sinc resamplers. It stays as an optional standalone resampler and as the engine
+behind core's `soxrResample()` and `SoxrResampleStream` helpers.
 
 - [rubato](https://github.com/HEnquist/rubato) 5.0.1 (MIT OR Apache-2.0) windowed-sinc resampler, written in Rust,
   built for `wasm32-unknown-unknown`. We use it instead of libsoxr, which is LGPL and needs emscripten.
@@ -133,13 +135,14 @@ rate:
 - Output samples differ from libsoxr's because the filters are different. Lengths follow the
   rule above.
 
-## How core uses it
+## Core's engine hook
 
-`@pipedog/core` depends on this package and wires it in itself
-(`packages/core/src/audio/resamplers/engine.ts`): `SOXRAudioResampler` and
-`SOXRStreamAudioResampler` load it lazily on first use (`initResampler()`, then
-`createSoxrCompatibleEngine()`), fall back to a pure-TypeScript windowed-sinc engine
-with one warning if it cannot load, and accept any engine of the same shape through
+The pipeline no longer goes through this: `createFileResampler()` and `createStreamResampler()`
+return core's pure-TypeScript Sinc resamplers. Core still has a pluggable engine
+(`packages/core/src/audio/resamplers/engine.ts`) behind its `soxrResample()` and
+`SoxrResampleStream` helpers. It loads this package lazily on first use (`initResampler()`, then
+`createSoxrCompatibleEngine()`), falls back to a pure-TypeScript windowed-sinc engine
+with one warning if it cannot load, and accepts any engine of the same shape through
 `setResamplerEngine()`. `createSoxrCompatibleEngine(engine)` returns that shape:
 
 ```ts

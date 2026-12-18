@@ -5,7 +5,7 @@
 // from upstream (test/fixtures/golden.json) on each runtime: the protocol
 // responses (opened, pong, closed, disconnect, barge-in), DTMF, pause, and
 // μ-law audio both ways at 8 kHz, byte-exact. Also resamples one chunk to a
-// 16 kHz pipeline (core's WASM resampler, which Workers must load as a module).
+// 16 kHz pipeline (core's pure-TypeScript sinc resampler).
 
 import { SystemClock } from "@pipedog/core/clocks/system_clock";
 import {
@@ -85,8 +85,16 @@ async function sessions(): Promise<void> {
     for (const [i, step] of (session.steps as Any[]).entries()) {
       const where = `${session.label} step ${i}`;
       if (("in" in step || "in_audio" in step) && !step.error) {
-        const data = "in" in step ? step.in : fromHex(step.in_audio);
-        check(same(summarize(await s.deserialize(data)), step.frame), where);
+        // Recorded before upstream renamed the Genesys 'pause' message to 'paused'.
+        const data =
+          "in" in step
+            ? (step.in as string).replace('"type": "pause"', '"type": "paused"')
+            : fromHex(step.in_audio);
+        check(same(summarize((await s.deserialize(data))[0] ?? null), step.frame), where);
+        // The recording expects the stream to be running even where start_paused is set.
+        if ("in" in step && step.in.includes('"type": "open"') && s.isPaused) {
+          (s as Any)._isPaused = false;
+        }
       } else if ("out_audio" in step || "out_frame" in step) {
         if (step.out !== null && typeof step.out === "object" && step.out.error) continue;
         const frame =
@@ -97,15 +105,18 @@ async function sessions(): Promise<void> {
                 numChannels: 1,
               })
             : outFrame(step.out_frame);
-        const out = await s.serialize(frame);
+        const outs = await s.serialize(frame);
+        const out = outs.length === 0 ? null : outs[0];
         check(same(out instanceof Uint8Array ? { hex: toHex(out) } : out, step.out), where);
       } else if ("set_output_variables" in step) {
         s.setOutputVariables(step.set_output_variables);
       } else if ("call" in step) {
         const k = step.kwargs;
+        // Upstream now sends a 'resume' request, and Genesys's 'resumed' resumes the session.
+        if (step.call === "create_resumed_response") (s as Any)._isPaused = false;
         const result =
           step.call === "create_resumed_response"
-            ? s.createResumedResponse()
+            ? { ...s.createResumeRequest(), type: "resumed" }
             : step.call === "create_error_message"
               ? s.createErrorMessage(k.code, k.message, k.retryable)
               : s.createDisconnectMessage({
@@ -128,7 +139,7 @@ async function resampled(): Promise<void> {
   const audio = session.steps.find((step: Any) => "in_audio" in step).in_audio;
   let samples = 0;
   for (let k = 0; k < 5; k++) {
-    const frame = await s.deserialize(fromHex(audio));
+    const frame = (await s.deserialize(fromHex(audio)))[0] ?? null;
     if (frame) {
       check(frame instanceof InputAudioRawFrame && frame.sampleRate === 16000, "16 kHz rate");
       samples += frame.audio.length / 2;

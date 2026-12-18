@@ -8,7 +8,7 @@
 
 import { expect, mock, test } from "bun:test";
 import { gather, sleep } from "@pipedog/asyncio";
-import { type Frame, OutputAudioRawFrame } from "@pipedog/core/frames/frames";
+import { type Frame, OutputAudioRawFrame, TextFrame } from "@pipedog/core/frames/frames";
 import { FrameSerializer, type SerializedData } from "@pipedog/core/serializers/base_serializer";
 import { TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
 import {
@@ -113,23 +113,23 @@ class _CoalescingSerializer extends FrameSerializer {
   _seen = 0;
 
   /** Emit the accumulated block on every third audio frame. */
-  async serialize(frame: Frame): Promise<SerializedData | null> {
+  async serialize(frame: Frame): Promise<SerializedData[]> {
     if (!(frame instanceof OutputAudioRawFrame)) {
-      return null;
+      return [];
     }
     this._seen += 1;
     if (this._seen % 3) {
-      return null;
+      return [];
     }
     const audio = frame.audio;
     const out = new Uint8Array(audio.length * 3);
     for (let i = 0; i < 3; i++) out.set(audio, i * audio.length);
-    return out;
+    return [out];
   }
 
   /** Unused; only the output transport is exercised here. */
-  async deserialize(_data: SerializedData): Promise<Frame | null> {
-    return null;
+  async deserialize(_data: SerializedData): Promise<Frame[]> {
+    return [];
   }
 }
 
@@ -163,10 +163,34 @@ test("test_every_frame_is_paced_when_payloads_are_coalesced", async () => {
   });
   const written: boolean[] = [];
   for (let i = 0; i < 9; i++) {
-    written.push(await output.writeAudioFrame(frame));
+    written.push(await output.writeFrame(frame));
   }
 
   expect(written).toEqual(Array(9).fill(true));
   expect(output._writeAudioSleep).toHaveBeenCalledTimes(9);
   expect(connection.send).toHaveBeenCalledTimes(3);
+});
+
+test("test_every_payload_of_a_list_is_sent_in_order", async () => {
+  const serializer = new _CoalescingSerializer();
+  serializer.serialize = mock(
+    async (_frame: Frame): Promise<SerializedData[]> => [
+      "first",
+      new TextEncoder().encode("second"),
+    ],
+  );
+  const params = new WebsocketClientParams({ serializer });
+  const output = new WebsocketClientTransport("ws://localhost:1", params).output() as any;
+
+  const connection = {
+    state: State.OPEN,
+    send: mock(async (_data: WebsocketData) => {}),
+  };
+  output._session._websocket = connection;
+
+  expect(await output.writeFrame(new TextFrame({ text: "hello" }))).toBeTruthy();
+  expect(connection.send.mock.calls.map((call) => call[0])).toEqual([
+    "first",
+    new TextEncoder().encode("second"),
+  ]);
 });

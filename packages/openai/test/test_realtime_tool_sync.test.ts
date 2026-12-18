@@ -12,14 +12,11 @@
  * base service only does this on `LLMContextFrame`.
  */
 
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import { LLMSetToolsFrame } from "@pipedog/core/frames/frames";
 import { FrameDirection } from "@pipedog/core/processors/frame_processor";
-import type {
-  FunctionCallParams,
-  FunctionCallRegistryItem,
-} from "@pipedog/core/services/llm_service";
+import type { FunctionCallParams } from "@pipedog/core/services/llm_service";
 
 import { OpenAIRealtimeLLMService } from "../src/realtime/llm.ts";
 
@@ -33,22 +30,10 @@ async function sample_tool(params: FunctionCallParams, query: string) {
 sample_tool.description = "A sample direct function.";
 sample_tool.parameters = { query: { type: "string", description: "The query to run." } };
 
-/** The protected members these tests reach into, as upstream does. */
-interface Internals {
-  _functions: Map<string | null, FunctionCallRegistryItem>;
-  _sendSessionUpdate: () => Promise<void>;
-  pushFrame: (...args: unknown[]) => Promise<void>;
-}
-
 describe("TestRealtimeToolSync", () => {
   function _service(): OpenAIRealtimeLLMService {
-    const service = new OpenAIRealtimeLLMService({ apiKey: "test-key" });
-    // Stub the parts that would touch the network / pipeline so we can drive
-    // processFrame without a live session.
-    const internals = service as unknown as Internals;
-    internals._sendSessionUpdate = mock(async () => {});
-    internals.pushFrame = mock(async () => {});
-    return service;
+    // Never connected, so the session update it sends goes nowhere.
+    return new OpenAIRealtimeLLMService({ apiKey: "test-key" });
   }
 
   test("test_set_tools_frame_registers_direct_function", async () => {
@@ -69,6 +54,6 @@ describe("TestRealtimeToolSync", () => {
     expect(service.hasFunction("sample_tool")).toBe(true);
     // Clearing the advertised tools prunes the auto-registered handler.
     await service.processFrame(new LLMSetToolsFrame({ tools: [] }), FrameDirection.DOWNSTREAM);
-    expect((service as unknown as Internals)._functions.has("sample_tool")).toBe(false);
+    expect(service.hasFunction("sample_tool")).toBe(false);
   });
 });

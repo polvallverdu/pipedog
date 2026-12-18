@@ -138,14 +138,28 @@ test("test_removed_context_is_skipped", async () => {
 test("test_remove_forgets_the_context_and_its_split_sample", async () => {
   const manager = new AudioContextManager();
   await manager.create("a");
-  await manager.append("a", _audio(3));
+  await manager.append(
+    "a",
+    new TTSAudioRawFrame({
+      audio: new Uint8Array([0x01, 0x02, 0x03]),
+      sampleRate: 16000,
+      numChannels: 1,
+    }),
+  );
   manager.remove("a");
 
   expect(manager.available("a")).toBe(false);
   expect(manager.contextIds).toEqual([]);
   await manager.create("a");
-  await manager.append("a", _audio(2));
+  await manager.append(
+    "a",
+    new TTSAudioRawFrame({
+      audio: new Uint8Array([0x04, 0x05]),
+      sampleRate: 16000,
+      numChannels: 1,
+    }),
+  );
   expect(((await manager.get("a", 1)) as TTSAudioRawFrame).audio).toEqual(
-    new Uint8Array([0x01, 0x01]),
+    new Uint8Array([0x04, 0x05]),
   );
 });

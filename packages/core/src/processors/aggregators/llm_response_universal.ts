@@ -22,13 +22,18 @@ import type { ToolsSchema } from "../../adapters/llm/schemas/tools_schema.ts";
 import type { VADAnalyzer } from "../../audio/vad/vad_analyzer.ts";
 import { VADController } from "../../audio/vad/vad_controller.ts";
 import { stripExpressionTags } from "../../expressive/formatter.ts";
-import { formatPerception, type PerceptionSignal } from "../../expressive/perception.ts";
+import {
+  formatPerception,
+  mergePerception,
+  type PerceptionSignal,
+} from "../../expressive/perception.ts";
 import {
   AggregatedTextFrame,
   AssistantImageRawFrame,
   BotStartedSpeakingFrame,
   BotStoppedSpeakingFrame,
   CancelFrame,
+  ControlFrame,
   EagerTranscriptionFrame,
   EndFrame,
   ExpressionMetadataFrame,
@@ -49,6 +54,7 @@ import {
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
   LLMMarkerFrame,
+  LLMMarkerResponseFrame,
   LLMMessagesAppendFrame,
   LLMMessagesTransformFrame,
   LLMMessagesUpdateFrame,
@@ -65,6 +71,7 @@ import {
   STTMetadataFrame,
   StartFrame,
   TextFrame,
+  TranscriptionFinalizedFrame,
   TranscriptionFrame,
   TranslationFrame,
   TTSStartedFrame,
@@ -77,7 +84,9 @@ import {
   UserSpeakingFrame,
   UserStartedSpeakingFrame,
   UserStoppedSpeakingFrame,
+  UserTurnIdleFrame,
   UserTurnResponseCancelFrame,
+  UserWaitingFrame,
   VADUserStartedSpeakingFrame,
   VADUserStoppedSpeakingFrame,
 } from "../../frames/frames.ts";
@@ -95,11 +104,6 @@ import type {
   BaseUserTurnStopStrategy,
   UserTurnStoppedParams,
 } from "../../turns/user_stop/base_user_turn_stop_strategy.ts";
-import {
-  USER_TURN_COMPLETE_MARKER,
-  USER_TURN_INCOMPLETE_LONG_MARKER,
-  USER_TURN_INCOMPLETE_SHORT_MARKER,
-} from "../../turns/user_turn_completion_mixin.ts";
 import { UserTurnController } from "../../turns/user_turn_controller.ts";
 import {
   ExternalUserTurnStrategies,
@@ -139,16 +143,18 @@ function lenientDefault(value: unknown): unknown {
 const jsonDumps = (value: unknown): string =>
   pyJsonDumps(value, { ensureAscii: false, default: lenientDefault });
 
-/** Python truthiness for a function call result (empty dicts/lists/strings are falsy). */
-function isTruthy(value: unknown): boolean {
-  if (value === null || value === undefined || value === false || value === 0 || value === "") {
-    return false;
-  }
-  if (Array.isArray(value)) return value.length > 0;
-  if (typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
-    return Object.keys(value as object).length > 0;
-  }
-  return true;
+/**
+ * Load the default VAD analyzer, `SileroVADAnalyzer`.
+ *
+ * DIVERGENCE: upstream imports it from `pipecat.audio.vad.silero`. Here it
+ * lives in its own package, `@pipedog/audio-silero`, which core can't depend
+ * on, so it is imported lazily, and only if installed.
+ */
+async function _loadDefaultVadAnalyzer(): Promise<VADAnalyzer> {
+  // A variable specifier keeps tsc and bundlers from resolving the optional package.
+  const specifier = "@pipedog/audio-silero/silero";
+  const silero = (await import(specifier)) as { SileroVADAnalyzer: new () => VADAnalyzer };
+  return new silero.SileroVADAnalyzer();
 }
 
 /** Python `repr()` of a list of strings, as used in log lines. */
@@ -191,12 +197,39 @@ export interface LLMUserAggregatorParamsOptions {
    */
   userTurnStopTimeout?: number;
   /**
-   * Timeout in seconds for detecting user idle state. The aggregator will
-   * emit an `on_user_turn_idle` event when the user has been idle (not
-   * speaking) for this duration. Set to 0 to disable idle detection.
+   * Seconds of quiet, while no background work is in progress (see
+   * `userWaitingTimeout`), before the aggregator emits an `on_user_turn_idle`
+   * event: it is the user's turn, and they have said nothing. Set to 0 to
+   * disable idle detection.
    */
   userIdleTimeout?: number;
-  /** Voice Activity Detection analyzer instance. */
+  /**
+   * Seconds of quiet, while background work is in progress (e.g. an
+   * asynchronous function call, or a task delegated to an `LLMWithBackend`
+   * backend), before the aggregator emits an `on_user_waiting` event. Set to
+   * 0 to disable waiting detection.
+   */
+  userWaitingTimeout?: number;
+  /**
+   * Whether the wait for the user also starts when a client connects, so a
+   * user who stays quiet from the start of a conversation that opens on their
+   * turn, such as a call with no greeting, is reported idle. A bot that
+   * speaks first cancels it.
+   */
+  userIdleOnClientConnected?: boolean;
+  /**
+   * Voice Activity Detection analyzer instance. When null, a
+   * `SileroVADAnalyzer` runs while the active user turn strategies need VAD
+   * (see `UserTurnStrategies.requiresVad`), as the defaults do. It stops
+   * running when a service recommends strategies that don't, such as a
+   * realtime LLM service or an STT service with its own turn detection.
+   * Silero supports 8000 and 16000 Hz input; at other rates no default
+   * analyzer runs.
+   *
+   * DIVERGENCE: the default analyzer comes from `@pipedog/audio-silero`,
+   * which core loads lazily; without that package installed, no default
+   * analyzer runs and a warning is logged.
+   */
   vadAnalyzer?: VADAnalyzer | null;
   /**
    * How to respond to a user turn that ends with no transcript. By default,
@@ -220,6 +253,8 @@ export class LLMUserAggregatorParams {
   userMuteStrategies: BaseUserMuteStrategy[];
   userTurnStopTimeout: number;
   userIdleTimeout: number;
+  userWaitingTimeout: number;
+  userIdleOnClientConnected: boolean;
   vadAnalyzer: VADAnalyzer | null;
   emptyUserTurn: EmptyUserTurnConfig | null;
 
@@ -232,6 +267,8 @@ export class LLMUserAggregatorParams {
     this.userMuteStrategies = options.userMuteStrategies ?? [];
     this.userTurnStopTimeout = options.userTurnStopTimeout ?? 5.0;
     this.userIdleTimeout = options.userIdleTimeout ?? 0;
+    this.userWaitingTimeout = options.userWaitingTimeout ?? 0;
+    this.userIdleOnClientConnected = options.userIdleOnClientConnected ?? false;
     this.vadAnalyzer = options.vadAnalyzer ?? null;
     this.emptyUserTurn =
       options.emptyUserTurn === undefined ? new EmptyUserTurnConfig() : options.emptyUserTurn;
@@ -299,9 +336,9 @@ export interface UserTurnStoppedMessageOptions {
  *   instead.
  * - `timestamp`: When the user turn started.
  * - `userId`: Optional identifier for the user.
- * - `perception`: The turn's final reading of how the user spoke, with
- *   expressive conversation on and a perception producer in the pipeline, or
- *   null. Part of expressive conversation (alpha).
+ * - `perception`: The turn's final readings of how the user spoke, merged,
+ *   with expressive conversation on and a perception producer in the
+ *   pipeline, or null. Part of expressive conversation (alpha).
  */
 export class UserTurnStoppedMessage {
   content: string | null;
@@ -700,7 +737,11 @@ interface VADControllerAnalyzerAccess {
  * - on_user_turn_stopped: Called when the user turn ends
  * - on_user_turn_stop_timeout: Called when the stop timeout ends a user turn its
  *   stop strategies didn't end.
- * - on_user_turn_idle: Called when the user has been idle for the configured timeout
+ * - on_user_turn_idle: Called when the user has been idle, with no background
+ *   work in progress, for the configured timeout. A `UserTurnIdleFrame` is
+ *   broadcast with it.
+ * - on_user_waiting: Called when the user has waited quietly on background
+ *   work for the configured timeout. A `UserWaitingFrame` is broadcast with it.
  * - on_user_turn_message_added: Called when a user message is written to
  *   context. In realtime mode (`realtimeServiceMode: true`) the write is
  *   triggered by the assistant response start rather than the user-turn-end
@@ -761,8 +802,8 @@ export class LLMUserAggregator extends LLMContextAggregator {
   // several inferences fire before finalization.
   protected _fullUserTurnAggregation: string | null = null;
 
-  // With expressive conversation on, the latest final reading of how the
-  // user spoke: for the user message, written at its head, and for the
+  // With expressive conversation on, the final readings of how the user
+  // spoke, merged: for the user message, written at its head, and for the
   // turn, reported when it stops. A turn can write several messages.
   protected _expressive = false;
   protected _perception: PerceptionSignal[] | null = null;
@@ -772,12 +813,21 @@ export class LLMUserAggregator extends LLMContextAggregator {
   protected _userTurnInterruptedBot = false;
   protected _consecutiveEmptyUserTurnRecoveries = 0;
 
+  // Whether the user speaking again voided the answer to words already in
+  // the context. Without new words, the turn's next inference recovers it
+  // like an empty user turn that interrupted the bot.
+  protected _userTurnAnswerVoided = false;
+
   // Pair-internal: read by the paired LLMAssistantAggregator.
   _userTurnController: UserTurnController;
   protected _userIdleController: UserIdleController;
 
-  // VAD controller
+  // VAD controller. Without an analyzer of the user's, a default one is
+  // created at setup, and runs while the active strategies need VAD; see
+  // _setupDefaultVad() and _updateDefaultVad().
   protected _vadController: VADController | null = null;
+  protected _vadIsDefault: boolean;
+  protected _vadActive = true;
 
   /**
    * Initialize the user context aggregator.
@@ -798,6 +848,7 @@ export class LLMUserAggregator extends LLMContextAggregator {
     this._registerEventHandler("on_user_turn_stopped");
     this._registerEventHandler("on_user_turn_stop_timeout");
     this._registerEventHandler("on_user_turn_idle");
+    this._registerEventHandler("on_user_waiting");
     this._registerEventHandler("on_user_turn_inference_triggered");
     this._registerEventHandler("on_user_turn_message_added");
     this._registerEventHandler("on_user_mute_started");
@@ -876,33 +927,22 @@ export class LLMUserAggregator extends LLMContextAggregator {
 
     this._userIdleController = new UserIdleController({
       userIdleTimeout: this._params.userIdleTimeout,
+      userWaitingTimeout: this._params.userWaitingTimeout,
+      userIdleOnClientConnected: this._params.userIdleOnClientConnected,
     });
     this._userIdleController.addEventHandler("on_user_turn_idle", (controller) =>
       this._onUserTurnIdle(controller),
     );
+    this._userIdleController.addEventHandler("on_user_waiting", (controller) =>
+      this._onUserWaiting(controller),
+    );
 
-    // VAD controller
+    // VAD controller. Without an analyzer of the user's, a default one is
+    // created at setup, and runs while the active strategies need VAD; see
+    // _setupDefaultVad() and _updateDefaultVad().
+    this._vadIsDefault = this._params.vadAnalyzer === null && userTurnStrategies.requiresVad;
     if (this._params.vadAnalyzer) {
-      this._vadController = new VADController(this._params.vadAnalyzer, {
-        audioIdleTimeout: this._params.audioIdleTimeout,
-      });
-      this._vadController.addEventHandler("on_speech_started", (controller) =>
-        this._onVadSpeechStarted(controller),
-      );
-      this._vadController.addEventHandler("on_speech_stopped", (controller) =>
-        this._onVadSpeechStopped(controller),
-      );
-      this._vadController.addEventHandler("on_speech_activity", (controller) =>
-        this._onVadSpeechActivity(controller),
-      );
-      this._vadController.addEventHandler("on_push_frame", (controller, frame, direction) =>
-        this._onPushFrame(controller, frame, direction),
-      );
-      this._vadController.addEventHandler(
-        "on_broadcast_frame",
-        (controller, frameCls, frameOptions) =>
-          this._onBroadcastFrame(controller, frameCls, frameOptions),
-      );
+      this._vadController = this._createVadController(this._params.vadAnalyzer);
     }
   }
 
@@ -914,6 +954,9 @@ export class LLMUserAggregator extends LLMContextAggregator {
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
     this._expressive = setup.enableExpressiveConversation;
+    if (this._vadIsDefault) {
+      await this._setupDefaultVad(setup.audioInSampleRate);
+    }
     if (this._vadController) {
       await this._vadController.setup(setup);
     }
@@ -974,13 +1017,14 @@ export class LLMUserAggregator extends LLMContextAggregator {
       await this._handleTranscription(frame);
     } else if (
       frame instanceof InterimTranscriptionFrame ||
+      frame instanceof TranscriptionFinalizedFrame ||
       frame instanceof TranslationFrame ||
       frame instanceof EagerTranscriptionFrame
     ) {
-      // Interim transcriptions, translations and eager end-of-turn
-      // transcripts are consumed here and not pushed downstream, same as
-      // final TranscriptionFrame. The turn strategies still see them: the
-      // controller is fed every frame below.
+      // Interim transcriptions, finalization confirmations, translations
+      // and eager end-of-turn transcripts are consumed here and not pushed
+      // downstream, same as final TranscriptionFrame. The turn strategies
+      // still see them: the controller is fed every frame below.
     } else if (frame instanceof UserBackchannelFrame) {
       const message = new UserBackchannelMessage({
         content: frame.text,
@@ -1029,7 +1073,7 @@ export class LLMUserAggregator extends LLMContextAggregator {
       await this.pushFrame(frame, direction);
     }
 
-    if (this._vadController) {
+    if (this._vadController && this._vadActive) {
       await this._vadController.processFrame(frame);
     }
 
@@ -1052,6 +1096,10 @@ export class LLMUserAggregator extends LLMContextAggregator {
   /**
    * Write the aggregated user turn to the context.
    *
+   * With nothing new to write after the user speaking again voided the answer
+   * to the words already written, it recovers that answer like an empty user
+   * turn that interrupted the bot.
+   *
    * @param options.runLlm Whether to emit the LLMContextFrame that runs
    *   inference. False when the response is already generated — an eager end
    *   of turn that held — and only the context write is still owed.
@@ -1060,6 +1108,10 @@ export class LLMUserAggregator extends LLMContextAggregator {
   protected async _pushAggregation(options: { runLlm?: boolean } = {}): Promise<string> {
     const runLlm = options.runLlm ?? true;
     if (this._aggregation.length === 0) {
+      if (runLlm && this._userTurnAnswerVoided) {
+        this._userTurnAnswerVoided = false;
+        await this._maybeRecoverEmptyUserTurn(true, { turnInference: true });
+      }
       return "";
     }
 
@@ -1077,10 +1129,7 @@ export class LLMUserAggregator extends LLMContextAggregator {
       perception,
     });
     if (runLlm) {
-      const frame = await this.pushContextFrame();
-      // A stop strategy that waits for the inference, such as
-      // LLMTurnCompletionUserTurnStopStrategy, waits for this one.
-      await this._userTurnController.processFrame(frame);
+      await this._runLlm();
     }
 
     const message = new UserTurnMessageAddedMessage({
@@ -1090,6 +1139,14 @@ export class LLMUserAggregator extends LLMContextAggregator {
     await this._callEventHandler("on_user_turn_message_added", message);
 
     return aggregation;
+  }
+
+  protected async _runLlm(): Promise<void> {
+    this._userTurnAnswerVoided = false;
+    const frame = await this.pushContextFrame();
+    // A stop strategy that waits for the inference, such as
+    // LLMTurnCompletionUserTurnStopStrategy, waits for this one.
+    await this._userTurnController.processFrame(frame);
   }
 
   protected async _start(_frame: StartFrame): Promise<void> {
@@ -1253,6 +1310,72 @@ export class LLMUserAggregator extends LLMContextAggregator {
       ? provided.mergeWith(userTurnStrategies, params)
       : userTurnStrategies;
     await this._userTurnController.updateStrategies(strategies);
+    this._updateDefaultVad();
+  }
+
+  protected _createVadController(vadAnalyzer: VADAnalyzer): VADController {
+    const controller = new VADController(vadAnalyzer, {
+      audioIdleTimeout: this._params.audioIdleTimeout,
+    });
+    controller.addEventHandler("on_speech_started", (c) => this._onVadSpeechStarted(c));
+    controller.addEventHandler("on_speech_stopped", (c) => this._onVadSpeechStopped(c));
+    controller.addEventHandler("on_speech_activity", (c) => this._onVadSpeechActivity(c));
+    controller.addEventHandler("on_push_frame", (c, frame, direction) =>
+      this._onPushFrame(c, frame, direction),
+    );
+    controller.addEventHandler("on_broadcast_frame", (c, frameCls, frameOptions) =>
+      this._onBroadcastFrame(c, frameCls, frameOptions),
+    );
+    return controller;
+  }
+
+  /** Create the default Silero VAD analyzer, if it supports the input sample rate. */
+  protected async _setupDefaultVad(sampleRate: number): Promise<void> {
+    if (this._vadController) {
+      return;
+    }
+    if (sampleRate !== 8000 && sampleRate !== 16000) {
+      logger.warning(
+        `${this}: no default VAD analyzer, as Silero needs 8000 or 16000 Hz input ` +
+          `(audio_in_sample_rate: ${sampleRate}). Pass a vad_analyzer if the user ` +
+          "turn strategies need one.",
+      );
+      return;
+    }
+    // DIVERGENCE: Silero lives in its own package (@pipedog/audio-silero),
+    // which core can't depend on, so it is loaded lazily here. Upstream builds
+    // it in a thread (asyncio.to_thread); the TS analyzer loads its model
+    // asynchronously on its own.
+    let vadAnalyzer: VADAnalyzer;
+    try {
+      vadAnalyzer = await _loadDefaultVadAnalyzer();
+    } catch (e) {
+      rethrowIfCancelled(e);
+      logger.warning(
+        `${this}: no default VAD analyzer, as @pipedog/audio-silero could not be loaded ` +
+          `(${e instanceof Error ? e.message : e}). Pass a vad_analyzer if the user ` +
+          "turn strategies need one.",
+      );
+      return;
+    }
+    this._vadController = this._createVadController(vadAnalyzer);
+    logger.debug(`${this}: no VAD analyzer given; using SileroVADAnalyzer.`);
+  }
+
+  /** Run the default VAD analyzer only while the active strategies need it. */
+  protected _updateDefaultVad(): void {
+    if (!this._vadIsDefault) {
+      return;
+    }
+    const active = this._userTurnController.userTurnStrategies.requiresVad;
+    if (active !== this._vadActive) {
+      this._vadActive = active;
+      if (active) {
+        logger.debug(`${this}: default VAD analyzer running; the active strategies need it.`);
+      } else {
+        logger.debug(`${this}: default VAD analyzer stopped; the active strategies don't need it.`);
+      }
+    }
   }
 
   /**
@@ -1343,6 +1466,7 @@ export class LLMUserAggregator extends LLMContextAggregator {
     const strategies = this._userTurnController.userTurnStrategies;
     this._applyRealtimeModeStrategyMutations(strategies, this._params.userTurnStrategies !== null);
     await this._userTurnController.updateStrategies(strategies);
+    this._updateDefaultVad();
   }
 
   /**
@@ -1407,6 +1531,38 @@ export class LLMUserAggregator extends LLMContextAggregator {
     this._realtimeHandoffFlushTask = null;
   }
 
+  /**
+   * Pass appended messages on, so the realtime service can take them in
+   * straight away.
+   *
+   * In a cascade pipeline, the user aggregator handles an appended message:
+   * it adds it to the context and triggers an LLM run. In a realtime
+   * pipeline, it passes the append on. The realtime service takes the
+   * messages into its session straight away, and the assistant aggregator
+   * adds them to the context and decides when the model should answer them,
+   * waiting for the bot and the user to stop talking. (The paths differ
+   * because a cascade LLM only reads new messages when it runs, while a
+   * realtime service takes them in without answering, so they're already in
+   * its session for whatever it answers next.)
+   *
+   * Why the service takes the messages from the frame, not from the context:
+   *
+   * - Timing. A realtime service doesn't wait for a context frame before it
+   *   answers the user. It answers as soon as the user stops talking, using
+   *   only what's already in its session. The assistant aggregator may send
+   *   the context much later (after the bot finishes speaking, for example),
+   *   or not at all (when the append doesn't ask the model to answer).
+   *   Messages that only arrived with the context could miss the model's next
+   *   answer.
+   * - Telling messages apart. The user's own speech also ends up in the
+   *   context, sometimes late. The service has already heard that speech, so
+   *   it mustn't send it again, but in the context it looks just like an
+   *   appended message.
+   */
+  protected async _realtimeHandleMessagesAppend(frame: LLMMessagesAppendFrame): Promise<void> {
+    await this.pushFrame(frame);
+  }
+
   protected async _startControllers(): Promise<void> {
     if (this._vadController) {
       await this._vadController.start();
@@ -1447,6 +1603,7 @@ export class LLMUserAggregator extends LLMContextAggregator {
         frame instanceof InputAudioRawFrame ||
         frame instanceof InterimTranscriptionFrame ||
         frame instanceof TranscriptionFrame ||
+        frame instanceof TranscriptionFinalizedFrame ||
         frame instanceof EagerTranscriptionFrame ||
         frame instanceof UserBackchannelFrame);
 
@@ -1483,6 +1640,10 @@ export class LLMUserAggregator extends LLMContextAggregator {
   }
 
   protected async _handleLlmMessagesAppend(frame: LLMMessagesAppendFrame): Promise<void> {
+    if (this._realtimeServiceMode) {
+      await this._realtimeHandleMessagesAppend(frame);
+      return;
+    }
     this.addMessages(frame.messages);
     if (frame.runLlm) {
       await this.pushContextFrame();
@@ -1507,8 +1668,8 @@ export class LLMUserAggregator extends LLMContextAggregator {
     if (!this._expressive || !signals || signals.length === 0) {
       return;
     }
-    this._perception = signals;
-    this._turnPerception = signals;
+    this._perception = mergePerception(this._perception, signals);
+    this._turnPerception = mergePerception(this._turnPerception, signals);
   }
 
   protected async _handleTranscription(frame: TranscriptionFrame): Promise<void> {
@@ -1543,7 +1704,8 @@ export class LLMUserAggregator extends LLMContextAggregator {
    *
    * Queues the frame so it flows through `processFrame` and is handled
    * internally (e.g. by the `UserTurnController`). The upstream frame is
-   * pushed directly.
+   * pushed directly. The two frames are marked as broadcast siblings, as
+   * `broadcastFrame` marks them, so observers report the moment once.
    *
    * @param frameCls The class of the frame to be broadcasted.
    * @param options Options to be passed to the frame's constructor.
@@ -1552,8 +1714,12 @@ export class LLMUserAggregator extends LLMContextAggregator {
     frameCls: new (options: O) => Frame,
     options?: O,
   ): Promise<void> {
-    await this.queueFrame(new frameCls(options as O));
-    await this.pushFrame(new frameCls(options as O), FrameDirection.UPSTREAM);
+    const downstreamFrame = new frameCls(options as O);
+    const upstreamFrame = new frameCls(options as O);
+    downstreamFrame.broadcastSiblingId = upstreamFrame.id;
+    upstreamFrame.broadcastSiblingId = downstreamFrame.id;
+    await this.queueFrame(downstreamFrame);
+    await this.pushFrame(upstreamFrame, FrameDirection.UPSTREAM);
   }
 
   protected async _onPushFrame(
@@ -1585,6 +1751,8 @@ export class LLMUserAggregator extends LLMContextAggregator {
     // doesn't interrupt the bot only withdraws a speculation.
     if (params.enableInterruptions) {
       await this.broadcastInterruption();
+      // An answer ran only if the turn's words were written for it.
+      this._userTurnAnswerVoided = Boolean(this._fullUserTurnAggregation);
     } else {
       await this.broadcastFrame(UserTurnResponseCancelFrame);
     }
@@ -1624,6 +1792,7 @@ export class LLMUserAggregator extends LLMContextAggregator {
 
     this._userTurnStartTimestamp = timeNowIso8601();
     this._fullUserTurnAggregation = null;
+    this._userTurnAnswerVoided = false;
 
     // Unless the bot is waiting for the user, it's thinking, speaking or
     // running a function call, and the interruption below cancels that.
@@ -1699,17 +1868,24 @@ export class LLMUserAggregator extends LLMContextAggregator {
    * inference, it passes the LLM before the response is held, while the
    * turn written once it ends waits for the inference to finish.
    *
+   * The speculated turn is whatever of the turn the context doesn't hold yet:
+   * transcripts committed earlier in the turn but not written, then the
+   * predicted text. Transcripts an earlier inference in the turn wrote are
+   * already in the context.
+   *
    * @param speculation The speculation to run, from the stop strategy that
    *   started it.
    */
   protected async _runSpeculativeInference(speculation: UserTurnSpeculation): Promise<void> {
+    const text = concatenateAggregatedText([
+      ...this._aggregation,
+      new TextPartForConcatenation({ text: speculation.text, includesInterPartSpaces: false }),
+    ]);
     const perception = this._expressive ? speculation.perception : null;
     const content =
-      perception && perception.length > 0
-        ? `${formatPerception(perception)} ${speculation.text}`
-        : speculation.text;
+      perception && perception.length > 0 ? `${formatPerception(perception)} ${text}` : text;
     await this.broadcastFrame(LLMContextUserTurnFrame, {
-      text: speculation.text,
+      text,
       timestamp: this._userTurnStartTimestamp,
       perception,
       speculation: true,
@@ -1774,8 +1950,14 @@ export class LLMUserAggregator extends LLMContextAggregator {
     await this._callEventHandler("on_user_turn_stop_timeout");
   }
 
-  protected async _onUserTurnIdle(_controller: unknown): Promise<void> {
+  protected async _onUserTurnIdle(controller: UserIdleController): Promise<void> {
+    await this.broadcastFrame(UserTurnIdleFrame, { quietSecs: controller.quietSecs });
     await this._callEventHandler("on_user_turn_idle");
+  }
+
+  protected async _onUserWaiting(controller: UserIdleController): Promise<void> {
+    await this.broadcastFrame(UserWaitingFrame, { quietSecs: controller.quietSecs });
+    await this._callEventHandler("on_user_waiting");
   }
 
   /**
@@ -1803,6 +1985,10 @@ export class LLMUserAggregator extends LLMContextAggregator {
     const onSessionEnd = options.onSessionEnd ?? false;
     const runLlm = options.runLlm ?? true;
 
+    // Like an empty turn, a voided answer isn't recovered when the session ends.
+    if (onSessionEnd) {
+      this._userTurnAnswerVoided = false;
+    }
     const segment = await this._pushAggregation({ runLlm });
     const fullAggregation = this._fullUserTurnAggregation;
     this._fullUserTurnAggregation = null;
@@ -1843,12 +2029,22 @@ export class LLMUserAggregator extends LLMContextAggregator {
   }
 
   /**
-   * Run the LLM for a user turn that ended with no transcript.
+   * Run the LLM for a user turn with no transcript.
+   *
+   * It also covers the part of a turn after its answer was voided, when the
+   * user said nothing new.
    *
    * @param interruptedBot Whether the turn interrupted a response in progress.
+   * @param options.turnInference Whether the run is the turn's own inference,
+   *   which a stop strategy such as `LLMTurnCompletionUserTurnStopStrategy`
+   *   waits for.
    * @returns Whether the LLM was asked to respond.
    */
-  protected async _maybeRecoverEmptyUserTurn(interruptedBot: boolean): Promise<boolean> {
+  protected async _maybeRecoverEmptyUserTurn(
+    interruptedBot: boolean,
+    options: { turnInference?: boolean } = {},
+  ): Promise<boolean> {
+    const turnInference = options.turnInference ?? false;
     const config = this._params.emptyUserTurn;
     if (!config) {
       return false;
@@ -1875,10 +2071,22 @@ export class LLMUserAggregator extends LLMContextAggregator {
     );
     this._consecutiveEmptyUserTurnRecoveries += 1;
     this._context.addMessage({ role: "developer", content: prompt });
-    await this.pushContextFrame();
+    if (turnInference) {
+      await this._runLlm();
+    } else {
+      await this.pushContextFrame();
+    }
     return true;
   }
 }
+
+/**
+ * Closes an interrupted assistant turn after the text queued ahead of it.
+ *
+ * The assistant aggregator queues this to itself on an interruption, so the
+ * words already played to the user are added to the turn before it closes.
+ */
+export class _AssistantTurnInterruptedFrame extends ControlFrame {}
 
 export interface LLMAssistantAggregatorOptions extends FrameProcessorOptions {
   /** Configuration parameters for aggregation behavior. */
@@ -1947,9 +2155,15 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
   protected _pairedUserAggregator: LLMUserAggregator | null;
 
   protected _functionCallsInProgress = new Map<string, FunctionCallInProgressFrame | null>();
+  // Group of each call announced by FunctionCallsStartedFrame, for the calls
+  // whose in-progress frame (which carries the group) hasn't arrived.
+  protected _announcedGroupIds = new Map<string, string | null>();
+  // Cancels that overtook their call's in-progress frame (a cancel is a
+  // system frame), each settled once that frame lands.
+  protected _cancelsAwaitingInProgress = new Map<string, FunctionCallCancelFrame>();
   protected _functionCallsImageResults = new Map<string, UserImageRawFrame>();
-  // Markers seen on LLMMarkerFrames, so a service configured with markers
-  // other than the defaults still gets them stripped from transcripts.
+  // Markers seen on LLMMarkerFrames: the only text stripped from
+  // transcripts, whatever marker set the service is configured with.
   protected _seenTurnMarkers = new Set<string>();
   protected _contextUpdatedTasks = new Set<Task<unknown>>();
 
@@ -1960,7 +2174,8 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
   // the LLM re-invocation until the bot stops speaking. This flag is set to
   // true in that case so that `BotStoppedSpeakingFrame` knows to push a
   // context frame. Multiple results arriving in the same speaking window are
-  // bundled into a single deferred push.
+  // bundled into a single deferred push. A response that starts meanwhile
+  // settles it, as it does an owed push.
   protected _pushContextOnBotStoppedSpeaking = false;
 
   // A function call result asked to run inference and the push hasn't
@@ -1973,6 +2188,8 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
   protected _contextPushOwed = false;
 
   protected _assistantTurnStartTimestamp = "";
+  // Set when an interruption cuts the open turn short, until the turn closes.
+  protected _assistantTurnInterrupted = false;
 
   protected _thoughtAppendToContext = false;
   protected _thoughtLlm = "";
@@ -2075,8 +2292,6 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
   override async reset(): Promise<void> {
     await super.reset();
     await this._resetThoughtAggregation(); // Just to be safe
-    this._pushContextOnBotStoppedSpeaking = false;
-    this._contextPushOwed = false;
   }
 
   /** Reset the thought aggregation state. */
@@ -2108,11 +2323,14 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
       await this.pushFrame(frame, direction);
     } else if (frame instanceof LLMAssistantPushAggregationFrame) {
       await this._handlePushAggregation();
+    } else if (frame instanceof _AssistantTurnInterruptedFrame) {
+      await this._handleAssistantTurnInterrupted(frame);
     } else if (frame instanceof TTSStartedFrame) {
       await this._handleTtsStarted(frame);
       await this.pushFrame(frame, direction);
     } else if (frame instanceof LLMFullResponseStartFrame) {
       this._contextPushOwed = false;
+      this._pushContextOnBotStoppedSpeaking = false;
       await this._handleLlmStart(frame);
     } else if (frame instanceof LLMFullResponseEndFrame) {
       await this._handleLlmEnd(frame);
@@ -2120,6 +2338,9 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
       await this._handleText(frame);
     } else if (frame instanceof LLMMarkerFrame) {
       await this._handleMarkerFrame(frame);
+    } else if (frame instanceof LLMMarkerResponseFrame) {
+      await this._handleMarkerResponseFrame(frame);
+      await this.pushFrame(frame, direction);
     } else if (frame instanceof LLMThoughtStartFrame) {
       await this._handleThoughtStart(frame);
     } else if (frame instanceof LLMThoughtTextFrame) {
@@ -2303,8 +2524,12 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
     direction: FrameDirection = FrameDirection.DOWNSTREAM,
   ): Promise<LLMContextFrame> {
     const frame = await super.pushContextFrame(direction);
-    this._pushContextOnBotStoppedSpeaking = false;
-    this._contextPushOwed = false;
+    // Only an upstream push runs the LLM. A downstream one, such as the record
+    // of a finished assistant turn, leaves a held or owed run in place.
+    if (direction === FrameDirection.UPSTREAM) {
+      this._pushContextOnBotStoppedSpeaking = false;
+      this._contextPushOwed = false;
+    }
     return frame;
   }
 
@@ -2345,6 +2570,34 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
   }
 
   protected async _handleInterruptions(_frame: InterruptionFrame): Promise<void> {
+    // The output transport sends a BotStoppedSpeakingFrame right after the
+    // interruption, and it is handled before the turn closes. Drop the
+    // context push waiting for it: it belongs to the cancelled response. An
+    // owed push goes with it: the user's new turn brings a run of its own.
+    this._pushContextOnBotStoppedSpeaking = false;
+    this._contextPushOwed = false;
+
+    if (!this._assistantTurnStartTimestamp) {
+      await this.reset();
+      return;
+    }
+
+    // InterruptionFrame is a system frame, so it jumps ahead of the text
+    // frames already waiting in our queue. The user already heard those
+    // words. Instead of closing the turn now, queue a frame behind them, so
+    // they are added to this turn before it closes.
+    this._assistantTurnInterrupted = true;
+    await this.queueFrame(new _AssistantTurnInterruptedFrame());
+  }
+
+  protected async _handleAssistantTurnInterrupted(
+    _frame: _AssistantTurnInterruptedFrame,
+  ): Promise<void> {
+    // The turn's own end frame may have been waiting in the queue too, and
+    // already closed it.
+    if (!this._assistantTurnInterrupted) {
+      return;
+    }
     await this._triggerAssistantTurnStopped({ interrupted: true });
     await this.reset();
   }
@@ -2372,7 +2625,21 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
     logger.debug(`${this} FunctionCallsStartedFrame: ${reprList(functionNames)}`);
     for (const functionCall of frame.functionCalls) {
       this._functionCallsInProgress.set(functionCall.toolCallId, null);
+      this._announcedGroupIds.set(functionCall.toolCallId, frame.groupId);
     }
+  }
+
+  /** Whether another call of the group is still running or not yet in progress. */
+  protected _hasPendingSiblings(groupId: string, toolCallId: string): boolean {
+    for (const [otherId, f] of this._functionCallsInProgress) {
+      if (
+        otherId !== toolCallId &&
+        (f ? f.groupId : (this._announcedGroupIds.get(otherId) ?? null)) === groupId
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   protected async _handleFunctionCallInProgress(frame: FunctionCallInProgressFrame): Promise<void> {
@@ -2407,6 +2674,13 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
     }
 
     this._functionCallsInProgress.set(frame.toolCallId, frame);
+    this._announcedGroupIds.delete(frame.toolCallId);
+
+    const cancel = this._cancelsAwaitingInProgress.get(frame.toolCallId);
+    this._cancelsAwaitingInProgress.delete(frame.toolCallId);
+    if (cancel) {
+      await this._handleFunctionCallCancel(cancel);
+    }
   }
 
   protected async _handleFunctionCallResult(frame: FunctionCallResultFrame): Promise<void> {
@@ -2447,30 +2721,24 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
       runLlm = await this._maybeAppendImageToContext(imageFrame);
     }
 
-    // Run inference if the function call result requires it.
-    if (isTruthy(frame.result)) {
+    // Run inference if the function call result requires it. A falsy result
+    // such as {} or 0 is still a result; only null completes the call without
+    // running the LLM (e.g. a tool that already spoke its answer).
+    if (frame.result !== null && frame.result !== undefined) {
       if (properties && properties.runLlm !== null && properties.runLlm !== undefined) {
         // If the tool call result has a runLlm property, use it.
         runLlm = properties.runLlm;
       } else if (frame.runLlm !== null && frame.runLlm !== undefined) {
         // If the frame is indicating we should run the LLM, do it.
         runLlm = frame.runLlm;
+      } else if (groupId) {
+        // Run the LLM when this is the last call of the group to settle.
+        // Siblings announced but not yet in progress count too. The current
+        // call is excluded, since it can still be in the list when this is an
+        // intermediate "update".
+        runLlm = !this._hasPendingSiblings(groupId, frame.toolCallId);
       } else {
-        // Run the LLM when this is the last function call in the group to
-        // complete. If groupId is set, only consider sibling calls; otherwise
-        // always execute as soon as we receive the result.
-        if (groupId) {
-          runLlm = ![...this._functionCallsInProgress.values()].some(
-            (f) =>
-              f !== null &&
-              f.groupId === groupId &&
-              // We are now able to receive "updates", so the current frame
-              // can still be in the in progress list, and we need to ignore it.
-              f.toolCallId !== frame.toolCallId,
-          );
-        } else {
-          runLlm = true;
-        }
+        runLlm = true;
       }
     }
 
@@ -2543,7 +2811,7 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
     frame: FunctionCallResultFrame,
     _inProgressFrame: FunctionCallInProgressFrame,
   ): Promise<void> {
-    if (!isTruthy(frame.result)) {
+    if (frame.result === null || frame.result === undefined) {
       logger.warning(`${this} result_callback called with is_final=False but no result!`);
       return;
     }
@@ -2567,7 +2835,8 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
     const deferred = this._isDeferred(inProgressFrame);
     this._functionCallsInProgress.delete(frame.toolCallId);
 
-    const result = isTruthy(frame.result) ? jsonDumps(frame.result) : "COMPLETED";
+    const result =
+      frame.result !== null && frame.result !== undefined ? jsonDumps(frame.result) : "COMPLETED";
 
     if (deferred) {
       // The conversation moved on while the call ran, so the LLM is told
@@ -2581,8 +2850,16 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
 
   protected async _handleFunctionCallCancel(frame: FunctionCallCancelFrame): Promise<void> {
     logger.debug(`${this} FunctionCallCancelFrame: [${frame.functionName}:${frame.toolCallId}]`);
-    const functionCall = this._functionCallsInProgress.get(frame.toolCallId);
-    if (!functionCall) {
+    if (!this._functionCallsInProgress.has(frame.toolCallId)) {
+      return;
+    }
+    const functionCall = this._functionCallsInProgress.get(frame.toolCallId) ?? null;
+    if (functionCall === null) {
+      // The cancel overtook the call's in-progress frame, which the output
+      // transport holds behind the speech before the call. That frame is
+      // uninterruptible and always lands; the cancel is settled then, so the
+      // call's group keeps waiting for it meanwhile.
+      this._cancelsAwaitingInProgress.set(frame.toolCallId, frame);
       return;
     }
 
@@ -2606,10 +2883,7 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
     // Hold off while siblings from the same LLM response are still running:
     // whichever of them settles last runs inference, with this cancellation
     // already in the context.
-    if (
-      groupId &&
-      [...this._functionCallsInProgress.values()].some((f) => f !== null && f.groupId === groupId)
-    ) {
+    if (groupId && this._hasPendingSiblings(groupId, frame.toolCallId)) {
       return;
     }
 
@@ -2798,6 +3072,15 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
     );
   }
 
+  protected async _handleMarkerResponseFrame(frame: LLMMarkerResponseFrame): Promise<void> {
+    // A reply dropped as silent records nothing. What the aggregation holds
+    // by now is a turn-completion marker pushed before the silent mark after
+    // it was read.
+    if (frame.kind === "silent") {
+      this._aggregation = [];
+    }
+  }
+
   protected async _handleMarkerFrame(frame: LLMMarkerFrame): Promise<void> {
     this._seenTurnMarkers.add(frame.marker);
 
@@ -2979,10 +3262,15 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
   protected async _triggerAssistantTurnStopped(
     options: { interrupted?: boolean } = {},
   ): Promise<void> {
-    const interrupted = options.interrupted ?? false;
+    let interrupted = options.interrupted ?? false;
     if (!this._assistantTurnStartTimestamp) {
       return;
     }
+
+    // Whichever frame closes it, a turn cut short by an interruption is
+    // reported as interrupted.
+    interrupted = interrupted || this._assistantTurnInterrupted;
+    this._assistantTurnInterrupted = false;
 
     let aggregation = await this.pushAggregation();
     if (aggregation) {
@@ -3015,19 +3303,12 @@ export class LLMAssistantAggregator extends LLMContextAggregator {
    * Strip turn completion markers from assistant transcript.
    *
    * Turn completion markers are used internally for turn completion detection
-   * and shouldn't appear in the final transcript. Both the default markers
-   * and any seen on this turn's marker frames are removed, so a custom marker
-   * set is stripped too.
+   * and shouldn't appear in the final transcript. Every marker seen so far on
+   * a marker frame is removed, wherever it appears in the text.
    */
   protected _maybeStripTurnCompletionMarkers(text: string): string {
     let markerFound = false;
-    const markers = new Set<string>([
-      USER_TURN_COMPLETE_MARKER,
-      USER_TURN_INCOMPLETE_SHORT_MARKER,
-      USER_TURN_INCOMPLETE_LONG_MARKER,
-      ...this._seenTurnMarkers,
-    ]);
-    for (const marker of markers) {
+    for (const marker of this._seenTurnMarkers) {
       if (text.includes(marker)) {
         text = text.replaceAll(marker, "");
         markerFound = true;
@@ -3089,7 +3370,10 @@ export interface LLMContextAggregatorPairOptions {
    * Configures the pair for use with a realtime (speech-to-speech) LLM
    * service. When enabled, context writes become trailing — driven by the
    * content stream itself (transcripts, `LLMFullResponseStartFrame`) rather
-   * than turn frames — and turn-end strategies stop waiting for transcripts.
+   * than turn frames — turn-end strategies stop waiting for transcripts, and
+   * an `LLMMessagesAppendFrame` goes on to the service, which takes its
+   * messages into its session, and to the assistant aggregator, which adds
+   * them to the context and decides when the model answers them.
    * `null` (the default) auto-configures: the mode turns on when a realtime
    * service announces itself via service metadata, and stays off otherwise.
    * `true` / `false` force it on or off (`false` keeps legacy pre-realtime

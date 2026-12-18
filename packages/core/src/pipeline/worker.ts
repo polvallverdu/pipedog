@@ -227,8 +227,10 @@ export interface PipelineParamsOptions {
  *   every tag the TTS service performs, with no guidance. Part of expressive
  *   conversation (alpha).
  * - `enableHeartbeats`: whether to enable heartbeat monitoring.
- * - `enableMetrics`: whether to enable metrics collection.
- * - `enableUsageMetrics`: whether to enable usage metrics.
+ * - `enableMetrics`: whether to enable time-to-first-byte and processing
+ *   metrics. Defaults to true.
+ * - `enableUsageMetrics`: whether to enable usage metrics, such as LLM tokens
+ *   and TTS characters. Defaults to true.
  * - `heartbeatsPeriodSecs`: period between heartbeats in seconds.
  * - `heartbeatsMonitorSecs`: timeout (in seconds) before warning about missed
  *   heartbeats. Defaults to 10 seconds.
@@ -256,8 +258,8 @@ export class PipelineParams {
     this.enableExpressiveConversation = options.enableExpressiveConversation ?? false;
     this.expressionPolicy = options.expressionPolicy ?? null;
     this.enableHeartbeats = options.enableHeartbeats ?? false;
-    this.enableMetrics = options.enableMetrics ?? false;
-    this.enableUsageMetrics = options.enableUsageMetrics ?? false;
+    this.enableMetrics = options.enableMetrics ?? true;
+    this.enableUsageMetrics = options.enableUsageMetrics ?? true;
     this.heartbeatsPeriodSecs = options.heartbeatsPeriodSecs ?? HEARTBEAT_SECS;
     this.heartbeatsMonitorSecs = options.heartbeatsMonitorSecs ?? HEARTBEAT_MONITOR_SECS;
     this.reportOnlyInitialTtfb = options.reportOnlyInitialTtfb ?? false;
@@ -416,7 +418,8 @@ export interface PipelineWorkerOptions {
  * - on_heartbeat_timeout: called when a heartbeat frame is not received within
  *   the monitor timeout. Fires repeatedly every `heartbeatsMonitorSecs` for as
  *   long as the stall persists.
- * - on_idle_timeout: called when pipeline is idle beyond timeout threshold
+ * - on_idle_timeout: called when pipeline is idle beyond timeout threshold.
+ *   Not called again while a handler from an earlier call is still running.
  * - on_pipeline_started: called when pipeline starts with StartFrame
  * - on_pipeline_finished: called after the pipeline has reached any terminal
  *   state. This includes:
@@ -426,6 +429,10 @@ export interface PipelineWorkerOptions {
  *
  *   Use this event for cleanup, logging, or post-processing tasks. Users can
  *   inspect the frame if they need to handle specific cases.
+ * - on_pipeline_flushed: called when a flush has made its whole trip through
+ *   this pipeline, so every frame queued ahead of it has been processed. The
+ *   frame's `flushId` tells flushes apart; pass a probe to `flushPipeline` to
+ *   know it beforehand.
  * - on_pipeline_timeout: called when a frame the worker was waiting on never
  *   reached the end of the pipeline, meaning a processor is blocked. Inspect
  *   the frame to tell the cases apart:
@@ -445,6 +452,7 @@ export interface PipelineWorkerOptions {
  * worker.eventHandler("on_idle_timeout", async (worker) => { ... });
  * worker.eventHandler("on_pipeline_started", async (worker, frame) => { ... });
  * worker.eventHandler("on_pipeline_finished", async (worker, frame) => { ... });
+ * worker.eventHandler("on_pipeline_flushed", async (worker, frame) => { ... });
  * worker.eventHandler("on_pipeline_timeout", async (worker, frame) => { ... });
  * worker.eventHandler("on_pipeline_error", async (worker, frame) => { ... });
  * worker.eventHandler("on_setup_timeout", async (worker) => { ... });
@@ -696,9 +704,10 @@ export class PipelineWorker extends BaseWorker {
     this._registerEventHandler("on_frame_reached_upstream");
     this._registerEventHandler("on_frame_reached_downstream");
     this._registerEventHandler("on_heartbeat_timeout");
-    this._registerEventHandler("on_idle_timeout");
+    this._registerEventHandler("on_idle_timeout", false, true);
     this._registerEventHandler("on_pipeline_started");
     this._registerEventHandler("on_pipeline_finished");
+    this._registerEventHandler("on_pipeline_flushed");
     this._registerEventHandler("on_pipeline_timeout");
     this._registerEventHandler("on_setup_timeout");
     this._registerEventHandler("on_pipeline_error");
@@ -816,6 +825,9 @@ export class PipelineWorker extends BaseWorker {
 
   /**
    * Add an observer to monitor pipeline execution.
+   *
+   * An observer added while the pipeline runs is set up before it gets any
+   * event. Adding an observer that is already added has no effect.
    *
    * @param observer The observer to add to the pipeline monitoring.
    */
@@ -1072,7 +1084,12 @@ export class PipelineWorker extends BaseWorker {
    * is already waiting there, and bypasses any `queueFrame` override (e.g.
    * tool-call deferral).
    *
-   * @param timeout Seconds of no progress before giving up. Progress is a
+   * Dropped from upstream (deprecated): passing `timeout` positionally.
+   *
+   * @param options.probe The probe to push, so the caller knows its `flushId`
+   *   (e.g. to match it in `on_pipeline_flushed`). Its `event` and `origin`
+   *   are set here. A new probe is made if not given.
+   * @param options.timeout Seconds of no progress before giving up. Progress is a
    *   frame reaching this worker's sink, or a report from the pipeline
    *   answering the probe when it crossed into another worker. A pipeline
    *   still working keeps the wait alive, however long it takes; one that is
@@ -1081,11 +1098,16 @@ export class PipelineWorker extends BaseWorker {
    *   blocking forever.
    * @returns True if the pipeline drained, false if it went quiet first.
    */
-  async flushPipeline(timeout = 5.0): Promise<boolean> {
+  async flushPipeline(
+    options: { probe?: PipelineFlushFrame | null; timeout?: number } = {},
+  ): Promise<boolean> {
+    const timeout = options.timeout ?? 5.0;
+    const probe = options.probe ? options.probe : new PipelineFlushFrame();
     const event = new Event();
-    const probe = new PipelineFlushFrame({ event, origin: this.name });
+    probe.event = event;
+    probe.origin = this.name;
 
-    logger.debug(`${this}: pushing flush probe downstream`);
+    logger.debug(`${this}: pushing ${probe} downstream`);
 
     this._flushProgress.set(probe.flushId, 0);
     try {
@@ -1313,7 +1335,11 @@ export class PipelineWorker extends BaseWorker {
       if (this._pipelineSetupTask && !this._pipelineSetupTask.done()) {
         this._pipelineSetupTask.cancel();
       }
-      if (this._pipelineStartTask && !this._pipelineStartTask.done()) {
+      if (
+        this._pipelineStartTask &&
+        !this._pipelineStartTask.done() &&
+        !this._pipelineStartEvent.isSet()
+      ) {
         this._pipelineStartTask.cancel();
       }
     }
@@ -1757,7 +1783,7 @@ export class PipelineWorker extends BaseWorker {
    */
   protected async _advanceFlushProbe(frame: PipelineFlushFrame, atSink: boolean): Promise<void> {
     if (!atSink) {
-      logger.debug(`${this}: flush probe reached source — sending it down again`);
+      logger.debug(`${this}: ${frame} reached source, sending it down again`);
       const probe = new PipelineFlushFrame({
         event: frame.event,
         origin: frame.origin,
@@ -1766,7 +1792,7 @@ export class PipelineWorker extends BaseWorker {
       });
       await this._source.pushFrame(probe, FrameDirection.DOWNSTREAM);
     } else if (!frame.returning) {
-      logger.debug(`${this}: flush probe reached sink — bouncing upstream`);
+      logger.debug(`${this}: ${frame} reached sink, bouncing upstream`);
       const probe = new PipelineFlushFrame({
         event: frame.event,
         origin: frame.origin,
@@ -1774,8 +1800,9 @@ export class PipelineWorker extends BaseWorker {
       });
       await this._sink.pushFrame(probe, FrameDirection.UPSTREAM);
     } else {
-      logger.debug(`${this}: flush probe reached sink again — pipeline drained`);
+      logger.debug(`${this}: ${frame} reached sink again, pipeline drained`);
       this._foreignProbes.delete(frame.flushId);
+      await this._callEventHandler("on_pipeline_flushed", frame);
       if (frame.event) {
         frame.event.set();
       }

@@ -13,7 +13,14 @@
 
 import { afterAll, beforeAll, expect, mock, test } from "bun:test";
 import { resolve } from "node:path";
-import { TranscriptionFrame } from "@pipedog/core/frames/frames";
+import {
+  InputAudioRawFrame,
+  TranscriptionFrame,
+  VADUserStartedSpeakingFrame,
+  VADUserStoppedSpeakingFrame,
+} from "@pipedog/core/frames/frames";
+import { PipelineParams } from "@pipedog/core/pipeline/worker";
+import { runTest } from "@pipedog/core/tests/utils";
 import * as engineModule from "../src/faster_whisper.ts";
 
 const ENGINE = resolve(import.meta.dir, "../src/faster_whisper.ts");
@@ -51,8 +58,10 @@ class _LazyModel {
   /** Upstream records decoding thread ids; here, when each segment was decoded. */
   decodingSteps: string[] = [];
   returned = false;
+  received: Float32Array[] = [];
 
-  transcribe(_audio: Float32Array, _options: Record<string, unknown>) {
+  transcribe(audio: Float32Array, _options: Record<string, unknown>) {
+    this.received.push(audio);
     const self = this;
     function* segments() {
       for (const text of ["Hello", "world."]) {
@@ -66,11 +75,12 @@ class _LazyModel {
   }
 }
 
-function _build(model: _LazyModel): any {
+function _build(model: _LazyModel, options: Record<string, unknown> = {}): any {
   stubModel = model;
   try {
     const { WhisperSTTService } = stt;
     return new WhisperSTTService({
+      ...options,
       settings: new WhisperSTTService.Settings({ model: "small.en" }),
     });
   } finally {
@@ -101,4 +111,22 @@ test("test_segments_are_decoded_off_the_event_loop", async () => {
   expect(transcriptions.map((frame) => frame.text.split(/\s+/).filter(Boolean))).toEqual([
     ["Hello", "world."],
   ]);
+});
+
+test.each([8000, 16000, 24000])("test_audio_reaches_whisper_at_16khz[%i]", async (sampleRate) => {
+  // Whisper reads 16 kHz audio whatever rate the pipeline's input audio uses.
+  const model = new _LazyModel();
+  const service = _build(model, { trailingSilenceSecs: 0 });
+  const oneSecond = new Uint8Array(2 * sampleRate);
+
+  await runTest(service, {
+    framesToSend: [
+      new VADUserStartedSpeakingFrame(),
+      new InputAudioRawFrame({ audio: oneSecond, sampleRate, numChannels: 1 }),
+      new VADUserStoppedSpeakingFrame(),
+    ],
+    pipelineParams: new PipelineParams({ audioInSampleRate: sampleRate }),
+  });
+
+  expect(model.received.map((audio) => audio.length)).toEqual([16000]);
 });

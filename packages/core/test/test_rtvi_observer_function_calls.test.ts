@@ -17,6 +17,8 @@ import {
   FunctionCallResultFrame,
   FunctionCallResultProperties,
 } from "../src/frames/frames.ts";
+import { FramePushed } from "../src/observers/base_observer.ts";
+import { FrameDirection, FrameProcessor } from "../src/processors/frame_processor.ts";
 import {
   RTVIFunctionCallReportLevel,
   RTVIObserver,
@@ -26,13 +28,24 @@ import {
 // Messages are inspected loosely, as upstream does.
 type SentMessage = any;
 
-interface ObserverInternals {
-  _reportFunctionCallFrame(frame: Frame): Promise<void>;
+/** Show the observer a frame pushed in the pipeline. */
+async function _push(observer: RTVIObserver, frame: Frame): Promise<void> {
+  const source = new FrameProcessor();
+  await observer.onPushFrame(
+    new FramePushed({
+      source,
+      destination: source,
+      frame,
+      direction: FrameDirection.DOWNSTREAM,
+      timestamp: 0,
+      firstPush: true,
+    }),
+  );
 }
 
 function _observer(
   levels: Record<string, RTVIFunctionCallReportLevel>,
-): [ObserverInternals, SentMessage[]] {
+): [RTVIObserver, SentMessage[]] {
   const observer = new RTVIObserver(null, {
     params: new RTVIObserverParams({ functionCallReportLevel: levels }),
   });
@@ -40,7 +53,7 @@ function _observer(
   observer.sendRtviMessage = mock(async (m: SentMessage) => {
     sent.push(m);
   });
-  return [observer as unknown as ObserverInternals, sent];
+  return [observer, sent];
 }
 
 function _external(phase: string): Frame {
@@ -72,7 +85,7 @@ describe("TestExternalFunctionCalls", () => {
     const [observer, sent] = _observer({ "*": RTVIFunctionCallReportLevel.FULL });
 
     for (const phase of ["started", "in_progress", "stopped"]) {
-      await observer._reportFunctionCallFrame(_external(phase));
+      await _push(observer, _external(phase));
     }
 
     expect(sent.map((m) => m.type)).toEqual([
@@ -89,7 +102,8 @@ describe("TestExternalFunctionCalls", () => {
     // The started frame carries every call announced at once, as the pipeline's own does.
     const [observer, sent] = _observer({ "*": RTVIFunctionCallReportLevel.FULL });
 
-    await observer._reportFunctionCallFrame(
+    await _push(
+      observer,
       new ExternalFunctionCallsStartedFrame({
         functionCalls: [
           new ExternalFunctionCall({ functionName: "get_weather", toolCallId: "toolu_1" }),
@@ -109,7 +123,8 @@ describe("TestExternalFunctionCalls", () => {
     // Only a final result stops a call, the pipeline's own or an external one.
     const [observer, sent] = _observer({ "*": RTVIFunctionCallReportLevel.FULL });
 
-    await observer._reportFunctionCallFrame(
+    await _push(
+      observer,
       new FunctionCallResultFrame({
         functionName: "get_weather",
         toolCallId: "call_1",
@@ -118,7 +133,8 @@ describe("TestExternalFunctionCalls", () => {
         properties: new FunctionCallResultProperties({ isFinal: false }),
       }),
     );
-    await observer._reportFunctionCallFrame(
+    await _push(
+      observer,
       new ExternalFunctionCallResultFrame({
         functionName: "get_weather",
         toolCallId: "toolu_1",
@@ -127,7 +143,8 @@ describe("TestExternalFunctionCalls", () => {
         isFinal: false,
       }),
     );
-    await observer._reportFunctionCallFrame(
+    await _push(
+      observer,
       new ExternalFunctionCallCancelFrame({ functionName: "get_weather", toolCallId: "toolu_1" }),
     );
 
@@ -141,7 +158,7 @@ describe("TestExternalFunctionCalls", () => {
       get_weather: RTVIFunctionCallReportLevel.NAME,
     });
 
-    await observer._reportFunctionCallFrame(_external("in_progress"));
+    await _push(observer, _external("in_progress"));
 
     expect(sent[0].data.functionName).toEqual("get_weather");
     expect(sent[0].data.arguments).toBeNull();

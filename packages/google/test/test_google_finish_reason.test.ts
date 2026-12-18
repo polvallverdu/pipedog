@@ -16,7 +16,7 @@ import {
 } from "@pipedog/core/frames/frames";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
 import { LOG_LEVELS, logger } from "@pipedog/core/utils/logger";
-import { GoogleLLMService } from "../src/llm.ts";
+import { chunks, FakeGenaiModels, googleLlmService, runContext } from "./google_llm_helpers.ts";
 
 /** Build a single streamed chunk holding one candidate. */
 function _chunk(
@@ -51,26 +51,10 @@ async function _capturedWarnings<T>(fn: () => Promise<T>): Promise<[T, string[]]
  *
  * @returns The pushed frames and any warnings logged while streaming.
  */
-async function _stream(...chunks: GenerateContentResponse[]): Promise<[unknown[], string[]]> {
-  const service = new GoogleLLMService({ apiKey: "test-key" });
-  const frames: unknown[] = [];
+async function _stream(...responses: GenerateContentResponse[]): Promise<[unknown[], string[]]> {
+  const service = googleLlmService(new FakeGenaiModels([chunks(...responses)]));
 
-  (service as any).pushFrame = async (frame: unknown, _direction?: unknown) => {
-    frames.push(frame);
-  };
-
-  (service as any)._streamContent = async (_context: LLMContext) => {
-    async function* generator() {
-      for (const chunk of chunks) {
-        yield chunk;
-      }
-    }
-    return generator();
-  };
-
-  const [, warnings] = await _capturedWarnings(() =>
-    (service as any)._processContext(new LLMContext()),
-  );
+  const [[frames], warnings] = await _capturedWarnings(() => runContext(service));
 
   return [frames, warnings];
 }
@@ -83,8 +67,8 @@ test("test_response_is_bracketed_when_no_text_is_generated", async () => {
   // An empty response still opens and closes, so aggregators aren't left waiting.
   const [frames, warnings] = await _stream(_chunk({ parts: [], finishReason: FinishReason.STOP }));
 
-  expect(frames[0]).toBeInstanceOf(LLMFullResponseStartFrame);
-  expect(frames[frames.length - 1]).toBeInstanceOf(LLMFullResponseEndFrame);
+  const types = frames.map((f) => (f as object).constructor);
+  expect(types.slice(-2)).toEqual([LLMFullResponseStartFrame, LLMFullResponseEndFrame]);
   expect(warnings).toEqual([]);
 });
 
@@ -145,10 +129,10 @@ test("test_chunks_without_finish_reason_log_no_warning", async () => {
 async function _runInference(
   options: { parts?: Part[] | null; finishReason?: FinishReason | null } = {},
 ): Promise<[string | null, string[]]> {
-  const service = new GoogleLLMService({ apiKey: "test-key" });
-
-  (service as any)._client.models.generateContent = async (_kwargs: unknown) =>
-    _chunk({ parts: options.parts, finishReason: options.finishReason });
+  const models = new FakeGenaiModels([], {
+    response: _chunk({ parts: options.parts, finishReason: options.finishReason }),
+  });
+  const service = googleLlmService(models);
 
   return await _capturedWarnings(() => service.runInference(new LLMContext()));
 }

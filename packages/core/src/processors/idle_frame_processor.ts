@@ -78,11 +78,10 @@ export class IdleFrameProcessor extends FrameProcessor {
 
   /** Clean up resources and cancel pending tasks. */
   override async cleanup(): Promise<void> {
-    // Upstream doesn't call super().cleanup() here; we do, so the base
-    // processor's input/process tasks are released too.
     await super.cleanup();
     if (this._idleTask) {
       await this.cancelTask(this._idleTask);
+      this._idleTask = null;
     }
   }
 

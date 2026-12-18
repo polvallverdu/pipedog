@@ -32,7 +32,6 @@ import {
   _selectAlignment,
   _stripUtteranceLeadingSpaces,
   _wordTimestampsIncludeInterFrameSpaces,
-  calculateWordTimes,
   ElevenLabsTTSBase,
   type ElevenLabsTTSBaseOptions,
   ElevenLabsTTSSettingsBase,
@@ -63,32 +62,58 @@ export const _KEEPALIVE_CONTEXT_ID = "pipecat-keepalive";
 export interface ElevenLabsDialogueTTSSettingsOptions extends ElevenLabsTTSSettingsBaseOptions {
   /** Voice stability control (0.0 to 1.0). */
   stability?: number | null | NotGiven;
+  /** Professional-voice-clone control (0.0 to 1.0) the v4 models read. */
+  cloneStrength?: number | null | NotGiven;
+  /** Whether ElevenLabs converts numbers, dates and currencies to words. */
+  applyTextNormalization?: "auto" | "on" | "off" | null | NotGiven;
 }
 
 /**
  * Settings for ElevenLabsDialogueTTSService.
  *
- * - `stability`: voice stability control (0.0 to 1.0), the only voice setting
- *   Text-to-Dialogue reads. ElevenLabs documents three reference points: 0.0
- *   is the most expressive but can hallucinate, 0.5 stays closest to the
- *   reference recording, and 1.0 is the most consistent but least responsive
- *   to audio tags. Values in between are accepted.
+ * - `stability`: voice stability control (0.0 to 1.0). ElevenLabs documents
+ *   three reference points: 0.0 is the most expressive but can hallucinate,
+ *   0.5 stays closest to the reference recording, and 1.0 is the most
+ *   consistent but least responsive to audio tags. Values in between are
+ *   accepted.
+ * - `cloneStrength`: professional-voice-clone control (0.0 to 1.0) the v4
+ *   models read. Controls how closely the voice follows its clone samples;
+ *   ElevenLabs recommends 0 for most use cases, and on the Text-to-Dialogue
+ *   endpoints it also decides whether a v4 Professional Voice Clone runs as a
+ *   PVC or an IVC. Dropped with a warning on models that don't read it, such
+ *   as eleven_v3.
+ * - `applyTextNormalization`: whether ElevenLabs converts numbers, dates and
+ *   currencies to words before the model speaks them. `"on"` always converts,
+ *   so `07/03/2026` is read as "July third, twenty twenty-six". `"off"` skips
+ *   the conversion and leaves the text to the model. `"auto"` (ElevenLabs'
+ *   default) lets ElevenLabs decide. Word timestamps, and so the LLM context,
+ *   carry the original text in every mode.
  */
 export class ElevenLabsDialogueTTSSettings extends ElevenLabsTTSSettingsBase {
   stability: number | null | NotGiven = NOT_GIVEN;
+  cloneStrength: number | null | NotGiven = NOT_GIVEN;
+  applyTextNormalization: "auto" | "on" | "off" | null | NotGiven = NOT_GIVEN;
 
   /**
    * Fields in the WS URL — changing any of these requires a reconnect. Voice
    * is absent because Text-to-Dialogue registers voices per context rather
    * than in the URL, so a voice change only needs a new context.
    */
-  static override URL_FIELDS: ReadonlySet<string> = new Set(["model", "language"]);
+  static override URL_FIELDS: ReadonlySet<string> = new Set([
+    "model",
+    "language",
+    "applyTextNormalization",
+  ]);
 
   /**
    * Fields carried in the per-context registration message — changing these
    * requires closing the current audio context so the next one picks them up.
    */
-  static override VOICE_SETTINGS_FIELDS: ReadonlySet<string> = new Set(["voice", "stability"]);
+  static override VOICE_SETTINGS_FIELDS: ReadonlySet<string> = new Set([
+    "voice",
+    "stability",
+    "cloneStrength",
+  ]);
 
   constructor(options: ElevenLabsDialogueTTSSettingsOptions = {}) {
     super(options);
@@ -99,19 +124,36 @@ export class ElevenLabsDialogueTTSSettings extends ElevenLabsTTSSettingsBase {
 /**
  * Build a Text-to-Dialogue voice settings dict.
  *
- * `stability` is the only setting Text-to-Dialogue reads. The endpoint
- * silently ignores the other voice settings the text-to-speech endpoint
- * accepts, so sending them would suggest an effect they don't have.
+ * Text-to-Dialogue reads `stability`, plus `cloneStrength` on the v4 models,
+ * whose Professional Voice Clones it shapes. The endpoint silently ignores the
+ * other voice settings the text-to-speech endpoint accepts, so sending them
+ * would suggest an effect they don't have; `cloneStrength` is likewise
+ * dropped, with a warning, on models that don't read it.
  *
- * @param settings A settings object or dict to read `stability` from.
- * @returns The voice settings dict, or null if stability is unset.
+ * @param settings A settings object or dict to read the voice settings and the
+ *   model from. A dict may use the wire key `clone_strength`.
+ * @returns The voice settings dict, or null if no supported setting is set.
  */
 export function buildElevenlabsTtdVoiceSettings(settings: Dict): Record<string, number> | null {
-  const stability = settings.stability ?? null;
-  if (stability === null || stability === NOT_GIVEN) {
-    return null;
+  const get = (key: string, snake: string): any => settings[key] ?? settings[snake] ?? null;
+
+  const voiceSettings: Record<string, number> = {};
+  const stability = get("stability", "stability");
+  if (stability !== null && stability !== NOT_GIVEN) {
+    voiceSettings.stability = stability;
   }
-  return { stability };
+  const cloneStrength = get("cloneStrength", "clone_strength");
+  if (cloneStrength !== null && cloneStrength !== NOT_GIVEN) {
+    const model = get("model", "model");
+    if (typeof model === "string" && model.startsWith("eleven_v4")) {
+      voiceSettings.clone_strength = cloneStrength;
+    } else {
+      logger.warning(
+        `clone_strength not applied. Only eleven_v4 models read it; ${typeof model === "string" ? `'${model}'` : model === null ? "None" : String(model)} doesn't.`,
+      );
+    }
+  }
+  return Object.keys(voiceSettings).length > 0 ? voiceSettings : null;
 }
 
 /**
@@ -167,6 +209,13 @@ export interface ElevenLabsDialogueTTSServiceOptions
   /** Seed for reproducible generation. */
   seed?: number | null;
   /**
+   * Whether to hold incoming frames after a turn until its audio has played.
+   * With false, contexts synthesize concurrently on the one socket (e.g. two
+   * `TTSSpeakFrame` pushed at once, or back-to-back turns) and still play in
+   * order.
+   */
+  pauseFrameProcessing?: boolean;
+  /**
    * Runtime-updatable settings. Its given fields override the defaults
    * (model "eleven_v4_turbo").
    */
@@ -216,6 +265,8 @@ export class ElevenLabsDialogueTTSService extends ElevenLabsTTSBase {
       voice: null,
       language: null,
       stability: null,
+      cloneStrength: null,
+      applyTextNormalization: null,
     });
     if (options.settings !== undefined && options.settings !== null) {
       defaultSettings.applyUpdate(options.settings);
@@ -227,7 +278,7 @@ export class ElevenLabsDialogueTTSService extends ElevenLabsTTSBase {
       enableLogging: options.enableLogging ?? null,
       pushTextFrames: false,
       pushStopFrames: false,
-      pauseFrameProcessing: true,
+      pauseFrameProcessing: options.pauseFrameProcessing ?? true,
       // Consecutive inputs are concatenated verbatim, so without a trailing
       // space one input's last word merges into the next's first.
       appendTrailingSpace: true,
@@ -316,6 +367,11 @@ export class ElevenLabsDialogueTTSService extends ElevenLabsTTSBase {
 
     if (this._seed !== null) {
       url += `&seed=${this._seed}`;
+    }
+
+    const applyTextNormalization = assertGiven(this._settings.applyTextNormalization);
+    if (applyTextNormalization !== null) {
+      url += `&apply_text_normalization=${applyTextNormalization}`;
     }
 
     const languageCode = elevenlabsLanguageCode(
@@ -433,7 +489,7 @@ export class ElevenLabsDialogueTTSService extends ElevenLabsTTSBase {
       const audio = base64ToBytes(msg.audio);
       const frame = new TTSAudioRawFrame({
         audio,
-        sampleRate: this.sampleRate,
+        sampleRate: this._outputSampleRate,
         numChannels: 1,
         contextId: receivedCtxId,
       });
@@ -454,15 +510,9 @@ export class ElevenLabsDialogueTTSService extends ElevenLabsTTSBase {
       context.alignmentStarted = true;
       // The audio tags expressive conversation sends mark when its sounds
       // are performed.
-      const [wordTimes, partialWord, partialWordStartTime] = calculateWordTimes(
-        alignment,
-        this._cumulativeTime,
-        this._partialWord,
-        this._partialWordStartTime,
-        { audioTags: Boolean(this._expressionFormatter) },
-      );
-      this._partialWord = partialWord;
-      this._partialWordStartTime = partialWordStartTime;
+      const wordTimes = this._wordTimesFromAlignment(receivedCtxId, alignment, {
+        audioTags: Boolean(this._expressionFormatter),
+      });
 
       if (wordTimes.length > 0) {
         await this.addWordTimestamps(wordTimes, receivedCtxId, {
@@ -472,20 +522,6 @@ export class ElevenLabsDialogueTTSService extends ElevenLabsTTSBase {
             ? true
             : null,
         });
-      }
-
-      // Alignment times restart at zero in every message, so the clock
-      // advances by each chunk's span. It has to advance for chunks that
-      // complete no word too — trailing punctuation arrives on its own — or
-      // every later word is timestamped early by the shortfall.
-      const charStartTimesMs: number[] = alignment.charStartTimesMs ?? [];
-      const charDurationsMs: number[] = alignment.charDurationsMs ?? [];
-
-      if (charStartTimesMs.length > 0 && charDurationsMs.length > 0) {
-        const chunkEndTimeMs = charStartTimesMs.at(-1)! + charDurationsMs.at(-1)!;
-        this._cumulativeTime += chunkEndTimeMs / 1000.0;
-      } else if (wordTimes.length > 0) {
-        this._cumulativeTime = wordTimes.at(-1)![1];
       }
     }
   }

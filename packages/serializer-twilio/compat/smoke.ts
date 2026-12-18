@@ -3,8 +3,7 @@
 //
 // Runtime smoke test for tools/compat: replays the upstream golden vectors
 // (test/fixtures/golden.json) on each runtime: 8 kHz μ-law byte-exact,
-// resampling to and from the pipeline rate (core's WASM resampler, which
-// Workers must load as a module), DTMF and other events, transport messages,
+// resampling to and from the pipeline rate (core's pure-TypeScript sinc resampler), DTMF and other events, transport messages,
 // and the hang-up REST call through a stand-in `fetch`.
 
 import { SystemClock } from "@pipedog/core/clocks/system_clock";
@@ -27,6 +26,12 @@ import golden from "../test/fixtures/golden.json" with { type: "json" };
 
 type Any = any;
 
+/** The single payload or frame of a serialize()/deserialize() list, or null when it is empty. */
+function one<T>(items: T[]): T | null {
+  check(items.length <= 1, `expected at most one item, got ${items.length}`);
+  return items[0] ?? null;
+}
+
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
 const toHex = (bytes: Uint8Array) =>
   Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -38,7 +43,10 @@ function check(cond: unknown, message: string): asserts cond {
 async function makeSerializer(rate: number): Promise<TwilioFrameSerializer> {
   const serializer = new TwilioFrameSerializer({
     streamSid: "MZ123",
-    params: new TwilioFrameSerializer.InputParams({ autoHangUp: false }),
+    params: new TwilioFrameSerializer.InputParams({
+      autoHangUp: false,
+      resamplerClearAfterSecs: null,
+    }),
   });
   await serializer.setup(
     new FrameProcessorSetup({
@@ -57,15 +65,21 @@ async function audio(): Promise<void> {
     const encoder = await makeSerializer(8000);
     const src = fromHex(c.source8k);
     for (let i = 0, k = 0; i < src.length; i += 320, k++) {
-      const out = await encoder.serialize(
-        new OutputAudioRawFrame({ audio: src.slice(i, i + 320), sampleRate: 8000, numChannels: 1 }),
+      const out = one(
+        await encoder.serialize(
+          new OutputAudioRawFrame({
+            audio: src.slice(i, i + 320),
+            sampleRate: 8000,
+            numChannels: 1,
+          }),
+        ),
       );
       check(out === c.mediaMessages[k], `${name}: media message ${k}`);
     }
     const serializer = await makeSerializer(c.rate);
     let samples = 0;
     for (const [k, message] of (c.mediaMessages as string[]).entries()) {
-      const frame = await serializer.deserialize(message);
+      const frame = one(await serializer.deserialize(message));
       if (c.rate === 8000) {
         check(
           (frame ? toHex((frame as InputAudioRawFrame).audio) : null) === c.deserialized[k],
@@ -86,7 +100,7 @@ async function events(): Promise<void> {
   const serializer = await makeSerializer(16000);
   for (const e of golden.events as Any[]) {
     if (e.error) continue;
-    const frame = await serializer.deserialize(e.input);
+    const frame = one(await serializer.deserialize(e.input));
     if (e.frame === null) check(frame === null, `event ${e.input} should be ignored`);
     else
       check(
@@ -102,7 +116,7 @@ async function events(): Promise<void> {
     else if (input.kind === "message")
       frame = new OutputTransportMessageFrame({ message: input.message });
     else frame = new OutputTransportMessageUrgentFrame({ message: input.message });
-    const got = await serializer.serialize(frame);
+    const got = one(await serializer.serialize(frame));
     check(got === out, `serialize ${input.kind}: ${got} != ${out}`);
   }
 }
@@ -127,7 +141,7 @@ async function hangUp(): Promise<void> {
       accountSid: "AC_acct",
       authToken: "tok:en",
     });
-    check((await serializer.serialize(new EndFrame())) === null, "EndFrame serializes to null");
+    check(one(await serializer.serialize(new EndFrame())) === null, "EndFrame serializes to null");
   } finally {
     globalThis.fetch = realFetch;
   }

@@ -25,6 +25,7 @@ import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import type { EvalScriptResult, EvalSimulationResult } from "./results.ts";
 import { EvalScenarioFile } from "./scenario.ts";
+import { EvalRubric } from "./simulation.ts";
 import { _paramsOptionsFromDict, capturePipelineLogs } from "./suite.ts";
 
 type Dict = Record<string, any>;
@@ -33,6 +34,9 @@ type Dict = Record<string, any>;
 async function _run(config: Dict): Promise<EvalScriptResult | EvalSimulationResult> {
   const { EvalSession, EvalSessionParams } = await import("./session.ts");
   const loaded = (await EvalScenarioFile.load(config.scenario_path)).get(config.scenario_name);
+  if (loaded instanceof EvalRubric) {
+    throw new Error(`${loaded.name} is a rubric, which has nothing to run`);
+  }
   const params = new EvalSessionParams(_paramsOptionsFromDict(config.params ?? {}));
   const session = await EvalSession.fromScenario(loaded, config.bot_url, { params });
   return (await session.run()) as EvalScriptResult | EvalSimulationResult;

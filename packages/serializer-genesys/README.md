@@ -8,7 +8,7 @@ a contact-center flow can hand a call to a bot:
   (`external` and `internal` channels), only the caller's (left) channel goes to the pipeline.
 - The protocol handshake answered automatically: `open` → `opened` (with the configured languages
   and `startPaused`), `ping` → `pong`, `close` → `closed`, all as `OutputTransportMessageUrgentFrame`s.
-- `pause` stops audio until you send `createResumedResponse()`; `update` refreshes the
+- `paused` stops audio until Genesys sends `resumed` (ask for it with `createResumeRequest()`); `update` refreshes the
   participant; `dtmf` becomes `InputDTMFFrame`.
 - Architect variables: `inputVariables` from `open`, and `setOutputVariables()` for the `closed`
   and `disconnect` messages.
@@ -47,7 +47,7 @@ const transport = new FastAPIWebsocketTransport(
     audioInEnabled: true,
     audioOutEnabled: true,
     serializer,
-    fixedAudioPacketSize: 1600, // Genesys rate-limits (429) small audio messages
+    audioOut10msChunks: 20, // Genesys rate-limits (429) small audio messages
   }),
 );
 serializer.setOutputVariables({ intent: "billing", resolved: true });

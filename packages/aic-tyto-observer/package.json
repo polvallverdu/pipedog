@@ -1,0 +1,45 @@
+{
+  "name": "@pipedog/aic-tyto-observer",
+  "version": "0.11.0",
+  "description": "ai-coustics Tyto audio quality observer for pipedog: a port of Pipecat's AICTytoObserver.",
+  "keywords": [
+    "pipecat",
+    "pipedog",
+    "voice-ai",
+    "conversational-ai",
+    "realtime",
+    "ai-coustics",
+    "observer"
+  ],
+  "license": "BSD-2-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polvallverdu/pipedog.git",
+    "directory": "packages/aic-tyto-observer"
+  },
+  "homepage": "https://github.com/polvallverdu/pipedog/tree/main/packages/aic-tyto-observer#readme",
+  "bugs": {
+    "url": "https://github.com/polvallverdu/pipedog/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "dependencies": {
+    "@pipedog/asyncio": "workspace:*",
+    "@pipedog/audio-aic-filter": "workspace:*",
+    "@pipedog/core": "workspace:*"
+  },
+  "pipecat": {
+    "runtimes": [],
+    "upstream": [
+      "src/pipecat/observers/aic_tyto_observer.py"
+    ]
+  }
+}

@@ -55,8 +55,8 @@ The other options (`organization`, `project`, `defaultHeaders`, `serviceTier`,
 | | |
 |---|---|
 | Base URL | `https://api.novita.ai/openai` |
-| Default model | `moonshotai/kimi-k2.5` |
-| Models to try | `moonshotai/kimi-k2.5`, `openai/gpt-oss-120b`. See the provider's catalog for the rest. |
+| Default model | `deepseek/deepseek-v4.1-flash` |
+| Models to try | `deepseek/deepseek-v4.1-flash`, `openai/gpt-oss-120b`. See the provider's catalog for the rest. |
 
 ### Settings
 
@@ -66,7 +66,7 @@ defaults:
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
-| `model` | `string` | `"moonshotai/kimi-k2.5"` | Model name. |
+| `model` | `string` | `"deepseek/deepseek-v4.1-flash"` | Model name. |
 
 Every other setting keeps OpenAI's default. Unset sampling settings are left out of the request, so
 the provider's own defaults apply. `extra` carries provider-specific request fields.

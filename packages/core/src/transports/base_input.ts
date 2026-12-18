@@ -11,7 +11,8 @@
  * video input processing.
  */
 
-import { Queue, type Task, TimeoutError, waitFor } from "@pipedog/asyncio";
+import { Queue, rethrowIfCancelled, type Task, TimeoutError, waitFor } from "@pipedog/asyncio";
+import type { BaseAudioFilter } from "../audio/filters/base_audio_filter.ts";
 import {
   CancelFrame,
   EndFrame,
@@ -32,6 +33,7 @@ import {
   type FrameProcessorOptions,
   type FrameProcessorSetup,
 } from "../processors/frame_processor.ts";
+import { ErrorCategory } from "../utils/errors.ts";
 import { logger } from "../utils/logger.ts";
 import type { TransportParams } from "./base_transport.ts";
 
@@ -54,6 +56,10 @@ export class BaseInputTransport extends FrameProcessor {
 
   // Input sample rate. It will be initialized during setup.
   protected _sampleRate = 0;
+
+  // The input audio filter while it works. Cleared when it fails to start or
+  // fails while filtering, so audio passes through unfiltered.
+  protected _audioInFilter: BaseAudioFilter | null;
 
   // Track bot speaking state for interruption logic
   protected _botSpeaking = false;
@@ -88,6 +94,8 @@ export class BaseInputTransport extends FrameProcessor {
 
     this._params = params;
 
+    this._audioInFilter = params.audioInFilter;
+
     const unsupported = Object.keys(params.videoInSources).filter(
       (s) => !this._supportsVideoInSource(s),
     );
@@ -119,6 +127,26 @@ export class BaseInputTransport extends FrameProcessor {
   /** The current audio sample rate in Hz. */
   get sampleRate(): number {
     return this._sampleRate;
+  }
+
+  /** The filter applied to input audio, or null once it has failed. */
+  get audioInFilter(): BaseAudioFilter | null {
+    return this._audioInFilter;
+  }
+
+  /**
+   * Set the filter applied to input audio.
+   *
+   * Call it before the transport starts, as the filter is started with the
+   * transport at the input sample rate.
+   *
+   * @param audioFilter The filter, or null for no filter.
+   */
+  setAudioInFilter(audioFilter: BaseAudioFilter | null): void {
+    // The params hold the filter to stop with the transport, even after it
+    // fails and stops being applied.
+    this._params.audioInFilter = audioFilter;
+    this._audioInFilter = audioFilter;
   }
 
   /**
@@ -194,8 +222,13 @@ export class BaseInputTransport extends FrameProcessor {
 
     // Start audio filter. Paired with the stop in cleanup(), which is the only
     // other call guaranteed to happen exactly once.
-    if (this._params.audioInFilter) {
-      await this._params.audioInFilter.start(this._sampleRate);
+    if (this._audioInFilter) {
+      try {
+        await this._audioInFilter.start(this._sampleRate);
+      } catch (e) {
+        rethrowIfCancelled(e);
+        await this._disableAudioInFilter("Audio input filter failed to start", e);
+      }
     }
   }
 
@@ -327,8 +360,8 @@ export class BaseInputTransport extends FrameProcessor {
     } else if (frame instanceof StopFrame) {
       await this.pushFrame(frame, direction);
       await this.pause(frame);
-    } else if (frame instanceof FilterControlFrame && this._params.audioInFilter) {
-      await this._params.audioInFilter.processFrame(frame);
+    } else if (frame instanceof FilterControlFrame && this._audioInFilter) {
+      await this._audioInFilter.processFrame(frame);
     }
     // Other frames
     else {
@@ -356,6 +389,14 @@ export class BaseInputTransport extends FrameProcessor {
     }
   }
 
+  /** Report a failed input filter and pass audio through for the rest of the session. */
+  protected async _disableAudioInFilter(errorMsg: string, exception: unknown): Promise<void> {
+    this._audioInFilter = null;
+    // A broken filter says nothing about the transport, so the error is
+    // reported without a category that would mark the transport unusable.
+    await this.pushError(errorMsg, { exception, category: ErrorCategory.UNKNOWN });
+  }
+
   /** Main audio processing task handler. */
   protected async _audioTaskHandler(): Promise<void> {
     // Skip timeout handling until the first audio frame arrives (e.g. client
@@ -369,8 +410,16 @@ export class BaseInputTransport extends FrameProcessor {
         audioReceived = true;
 
         // Filter audio, if an audio filter is available.
-        if (this._params.audioInFilter) {
-          frame.audio = await this._params.audioInFilter.filter(frame.audio);
+        if (this._audioInFilter) {
+          try {
+            frame.audio = await this._audioInFilter.filter(frame.audio);
+          } catch (e) {
+            rethrowIfCancelled(e);
+            // frame.audio was not reassigned, so the frame keeps its original
+            // audio. Audio the filter was still holding from earlier frames
+            // (less than one block) is lost.
+            await this._disableAudioInFilter("Audio input filter failed", e);
+          }
         }
 
         // Skip frames with no audio data (e.g. filter is buffering).

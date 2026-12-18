@@ -148,7 +148,7 @@ export function ipaPhones(ipa: string): string[] {
 
 /** Whether an IPA phone (as returned by `ipaPhones`) is a vowel. */
 export function isIpaVowel(phone: string): boolean {
-  const first = Array.from(phone)[0];
+  const first = Array.from(phone.normalize("NFD"))[0];
   return first !== undefined && _IPA_VOWELS.has(first);
 }
 

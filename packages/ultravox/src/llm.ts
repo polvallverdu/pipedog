@@ -22,7 +22,7 @@
  *   service runs on every runtime.
  */
 
-import { rethrowIfCancelled, type Task } from "@pipedog/asyncio";
+import { abortable, currentSignal, rethrowIfCancelled, type Task } from "@pipedog/asyncio";
 import type { DirectFunction } from "@pipedog/core/adapters/llm/schemas/direct_function";
 import type { FunctionSchema } from "@pipedog/core/adapters/llm/schemas/function_schema";
 import { ToolsSchema } from "@pipedog/core/adapters/llm/schemas/tools_schema";
@@ -68,6 +68,7 @@ import {
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
+import { tracedRealtimeLlm } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 
 // Result shipped as the client_tool_result when we see an async-tool
@@ -97,17 +98,6 @@ const ULTRAVOX_API_BASE_URL = "https://api.ultravox.ai";
 /** Python's `str.format` for the templates above. */
 function formatTemplate(template: string, toolCallId: string, result: string): string {
   return template.replace("{tool_call_id}", toolCallId).replace("{result}", result);
-}
-
-/** Python truthiness, for `x if value else y`. */
-function pyTruthy(value: unknown): boolean {
-  if (value === null || value === undefined || value === false) return false;
-  if (value === 0 || value === "") return false;
-  if (Array.isArray(value)) return value.length > 0;
-  if (typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
-    return Object.keys(value).length > 0;
-  }
-  return true;
 }
 
 /** `f"{seconds:3f}s"`: a duration string as the Ultravox API takes it. */
@@ -416,8 +406,11 @@ export class UltravoxRealtimeLLMService extends LLMService {
         joinUrl = this._params.joinUrl;
       } else if (this._params instanceof AgentInputParams) {
         joinUrl = await this._startAgentCall(this._params);
-      } else {
+      } else if (this._params instanceof OneShotInputParams) {
         joinUrl = await this._startOneShotCall(this._params);
+      } else {
+        // Upstream's `match` leaves join_url unbound here, which raises.
+        throw new Error("Unsupported Ultravox params type");
       }
 
       logger.info(`Joining Ultravox Realtime call via URL: ${joinUrl}`);
@@ -495,16 +488,19 @@ export class UltravoxRealtimeLLMService extends LLMService {
     apiKey: string,
     requestBody: Record<string, unknown>,
   ): Promise<string> {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "X-Api-Key": apiKey, "Content-Type": "application/json" },
-      body: pyJsonDumps(requestBody),
-    });
+    const response = await abortable(
+      fetch(url, {
+        method: "POST",
+        headers: { "X-Api-Key": apiKey, "Content-Type": "application/json" },
+        body: pyJsonDumps(requestBody),
+        signal: currentSignal(),
+      }),
+    );
     if (response.status !== 201) {
-      const errorText = await response.text();
+      const errorText = await abortable(response.text());
       throw new Error(`Ultravox API error ${response.status}: ${errorText}`);
     }
-    const data = pyJsonLoads(await response.text()) as Record<string, unknown>;
+    const data = pyJsonLoads(await abortable(response.text())) as Record<string, unknown>;
     return data.joinUrl as string;
   }
 
@@ -639,9 +635,10 @@ export class UltravoxRealtimeLLMService extends LLMService {
    * unfreezes an async one.
    */
   protected async _handleFunctionCallResult(frame: FunctionCallResultFrame): Promise<void> {
-    const result = pyTruthy(frame.result)
-      ? pyJsonDumps(frame.result, { ensureAscii: false })
-      : "COMPLETED";
+    const result =
+      frame.result !== null && frame.result !== undefined
+        ? pyJsonDumps(frame.result, { ensureAscii: false })
+        : "COMPLETED";
     const isFinal = frame.properties ? frame.properties.isFinal : true;
 
     if (!isFinal) {
@@ -1069,5 +1066,10 @@ export class UltravoxRealtimeLLMService extends LLMService {
         await this.pushFrame(new LLMTextFrame({ text: transcript }));
       }
     }
+  }
+
+  // Tracing, as upstream's @traced_realtime_llm decorator.
+  static {
+    tracedRealtimeLlm(UltravoxRealtimeLLMService);
   }
 }

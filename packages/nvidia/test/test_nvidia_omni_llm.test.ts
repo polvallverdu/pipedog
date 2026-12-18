@@ -8,12 +8,16 @@
  * Tests for the NVIDIA Nemotron Omni LLM service and adapter.
  *
  * Porting notes:
- * - The `omni` pytest fixture → `withOmni(fn)`, which runs the test body and
- *   then releases and cancels every turn, as the fixture's teardown does.
+ * - The `start_omni` pytest fixture → `withOmni(fn)`, which hands the test a
+ *   `start()` function and then releases every reply and cleans up the started
+ *   services, as the fixture's teardown does.
+ * - `patch.object(NvidiaOmniLLMService, "create_client", ...)` → the fake client
+ *   is assigned to the service's `_client` after construction.
  * - `unittest.mock.AsyncMock` / `Mock` → `mock()` from `bun:test`; protected
  *   members are reached through an `any`-typed service, as Python reaches
  *   underscore members.
  * - `SimpleNamespace` chunks and clients → plain objects.
+ * - `asyncio.timeout(2.0)` → a deadline loop (`_until`).
  * - `wave.open(...).readframes()` → `_wavFrames()`, which reads the `data`
  *   chunk of the RIFF file.
  * - The Python client takes `extra_body` as a keyword argument; the JS client
@@ -25,10 +29,13 @@
  */
 
 import { describe, expect, mock, test } from "bun:test";
-import { CancelledError, createTask, Event, Future, sleep, type Task } from "@pipedog/asyncio";
+import { CancelledError, Event, sleep } from "@pipedog/asyncio";
 import { LLMContextConversionError } from "@pipedog/core/adapters/llm/base_llm_adapter";
+import { SystemClock } from "@pipedog/core/clocks/system_clock";
 import {
   CancelFrame,
+  EndFrame,
+  ErrorFrame,
   type Frame,
   InputAudioRawFrame,
   InterruptionFrame,
@@ -40,6 +47,7 @@ import {
   LLMThoughtEndFrame,
   LLMThoughtStartFrame,
   LLMThoughtTextFrame,
+  StartFrame,
   TranscriptionFrame,
   UserStartedSpeakingFrame,
   UserStoppedSpeakingFrame,
@@ -51,15 +59,15 @@ import {
   type LLMContextMessage,
   LLMSpecificMessage,
 } from "@pipedog/core/processors/aggregators/llm_context";
-import { FrameDirection } from "@pipedog/core/processors/frame_processor";
+import { FrameDirection, FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
+import { TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
 import { base64ToBytes, bytesToBase64 } from "@pipedog/core/utils/base64";
 import { ErrorCategory } from "@pipedog/core/utils/errors";
 import { TIMEOUT_EXCEPTIONS } from "@pipedog/core/utils/http";
 import { BadRequestError } from "openai";
 import {
-  _audioPart,
-  _TranscriptResponseExtractor,
+  DEFAULT_AUDIO_RESPONSE_INSTRUCTION,
   NvidiaOmniLLMService,
   type NvidiaOmniLLMSettingsOptions,
 } from "../src/omni/llm.ts";
@@ -67,30 +75,33 @@ import {
 // Tests reach protected members, as upstream does.
 type Any = any;
 
-function _service(options: { audioInput?: boolean } & NvidiaOmniLLMSettingsOptions = {}): Any {
-  const { audioInput = true, ...settings } = options;
-  return new NvidiaOmniLLMService({
-    baseUrl: "http://localhost:8000/v1",
-    audioInput,
-    settings: Object.keys(settings).length > 0 ? new NvidiaOmniLLMService.Settings(settings) : null,
+function _frameProcessorSetup(taskManager: TaskManager): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    taskManager,
   });
 }
 
-function _toolMessages(content = "sunny", toolCallId = "call_1"): Record<string, unknown>[] {
-  return [
-    { role: "user", content: "weather?" },
-    {
-      role: "assistant",
-      tool_calls: [
-        {
-          id: toolCallId,
-          type: "function",
-          function: { name: "w", arguments: "{}" },
-        },
-      ],
-    },
-    { role: "tool", tool_call_id: toolCallId, content },
-  ];
+// 16 kHz mono 16-bit audio, as the frames these tests send.
+const BYTES_PER_SECOND = 32000;
+
+function _bytes(value: number, length: number): Uint8Array {
+  return new Uint8Array(Math.trunc(length)).fill(value);
+}
+
+function _concat(...chunks: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(chunks.reduce((sum, c) => sum + c.length, 0));
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+function _audioFrame(audio: Uint8Array): InputAudioRawFrame {
+  return new InputAudioRawFrame({ audio, sampleRate: 16000, numChannels: 1 });
 }
 
 function _ctx(messages: unknown[]): LLMContext {
@@ -115,427 +126,322 @@ async function* _stream(...chunks: unknown[]): AsyncGenerator<Any> {
   }
 }
 
-function _bytes(value: number, length: number): Uint8Array {
-  return new Uint8Array(Math.trunc(length)).fill(value);
-}
+/** A completion stream of a list of chunks, or of an async iterator of them. */
+class _FakeStream {
+  #chunks: unknown[] | AsyncIterator<Any>;
 
-function _concat(...chunks: Uint8Array[]): Uint8Array {
-  const out = new Uint8Array(chunks.reduce((sum, c) => sum + c.length, 0));
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.length;
+  constructor(chunks: unknown[] | AsyncIterator<Any>) {
+    this.#chunks = chunks;
   }
-  return out;
+
+  [Symbol.asyncIterator](): AsyncIterator<Any> {
+    if (Array.isArray(this.#chunks)) {
+      return _stream(...this.#chunks);
+    }
+    return this.#chunks;
+  }
+
+  async close(): Promise<void> {}
 }
 
-function _audioFrame(audio: Uint8Array): InputAudioRawFrame {
-  return new InputAudioRawFrame({ audio, sampleRate: 16000, numChannels: 1 });
+async function _until(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error("timed out");
+    }
+    await sleep(0.005);
+  }
 }
 
-/** Replaces the service's turn runner with turns the test releases by hand. */
-class _Turns {
-  started: Record<string, Any>[] = [];
+/**
+ * An OpenAI client recording each request, whose replies the test can hold.
+ *
+ * While `hold` is set, a streamed reply waits for the test to release it
+ * before streaming its chunks, after streaming `lead` if the test set it
+ * for that request. A reply that reaches that wait is recorded in `held`,
+ * one cancelled there in `cancelled`, and one that streams its whole reply
+ * in `completed`. `errors` are raised by the next requests, in order.
+ */
+class _FakeClient {
+  hold: boolean;
+  lead: unknown[] = [];
+  errors: unknown[] = [];
+  onRequest: (() => Promise<void>) | null = null;
+  requests: Record<string, Any>[] = [];
+  held: number[] = [];
   cancelled: number[] = [];
   completed: number[] = [];
-  onStart: (() => Promise<void>) | null = null;
   #releases: Event[] = [];
+  #replies: unknown[][] = [];
+  chat: Any;
 
-  constructor(service: Any) {
-    const runTurn = async (context: LLMContext, options: Record<string, unknown> = {}) => {
-      const index = this.started.length;
-      const release = new Event();
-      this.started.push({ context, ...options });
-      this.#releases.push(release);
-      if (this.onStart) {
-        await this.onStart();
-      }
-      try {
-        await release.wait();
-        this.completed.push(index);
-      } catch (e) {
-        if (e instanceof CancelledError) {
-          this.cancelled.push(index);
-        }
-        throw e;
-      }
-    };
-
-    const cancelTask = async (task: Task<unknown>, _timeout: number | null = null) => {
-      task.cancel();
-      try {
-        await task;
-      } catch (e) {
-        if (!(e instanceof CancelledError)) throw e;
-      }
-    };
-
-    service._runTurn = runTurn;
-    service.createTask = (fn: () => Promise<unknown>, name?: string) => createTask(fn, name);
-    service.cancelTask = cancelTask;
-    service.stopAllMetrics = mock(async () => {});
+  constructor(
+    options: {
+      hold?: boolean;
+      create?: (body: Record<string, Any>, options?: unknown) => Promise<unknown>;
+    } = {},
+  ) {
+    this.hold = options.hold ?? false;
+    this.chat = { completions: { create: options.create ?? ((body: Any) => this.#create(body)) } };
   }
 
-  release(index: number): void {
+  async close(): Promise<void> {}
+
+  /** Let a held reply stream `chunks`, or a plain answer without them. */
+  release(index: number, ...chunks: unknown[]): void {
+    if (chunks.length > 0) {
+      this.#replies[index] = [...chunks];
+    }
     this.#releases[index]!.set();
   }
 
-  async waitFor(count: number): Promise<void> {
-    for (let i = 0; i < 200; i++) {
-      if (this.started.length >= count) {
-        return;
-      }
-      await sleep(0.005);
+  releaseAll(): void {
+    this.hold = false;
+    for (const release of this.#releases) {
+      release.set();
     }
-    throw new Error(`expected ${count} turns, got ${this.started.length}`);
+  }
+
+  async waitFor(count: number): Promise<void> {
+    await _until(() => this.requests.length >= count);
+  }
+
+  async #create(kwargs: Record<string, Any>): Promise<unknown> {
+    const index = this.requests.length;
+    this.requests.push(kwargs);
+    const release = new Event();
+    if (!this.hold) {
+      release.set();
+    }
+    this.#releases.push(release);
+    this.#replies.push([_chunk("ok")]);
+    if (this.onRequest) {
+      await this.onRequest();
+    }
+    if (this.errors.length > 0) {
+      throw this.errors.shift();
+    }
+    if (!kwargs.stream) {
+      return { choices: [{ message: { content: "ok" } }] };
+    }
+    const lead = this.lead;
+    this.lead = [];
+    return new _FakeStream(this.#reply(index, lead, release));
+  }
+
+  async *#reply(index: number, lead: unknown[], release: Event): AsyncGenerator<Any> {
+    for (const chunk of lead) {
+      yield chunk;
+    }
+    this.held.push(index);
+    try {
+      await release.wait();
+    } catch (e) {
+      if (e instanceof CancelledError) {
+        this.cancelled.push(index);
+      }
+      throw e;
+    }
+    for (const chunk of this.#replies[index]!) {
+      yield chunk;
+    }
+    this.completed.push(index);
   }
 }
 
-function _fillAudio(service: Any, seconds = 1.0): void {
-  service._audioBuffer = [_bytes(0, service._bytesPerSecond() * seconds)];
+function _service(
+  options: {
+    audioInput?: boolean;
+    client?: unknown;
+    context?: LLMContext | null;
+  } & NvidiaOmniLLMSettingsOptions = {},
+): Any {
+  const { audioInput = true, client, context, ...settings } = options;
+  const service: Any = new NvidiaOmniLLMService({
+    baseUrl: "http://localhost:8000/v1",
+    audioInput,
+    context,
+    settings: Object.keys(settings).length > 0 ? new NvidiaOmniLLMService.Settings(settings) : null,
+  });
+  service._client = client ?? new _FakeClient();
+  return service;
 }
 
-/** The `omni` fixture. */
-function withOmni(fn: (service: Any, turns: _Turns) => Promise<void>): () => Promise<void> {
+function _badRequest(): BadRequestError {
+  return new BadRequestError(400, undefined, "bad file", new Headers());
+}
+
+function _toolMessages(content = "sunny", toolCallId = "call_1"): Record<string, unknown>[] {
+  return [
+    { role: "user", content: "weather?" },
+    {
+      role: "assistant",
+      tool_calls: [
+        {
+          id: toolCallId,
+          type: "function",
+          function: { name: "w", arguments: "{}" },
+        },
+      ],
+    },
+    { role: "tool", tool_call_id: toolCallId, content },
+  ];
+}
+
+type FrameCtor = abstract new (...args: Any[]) => Frame;
+
+/** A started service driven frame by frame, recording what it pushes. */
+class _Omni {
+  service: Any;
+  client: _FakeClient;
+  pushed: [Frame, FrameDirection][] = [];
+
+  constructor(service: Any, client: _FakeClient) {
+    this.service = service;
+    this.client = client;
+    service.pushFrame = async (
+      frame: Frame,
+      direction: FrameDirection = FrameDirection.DOWNSTREAM,
+    ) => {
+      this.pushed.push([frame, direction]);
+    };
+  }
+
+  async send(...frames: Frame[]): Promise<void> {
+    for (const frame of frames) {
+      await this.service.processFrame(frame, FrameDirection.DOWNSTREAM);
+    }
+  }
+
+  /** Release every reply and end the service once its turns finish. */
+  async settle(): Promise<void> {
+    this.client.releaseAll();
+    await this.send(new EndFrame());
+  }
+
+  frames<T extends Frame = Frame>(
+    types: FrameCtor | FrameCtor[],
+    direction: FrameDirection = FrameDirection.DOWNSTREAM,
+  ): T[] {
+    const list = Array.isArray(types) ? types : [types];
+    return this.pushed
+      .filter(([f, d]) => d === direction && list.some((t) => f instanceof t))
+      .map(([f]) => f as T);
+  }
+
+  spoken(): string {
+    return this.frames<LLMTextFrame>(LLMTextFrame)
+      .map((f) => f.text)
+      .join("");
+  }
+
+  transcripts(): string[] {
+    return this.frames<TranscriptionFrame>(TranscriptionFrame, FrameDirection.UPSTREAM).map(
+      (f) => f.text,
+    );
+  }
+
+  async waitUntil(predicate: () => boolean): Promise<void> {
+    await _until(predicate);
+  }
+
+  async waitForResponses(count: number): Promise<void> {
+    await this.waitUntil(() => this.frames(LLMFullResponseEndFrame).length >= count);
+  }
+}
+
+type StartOmni = (
+  options?: {
+    hold?: boolean;
+    audioInput?: boolean;
+    context?: LLMContext | null;
+  } & NvidiaOmniLLMSettingsOptions,
+) => Promise<_Omni>;
+
+/** The `start_omni` fixture. */
+function withOmni(fn: (start: StartOmni) => Promise<void>): () => Promise<void> {
   return async () => {
-    const service = _service();
-    const turns = new _Turns(service);
+    const started: { omni: _Omni; manager: TaskManager }[] = [];
+
+    const start: StartOmni = async (options = {}) => {
+      const { hold = true, ...rest } = options;
+      const client = new _FakeClient({ hold });
+      const service = _service({ client, ...rest });
+      const omni = new _Omni(service, client);
+      const manager = new TaskManager();
+      await service.setup(_frameProcessorSetup(manager));
+      await omni.send(new StartFrame());
+      omni.pushed.length = 0;
+      started.push({ omni, manager });
+      return omni;
+    };
+
     try {
-      await fn(service, turns);
+      await fn(start);
     } finally {
-      for (let index = 0; index < turns.started.length; index++) {
-        turns.release(index);
+      for (const { omni, manager } of started) {
+        omni.client.releaseAll();
+        await omni.service.cleanup();
+        for (const task of [...manager.currentTasks()]) {
+          await manager.cancelTask(task);
+        }
       }
-      await service._cancelTurns();
     }
   };
 }
 
-test(
-  "test_speech_between_user_turn_frames_starts_an_audio_turn",
-  withOmni(async (service, turns) => {
-    service.pushFrame = mock(async () => {});
-    const audio = _bytes(0, service._bytesPerSecond());
-
-    await service.processFrame(new UserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM);
-    await service.processFrame(_audioFrame(audio), FrameDirection.DOWNSTREAM);
-    await service.processFrame(new UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM);
-
-    await turns.waitFor(1);
-    expect(turns.started[0]!.expectTranscript).toBe(true);
-    expect(turns.started[0]!.turnParts[0].type).toBe("input_audio");
-  }),
-);
-
-async function _assertQueuedBehindTheFirstTurn(turns: _Turns): Promise<void> {
-  await sleep(0.01);
-  expect(turns.started.length).toBe(1);
-  expect(turns.cancelled).toEqual([]);
-
-  turns.release(0);
-  await turns.waitFor(2);
-  expect(turns.completed).toEqual([0]);
-}
-
-test(
-  "test_audio_turn_waits_for_the_turn_in_progress",
-  withOmni(async (service, turns) => {
-    _fillAudio(service);
-    await service._startAudioTurn();
-    await turns.waitFor(1);
-
-    _fillAudio(service);
-    await service._startAudioTurn();
-
-    await _assertQueuedBehindTheFirstTurn(turns);
-  }),
-);
-
-test(
-  "test_text_turn_waits_for_the_turn_in_progress",
-  withOmni(async (service, turns) => {
-    const context = _ctx([{ role: "user", content: "hi" }]);
-    await service._startTextTurn(context, { force: true });
-    await turns.waitFor(1);
-
-    await service._startTextTurn(context, { force: true });
-
-    await _assertQueuedBehindTheFirstTurn(turns);
-  }),
-);
-
-test(
-  "test_context_frame_during_an_audio_turn_is_answered_after_it",
-  withOmni(async (service, turns) => {
-    _fillAudio(service);
-    await service._startAudioTurn();
-    await turns.waitFor(1);
-
-    await service._startTextTurn(
-      _ctx([{ role: "developer", content: "Mention the opening hours." }]),
-    );
-
-    await _assertQueuedBehindTheFirstTurn(turns);
-  }),
-);
-
-test(
-  "test_interruption_cancels_every_queued_turn",
-  withOmni(async (service, turns) => {
-    service.pushFrame = mock(async () => {});
-    await service._startTextTurn(_ctx([{ role: "user", content: "hi" }]), { force: true });
-    await turns.waitFor(1);
-    await service._startTextTurn(_ctx(_toolMessages()));
-
-    await service.processFrame(new InterruptionFrame(), FrameDirection.DOWNSTREAM);
-    await sleep(0.01);
-
-    expect(turns.cancelled).toEqual([0]);
-    expect(turns.started.length).toBe(1);
-  }),
-);
-
-test(
-  "test_failed_turn_does_not_block_the_queue",
-  withOmni(async (service, turns) => {
-    const failing = new Future();
-    failing.setException(new Error("boom"));
-    service._turnTasks = [failing];
-
-    await service._startTextTurn(_ctx([{ role: "user", content: "hi" }]), { force: true });
-    await turns.waitFor(1);
-  }),
-);
-
-test(
-  "test_short_utterance_is_ignored",
-  withOmni(async (service, turns) => {
-    _fillAudio(service);
-    await service._startAudioTurn();
-    await turns.waitFor(1);
-
-    _fillAudio(service, 0.05);
-    await service._startAudioTurn();
-    await sleep(0.01);
-
-    expect(turns.started.length).toBe(1);
-    expect(turns.cancelled).toEqual([]);
-  }),
-);
-
-test(
-  "test_utterance_before_any_context_is_answered_without_history",
-  withOmni(async (service, turns) => {
-    _fillAudio(service);
-    await service._startAudioTurn();
-    await turns.waitFor(1);
-
-    expect(turns.started[0]!.context.getMessages()).toEqual([]);
-  }),
-);
-
-test(
-  "test_typed_user_turn_is_completed_with_audio_input",
-  withOmni(async (service, turns) => {
-    await service._startTextTurn(_ctx([{ role: "user", content: "hi" }]));
-    await turns.waitFor(1);
-  }),
-);
-
-test(
-  "test_tool_result_is_completed_once_across_context_frames",
-  withOmni(async (service, turns) => {
-    const context = _ctx(_toolMessages());
-    await service._startTextTurn(context);
-    await turns.waitFor(1);
-    turns.release(0);
-
-    await service._startTextTurn(context);
-    await sleep(0.01);
-
-    expect(turns.started.length).toBe(1);
-  }),
-);
-
-test(
-  "test_follow_up_waits_for_a_running_tool",
-  withOmni(async (service, turns) => {
-    await service._startTextTurn(_ctx(_toolMessages("IN_PROGRESS")));
-    expect(service._turnTasks.length).toBe(0);
-
-    await service._startTextTurn(_ctx(_toolMessages()));
-    await turns.waitFor(1);
-  }),
-);
-
-test(
-  "test_async_tool_result_replacing_its_started_message_is_completed",
-  withOmni(async (service, turns) => {
-    await service._startTextTurn(_ctx(_toolMessages("started")));
-    await turns.waitFor(1);
-    turns.release(0);
-
-    await service._startTextTurn(_ctx(_toolMessages("sunny")));
-    await turns.waitFor(2);
-  }),
-);
-
-test(
-  "test_developer_instruction_is_completed_with_audio_input",
-  withOmni(async (service, turns) => {
-    const context = _ctx([{ role: "developer", content: "Introduce yourself." }]);
-    await service._startTextTurn(context);
-    await turns.waitFor(1);
-  }),
-);
-
-test(
-  "test_answered_context_is_not_completed",
-  withOmni(async (service, _turns) => {
-    const context = _ctx([
-      { role: "user", content: "hi" },
-      { role: "assistant", content: "hello" },
-    ]);
-    await service._startTextTurn(context);
-    expect(service._turnTasks.length).toBe(0);
-  }),
-);
-
-async function _reportTranscript(service: Any, transcript: string): Promise<void> {
-  service.pushFrame = mock(async () => {});
-  await service._emitUserTranscript(transcript);
-}
-
-test(
-  "test_context_frame_recording_a_spoken_turn_is_not_answered_again",
-  withOmni(async (service, _turns) => {
-    await _reportTranscript(service, "where is the tower?");
-    await service._startTextTurn(_ctx([{ role: "user", content: "where is the tower?" }]));
-    expect(service._turnTasks.length).toBe(0);
-  }),
-);
-
-test(
-  "test_later_frame_repeating_the_spoken_turn_is_answered",
-  withOmni(async (service, turns) => {
-    await _reportTranscript(service, "where is the tower?");
-    const context = _ctx([{ role: "user", content: "where is the tower?" }]);
-    await service._startTextTurn(context);
-
-    await service._startTextTurn(context);
-    await turns.waitFor(1);
-  }),
-);
-
-test(
-  "test_developer_message_after_a_spoken_turn_is_answered",
-  withOmni(async (service, turns) => {
-    await _reportTranscript(service, "where is the tower?");
-    const context = _ctx([
-      { role: "user", content: "where is the tower?" },
-      { role: "developer", content: "Mention the opening hours." },
-    ]);
-    await service._startTextTurn(context);
-    await turns.waitFor(1);
-  }),
-);
-
-test(
-  "test_late_spoken_turn_frame_and_tool_result_frame_complete_the_result_once",
-  withOmni(async (service, turns) => {
-    await _reportTranscript(service, "weather?");
-    const context = _ctx(_toolMessages());
-    await service._startTextTurn(context);
-    await turns.waitFor(1);
-    turns.release(0);
-
-    await service._startTextTurn(context);
-    await sleep(0.01);
-
-    expect(turns.started.length).toBe(1);
-  }),
-);
-
-test(
-  "test_tool_follow_up_carries_a_spoken_turn_missing_from_the_context",
-  withOmni(async (service, turns) => {
-    service._lastTranscript = "what is the weather?";
-    await service._startTextTurn(_ctx(_toolMessages().slice(1)));
-    await turns.waitFor(1);
-
-    expect(turns.started[0]!.turnParts).toEqual([{ type: "text", text: "what is the weather?" }]);
-  }),
-);
-
-test(
-  "test_tool_follow_up_waits_for_the_turn_that_requested_it",
-  withOmni(async (service, turns) => {
-    await service._startTextTurn(_ctx([{ role: "user", content: "hi" }]), { force: true });
-    await turns.waitFor(1);
-
-    await service._startTextTurn(_ctx(_toolMessages()));
-    await sleep(0.01);
-    expect(turns.started.length).toBe(1);
-    expect(turns.cancelled).toEqual([]);
-
-    turns.release(0);
-    await turns.waitFor(2);
-    expect(turns.completed).toEqual([0]);
-  }),
-);
-
-test(
-  "test_interruption_cancels_the_turn_and_drops_buffered_audio",
-  withOmni(async (service, turns) => {
-    service.pushFrame = mock(async () => {});
-    _fillAudio(service);
-    await service._startAudioTurn();
-    await turns.waitFor(1);
-    service._preSpeechBuffer = [_bytes(0, 320)];
-
-    await service.processFrame(new InterruptionFrame(), FrameDirection.DOWNSTREAM);
-
-    expect(turns.cancelled).toEqual([0]);
-    expect(service._turnTasks.length).toBe(0);
-    expect(service._preSpeechBuffer).toEqual([]);
-    expect(service.stopAllMetrics).toHaveBeenCalled();
-  }),
-);
-
-async function _speak(
-  service: Any,
-  options: { startTurn?: boolean; seconds?: number } = {},
-): Promise<void> {
-  const startTurn = options.startTurn ?? true;
-  const seconds = options.seconds ?? 1.0;
+function _utterance(
+  audio: Uint8Array,
+  options: { startTurn?: boolean; interrupt?: boolean } = {},
+): Frame[] {
+  const { startTurn = true, interrupt = false } = options;
+  // The frames of one utterance, as the user aggregator and VAD send them.
   const frames: Frame[] = [new VADUserStartedSpeakingFrame()];
   if (startTurn) {
     frames.push(new UserStartedSpeakingFrame());
   }
-  const audio = _bytes(0, service._bytesPerSecond() * seconds);
+  if (interrupt) {
+    frames.push(new InterruptionFrame());
+  }
   frames.push(_audioFrame(audio), new VADUserStoppedSpeakingFrame());
   if (startTurn) {
     frames.push(new UserStoppedSpeakingFrame());
   }
-  for (const frame of frames) {
-    await service.processFrame(frame, FrameDirection.DOWNSTREAM);
-  }
+  return frames;
 }
 
-async function _speakOverTheBot(service: Any, audio: Uint8Array): Promise<void> {
-  for (const frame of [
-    new VADUserStartedSpeakingFrame(),
-    new UserStartedSpeakingFrame(),
-    new InterruptionFrame(),
-    _audioFrame(audio),
-    new VADUserStoppedSpeakingFrame(),
-    new UserStoppedSpeakingFrame(),
-  ]) {
-    await service.processFrame(frame, FrameDirection.DOWNSTREAM);
-  }
+async function _speak(
+  omni: _Omni,
+  audio: Uint8Array | null = null,
+  options: { startTurn?: boolean } = {},
+): Promise<void> {
+  await omni.send(..._utterance(audio ?? _bytes(0, BYTES_PER_SECOND), options));
 }
 
-/** The frames of a WAV file, as `wave.open(...).readframes()` returns them. */
+async function _speakOverTheBot(omni: _Omni, audio: Uint8Array): Promise<void> {
+  await omni.send(..._utterance(audio, { interrupt: true }));
+}
+
+/** Speak, and have Omni transcribe the speech and answer it. */
+async function _answerSpeech(omni: _Omni, transcript: string): Promise<void> {
+  const index = omni.client.requests.length;
+  const responses = omni.frames(LLMFullResponseEndFrame).length;
+  await _speak(omni);
+  await omni.client.waitFor(index + 1);
+  omni.client.release(
+    index,
+    _chunk(`<transcript>${transcript}</transcript>`),
+    _chunk("<response>ok</response>"),
+  );
+  await omni.waitForResponses(responses + 1);
+}
+
+/** The user message a turn adds to its request. */
+function _turnMessage(request: Record<string, Any>): Any {
+  return request.messages.at(-1);
+}
+
 function _wavFrames(wav: Uint8Array): Uint8Array {
   const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
   const tag = (offset: number) => String.fromCharCode(...wav.subarray(offset, offset + 4));
@@ -550,361 +456,729 @@ function _wavFrames(wav: Uint8Array): Uint8Array {
   throw new Error("no data chunk");
 }
 
-function _sentAudio(turn: Record<string, Any>): Uint8Array {
-  return _wavFrames(base64ToBytes(turn.turnParts[0].input_audio.data));
+function _sentAudio(request: Record<string, Any>): Uint8Array {
+  const url: string = _turnMessage(request).content[0].audio_url.url;
+  return _wavFrames(base64ToBytes(url.slice("data:audio/wav;base64,".length)));
+}
+
+async function _assertQueuedBehindTheFirstTurn(client: _FakeClient): Promise<void> {
+  await sleep(0.01);
+  expect(client.requests.length).toBe(1);
+  expect(client.cancelled).toEqual([]);
+
+  client.release(0);
+  await client.waitFor(2);
+  expect(client.completed).toEqual([0]);
+}
+
+function _text(frames: Frame[]): string {
+  return frames
+    .filter((f) => f instanceof LLMTextFrame)
+    .map((f) => (f as LLMTextFrame).text)
+    .join("");
 }
 
 test(
+  "test_speech_between_user_turn_frames_starts_an_audio_turn",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+
+    await _speak(omni);
+
+    await omni.client.waitFor(1);
+    const content = _turnMessage(omni.client.requests[0]!).content;
+    expect(content[0].type).toBe("audio_url");
+    expect(content[1]).toEqual({ type: "text", text: DEFAULT_AUDIO_RESPONSE_INSTRUCTION });
+  }),
+);
+
+test(
+  "test_audio_turn_waits_for_the_turn_in_progress",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await _speak(omni);
+    await omni.client.waitFor(1);
+
+    await _speak(omni);
+
+    await _assertQueuedBehindTheFirstTurn(omni.client);
+  }),
+);
+
+test(
+  "test_text_turn_waits_for_the_turn_in_progress",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni({ context: _ctx([{ role: "user", content: "hi" }]) });
+    await omni.send(new LLMRunFrame());
+    await omni.client.waitFor(1);
+
+    await omni.send(new LLMRunFrame());
+
+    await _assertQueuedBehindTheFirstTurn(omni.client);
+  }),
+);
+
+test(
+  "test_context_frame_during_an_audio_turn_is_answered_after_it",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await _speak(omni);
+    await omni.client.waitFor(1);
+
+    await omni.send(
+      new LLMContextFrame({
+        context: _ctx([{ role: "developer", content: "Mention the opening hours." }]),
+      }),
+    );
+
+    await _assertQueuedBehindTheFirstTurn(omni.client);
+  }),
+);
+
+test(
+  "test_interruption_cancels_every_queued_turn",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni({ context: _ctx([{ role: "user", content: "hi" }]) });
+    await omni.send(new LLMRunFrame());
+    await omni.client.waitFor(1);
+    await omni.send(new LLMContextFrame({ context: _ctx(_toolMessages()) }));
+
+    await omni.send(new InterruptionFrame());
+    await omni.settle();
+
+    expect(omni.client.cancelled).toEqual([0]);
+    expect(omni.client.requests.length).toBe(1);
+  }),
+);
+
+test(
+  "test_failed_turn_does_not_block_the_queue",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni({ context: _ctx([{ role: "user", content: "hi" }]) });
+    omni.client.errors.push(_badRequest());
+    await omni.send(new LLMRunFrame());
+    await omni.client.waitFor(1);
+
+    await omni.send(new LLMRunFrame());
+
+    await omni.client.waitFor(2);
+  }),
+);
+
+test(
+  "test_short_utterance_is_ignored",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await _speak(omni);
+    await omni.client.waitFor(1);
+
+    await _speak(omni, _bytes(0, Math.floor(BYTES_PER_SECOND / 20)));
+    await omni.settle();
+
+    expect(omni.client.requests.length).toBe(1);
+    expect(omni.client.cancelled).toEqual([]);
+  }),
+);
+
+test(
+  "test_utterance_before_any_context_is_answered_without_history",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await _speak(omni);
+    await omni.client.waitFor(1);
+
+    expect(omni.client.requests[0]!.messages).toEqual([_turnMessage(omni.client.requests[0]!)]);
+  }),
+);
+
+test(
+  "test_typed_user_turn_is_completed_with_audio_input",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await omni.send(new LLMContextFrame({ context: _ctx([{ role: "user", content: "hi" }]) }));
+    await omni.client.waitFor(1);
+  }),
+);
+
+test(
+  "test_tool_result_is_completed_once_across_context_frames",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    const context = _ctx(_toolMessages());
+    await omni.send(new LLMContextFrame({ context }));
+    await omni.client.waitFor(1);
+    omni.client.release(0);
+
+    await omni.send(new LLMContextFrame({ context }));
+    await omni.settle();
+
+    expect(omni.client.requests.length).toBe(1);
+  }),
+);
+
+test(
+  "test_follow_up_waits_for_a_running_tool",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    const running = _toolMessages("IN_PROGRESS", "call_2")[2]!;
+    await omni.send(new LLMContextFrame({ context: _ctx([..._toolMessages(), running]) }));
+    await omni.send(
+      new LLMContextFrame({
+        context: _ctx([..._toolMessages(), { ...running, content: "rain" }]),
+      }),
+    );
+    await omni.settle();
+
+    expect(omni.client.requests.length).toBe(1);
+    expect(omni.client.requests[0]!.messages.at(-1).content).toBe("rain");
+  }),
+);
+
+test(
+  "test_async_tool_result_replacing_its_started_message_is_completed",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await omni.send(new LLMContextFrame({ context: _ctx(_toolMessages("started")) }));
+    await omni.client.waitFor(1);
+    omni.client.release(0);
+
+    await omni.send(new LLMContextFrame({ context: _ctx(_toolMessages("sunny")) }));
+    await omni.client.waitFor(2);
+  }),
+);
+
+test(
+  "test_developer_instruction_is_completed_with_audio_input",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    const context = _ctx([{ role: "developer", content: "Introduce yourself." }]);
+    await omni.send(new LLMContextFrame({ context }));
+    await omni.client.waitFor(1);
+  }),
+);
+
+test(
+  "test_answered_context_is_not_completed",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    const context = _ctx([
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "hello" },
+    ]);
+    await omni.send(new LLMContextFrame({ context }));
+    await omni.settle();
+
+    expect(omni.client.requests).toEqual([]);
+  }),
+);
+
+test(
+  "test_context_frame_recording_a_spoken_turn_is_not_answered_again",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await _answerSpeech(omni, "where is the tower?");
+
+    await omni.send(
+      new LLMContextFrame({ context: _ctx([{ role: "user", content: "where is the tower?" }]) }),
+    );
+    await omni.settle();
+
+    expect(omni.client.requests.length).toBe(1);
+  }),
+);
+
+test(
+  "test_later_frame_repeating_the_spoken_turn_is_answered",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await _answerSpeech(omni, "where is the tower?");
+    const context = _ctx([{ role: "user", content: "where is the tower?" }]);
+    await omni.send(new LLMContextFrame({ context }));
+
+    await omni.send(new LLMContextFrame({ context }));
+    await omni.client.waitFor(2);
+  }),
+);
+
+test(
+  "test_developer_message_after_a_spoken_turn_is_answered",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await _answerSpeech(omni, "where is the tower?");
+    const context = _ctx([
+      { role: "user", content: "where is the tower?" },
+      { role: "developer", content: "Mention the opening hours." },
+    ]);
+    await omni.send(new LLMContextFrame({ context }));
+    await omni.client.waitFor(2);
+  }),
+);
+
+test(
+  "test_late_spoken_turn_frame_and_tool_result_frame_complete_the_result_once",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await _answerSpeech(omni, "weather?");
+    const context = _ctx(_toolMessages());
+    await omni.send(new LLMContextFrame({ context }));
+    await omni.client.waitFor(2);
+    omni.client.release(1);
+
+    await omni.send(new LLMContextFrame({ context }));
+    await omni.settle();
+
+    expect(omni.client.requests.length).toBe(2);
+  }),
+);
+
+test(
+  "test_tool_follow_up_carries_a_spoken_turn_missing_from_the_context",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await _answerSpeech(omni, "what is the weather?");
+
+    await omni.send(new LLMContextFrame({ context: _ctx(_toolMessages().slice(1)) }));
+    await omni.client.waitFor(2);
+
+    expect(_turnMessage(omni.client.requests[1]!)).toEqual({
+      role: "user",
+      content: [{ type: "text", text: "what is the weather?" }],
+    });
+  }),
+);
+
+test(
+  "test_tool_follow_up_waits_for_the_turn_that_requested_it",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni({ context: _ctx([{ role: "user", content: "hi" }]) });
+    await omni.send(new LLMRunFrame());
+    await omni.client.waitFor(1);
+
+    await omni.send(new LLMContextFrame({ context: _ctx(_toolMessages()) }));
+
+    await _assertQueuedBehindTheFirstTurn(omni.client);
+  }),
+);
+
+test(
+  "test_interruption_cancels_the_turn_and_drops_buffered_audio",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    const original = omni.service.stopAllMetrics.bind(omni.service);
+    const stopAllMetrics = mock(async () => original());
+    omni.service.stopAllMetrics = stopAllMetrics;
+    await _speak(omni);
+    await omni.client.waitFor(1);
+    await omni.send(_audioFrame(_bytes(1, 320)));
+
+    await omni.send(new InterruptionFrame());
+
+    expect(omni.client.cancelled).toEqual([0]);
+    expect(stopAllMetrics).toHaveBeenCalled();
+    const second = _bytes(2, BYTES_PER_SECOND);
+    await _speak(omni, second);
+    await omni.client.waitFor(2);
+    expect(_sentAudio(omni.client.requests[1]!)).toEqual(second);
+  }),
+);
+
+test(
   "test_speech_interrupted_before_its_transcript_is_answered_with_the_next_utterance",
-  withOmni(async (service, turns) => {
-    service.pushFrame = mock(async () => {});
-    const first = _bytes(1, service._bytesPerSecond());
-    const second = _bytes(2, service._bytesPerSecond());
-    service._audioBuffer = [first];
-    await service._startAudioTurn();
-    await turns.waitFor(1);
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    const first = _bytes(1, BYTES_PER_SECOND);
+    const second = _bytes(2, BYTES_PER_SECOND);
+    await _speak(omni, first);
+    await omni.client.waitFor(1);
 
-    await _speakOverTheBot(service, second);
-    await turns.waitFor(2);
+    await _speakOverTheBot(omni, second);
+    await omni.client.waitFor(2);
 
-    expect(turns.cancelled).toEqual([0]);
-    expect(_sentAudio(turns.started[1]!)).toEqual(_concat(first, second));
+    expect(omni.client.cancelled).toEqual([0]);
+    expect(_sentAudio(omni.client.requests[1]!)).toEqual(_concat(first, second));
   }),
 );
 
 test(
   "test_transcribed_speech_is_not_answered_again_after_an_interruption",
-  withOmni(async (service, turns) => {
-    turns.onStart = () => _reportTranscript(service, "What's the weather?");
-    const second = _bytes(2, service._bytesPerSecond());
-    _fillAudio(service);
-    await service._startAudioTurn();
-    await turns.waitFor(1);
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    omni.client.lead = [_chunk("<transcript>What's the weather?</transcript>")];
+    const second = _bytes(2, BYTES_PER_SECOND);
+    await _speak(omni);
+    await omni.waitUntil(() => omni.transcripts().length > 0);
 
-    await _speakOverTheBot(service, second);
-    await turns.waitFor(2);
+    await _speakOverTheBot(omni, second);
+    await omni.client.waitFor(2);
 
-    expect(_sentAudio(turns.started[1]!)).toEqual(second);
+    expect(omni.transcripts()).toEqual(["What's the weather?"]);
+    expect(_sentAudio(omni.client.requests[1]!)).toEqual(second);
   }),
 );
 
 test(
   "test_speech_of_a_finished_turn_is_not_answered_again",
-  withOmni(async (service, turns) => {
-    service.pushFrame = mock(async () => {});
-    const second = _bytes(2, service._bytesPerSecond());
-    _fillAudio(service);
-    await service._startAudioTurn();
-    await turns.waitFor(1);
-    turns.release(0);
-    await sleep(0.01);
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    const second = _bytes(2, BYTES_PER_SECOND);
+    await _speak(omni);
+    await omni.client.waitFor(1);
+    omni.client.release(0);
+    await omni.waitForResponses(1);
 
-    await _speakOverTheBot(service, second);
-    await turns.waitFor(2);
+    await _speakOverTheBot(omni, second);
+    await omni.client.waitFor(2);
 
-    expect(_sentAudio(turns.started[1]!)).toEqual(second);
-  }),
-);
-
-test(
-  "test_speech_without_an_interruption_lets_the_reply_finish",
-  withOmni(async (service, turns) => {
-    service.pushFrame = mock(async () => {});
-    _fillAudio(service);
-    await service._startAudioTurn();
-    await turns.waitFor(1);
-
-    await _speak(service);
-
-    await _assertQueuedBehindTheFirstTurn(turns);
+    expect(_sentAudio(omni.client.requests[1]!)).toEqual(second);
   }),
 );
 
 test(
   "test_speech_that_starts_no_user_turn_is_dropped",
-  withOmni(async (service, turns) => {
-    service.pushFrame = mock(async () => {});
-    await _speak(service, { startTurn: false, seconds: 2.0 });
-    await service.processFrame(new UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM);
-    expect(service._turnTasks.length).toBe(0);
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await _speak(omni, _bytes(0, 2 * BYTES_PER_SECOND), { startTurn: false });
+    await omni.send(new UserStoppedSpeakingFrame());
 
-    await _speak(service);
-    await turns.waitFor(1);
+    await _speak(omni);
+    await omni.client.waitFor(1);
 
-    const sentAudio = base64ToBytes(turns.started[0]!.turnParts[0].input_audio.data);
-    expect(sentAudio.length).toBeLessThan(2 * service._bytesPerSecond());
+    expect(_sentAudio(omni.client.requests[0]!).length).toBeLessThan(2 * BYTES_PER_SECOND);
   }),
 );
 
 test(
   "test_pre_speech_buffer_keeps_only_the_most_recent_audio",
-  withOmni(async (service, _turns) => {
-    const chunk = _bytes(0, Math.floor(service._bytesPerSecond() / 10));
-    for (let i = 0; i < 10; i++) {
-      service._handleInputAudio(_audioFrame(chunk));
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    const chunks = Array.from({ length: 10 }, (_, i) => _bytes(i, BYTES_PER_SECOND / 10));
+    for (const chunk of chunks) {
+      await omni.send(_audioFrame(chunk));
     }
+    const speech = _bytes(0xff, BYTES_PER_SECOND);
 
-    const retained = (service._preSpeechBuffer as Uint8Array[]).reduce(
-      (sum, c) => sum + c.length,
-      0,
-    );
-    expect(retained).toBeLessThanOrEqual(
-      service._bytesPerSecond() * service._settings.preSpeechBufferSecs,
-    );
-    expect(retained).toBeGreaterThan(0);
+    await _speak(omni, speech);
+    await omni.client.waitFor(1);
+
+    // The default pre-speech buffer holds 0.2 s: the last two chunks.
+    expect(_sentAudio(omni.client.requests[0]!)).toEqual(_concat(chunks[8]!, chunks[9]!, speech));
   }),
 );
 
 test(
   "test_run_frame_completes_an_answered_context",
-  withOmni(async (service, turns) => {
-    service._context = _ctx([
-      { role: "user", content: "hi" },
-      { role: "assistant", content: "hello" },
-    ]);
-    await service.processFrame(new LLMRunFrame(), FrameDirection.DOWNSTREAM);
-    await turns.waitFor(1);
+  withOmni(async (startOmni) => {
+    const omni = await startOmni({
+      context: _ctx([
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "hello" },
+      ]),
+    });
+    await omni.send(new LLMRunFrame());
+    await omni.client.waitFor(1);
   }),
 );
 
 test(
   "test_completion_before_any_context_is_ignored",
-  withOmni(async (service, _turns) => {
-    await service._startTextTurn(null, { force: true });
-    expect(service._turnTasks.length).toBe(0);
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await omni.send(new LLMRunFrame());
+    await omni.settle();
+
+    expect(omni.client.requests).toEqual([]);
   }),
 );
 
 test(
   "test_context_without_a_user_turn_is_not_completed",
-  withOmni(async (service, _turns) => {
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
     const context = _ctx([new LLMSpecificMessage({ llm: "other", message: { role: "user" } })]);
-    await service._startTextTurn(context);
-    expect(service._turnTasks.length).toBe(0);
+    await omni.send(new LLMContextFrame({ context }));
+    await omni.settle();
+
+    expect(omni.client.requests).toEqual([]);
   }),
 );
 
 test(
   "test_cancel_frame_cancels_the_turn_in_progress",
-  withOmni(async (service, turns) => {
-    _fillAudio(service);
-    await service._startAudioTurn();
-    await turns.waitFor(1);
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await _speak(omni);
+    await omni.client.waitFor(1);
 
-    await service.cancel(new CancelFrame());
+    await omni.send(new CancelFrame());
 
-    expect(turns.cancelled).toEqual([0]);
+    expect(omni.client.cancelled).toEqual([0]);
   }),
 );
 
 test(
   "test_custom_audio_response_instruction_is_sent",
-  withOmni(async (service, turns) => {
-    service._settings.audioResponseInstruction = "Answer in one word.";
-    _fillAudio(service);
-    await service._startAudioTurn();
-    await turns.waitFor(1);
+  withOmni(async (startOmni) => {
+    const omni = await startOmni({ audioResponseInstruction: "Answer in one word." });
+    await _speak(omni);
+    await omni.client.waitFor(1);
 
-    expect(turns.started[0]!.turnParts[1]).toEqual({ type: "text", text: "Answer in one word." });
+    const content = _turnMessage(omni.client.requests[0]!).content;
+    expect(content[1]).toEqual({ type: "text", text: "Answer in one word." });
   }),
 );
 
-function _badRequest(): BadRequestError {
-  return new BadRequestError(400, undefined, "bad file", new Headers());
-}
-
 describe("TestTurnErrors", () => {
-  const _setup = (error: unknown): [Any, Any] => {
-    const service = _service();
-    service.pushFrame = mock(async (_frame: Frame, _direction?: FrameDirection) => {});
-    service.pushError = mock(async (_msg: string, _options?: Record<string, unknown>) => {});
-    service._callEventHandler = mock(async (_name: string) => {});
-    service._processContext = mock(async () => {
-      throw error;
-    });
+  const _fail = async (startOmni: StartOmni, error: unknown): Promise<[_Omni, Any]> => {
+    const omni = await startOmni({ hold: false });
+    omni.client.errors.push(error);
     const context: Any = _ctx([{ role: "user", content: "hi" }]);
     context.removeInvalidFileMessage = mock(() => true);
-    return [service, context];
+    await omni.send(new LLMContextFrame({ context }));
+    await omni.waitForResponses(1);
+    return [omni, context];
   };
 
-  const _pushedTypes = (service: Any): unknown[] =>
-    service.pushFrame.mock.calls.map((call: unknown[]) => (call[0] as object).constructor);
+  const _error = (omni: _Omni): ErrorFrame => {
+    const errors = omni.frames<ErrorFrame>(ErrorFrame, FrameDirection.UPSTREAM);
+    expect(errors.length).toBe(1);
+    return errors[0]!;
+  };
 
-  const _lastErrorCall = (service: Any): [string, Record<string, unknown>] =>
-    service.pushError.mock.calls.at(-1);
+  test(
+    "test_timeout_is_reported",
+    withOmni(async (startOmni) => {
+      const timeouts: unknown[] = [];
+      const omni = await startOmni({ hold: false });
 
-  test("test_timeout_is_reported", async () => {
-    const [service, context] = _setup(new TIMEOUT_EXCEPTIONS[0]!("timed out"));
-    await service._runTurn(context);
+      omni.service.eventHandler("on_completion_timeout", async (service: unknown) => {
+        timeouts.push(service);
+      });
 
-    expect(service._callEventHandler).toHaveBeenLastCalledWith("on_completion_timeout");
-    expect(_lastErrorCall(service)[0]).toBe("LLM completion timeout");
-    expect(_pushedTypes(service)).toEqual([LLMFullResponseStartFrame, LLMFullResponseEndFrame]);
-  });
+      omni.client.errors.push(new TIMEOUT_EXCEPTIONS[0]!("timed out"));
+      await omni.send(new LLMContextFrame({ context: _ctx([{ role: "user", content: "hi" }]) }));
+      await omni.waitForResponses(1);
+      await omni.settle();
 
-  test("test_unconvertible_context_drops_the_invalid_file", async () => {
-    const [service, context] = _setup(new LLMContextConversionError("bad media"));
-    await service._runTurn(context);
+      expect(timeouts).toEqual([omni.service]);
+      expect(_error(omni).error).toBe("LLM completion timeout");
+      expect(
+        omni.frames([LLMFullResponseStartFrame, LLMFullResponseEndFrame]).map((f) => f.constructor),
+      ).toEqual([LLMFullResponseStartFrame, LLMFullResponseEndFrame]);
+    }),
+  );
 
-    expect(context.removeInvalidFileMessage).toHaveBeenCalledTimes(1);
-    expect(_lastErrorCall(service)[0].endsWith("bad media")).toBe(true);
-  });
+  test(
+    "test_unconvertible_context_drops_the_invalid_file",
+    withOmni(async (startOmni) => {
+      const [omni, context] = await _fail(startOmni, new LLMContextConversionError("bad media"));
 
-  test("test_rejected_file_is_an_application_error", async () => {
-    const [service, context] = _setup(_badRequest());
-    await service._runTurn(context);
+      expect(context.removeInvalidFileMessage).toHaveBeenCalledTimes(1);
+      expect(_error(omni).error.endsWith("bad media")).toBe(true);
+    }),
+  );
 
-    expect(context.removeInvalidFileMessage).toHaveBeenCalledTimes(1);
-    expect(_lastErrorCall(service)[1].category).toBe(ErrorCategory.APPLICATION);
-    expect(service._activeTurnParts).toBeNull();
-  });
+  test(
+    "test_rejected_file_is_an_application_error",
+    withOmni(async (startOmni) => {
+      const [omni, context] = await _fail(startOmni, _badRequest());
 
-  test("test_audio_turn_forgets_the_previous_transcript", async () => {
-    const [service, context] = _setup(_badRequest());
-    service._lastTranscript = "an earlier question";
-    await service._runTurn(context, { expectTranscript: true });
+      expect(context.removeInvalidFileMessage).toHaveBeenCalledTimes(1);
+      expect(_error(omni).category).toBe(ErrorCategory.APPLICATION);
+    }),
+  );
 
-    expect(service._lastTranscript).toBe("");
-  });
+  test(
+    "test_audio_turn_forgets_the_previous_transcript",
+    withOmni(async (startOmni) => {
+      const omni = await startOmni();
+      await _answerSpeech(omni, "an earlier question");
+      omni.client.errors.push(_badRequest());
+      await _speak(omni);
+      await omni.waitForResponses(2);
+
+      await omni.send(new LLMContextFrame({ context: _ctx(_toolMessages().slice(1)) }));
+      await omni.settle();
+
+      expect(_turnMessage(omni.client.requests[2]!).role).toBe("tool");
+    }),
+  );
 });
 
 describe("TestStreamHandling", () => {
-  const _setup = (options: { expectTranscript: boolean }): [Any, Frame[]] => {
-    const service = _service();
-    const frames: Frame[] = [];
-    service.pushFrame = mock(async (frame: Frame) => {
-      frames.push(frame);
-    });
-    service._resetResponseState();
-    service._transcriptExtractor = options.expectTranscript
-      ? new _TranscriptResponseExtractor()
-      : null;
-    return [service, frames];
+  const _answer = async (startOmni: StartOmni, ...chunks: unknown[]): Promise<_Omni> => {
+    const omni = await startOmni();
+    await _speak(omni);
+    await omni.client.waitFor(1);
+    omni.client.release(0, ...chunks);
+    await omni.waitForResponses(1);
+    return omni;
   };
 
-  const _drain = async (service: Any, ...chunks: unknown[]): Promise<Any[]> => {
-    const out: Any[] = [];
-    for await (const chunk of service._handleReasoningContent(_stream(...chunks))) {
-      out.push(chunk);
-      const delta = chunk.choices[0].delta;
-      if (delta.content) {
-        await service._pushLlmText(delta.content);
-      }
-    }
-    return out;
-  };
+  const _contentFrames = (omni: _Omni): Frame[] =>
+    omni.frames([LLMThoughtStartFrame, LLMThoughtTextFrame, LLMThoughtEndFrame, LLMTextFrame]);
 
-  const _spoken = (frames: Frame[]): string =>
-    frames
-      .filter((f) => f instanceof LLMTextFrame)
-      .map((f) => (f as LLMTextFrame).text)
-      .join("");
+  test(
+    "test_transcript_is_split_from_the_spoken_reply",
+    withOmni(async (startOmni) => {
+      const omni = await _answer(
+        startOmni,
+        _chunk("<transcript>Where is the "),
+        _chunk("Eiffel Tower?</transcript>"),
+        _chunk("<response>It is in Paris."),
+        _chunk("</response>"),
+      );
 
-  const _transcripts = (frames: Frame[]): string[] =>
-    frames
-      .filter((f) => f instanceof TranscriptionFrame)
-      .map((f) => (f as TranscriptionFrame).text);
+      expect(omni.transcripts()).toEqual(["Where is the Eiffel Tower?"]);
+      expect(omni.spoken()).toBe("It is in Paris.");
+    }),
+  );
 
-  test("test_transcript_is_split_from_the_spoken_reply", async () => {
-    const [service, frames] = _setup({ expectTranscript: true });
-    await _drain(
-      service,
-      _chunk("<transcript>Where is the "),
-      _chunk("Eiffel Tower?</transcript>"),
-      _chunk("<response>It is in Paris."),
-      _chunk("</response>"),
-    );
+  test(
+    "test_untagged_reply_still_reaches_tts",
+    withOmni(async (startOmni) => {
+      const omni = await _answer(startOmni, _chunk("It is in Paris."));
 
-    expect(_transcripts(frames)).toEqual(["Where is the Eiffel Tower?"]);
-    expect(_spoken(frames)).toBe("It is in Paris.");
-    expect(service._lastTranscript).toBe("Where is the Eiffel Tower?");
-  });
+      expect(omni.transcripts()).toEqual([]);
+      expect(omni.spoken()).toBe("It is in Paris.");
+    }),
+  );
 
-  test("test_untagged_reply_still_reaches_tts", async () => {
-    const [service, frames] = _setup({ expectTranscript: true });
-    await _drain(service, _chunk("It is in Paris."));
+  test(
+    "test_reply_held_back_at_stream_end_is_flushed",
+    withOmni(async (startOmni) => {
+      const omni = await _answer(
+        startOmni,
+        _chunk("<transcript>Hi</transcript><response>Hello the"),
+        _chunk("re."),
+      );
 
-    expect(_transcripts(frames)).toEqual([]);
-    expect(_spoken(frames)).toBe("It is in Paris.");
-  });
+      expect(omni.spoken()).toBe("Hello there.");
+    }),
+  );
 
-  test("test_reply_held_back_at_stream_end_is_flushed", async () => {
-    const [service, frames] = _setup({ expectTranscript: true });
-    await _drain(service, _chunk("<transcript>Hi</transcript><response>Hello the"), _chunk("re."));
+  test(
+    "test_think_tags_and_transcript_compose",
+    withOmni(async (startOmni) => {
+      const omni = await _answer(
+        startOmni,
+        _chunk("<think>They asked for a city.</think>"),
+        _chunk("<transcript>Where is it?</transcript>"),
+        _chunk("<response>In Paris.</response>"),
+      );
 
-    expect(_spoken(frames)).toBe("Hello there.");
-  });
+      const frames = _contentFrames(omni);
+      const thought = frames
+        .filter((f) => f instanceof LLMThoughtTextFrame)
+        .map((f) => (f as LLMThoughtTextFrame).text)
+        .join("");
+      expect(thought).toBe("They asked for a city.");
+      expect(frames[0]).toBeInstanceOf(LLMThoughtStartFrame);
+      expect(frames.some((f) => f instanceof LLMThoughtEndFrame)).toBe(true);
+      expect(omni.transcripts()).toEqual(["Where is it?"]);
+      expect(omni.spoken()).toBe("In Paris.");
+    }),
+  );
 
-  test("test_think_tags_and_transcript_compose", async () => {
-    const [service, frames] = _setup({ expectTranscript: true });
-    await _drain(
-      service,
-      _chunk("<think>They asked for a city.</think>"),
-      _chunk("<transcript>Where is it?</transcript>"),
-      _chunk("<response>In Paris.</response>"),
-    );
+  test(
+    "test_reasoning_content_stays_out_of_the_transcript",
+    withOmni(async (startOmni) => {
+      const omni = await _answer(
+        startOmni,
+        _chunk(null, { reasoningContent: "Thinking hard." }),
+        _chunk("<transcript>Hi</transcript><response>Hello.</response>"),
+      );
 
-    const thought = frames
-      .filter((f) => f instanceof LLMThoughtTextFrame)
-      .map((f) => (f as LLMThoughtTextFrame).text)
-      .join("");
-    expect(thought).toBe("They asked for a city.");
-    expect(frames[0]).toBeInstanceOf(LLMThoughtStartFrame);
-    expect(frames.some((f) => f instanceof LLMThoughtEndFrame)).toBe(true);
-    expect(_transcripts(frames)).toEqual(["Where is it?"]);
-    expect(_spoken(frames)).toBe("In Paris.");
-  });
+      const frames = _contentFrames(omni);
+      expect(frames[0]).toBeInstanceOf(LLMThoughtStartFrame);
+      expect((frames[1] as LLMThoughtTextFrame).text).toBe("Thinking hard.");
+      expect(omni.transcripts()).toEqual(["Hi"]);
+      expect(omni.spoken()).toBe("Hello.");
+    }),
+  );
 
-  test("test_reasoning_content_stays_out_of_the_transcript", async () => {
-    const [service, frames] = _setup({ expectTranscript: true });
-    await _drain(
-      service,
-      _chunk(null, { reasoningContent: "Thinking hard." }),
-      _chunk("<transcript>Hi</transcript><response>Hello.</response>"),
-    );
+  test(
+    "test_transcript_cut_off_by_an_interruption_is_not_reported",
+    withOmni(async (startOmni) => {
+      const omni = await startOmni();
+      omni.client.lead = [_chunk("<transcript>Where is the")];
+      await _speak(omni);
+      await omni.waitUntil(() => omni.client.held.length === 1 && omni.client.held[0] === 0);
 
-    expect(frames[0]).toBeInstanceOf(LLMThoughtStartFrame);
-    expect((frames[1] as LLMThoughtTextFrame).text).toBe("Thinking hard.");
-    expect(_spoken(frames)).toBe("Hello.");
-  });
+      await omni.send(new InterruptionFrame());
 
-  test("test_transcript_cut_off_by_an_interruption_is_not_reported", async () => {
-    const [service, frames] = _setup({ expectTranscript: true });
-    await service._pushLlmText("<transcript>Where is the");
-    await service._finalizeReasoningState({ flushBufferedText: false });
+      expect(omni.client.cancelled).toEqual([0]);
+      expect(omni.transcripts()).toEqual([]);
+    }),
+  );
 
-    expect(_transcripts(frames)).toEqual([]);
-  });
+  test(
+    "test_plain_text_is_not_rewritten",
+    withOmni(async (startOmni) => {
+      const omni = await startOmni();
+      await omni.send(new LLMContextFrame({ context: _ctx([{ role: "user", content: "hi" }]) }));
+      await omni.client.waitFor(1);
+      omni.client.release(0, _chunk("Hello"), _chunk(" there."));
+      await omni.waitForResponses(1);
 
-  test("test_plain_text_is_not_rewritten", async () => {
-    const [service, frames] = _setup({ expectTranscript: false });
-    const out = await _drain(service, _chunk("Hello"), _chunk(" there."));
+      expect(omni.frames<LLMTextFrame>(LLMTextFrame).map((f) => f.text)).toEqual([
+        "Hello",
+        " there.",
+      ]);
+    }),
+  );
 
-    expect(out.map((c) => c.choices[0].delta.content)).toEqual(["Hello", " there."]);
-    expect(_spoken(frames)).toBe("Hello there.");
-  });
+  test.each(["", "<", "</trans", "</transcript"])(
+    "test_unclosed_transcript_is_reported_at_stream_end[%p]",
+    (tail) =>
+      withOmni(async (startOmni) => {
+        const chunks = [_chunk("<transcript>Where is the tower"), ...(tail ? [_chunk(tail)] : [])];
+        const omni = await _answer(startOmni, ...chunks);
+
+        expect(omni.transcripts()).toEqual(["Where is the tower"]);
+        expect(omni.spoken()).toBe("");
+      })(),
+  );
+
+  test(
+    "test_angle_bracket_in_an_unclosed_transcript_is_kept",
+    withOmni(async (startOmni) => {
+      const omni = await _answer(startOmni, _chunk("<transcript>Is 3 < 5"));
+
+      expect(omni.transcripts()).toEqual(["Is 3 < 5"]);
+    }),
+  );
+
+  test(
+    "test_tags_split_across_chunks_and_whitespace",
+    withOmni(async (startOmni) => {
+      const chunks = [
+        "  ",
+        "<trans",
+        "cript>Hi</transcript>",
+        "\n",
+        "<resp",
+        "onse>Hello.</response>",
+        "x",
+      ];
+      const omni = await _answer(startOmni, ...chunks.map((c) => _chunk(c)));
+
+      expect(omni.transcripts()).toEqual(["Hi"]);
+      expect(omni.spoken()).toBe("Hello.");
+    }),
+  );
+
+  test(
+    "test_untagged_text_after_the_transcript_is_the_response",
+    withOmni(async (startOmni) => {
+      const omni = await _answer(startOmni, _chunk("<transcript>Hi</transcript> Hello there."));
+
+      expect(omni.transcripts()).toEqual(["Hi"]);
+      expect(omni.spoken()).toBe("Hello there.");
+    }),
+  );
 });
 
-class _FakeStream {
-  #chunks: unknown[];
-
-  constructor(chunks: unknown[]) {
-    this.#chunks = chunks;
-  }
-
-  [Symbol.asyncIterator](): AsyncIterator<Any> {
-    return _stream(...this.#chunks);
-  }
-
-  async close(): Promise<void> {}
-}
-
-function _fakeClient(create: unknown): Any {
-  return { chat: { completions: { create } } };
-}
-
 test("test_spoken_turn_is_transcribed_and_answered_in_a_pipeline", async () => {
-  const service = _service();
   const create = mock(
     async (_body: Record<string, Any>, _options?: unknown) =>
       new _FakeStream([
@@ -912,8 +1186,8 @@ test("test_spoken_turn_is_transcribed_and_answered_in_a_pipeline", async () => {
         _chunk("<response>In Paris.</response>"),
       ]),
   );
-  service._client = _fakeClient(create);
-  const audio = _bytes(0, service._bytesPerSecond());
+  const service = _service({ client: new _FakeClient({ create }) });
+  const audio = _bytes(0, BYTES_PER_SECOND);
 
   const [downFrames, upFrames] = await runTest(service, {
     framesToSend: [
@@ -928,63 +1202,53 @@ test("test_spoken_turn_is_transcribed_and_answered_in_a_pipeline", async () => {
     ],
   });
 
-  const spoken = downFrames
-    .filter((f) => f instanceof LLMTextFrame)
-    .map((f) => (f as LLMTextFrame).text)
-    .join("");
-  expect(spoken).toBe("In Paris.");
+  expect(_text(downFrames)).toBe("In Paris.");
   expect(downFrames.some((f) => f instanceof LLMFullResponseStartFrame)).toBe(true);
   expect(downFrames.some((f) => f instanceof LLMFullResponseEndFrame)).toBe(true);
   expect(
-    upFrames
-      .filter((f) => f instanceof TranscriptionFrame)
-      .map((f) => (f as TranscriptionFrame).text),
+    upFrames.filter((f) => f instanceof TranscriptionFrame).map((f) => (f as Any).text),
   ).toEqual(["Where is the tower?"]);
   const requestParts = create.mock.calls.at(-1)![0].messages.at(-1).content;
   expect(requestParts[0].type).toBe("audio_url");
 });
 
-test("test_transcript_is_pushed_upstream_and_not_written_to_the_context", async () => {
-  const service = _service();
-  const context = _ctx([{ role: "system", content: "You are helpful." }]);
-  service._context = context;
-  const pushed: [Frame, FrameDirection | undefined][] = [];
-  service.pushFrame = mock(async (frame: Frame, direction?: FrameDirection) => {
-    pushed.push([frame, direction]);
-  });
-  const extractor = new _TranscriptResponseExtractor();
-  extractor.feed("<transcript>where is the tower?</transcript>");
+test(
+  "test_transcript_is_pushed_upstream_and_not_written_to_the_context",
+  withOmni(async (startOmni) => {
+    const context = _ctx([{ role: "assistant", content: "How can I help?" }]);
+    const omni = await startOmni({ context });
 
-  await service._maybePushTranscript(extractor);
+    await _answerSpeech(omni, "where is the tower?");
 
-  expect(context.getMessages().map((m) => (m as Record<string, unknown>).role)).toEqual(["system"]);
-  const [frame, direction] = pushed.at(-1)!;
-  expect(frame).toBeInstanceOf(TranscriptionFrame);
-  expect((frame as TranscriptionFrame).text).toBe("where is the tower?");
-  expect(direction).toBe(FrameDirection.UPSTREAM);
-});
+    expect(context.getMessages().map((m: Any) => m.role)).toEqual(["assistant"]);
+    const [frame, direction] = omni.pushed.find(([f]) => f instanceof TranscriptionFrame)!;
+    expect((frame as TranscriptionFrame).text).toBe("where is the tower?");
+    expect(direction).toBe(FrameDirection.UPSTREAM);
+  }),
+);
 
 test("test_audio_input_announces_a_realtime_service", () => {
   expect(_service().serviceMetadataFrame().isRealtimeService).toBeTruthy();
   expect(_service({ audioInput: false }).serviceMetadataFrame().isRealtimeService).toBeFalsy();
 });
 
-test("test_text_llm_ignores_user_audio", async () => {
-  const service = _service({ audioInput: false });
-  service.pushFrame = mock(async () => {});
-  await _speak(service);
+test(
+  "test_text_llm_ignores_user_audio",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni({ audioInput: false });
+    await _speak(omni);
+    await omni.settle();
 
-  expect(service._preSpeechBuffer).toEqual([]);
-  expect(service._turnTasks.length).toBe(0);
-});
+    expect(omni.client.requests).toEqual([]);
+  }),
+);
 
 class _SlowStream {
   [Symbol.asyncIterator](): AsyncIterator<Any> {
-    async function* chunks(): AsyncGenerator<Any> {
+    return (async function* () {
       await sleep(0.2);
       yield _chunk("Goodbye!");
-    }
-    return chunks();
+    })();
   }
 
   async close(): Promise<void> {}
@@ -993,8 +1257,8 @@ class _SlowStream {
 test.each([true, false])(
   "test_reply_requested_before_the_end_frame_is_completed[%p]",
   async (audioInput) => {
-    const service = _service({ audioInput });
-    service._client = _fakeClient(mock(async () => new _SlowStream()));
+    const client = new _FakeClient({ create: mock(async () => new _SlowStream()) });
+    const service = _service({ audioInput, client });
 
     const [downFrames] = await runTest(service, {
       framesToSend: [
@@ -1004,35 +1268,44 @@ test.each([true, false])(
       ],
     });
 
-    expect(
-      downFrames
-        .filter((f) => f instanceof LLMTextFrame)
-        .map((f) => (f as LLMTextFrame).text)
-        .join(""),
-    ).toBe("Goodbye!");
+    expect(_text(downFrames)).toBe("Goodbye!");
   },
 );
 
-test("test_current_turn_has_user_audio_only_during_an_audio_turn", async () => {
-  const service = _service();
-  expect(service.currentTurnHasUserAudio()).toBe(false);
-  service._turnPartsVar.set([_audioPart(new Uint8Array(2), 16000, 1)]);
-  expect(service.currentTurnHasUserAudio()).toBe(true);
-});
+test(
+  "test_current_turn_has_user_audio_only_during_an_audio_turn",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni({ hold: false, context: _ctx([{ role: "user", content: "hi" }]) });
+    const duringTurns: boolean[] = [];
 
-test("test_audio_turn_is_appended_without_changing_the_context_params", () => {
-  const service = _service();
-  const paramsFromContext = { messages: [{ role: "user", content: "hi" }] };
-  service._turnPartsVar.set([{ type: "text", text: "listen" }]);
+    omni.client.onRequest = async () => {
+      duringTurns.push(omni.service.currentTurnHasUserAudio());
+    };
 
-  const params = service.buildChatCompletionParams(paramsFromContext);
+    await _speak(omni);
+    await omni.send(new LLMRunFrame());
+    await omni.settle();
 
-  expect(params.messages.at(-1)).toEqual({
-    role: "user",
-    content: [{ type: "text", text: "listen" }],
-  });
-  expect(paramsFromContext.messages.length).toBe(1);
-});
+    expect(duringTurns).toEqual([true, false]);
+    expect(omni.service.currentTurnHasUserAudio()).toBe(false);
+  }),
+);
+
+test(
+  "test_audio_turn_is_appended_without_changing_the_context",
+  withOmni(async (startOmni) => {
+    const context = _ctx([{ role: "user", content: "hi" }]);
+    const omni = await startOmni({ context });
+
+    await _speak(omni);
+    await omni.client.waitFor(1);
+
+    const messages = omni.client.requests[0]!.messages;
+    expect(messages[0]).toEqual({ role: "user", content: "hi" });
+    expect(messages.at(-1).content[0].type).toBe("audio_url");
+    expect(context.getMessages()).toEqual([{ role: "user", content: "hi" }]);
+  }),
+);
 
 test("test_unset_token_limits_are_not_sent", () => {
   const params = _service().buildChatCompletionParams({ messages: [] });
@@ -1040,7 +1313,7 @@ test("test_unset_token_limits_are_not_sent", () => {
   expect("max_completion_tokens" in params).toBe(false);
 });
 
-function _captureRequests(service: Any): Record<string, Any> {
+function _captureRequests(): [Record<string, Any>, _FakeClient] {
   const sent: Record<string, Any> = {};
 
   const create = async (body: Record<string, Any>) => {
@@ -1048,55 +1321,62 @@ function _captureRequests(service: Any): Record<string, Any> {
     return { choices: [{ message: { content: "ok" } }] };
   };
 
-  service._client = _fakeClient(create);
-  return sent;
+  return [sent, new _FakeClient({ create })];
 }
 
-test("test_run_inference_sends_one_token_limit_and_no_audio_turn", async () => {
-  const service = _service({ maxTokens: 8192 });
-  service._turnPartsVar.set([{ type: "text", text: "listen" }]);
-  const sent = _captureRequests(service);
+test(
+  "test_run_inference_sends_one_token_limit_and_no_audio_turn",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni({ maxTokens: 8192 });
+    const inferenceRequests: Record<string, Any>[] = [];
+    const hasUserAudioAfter: boolean[] = [];
 
-  await service.runInference(_ctx([{ role: "user", content: "hi" }]), { maxTokens: 2048 });
+    omni.client.onRequest = async () => {
+      if (omni.client.requests.length > 1) {
+        return;
+      }
+      await omni.service.runInference(_ctx([{ role: "user", content: "hi" }]), {
+        maxTokens: 2048,
+      });
+      inferenceRequests.push(omni.client.requests.at(-1)!);
+      hasUserAudioAfter.push(omni.service.currentTurnHasUserAudio());
+    };
+    await _speak(omni);
+    await omni.settle();
 
-  expect(sent.max_tokens).toBe(2048);
-  expect("max_completion_tokens" in sent).toBe(false);
-  expect(sent.messages).toEqual([{ role: "user", content: "hi" }]);
-  expect(service._activeTurnParts).toEqual([{ type: "text", text: "listen" }]);
-});
+    expect(inferenceRequests.length).toBe(1);
+    const sent = inferenceRequests[0]!;
+    expect(sent.max_tokens).toBe(2048);
+    expect("max_completion_tokens" in sent).toBe(false);
+    expect(sent.messages).toEqual([{ role: "user", content: "hi" }]);
+    expect(hasUserAudioAfter).toEqual([true]);
+  }),
+);
 
 test("test_developer_messages_are_sent_as_user_messages", async () => {
-  const service = _service();
-  const sent = _captureRequests(service);
+  const [sent, client] = _captureRequests();
+  const service = _service({ client });
 
   await service.runInference(_ctx([{ role: "developer", content: "Introduce yourself." }]));
 
   expect(sent.messages).toEqual([{ role: "user", content: "Introduce yourself." }]);
 });
 
-test("test_turn_parts_are_only_sent_by_the_task_running_the_turn", async () => {
-  const service = _service();
-  const inTurn = new Event();
-  const release = new Event();
+test(
+  "test_turn_parts_are_only_sent_by_the_task_running_the_turn",
+  withOmni(async (startOmni) => {
+    const omni = await startOmni();
+    await _speak(omni);
+    await omni.client.waitFor(1);
 
-  const turn = async () => {
-    service._turnPartsVar.set([{ type: "text", text: "listen" }]);
-    inTurn.set();
-    await release.wait();
-    return service.buildChatCompletionParams({ messages: [] }).messages;
-  };
+    const concurrent = omni.service.buildChatCompletionParams({ messages: [] }).messages;
 
-  const turnTask = createTask(() => turn());
-  await inTurn.wait();
-  const concurrent = service.buildChatCompletionParams({ messages: [] }).messages;
-  release.set();
-
-  expect(concurrent).toEqual([]);
-  expect(await turnTask).toEqual([{ role: "user", content: [{ type: "text", text: "listen" }] }]);
-});
+    expect(concurrent).toEqual([]);
+    expect(_turnMessage(omni.client.requests[0]!).content[0].type).toBe("audio_url");
+  }),
+);
 
 test("test_multimodal_inference_returns_text_and_reasoning", async () => {
-  const service = _service({ maxTokens: 8192 });
   const sent: Record<string, Any> = {};
 
   const create = async (body: Record<string, Any>) => {
@@ -1105,7 +1385,7 @@ test("test_multimodal_inference_returns_text_and_reasoning", async () => {
     return { choices: [{ message, finish_reason: "stop" }] };
   };
 
-  service._client = _fakeClient(create);
+  const service = _service({ client: new _FakeClient({ create }), maxTokens: 8192 });
 
   const result = await service.runMultimodalInference(
     _ctx([{ role: "user", content: "Capital?" }]),
@@ -1122,7 +1402,6 @@ test("test_multimodal_inference_returns_text_and_reasoning", async () => {
 });
 
 test("test_multimodal_inference_reads_content_parts_and_extra_reasoning", async () => {
-  const service = _service();
   // pydantic's `model_extra` is the message object itself in the JS SDK.
   const message = {
     content: [{ type: "text", text: "Berlin." }, { type: "image_url" }],
@@ -1131,7 +1410,7 @@ test("test_multimodal_inference_reads_content_parts_and_extra_reasoning", async 
 
   const create = async () => ({ choices: [{ message, finish_reason: "stop" }] });
 
-  service._client = _fakeClient(create);
+  const service = _service({ client: new _FakeClient({ create }) });
 
   const result = await service.runMultimodalInference(
     _ctx([{ role: "user", content: "Capital?" }]),
@@ -1141,8 +1420,6 @@ test("test_multimodal_inference_reads_content_parts_and_extra_reasoning", async 
 });
 
 test("test_streamed_multimodal_inference_reports_deltas", async () => {
-  const service = _service();
-
   const chunk = (
     content: string | null = null,
     reasoning: string | null = null,
@@ -1155,7 +1432,7 @@ test("test_streamed_multimodal_inference_reports_deltas", async () => {
   const create = mock(async (_body: Record<string, Any>, _options?: unknown) =>
     _stream({ choices: [] }, chunk(null, "Hmm."), chunk("Ber"), chunk("lin.", null, "stop")),
   );
-  service._client = _fakeClient(create);
+  const service = _service({ client: new _FakeClient({ create }) });
   const textDeltas: string[] = [];
   const reasoningDeltas: string[] = [];
 
@@ -1184,13 +1461,12 @@ test("test_streamed_multimodal_inference_reports_deltas", async () => {
 });
 
 test("test_text_only_service_works_as_a_plain_llm_in_a_pipeline", async () => {
-  const service = _service({ audioInput: false });
   const create = mock(
     async (_body: Record<string, Any>, _options?: unknown) =>
       new _FakeStream([_chunk("Hello there.")]),
   );
-  service._client = _fakeClient(create);
-  const audio = _bytes(0, service._bytesPerSecond());
+  const service = _service({ audioInput: false, client: new _FakeClient({ create }) });
+  const audio = _bytes(0, BYTES_PER_SECOND);
 
   const [downFrames, upFrames] = await runTest(service, {
     framesToSend: [
@@ -1202,12 +1478,7 @@ test("test_text_only_service_works_as_a_plain_llm_in_a_pipeline", async () => {
     ],
   });
 
-  expect(
-    downFrames
-      .filter((f) => f instanceof LLMTextFrame)
-      .map((f) => (f as LLMTextFrame).text)
-      .join(""),
-  ).toBe("Hello there.");
+  expect(_text(downFrames)).toBe("Hello there.");
   expect(upFrames.some((f) => f instanceof TranscriptionFrame)).toBe(false);
   expect(create.mock.calls.length).toBe(1);
   expect(create.mock.calls.at(-1)![0].messages).toEqual([{ role: "user", content: "hi" }]);
@@ -1223,63 +1494,25 @@ test("test_subclass_can_report_transcripts_it_parses_itself", async () => {
     }
   }
 
+  const client = new _FakeClient({ hold: true });
   const service: Any = new Subclass({ baseUrl: "http://localhost:8000/v1" });
-  service.pushFrame = mock(async () => {});
-  const extractor = new _TranscriptResponseExtractor();
-  extractor.feed("<transcript>hello</transcript>");
-
-  await service._maybePushTranscript(extractor);
+  service._client = client;
+  const omni = new _Omni(service, client);
+  const manager = new TaskManager();
+  await service.setup(_frameProcessorSetup(manager));
+  try {
+    await omni.send(new StartFrame());
+    await _answerSpeech(omni, "hello");
+  } finally {
+    client.releaseAll();
+    await service.cleanup();
+    for (const task of [...manager.currentTasks()]) {
+      await manager.cancelTask(task);
+    }
+  }
 
   expect(reported).toEqual(["hello"]);
-  expect(service._lastTranscript).toBe("hello");
-});
-
-describe("TestTranscriptResponseExtractor", () => {
-  const _feed = (...chunks: string[]): [_TranscriptResponseExtractor, string] => {
-    const extractor = new _TranscriptResponseExtractor();
-    return [extractor, chunks.map((chunk) => extractor.feed(chunk)).join("")];
-  };
-
-  test("test_tags_split_across_chunks_and_whitespace", () => {
-    const [extractor, response] = _feed(
-      "  ",
-      "<trans",
-      "cript>Hi</transcript>",
-      "\n",
-      "<resp",
-      "onse>Hello.</response>",
-      "x",
-    );
-
-    expect(extractor.transcript).toBe("Hi");
-    expect(response).toBe("Hello.");
-  });
-
-  test("test_untagged_text_after_the_transcript_is_the_response", () => {
-    const [extractor, response] = _feed("<transcript>Hi</transcript> Hello there.");
-
-    expect(extractor.transcript).toBe("Hi");
-    expect(response).toBe("Hello there.");
-  });
-
-  test.each(["", "<", "</trans", "</transcript"])(
-    "test_unclosed_transcript_is_kept_at_stream_end[%p]",
-    (tail) => {
-      const [extractor, response] = _feed("<transcript>Where is the tower", tail);
-
-      expect(extractor.finalize()).toBe("");
-      expect(response).toBe("");
-      expect(extractor.transcriptDone).toBe(true);
-      expect(extractor.transcript).toBe("Where is the tower");
-    },
-  );
-
-  test("test_angle_bracket_in_an_unclosed_transcript_is_kept", () => {
-    const [extractor] = _feed("<transcript>Is 3 < 5");
-    extractor.finalize();
-
-    expect(extractor.transcript).toBe("Is 3 < 5");
-  });
+  expect(omni.transcripts()).toEqual(["hello"]);
 });
 
 describe("TestAdapter", () => {
@@ -1291,13 +1524,14 @@ describe("TestAdapter", () => {
   };
 
   test("test_input_audio_becomes_an_audio_url", async () => {
-    const message: Any = { role: "user", content: [_audioPart(new Uint8Array(2), 16000, 1)] };
+    const audio = _audioFrame(new Uint8Array(2));
+    const message: Any = await LLMContext.createAudioMessage({ audioFrames: [audio] });
 
     const part = await _convertedPart(message);
 
     expect(part.type).toBe("audio_url");
     expect(part.audio_url.url.startsWith("data:audio/wav;base64,")).toBe(true);
-    expect(message.content[0].type).toBe("input_audio");
+    expect(message.content.at(-1).type).toBe("input_audio");
   });
 
   test.each([

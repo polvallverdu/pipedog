@@ -22,6 +22,9 @@
  *   merged into the request JSON just before sending, like the Python client.
  * - `APIStatusError` / `APITimeoutError` are `APIError` (with `status`) and
  *   `APIConnectionTimeoutError` in the JS SDK.
+ * - Upstream's `cleanup()` also closes the client (`await self._client.close()`).
+ *   The JS SDK is fetch based and holds no connections to release, so it is
+ *   not overridden here.
  * - Deprecated APIs are not ported: `BaseOpenAILLMService.InputParams` and the
  *   `model` / `params` constructor options.
  */
@@ -68,6 +71,7 @@ import OpenAI, {
   BadRequestError,
   UnprocessableEntityError,
 } from "openai";
+import { classifyOpenaiError } from "./_errors.ts";
 
 /** A streamed chat completion chunk (`openai.types.chat.ChatCompletionChunk`). */
 export type ChatCompletionChunk = OpenAI.Chat.Completions.ChatCompletionChunk;
@@ -719,6 +723,16 @@ export class BaseOpenAILLMService extends LLMService<OpenAIAdapter> {
   }
 
   /**
+   * Classify a content-filter rejection as `ErrorCategory.CONTENT_FILTERED`.
+   *
+   * @param exception The exception to classify.
+   * @returns The category, or null to fall back to the status code.
+   */
+  protected override _classifyError(exception: unknown): ErrorCategory | null {
+    return classifyOpenaiError(exception);
+  }
+
+  /**
    * Process frames for LLM completion requests.
    *
    * Handles LLMContextFrame to trigger LLM completions.
@@ -758,7 +772,9 @@ export class BaseOpenAILLMService extends LLMService<OpenAIAdapter> {
           // message is removed as a result of this error, the fault lay in
           // application-supplied content and the context is repaired, so the
           // error is pushed as APPLICATION instead of letting the rejection
-          // classify as permanent and cost the service its usability.
+          // classify as permanent and cost the service its usability. A
+          // content-filter rejection keeps its own category even when a file
+          // is removed, since no response is coming.
           const removed =
             (e instanceof BadRequestError ||
               e instanceof UnprocessableEntityError ||
@@ -766,7 +782,7 @@ export class BaseOpenAILLMService extends LLMService<OpenAIAdapter> {
             frame.context.removeInvalidFileMessage();
           await this.pushError(`Error during completion: ${errorMessage(e)}`, {
             exception: e,
-            category: removed ? ErrorCategory.APPLICATION : null,
+            category: classifyOpenaiError(e) ?? (removed ? ErrorCategory.APPLICATION : null),
           });
         }
       } finally {

@@ -7,7 +7,7 @@
 /**
  * The bot's output as the harness sees it.
  *
- * `EvalEventStream` turns the frames the bot-facing transport produces into
+ * `EvalEventStream` turns the bot's RTVI messages into
  * the events scenarios assert on, queues them for the matcher, and keeps the
  * bookkeeping the rest of the harness reads: every event seen, when each event
  * type last arrived (for `send_after`), and whether the bot's next output is
@@ -24,15 +24,52 @@
  * | `user_transcription`        | `user-input` of type `transcription` (final only) |
  * | `llm_started`               | `bot-llm-started` |
  * | `llm_response`              | the LLM text: `bot-llm-text` joined at `bot-llm-stopped` |
- * | `llm_marker`                | `bot-llm-marker`: the sideband marker the LLM emitted in a response, such as a turn-completion marker, with its `kind` and the response's raw text; sent when the response ends, only on request |
+ * | `llm_marker`                | `bot-llm-marker`: the sideband marker the LLM emitted in a response, such as a turn-completion marker or the silent mark of a reply dropped unspoken, with its `kind` and the response's raw text; sent when the response ends, only on request |
  * | `tts_response`              | the TTS's spoken text: one segment per `bot-tts-text` (audio modality only) |
  * | `response`                  | the harness's own transcription of the bot's audio (audio modality only); `llm_response` in text modality |
- * | `function_call`             | `llm-function-call-in-progress`; a call made outside the bot's pipeline and reported into it (`ExternalFunctionCall*Frame`), such as a backend's, counts the same |
+ * | `function_call`             | `llm-function-call-in-progress`, which the bot also sends for a call made outside its pipeline and reported into it, such as a backend's |
  * | `function_call_stopped`     | `llm-function-call-stopped`; its `args` carry `tool_call_id` and `cancelled`, so a scenario can tell work that was stopped from work that finished on its own |
  * | `image`                     | `eval-bot-image`: an image the bot output, with its `width`, `height`, and `format`; sent only on request |
  * | `bot_backchannel`           | `bot-output` of type `backchannel`, once spoken to the end: a short acknowledgment the bot said while the user talked, such as "Mm-hmm." |
  * | `user_backchannel`          | `user-input` of type `backchannel`: a short acknowledgment the user said while the bot talked, which neither interrupted it nor reached the LLM |
+ * | `metrics`                   | `metrics`: what the bot's processors measured (TTFB, processing time, usage), as sent, under `data`. Kept in `EvalEventStream.metrics` and out of `eventsSeen` |
+ * | `server_message`            | `server-message`: a message of the bot's own making (an `RTVIServerMessageFrame`), with its `data` and, as `text`, the data as JSON |
+ * | `flow_node`                 | `flow-node-entered`: the bot's conversation flow entered a node, with the message's `data` and, as `text`, the node's name |
  * | `expression`                | `bot-output` in expressive conversation (alpha): expression the bot's TTS performed, in the tags the LLM writes: `<<excited>>` where the delivery of its spoken text changes (`<<neutral>>` back to the baseline), `[[laughter]]` for a sound, `[[pause 600]]` for a pause. A tag the TTS can't perform is never reported |
+ *
+ * Each event is a dict. Every one has `type`, the recorded event name, and
+ * `at`, the seconds from the start of the run's stream to its arrival. The
+ * rest depends on the type:
+ *
+ * | `type`                      | further keys |
+ * |-----------------------------|--------------|
+ * | `llm_response`              | `text`, which may be empty, as for a response that only makes a function call; and `started_at`, when its first text message arrived (in the same seconds as `at`), when any did |
+ * | `tts_response`              | `text` |
+ * | `response`                  | `text`; and `stale`, `true` on a turn that ended before the bot's reply to the latest send or interruption began (see `EvalEventStream.botTurnStopped`) |
+ * | `user_transcription`        | `transcript` |
+ * | `function_call`             | `name`, the function's name as the bot reports it, or `null`; `args`, its arguments as reported, or `{}` |
+ * | `function_call_stopped`     | `name`, as above; `args`, holding `tool_call_id` and `cancelled` |
+ * | `llm_marker`                | `text`, the marker's text, which may be empty; `kind`, as the bot reports it, or `null`; `raw`, the response's raw text; and `markers`, a list |
+ * | `image`                     | `width`, `height`, `format` |
+ * | `metrics`                   | `data`, the measurements grouped by kind |
+ * | `server_message`            | `data`, `text` |
+ * | `flow_node`                 | `data`, `text` |
+ * | `bot_backchannel`           | `text` |
+ * | `user_backchannel`          | `text` |
+ * | `expression`                | `text` |
+ *
+ * `bot_started_speaking`, `bot_stopped_speaking`, `user_started_speaking`,
+ * `user_stopped_speaking`, `vad_user_started_speaking`,
+ * `vad_user_stopped_speaking`, `llm_started` and `bot_interrupted` have no
+ * further keys.
+ *
+ * The harness adds events of its own to the stream: `bot_ended` when the bot
+ * closes the connection; `harness_error`, with `text`, the error, when the
+ * harness's pipeline reports one; and in a simulation `persona_turn`, with
+ * `text`, the words sent to the bot, and `end_call`, with `text`, `success`
+ * and `reason`, when the persona hangs up. A run's result keeps them all, in
+ * arrival order, as `events_seen`, apart from `metrics`: those are in
+ * `bot_metrics`, each as `at` and `data`.
  */
 
 import {
@@ -44,23 +81,7 @@ import {
   timeout,
   waitFor,
 } from "@pipedog/asyncio";
-import {
-  BotStartedSpeakingFrame,
-  BotStoppedSpeakingFrame,
-  ExternalFunctionCallCancelFrame,
-  ExternalFunctionCallInProgressFrame,
-  ExternalFunctionCallResultFrame,
-  type Frame,
-  FunctionCallCancelFrame,
-  FunctionCallInProgressFrame,
-  FunctionCallResultFrame,
-  InputTransportMessageFrame,
-  LLMFullResponseEndFrame,
-  LLMFullResponseStartFrame,
-  LLMMarkerResponseFrame,
-  LLMTextFrame,
-  TTSTextFrame,
-} from "@pipedog/core/frames/frames";
+import { pyJsonDumps } from "@pipedog/core/utils/py_json";
 import { pyStr, pyStrRepr } from "./_pyutil.ts";
 import type { EvalTrace } from "./results.ts";
 import { EVAL_BOT_IMAGE_TYPE } from "./serializer.ts";
@@ -128,15 +149,25 @@ export interface NextEventOptions {
   accept?: ((event: EvalEvent) => boolean) | null;
 }
 
+/** A service in the harness's own pipeline failed, so what the bot does next is no evidence. */
+export class EvalHarnessError extends Error {
+  constructor(message?: string) {
+    super(message);
+    this.name = "EvalHarnessError";
+  }
+}
+
 /**
  * The bot's output as events: a queue the drivers read, fed by the pipeline.
  *
- * The sink turns each frame from the bot into an event and appends it; the
+ * The sink hands it the bot's RTVI messages, each mapped to its event (see
+ * `rtviMessageToEvent`), and the harness appends events of its own; the
  * drivers pop events as they wait for them. One rule runs through it: what
  * the bot produced before the user's latest send is not the reply to it. An
  * LLM response still streaming at the send, or cut by an interruption, is
- * dropped until the bot's next `llm-started`, and a spoken turn that began
- * before the send is dropped when it ends.
+ * dropped until the bot's next `llm-started`, and a spoken turn that ends
+ * before then is `stale`: no expectation matches it, but a simulation keeps
+ * it in the conversation, since the persona heard it.
  */
 export class EvalEventStream {
   protected _botAudio: boolean;
@@ -151,6 +182,12 @@ export class EvalEventStream {
   protected _claimed: Set<number>;
   /** Every event in arrival order, for the result's diagnostics. */
   eventsSeen: EvalEvent[];
+  /**
+   * Every metrics message the bot sent, in arrival order. Kept apart from
+   * eventsSeen: a bot reports several per turn, and they are measurements
+   * to read rather than the behavior a failed run is diagnosed from.
+   */
+  metrics: EvalEvent[];
   /** When each event type last arrived, for send_after anchoring. */
   latestEventTimes: Record<string, number>;
   // Accumulates the bot's LLM text for the current response, emitted as one
@@ -164,6 +201,11 @@ export class EvalEventStream {
    * buffers toward one (a bot token, a persona sentence).
    */
   lastActivity: number;
+  /**
+   * When the persona's LLM was asked for a reply it has not finished
+   * (simulations): waiting on it is the harness's wait, not a lull.
+   */
+  personaAskedAt: number | null;
   protected _llmTextAt: number | null;
   // The delivery the bot last reported speaking in during the current response,
   // so an `expression` event marks only where the delivery changes, and the
@@ -171,10 +213,11 @@ export class EvalEventStream {
   protected _expressionDelivery: string[];
   protected _expressionSegments: Set<unknown>;
   // The reply rule's flag: set by a send or an interruption, cleared at the
-  // bot's next llm-started. While set, LLM text is dropped: an interrupted
-  // response can still flush a trailing token after the interruption (it
-  // was generated before the interrupt propagated), and that straggler
-  // must not be attributed to the new turn.
+  // bot's next llm-started. While set, LLM text is dropped and a spoken
+  // turn that ends is stale: an interrupted response can still flush a
+  // trailing token after the interruption (it was generated before the
+  // interrupt propagated), and that straggler must not be attributed to
+  // the new turn.
   protected _awaitingReply: boolean;
   // When the driver last sent user input, and, when that send talked over
   // the bot, when the bot started speaking again (infinity until it
@@ -202,6 +245,9 @@ export class EvalEventStream {
   // Whether the bot closed the connection. Kept apart from its queued
   // bot_ended event, which a drop of the bot's pending output discards.
   protected _botEnded: boolean;
+  // The harness's first pipeline error, kept apart from its queued
+  // harness_error event for the same reason.
+  protected _harnessError: string | null;
 
   /**
    * Initialize the stream.
@@ -217,10 +263,12 @@ export class EvalEventStream {
     this._turnLog = [];
     this._claimed = new Set();
     this.eventsSeen = [];
+    this.metrics = [];
     this.latestEventTimes = {};
     this._textBuffer = [];
     this._t0 = monotonic();
     this.lastActivity = this._t0;
+    this.personaAskedAt = null;
     this._llmTextAt = null;
     this._expressionDelivery = [];
     this._expressionSegments = new Set();
@@ -236,6 +284,7 @@ export class EvalEventStream {
     this._botTranscribed = new Event();
     this._botTranscribed.set();
     this._botEnded = false;
+    this._harnessError = null;
   }
 
   /** Whether the bot reports itself speaking right now. */
@@ -263,6 +312,11 @@ export class EvalEventStream {
   /** Whether the bot ended the call (see `botEnded`). */
   get botHasEnded(): boolean {
     return this._botEnded;
+  }
+
+  /** The harness's first pipeline error, if any (see `harnessFailed`). */
+  get harnessError(): string | null {
+    return this._harnessError;
   }
 
   /** What of the bot's speech is not yet accounted for, for the trace. */
@@ -328,6 +382,17 @@ export class EvalEventStream {
     this._botQuiet.set();
   }
 
+  /**
+   * A service in the harness's own pipeline failed; the first error is kept.
+   *
+   * @param error The error's description.
+   */
+  harnessFailed(error: string): void {
+    if (this._harnessError === null) {
+      this._harnessError = error;
+    }
+  }
+
   protected _updateBotTranscribed(): void {
     if (!this._botSegmentOpen && this._botSegmentsPending === 0 && !this._botTurnOpen) {
       this._botTranscribed.set();
@@ -355,7 +420,8 @@ export class EvalEventStream {
    * Queue an event for the drivers.
    *
    * Stamps its arrival time as `at` (seconds since the stream began) unless
-   * it has one, records it, and logs it.
+   * it has one, records it, and logs it. A `metrics` event is recorded in
+   * `metrics` rather than `eventsSeen`.
    *
    * @param event The event dict, with at least a `type`.
    */
@@ -364,9 +430,15 @@ export class EvalEventStream {
       event.at = this.elapsed();
     }
     this.touch();
-    this.eventsSeen.push(event);
+    let preview: unknown;
+    if (event.type === "metrics") {
+      this.metrics.push(event);
+      preview = Object.keys((event.data as Dict | null) || {}).join(", ");
+    } else {
+      this.eventsSeen.push(event);
+      preview = or(or(or(event.text, event.transcript), event.name), "");
+    }
     this.latestEventTimes[event.type] = monotonic();
-    const preview = or(or(or(event.text, event.transcript), event.name), "");
     this._trace.log(
       `event: ${event.type}${truthy(preview) ? `  ${pyStrRepr(pyStr(preview))}` : ""}`,
     );
@@ -411,7 +483,8 @@ export class EvalEventStream {
    * popped until such an event arrives. Events popped on the way stay in the
    * log, unclaimed: a scenario need not list every event the bot emits, and
    * an expectation that looks back from an earlier point can still claim
-   * them. Every event stays in `eventsSeen`.
+   * them. A `stale` event is never matched (see `botTurnStopped`).
+   * Every event stays in `eventsSeen`.
    *
    * @param eventType The event type to wait for.
    * @param deadline Monotonic time to give up at.
@@ -424,6 +497,7 @@ export class EvalEventStream {
    * @throws EvalBotEndedError If the bot ended the call and none is left to
    *   arrive. The harness's transcription of what the bot said last (audio
    *   mode) is waited for first, since it can land after the bot is gone.
+   * @throws EvalHarnessError If the harness's own pipeline failed.
    */
   async nextEvent(
     eventType: string,
@@ -433,7 +507,7 @@ export class EvalEventStream {
     const since = options.since ?? null;
     const accept = options.accept ?? null;
     const wanted = (event: EvalEvent): boolean =>
-      event.type === eventType && (accept === null || accept(event));
+      event.type === eventType && !truthy(event.stale) && (accept === null || accept(event));
 
     if (since !== null) {
       for (let i = since; i < this._turnLog.length; i++) {
@@ -445,6 +519,9 @@ export class EvalEventStream {
       }
     }
     while (true) {
+      if (this._harnessError !== null) {
+        throw new EvalHarnessError(this._harnessError);
+      }
       if (this._botEnded && this._queue.empty()) {
         if (!(await this.waitBotTranscribed(deadline - monotonic()))) {
           throw new TimeoutError();
@@ -510,114 +587,46 @@ export class EvalEventStream {
     this.lastActivity = monotonic();
   }
 
+  /** Note that the persona's LLM was asked for a reply; an ask still unanswered keeps its time. */
+  personaAsked(): void {
+    if (this.personaAskedAt === null) {
+      this.personaAskedAt = monotonic();
+    }
+  }
+
+  /** Note that the persona's LLM finished its reply, or the reply was cut off. */
+  personaAnswered(): void {
+    this.personaAskedAt = null;
+  }
+
   /**
-   * Translate one frame from the bot into the event it maps to, if any.
+   * Translate one of the bot's RTVI messages into the event it maps to, if any.
    *
    * The LLM text is buffered and emitted as one `llm_response` when the
    * response ends; a marker is its own `llm_marker` as soon as it
    * arrives; `tts_response` is emitted only in audio mode; the bot's
-   * reports about the harness (its VAD, speaking, and transcription messages)
-   * become their events. The audio-mode `response` is not made here: the
-   * aggregator appends it when the bot's spoken turn ends.
+   * reports, about its own speaking and interruptions and about the harness
+   * (its VAD and transcription messages), become their events. The
+   * audio-mode `response` is not made here: the aggregator appends it
+   * when the bot's spoken turn ends.
    *
-   * @param frame A frame the bot-facing transport produced.
-   * @returns The event the frame maps to, or `null`; most frames map to none.
+   * @param message An RTVI message from the bot, as the client received it.
+   * @returns The event the message maps to, or `null`; many map to none.
    */
-  frameToEvent(frame: Frame): EvalEvent | null {
+  rtviMessageToEvent(message: unknown): EvalEvent | null {
     this.touch();
-    if (frame instanceof InputTransportMessageFrame) {
-      const event = this._messageToEvent(frame.message);
-      if (event !== null && _INTERRUPTION_EVENTS.includes(event.type)) {
-        this._interrupted();
-      }
-      return event;
-    } else if (frame instanceof LLMFullResponseStartFrame) {
-      this._awaitingReply = false;
-      this._textBuffer = [];
-      this._llmTextAt = null;
-      this._expressionDelivery = [];
-      return { type: "llm_started" };
-    } else if (frame instanceof LLMTextFrame) {
-      if (this._awaitingReply) {
-        return null;
-      }
-      if (this._textBuffer.length === 0) {
-        this._llmTextAt = this.elapsed();
-      }
-      this._textBuffer.push(frame.text);
+    const event = this._eventForRtviMessage(message);
+    if (event === null) {
       return null;
-    } else if (frame instanceof LLMMarkerResponseFrame) {
-      if (this._awaitingReply) {
-        return null;
-      }
-      return {
-        type: "llm_marker",
-        text: frame.marker || "",
-        kind: frame.kind,
-        raw: frame.raw,
-        markers: [...frame.markers],
-      };
-    } else if (frame instanceof LLMFullResponseEndFrame) {
-      if (this._awaitingReply) {
-        this._textBuffer = [];
-        return null;
-      }
-      const event = this._segmentEvent("llm_response", this._textBuffer.join(""));
-      if (this._llmTextAt !== null) {
-        event.started_at = this._llmTextAt;
-      }
-      return event;
-    } else if (frame instanceof TTSTextFrame) {
-      if (this._botAudio) {
-        return this._segmentEvent("tts_response", frame.text);
-      }
-      return null;
-    } else if (frame instanceof BotStartedSpeakingFrame) {
-      this._botQuiet.clear();
-      if (this._talkedOverUntil === Number.POSITIVE_INFINITY) {
-        this._talkedOverUntil = monotonic();
-      }
-      if (this._observing) {
-        this._observing = false;
-        this._awaitingReply = false;
-      }
-      return { type: "bot_started_speaking" };
-    } else if (frame instanceof BotStoppedSpeakingFrame) {
-      this._botQuiet.set();
-      return { type: "bot_stopped_speaking" };
-    } else if (
-      frame instanceof FunctionCallInProgressFrame ||
-      frame instanceof ExternalFunctionCallInProgressFrame
-    ) {
-      const args = or(frame.arguments, {});
-      return {
-        type: "function_call",
-        name: frame.functionName || null,
-        args: isDict(args) ? { ...args } : args,
-      };
-    } else if (frame instanceof ExternalFunctionCallResultFrame && !frame.isFinal) {
-      return null;
-    } else if (
-      frame instanceof FunctionCallResultFrame ||
-      frame instanceof FunctionCallCancelFrame ||
-      frame instanceof ExternalFunctionCallResultFrame ||
-      frame instanceof ExternalFunctionCallCancelFrame
-    ) {
-      // How the call ended is the assertable part, so `cancelled` sits in
-      // `args` alongside the id: a scenario matches both through the same
-      // `calls:`/`args:` check a function_call uses.
-      return {
-        type: "function_call_stopped",
-        name: frame.functionName || null,
-        args: {
-          tool_call_id: frame.toolCallId,
-          cancelled:
-            frame instanceof FunctionCallCancelFrame ||
-            frame instanceof ExternalFunctionCallCancelFrame,
-        },
-      };
     }
-    return null;
+    if (_INTERRUPTION_EVENTS.includes(event.type)) {
+      this._interrupted();
+    } else if (event.type === "bot_started_speaking") {
+      this._botStartedSpeaking();
+    } else if (event.type === "bot_stopped_speaking") {
+      this._botQuiet.set();
+    }
+    return event;
   }
 
   /** Monotonic time of the user's latest send; bot speech from before it is not the reply. */
@@ -626,12 +635,14 @@ export class EvalEventStream {
   }
 
   /**
-   * Append the bot's finished spoken turn as a `response`, unless it is stale.
+   * Append the bot's finished spoken turn as a `response`.
    *
    * Speech the bot was saying when a send talked over it never reaches a
-   * turn (the client drops it by its audio's time). A turn is still stale while the
-   * bot's LLM has not restarted since the send: the bot going on with what
-   * it was saying, which must not pass for the reply.
+   * turn (the client drops it by its audio's time). A turn that ends while
+   * the bot's LLM has not restarted since the send or an interruption is
+   * `stale`: the bot going on with what it was saying, which must not
+   * pass for the reply. No expectation matches it, but a simulation keeps
+   * it in the conversation, since the persona heard it.
    *
    * @param text The turn's transcription; nothing is appended when empty.
    */
@@ -641,11 +652,12 @@ export class EvalEventStream {
     if (!text) {
       return;
     }
+    const event: EvalEvent = { type: "response", text };
     if (this._awaitingReply) {
-      this._trace.log(`discard: bot turn from before the reply ${pyStrRepr(text)}`);
-      return;
+      this._trace.log(`stale: bot turn from before the reply ${pyStrRepr(text)}`);
+      event.stale = true;
     }
-    await this.append({ type: "response", text });
+    await this.append(event);
   }
 
   /** Mark the user's input as sent: the bot's reply is what it says from now on. */
@@ -680,21 +692,78 @@ export class EvalEventStream {
     this._observing = true;
   }
 
-  /** The bot reported an interruption: drop its pending output and wait for a fresh reply. */
+  /** The bot reported it started speaking: it is no longer quiet, and its speech now is the turn's. */
+  protected _botStartedSpeaking(): void {
+    this._botQuiet.clear();
+    if (this._talkedOverUntil === Number.POSITIVE_INFINITY) {
+      this._talkedOverUntil = monotonic();
+    }
+    if (this._observing) {
+      this._observing = false;
+      this._awaitingReply = false;
+    }
+  }
+
+  /**
+   * The bot reported an interruption: drop its unfinished response and wait for a fresh reply.
+   *
+   * The queue is left as it is. The bot reports the user's turn starting
+   * just ahead of the interruption, and a driver may not have read those
+   * reports yet. The interrupted response's text that still arrives is
+   * dropped, and its spoken turn is stale, until the bot's next response
+   * starts (see `_awaitingReply`), and a send drops whatever is left
+   * before it.
+   */
   protected _interrupted(): void {
-    this.dropPendingBotOutput("on interruption");
+    this._textBuffer = [];
     this._awaitingReply = true;
     this._botQuiet.set();
   }
 
-  /** Map one of the bot's reports about the harness to its event, if any. */
-  protected _messageToEvent(message: unknown): EvalEvent | null {
+  /** Map one of the bot's reports, about its own output or about the harness, to its event, if any. */
+  protected _eventForRtviMessage(message: unknown): EvalEvent | null {
     if (!isDict(message)) {
       return null;
     }
     const msgType = get(message, "type");
     const data = or(get(message, "data"), {}) as Dict;
-    if (msgType === "user-started-speaking") {
+    if (msgType === "bot-started-speaking") {
+      return { type: "bot_started_speaking" };
+    } else if (msgType === "bot-stopped-speaking") {
+      return { type: "bot_stopped_speaking" };
+    } else if (msgType === "bot-tts-text") {
+      if (this._botAudio) {
+        return this._segmentEvent("tts_response", get(data, "text", "") as string);
+      }
+      return null;
+    } else if (
+      msgType === "bot-llm-started" ||
+      msgType === "bot-llm-text" ||
+      msgType === "bot-llm-marker" ||
+      msgType === "bot-llm-stopped"
+    ) {
+      return this._llmReportToEvent(msgType, data);
+    } else if (msgType === "llm-function-call-in-progress") {
+      // The name and arguments may be absent at the bot's default report level.
+      const args = or(get(data, "arguments"), {});
+      return {
+        type: "function_call",
+        name: or(get(data, "function_name"), null),
+        args: isDict(args) ? { ...args } : args,
+      };
+    } else if (msgType === "llm-function-call-stopped") {
+      // How the call ended is the assertable part, so `cancelled` sits in
+      // `args` alongside the id: a scenario matches both through the same
+      // `calls:`/`args:` check a function_call uses.
+      return {
+        type: "function_call_stopped",
+        name: or(get(data, "function_name"), null),
+        args: {
+          tool_call_id: get(data, "tool_call_id", ""),
+          cancelled: truthy(get(data, "cancelled")),
+        },
+      };
+    } else if (msgType === "user-started-speaking") {
       return { type: "user_started_speaking" };
     } else if (msgType === "bot-interrupted") {
       return { type: "bot_interrupted" };
@@ -708,6 +777,17 @@ export class EvalEventStream {
       return this._botBackchannelEvent(data) ?? this._expressionEvent(data);
     } else if (msgType === "user-input") {
       return this._userInputEvent(data);
+    } else if (msgType === "metrics") {
+      return { type: "metrics", data: { ...data } };
+    } else if (msgType === "server-message") {
+      // The data is the bot's own, in any JSON shape; its text is what a
+      // scenario's content checks read and what a match records.
+      const payload = get(message, "data");
+      const text =
+        typeof payload === "string" ? payload : pyJsonDumps(payload, { ensureAscii: false });
+      return { type: "server_message", data: payload, text };
+    } else if (msgType === "flow-node-entered") {
+      return { type: "flow_node", data: { ...data }, text: get(data, "node", "") };
     } else if (msgType === EVAL_BOT_IMAGE_TYPE) {
       return {
         type: "image",
@@ -717,6 +797,45 @@ export class EvalEventStream {
       };
     }
     return null;
+  }
+
+  /** The event for one of the bot's `bot-llm-*` reports, buffering its text until the response ends. */
+  protected _llmReportToEvent(msgType: string, data: Dict): EvalEvent | null {
+    if (msgType === "bot-llm-started") {
+      this._awaitingReply = false;
+      this._textBuffer = [];
+      this._llmTextAt = null;
+      this._expressionDelivery = [];
+      return { type: "llm_started" };
+    }
+    if (this._awaitingReply) {
+      // A straggler of a response from before the turn's reply.
+      if (msgType === "bot-llm-stopped") {
+        this._textBuffer = [];
+      }
+      return null;
+    }
+    if (msgType === "bot-llm-text") {
+      if (this._textBuffer.length === 0) {
+        this._llmTextAt = this.elapsed();
+      }
+      this._textBuffer.push(get(data, "text", "") as string);
+      return null;
+    }
+    if (msgType === "bot-llm-marker") {
+      return {
+        type: "llm_marker",
+        text: or(get(data, "text"), ""),
+        kind: get(data, "kind"),
+        raw: get(data, "raw", ""),
+        markers: [...((or(get(data, "markers"), []) as unknown[]) ?? [])],
+      };
+    }
+    const event = this._segmentEvent("llm_response", this._textBuffer.join(""));
+    if (this._llmTextAt !== null) {
+      event.started_at = this._llmTextAt;
+    }
+    return event;
   }
 
   /** The user's final transcription or backchannel, from a `user-input`. */

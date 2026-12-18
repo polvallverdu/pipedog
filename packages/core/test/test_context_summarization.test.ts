@@ -8,10 +8,20 @@
 
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 
-import { sleep } from "@pipedog/asyncio";
+import { gather, sleep, waitFor } from "@pipedog/asyncio";
 
 import { SystemClock } from "../src/clocks/system_clock.ts";
-import { LLMContextSummaryRequestFrame, LLMFullResponseStartFrame } from "../src/frames/frames.ts";
+import {
+  type AudioRawFrame,
+  EndWorkerFrame,
+  ErrorFrame,
+  type Frame,
+  LLMContextSummaryRequestFrame,
+  type LLMContextSummaryRequestFrameOptions,
+  LLMContextSummaryResultFrame,
+  LLMFullResponseStartFrame,
+} from "../src/frames/frames.ts";
+import { Pipeline } from "../src/pipeline/pipeline.ts";
 import {
   LLMContext,
   type LLMContextMessage,
@@ -19,12 +29,18 @@ import {
 } from "../src/processors/aggregators/llm_context.ts";
 import { LLMContextSummarizer } from "../src/processors/aggregators/llm_context_summarizer.ts";
 import {
+  FrameDirection,
+  FrameProcessor,
   FrameProcessorSetup,
   type FrameProcessorSetupOptions,
 } from "../src/processors/frame_processor.ts";
 import { LLMService } from "../src/services/llm_service.ts";
+import { LLMSettings } from "../src/services/settings.ts";
+import { runTest } from "../src/tests/utils.ts";
 import { type BaseTaskManager, TaskManager } from "../src/utils/asyncio/task_manager.ts";
+import { bytesToBase64 } from "../src/utils/base64.ts";
 import {
+  AUDIO_TOKENS_PER_SECOND,
   LLMAutoContextSummarizationConfig,
   LLMContextSummarizationUtil,
   LLMContextSummaryConfig,
@@ -47,10 +63,69 @@ function frameProcessorSetup(
   });
 }
 
-// Protected members the upstream tests reach into directly.
-const Util = LLMContextSummarizationUtil as any;
+// Members the upstream tests replace directly.
 const svc = (llm: LLMService): any => llm;
-const summ = (s: LLMContextSummarizer): any => s;
+
+/** Build an audio message with `LLMContext.createAudioMessage()`. */
+async function audioMessage(
+  seconds: number,
+  sampleRate = 16000,
+  numChannels = 1,
+): Promise<LLMContextMessage> {
+  const audio = new Uint8Array(seconds * sampleRate * numChannels * 2);
+  const frame: AudioRawFrame = {
+    audio,
+    sampleRate,
+    numChannels,
+    numFrames: Math.trunc(audio.length / (numChannels * 2)),
+  };
+  return await LLMContext.createAudioMessage({ audioFrames: [frame] });
+}
+
+/** Concatenate byte arrays. */
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+/** ASCII bytes of a string. */
+function ascii(text: string): Uint8Array {
+  return Uint8Array.from(text, (c) => c.charCodeAt(0));
+}
+
+/** `struct.pack("<I", value)`. */
+function u32(value: number): Uint8Array {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, value, true);
+  return out;
+}
+
+/** `struct.pack("<4sIHHIIHH", b"fmt ", 16, tag, channels, rate, byteRate, align, bits)`. */
+function fmtChunk(
+  tag: number,
+  channels: number,
+  rate: number,
+  byteRate: number,
+  align: number,
+  bits: number,
+): Uint8Array {
+  const out = new Uint8Array(24);
+  out.set(ascii("fmt "), 0);
+  const view = new DataView(out.buffer);
+  view.setUint32(4, 16, true);
+  view.setUint16(8, tag, true);
+  view.setUint16(10, channels, true);
+  view.setUint32(12, rate, true);
+  view.setUint32(16, byteRate, true);
+  view.setUint16(20, align, true);
+  view.setUint16(22, bits, true);
+  return out;
+}
 
 describe("TestContextSummarizationMixin", () => {
   test("test_estimate_tokens_simple_text", () => {
@@ -86,6 +161,64 @@ describe("TestContextSummarizationMixin", () => {
     const total = LLMContextSummarizationUtil.estimateContextTokens(context);
     expect(total).toBeGreaterThan(30); // At least overhead
     expect(total).toBeLessThan(50); // Not too much
+  });
+
+  test("test_estimate_context_tokens_audio_by_duration", async () => {
+    const estimate = (message: LLMContextMessage) =>
+      LLMContextSummarizationUtil.estimateContextTokens(new LLMContext({ messages: [message] }));
+
+    // 10 of overhead and 3 for the "Audio follows" label, then the audio
+    expect(estimate(await audioMessage(10))).toEqual(13 + 10 * AUDIO_TOKENS_PER_SECOND);
+    expect(estimate(await audioMessage(30)) - estimate(await audioMessage(5))).toEqual(
+      25 * AUDIO_TOKENS_PER_SECOND,
+    );
+    // Sample rate and channel count change the size, not the duration
+    expect(estimate(await audioMessage(10, 48000, 2))).toEqual(estimate(await audioMessage(10)));
+  });
+
+  test("test_estimate_context_tokens_audio_byte_rate_from_wav_header", () => {
+    // 10 s of 8 kHz mu-law, after an odd-sized chunk
+    const info = concatBytes(ascii("LIST"), u32(5), ascii("INFO\x00\x00"));
+    const fmt = fmtChunk(7, 1, 8000, 8000, 1, 8);
+    const data = new Uint8Array(80000);
+    const body = concatBytes(ascii("WAVE"), info, fmt, ascii("data"), u32(data.length), data);
+    const wav = concatBytes(ascii("RIFF"), u32(body.length), body);
+    const inputAudio = { data: bytesToBase64(wav), format: "mp3" };
+    const message: LLMContextMessage = {
+      role: "user",
+      content: [{ type: "input_audio", input_audio: inputAudio }],
+    };
+
+    const tokens = LLMContextSummarizationUtil.estimateContextTokens(
+      new LLMContext({ messages: [message] }),
+    );
+
+    expect(tokens).toEqual(10 + 10 * AUDIO_TOKENS_PER_SECOND);
+  });
+
+  test("test_estimate_context_tokens_malformed_audio", () => {
+    const truncatedFmt = bytesToBase64(
+      concatBytes(ascii("RIFF"), u32(12), ascii("WAVEfmt "), u32(16)),
+    );
+    const fmtZeroRate = fmtChunk(1, 1, 0, 0, 2, 16);
+    const riffZeroRate = bytesToBase64(
+      concatBytes(ascii("RIFF"), u32(0x1c), ascii("WAVE"), fmtZeroRate),
+    );
+    for (const inputAudio of [
+      null,
+      { data: "éééé" },
+      { data: truncatedFmt },
+      { data: riffZeroRate },
+    ]) {
+      const message: LLMContextMessage = {
+        role: "user",
+        content: [{ type: "input_audio", input_audio: inputAudio }],
+      };
+      const tokens = LLMContextSummarizationUtil.estimateContextTokens(
+        new LLMContext({ messages: [message] }),
+      );
+      expect(tokens, `input_audio=${JSON.stringify(inputAudio)}`).toEqual(10);
+    }
   });
 
   test("test_get_messages_to_summarize_basic", () => {
@@ -598,6 +731,30 @@ describe("TestFunctionCallHandling", () => {
     expect(transcript).toContain('TOOL_RESULT[call_123]: {"time": "10:30 AM"}');
   });
 
+  test("test_tool_result_appears_once_in_transcript", () => {
+    const messages: LLMContextMessage[] = [
+      { role: "user", content: "What time is it?" },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          {
+            id: "call_123",
+            type: "function",
+            function: { name: "get_time", arguments: "{}" },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: "call_123", content: '{"time": "10:30 AM"}' },
+      { role: "assistant", content: "It's 10:30 AM" },
+    ];
+
+    const transcript = LLMContextSummarizationUtil.formatMessagesForSummary(messages);
+
+    expect(transcript.split('{"time": "10:30 AM"}').length - 1).toEqual(1);
+    expect(transcript).not.toContain("TOOL: ");
+  });
+
   test("test_no_function_calls", () => {
     const context = new LLMContext();
 
@@ -618,108 +775,86 @@ describe("TestFunctionCallHandling", () => {
   });
 });
 
-function threeMessageContext(): LLMContext {
+/** An LLM service that can run in a pipeline and pushes every frame onward. */
+class _TestLLMService extends LLMService {
+  constructor() {
+    super({
+      settings: new LLMSettings({
+        model: "test-model",
+        systemInstruction: null,
+        temperature: null,
+        maxTokens: null,
+        topP: null,
+        topK: null,
+        frequencyPenalty: null,
+        presencePenalty: null,
+        seed: null,
+        filterIncompleteUserTurns: null,
+        userTurnCompletionConfig: null,
+      }),
+    });
+  }
+
+  override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+    await super.processFrame(frame, direction);
+    await this.pushFrame(frame, direction);
+  }
+}
+
+/** A summary request for a three-message conversation that keeps the last one. */
+function summaryRequest(
+  requestId = "test",
+  options: Partial<LLMContextSummaryRequestFrameOptions> = {},
+): LLMContextSummaryRequestFrame {
   const context = new LLMContext();
   context.addMessage({ role: "user", content: "Message 1" });
   context.addMessage({ role: "assistant", content: "Response 1" });
   context.addMessage({ role: "user", content: "Message 2" });
-  return context;
+  return new LLMContextSummaryRequestFrame({
+    requestId,
+    context,
+    minMessagesToKeep: 1,
+    targetContextTokens: 1000,
+    summarizationPrompt: "Summarize this",
+    ...options,
+  });
 }
 
-describe("TestSummaryGenerationExceptions", () => {
-  test("test_generate_summary_raises_on_no_messages", async () => {
-    const llmService = new LLMService();
+/** Ends the pipeline once a summary result has passed. */
+class _EndOnSummaryResult extends FrameProcessor {
+  override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+    await super.processFrame(frame, direction);
+    await this.pushFrame(frame, direction);
+    if (frame instanceof LLMContextSummaryResultFrame) {
+      await this.pushFrame(new EndWorkerFrame(), FrameDirection.UPSTREAM);
+    }
+  }
+}
+
+/** Send a summary request through the service and return its result and errors. */
+async function summarize(
+  llmService: LLMService,
+  frame: LLMContextSummaryRequestFrame,
+): Promise<[LLMContextSummaryResultFrame, ErrorFrame[]]> {
+  const [down, up] = await waitFor(
+    () =>
+      runTest(new Pipeline([llmService, new _EndOnSummaryResult()]), {
+        framesToSend: [frame],
+        sendEndFrame: false,
+      }),
+    5,
+  );
+  const results = down.filter((f) => f instanceof LLMContextSummaryResultFrame);
+  expect(results.length).toEqual(1);
+  const errors = up.filter((f): f is ErrorFrame => f instanceof ErrorFrame);
+  return [results[0] as LLMContextSummaryResultFrame, errors];
+}
+
+describe("TestSummaryGeneration", () => {
+  test("test_no_messages_to_summarize", async () => {
     const context = new LLMContext();
-
-    // Add only one message (system), which isn't enough to summarize
+    // Only a system message, which isn't enough to summarize
     context.addMessage({ role: "system", content: "System prompt" });
-
-    const frame = new LLMContextSummaryRequestFrame({
-      requestId: "test",
-      context,
-      minMessagesToKeep: 1,
-      targetContextTokens: 1000,
-      summarizationPrompt: "Summarize this",
-    });
-
-    // Upstream raises RuntimeError; the port throws Error.
-    let caught: unknown = null;
-    try {
-      await svc(llmService)._generateSummary(frame);
-    } catch (e) {
-      caught = e;
-    }
-    expect(caught).toBeInstanceOf(Error);
-    expect((caught as Error).message).toEqual("No messages to summarize");
-  });
-
-  test("test_generate_summary_raises_on_no_run_inference", async () => {
-    // Create a minimal LLM service - base class raises NotImplementedError
-    const llmService = new LLMService();
-
-    const context = threeMessageContext();
-
-    const frame = new LLMContextSummaryRequestFrame({
-      requestId: "test",
-      context,
-      minMessagesToKeep: 1,
-      targetContextTokens: 1000,
-      summarizationPrompt: "Summarize this",
-    });
-
-    let caught: unknown = null;
-    try {
-      await svc(llmService)._generateSummary(frame);
-    } catch (e) {
-      caught = e;
-    }
-    expect(caught).toBeInstanceOf(Error);
-    expect((caught as Error).message).toContain("does not implement run_inference");
-    expect((caught as Error).message).toContain("LLMService");
-  });
-
-  test("test_generate_summary_raises_on_empty_response", async () => {
-    const llmService = new LLMService();
-    // Mock runInference to return null
-    svc(llmService).runInference = mock(async () => null);
-
-    const context = threeMessageContext();
-
-    const frame = new LLMContextSummaryRequestFrame({
-      requestId: "test",
-      context,
-      minMessagesToKeep: 1,
-      targetContextTokens: 1000,
-      summarizationPrompt: "Summarize this",
-    });
-
-    let caught: unknown = null;
-    try {
-      await svc(llmService)._generateSummary(frame);
-    } catch (e) {
-      caught = e;
-    }
-    expect(caught).toBeInstanceOf(Error);
-    expect((caught as Error).message).toEqual("LLM returned empty summary");
-  });
-
-  test("test_generate_summary_task_handles_exceptions", async () => {
-    const llmService = new LLMService();
-
-    // Mock broadcastFrame to capture the result
-    const broadcastCalls: [unknown, any][] = [];
-
-    svc(llmService).broadcastFrame = async (frameClass: unknown, options: any) => {
-      broadcastCalls.push([frameClass, options]);
-    };
-
-    // Mock pushError
-    const pushError = mock(async (..._args: unknown[]) => {});
-    svc(llmService).pushError = pushError;
-
-    const context = new LLMContext();
-    context.addMessage({ role: "system", content: "System prompt" });
-
     const frame = new LLMContextSummaryRequestFrame({
       requestId: "test_123",
       context,
@@ -728,86 +863,66 @@ describe("TestSummaryGenerationExceptions", () => {
       summarizationPrompt: "Summarize this",
     });
 
-    // Execute the task
-    await svc(llmService)._generateSummaryTask(frame);
+    const [result, errors] = await summarize(new _TestLLMService(), frame);
 
-    // Verify broadcastFrame was called with error
-    expect(broadcastCalls.length).toEqual(1);
-    const [, kwargs] = broadcastCalls[0]!;
-    expect(kwargs.requestId).toEqual("test_123");
-    expect(kwargs.summary).toEqual("");
-    expect(kwargs.lastSummarizedIndex).toEqual(-1);
-    expect(kwargs.error).toEqual("Error generating context summary: No messages to summarize");
-
-    // Verify pushError was called
-    expect(pushError).toHaveBeenCalledTimes(1);
+    expect(result.requestId).toEqual("test_123");
+    expect(result.summary).toEqual("");
+    expect(result.lastSummarizedIndex).toEqual(-1);
+    expect(result.error).toEqual("Error generating context summary: No messages to summarize");
+    expect(errors.length).toEqual(1);
   });
 
-  test("test_generate_summary_success", async () => {
-    const llmService = new LLMService();
-    // Mock runInference to return a summary
+  test("test_no_run_inference", async () => {
+    const [result, errors] = await summarize(new _TestLLMService(), summaryRequest());
+
+    expect(result.error).toContain("does not implement run_inference");
+    expect(result.error).toContain("_TestLLMService");
+    expect(errors.length).toEqual(1);
+  });
+
+  test("test_empty_response", async () => {
+    const llmService = new _TestLLMService();
+    svc(llmService).runInference = mock(async () => null);
+
+    const [result, errors] = await summarize(llmService, summaryRequest());
+
+    expect(result.error).toEqual("Error generating context summary: LLM returned empty summary");
+    expect(errors.length).toEqual(1);
+  });
+
+  test("test_success", async () => {
+    const llmService = new _TestLLMService();
     svc(llmService).runInference = mock(async () => "This is a summary of the conversation");
 
-    const context = threeMessageContext();
+    const [result, errors] = await summarize(llmService, summaryRequest());
 
-    const frame = new LLMContextSummaryRequestFrame({
-      requestId: "test",
-      context,
-      minMessagesToKeep: 1,
-      targetContextTokens: 1000,
-      summarizationPrompt: "Summarize this",
-    });
-
-    const [summary, lastIndex] = await svc(llmService)._generateSummary(frame);
-
-    expect(summary).toEqual("This is a summary of the conversation");
-    expect(lastIndex).toBeGreaterThan(-1);
-    expect(lastIndex).toEqual(1); // Should be the index of the last summarized message
+    expect(result.summary).toEqual("This is a summary of the conversation");
+    // The index of the last summarized message
+    expect(result.lastSummarizedIndex).toEqual(1);
+    expect(result.error).toBeNull();
+    expect(errors).toEqual([]);
   });
 
-  test("test_generate_summary_task_timeout", async () => {
-    const llmService = new LLMService();
+  test("test_timeout", async () => {
+    const llmService = new _TestLLMService();
 
-    // Mock _generateSummary to hang
-    svc(llmService)._generateSummary = async (_frame: unknown) => {
+    svc(llmService).runInference = async (..._args: unknown[]) => {
       await sleep(10);
-      return ["summary", 1];
+      return "summary";
     };
 
-    const broadcastCalls: [unknown, any][] = [];
+    const [result, errors] = await summarize(
+      llmService,
+      summaryRequest("timeout_test", { summarizationTimeout: 0.1 }),
+    );
 
-    svc(llmService).broadcastFrame = async (frameClass: unknown, options: any) => {
-      broadcastCalls.push([frameClass, options]);
-    };
-    const pushError = mock(async (..._args: unknown[]) => {});
-    svc(llmService).pushError = pushError;
-
-    const context = threeMessageContext();
-
-    const frame = new LLMContextSummaryRequestFrame({
-      requestId: "timeout_test",
-      context,
-      minMessagesToKeep: 1,
-      targetContextTokens: 1000,
-      summarizationPrompt: "Summarize this",
-      summarizationTimeout: 0.1, // Very short timeout
-    });
-
-    await svc(llmService)._generateSummaryTask(frame);
-
-    // Should have broadcast an error result
-    expect(broadcastCalls.length).toEqual(1);
-    const [, kwargs] = broadcastCalls[0]!;
-    expect(kwargs.requestId).toEqual("timeout_test");
-    expect(kwargs.summary).toEqual("");
-    expect(kwargs.lastSummarizedIndex).toEqual(-1);
-    // error is null for timeout path (pushError is called instead)
-    expect(kwargs.error).toBeNull();
-
-    // pushError should have been called with timeout message
-    expect(pushError).toHaveBeenCalledTimes(1);
-    const errorMsg = pushError.mock.calls[0]![0] as string;
-    expect(errorMsg).toContain("timed out");
+    expect(result.requestId).toEqual("timeout_test");
+    expect(result.summary).toEqual("");
+    expect(result.lastSummarizedIndex).toEqual(-1);
+    // The timeout is reported as an error frame, not on the result
+    expect(result.error).toBeNull();
+    expect(errors.length).toEqual(1);
+    expect(errors[0]!.error).toContain("timed out");
   });
 });
 
@@ -817,6 +932,11 @@ describe("TestDedicatedLLMSummarization", () => {
   beforeEach(() => {
     taskManager = new TaskManager();
   });
+
+  /** Wait for the summaries the dedicated LLM is generating. */
+  async function summariesDone(): Promise<void> {
+    await gather(...taskManager.currentTasks());
+  }
 
   /** Create a context with enough messages and a config with a dedicated LLM. */
   function createContextAndConfig(
@@ -842,8 +962,8 @@ describe("TestDedicatedLLMSummarization", () => {
 
   test("test_dedicated_llm_success", async () => {
     const dedicatedLlm = new LLMService();
-    const generateSummary = mock(async (_frame: unknown) => ["Dedicated summary", 5]);
-    svc(dedicatedLlm)._generateSummary = generateSummary;
+    const runInference = mock(async (..._args: unknown[]) => "Dedicated summary");
+    svc(dedicatedLlm).runInference = runInference;
 
     const [context, config] = createContextAndConfig(dedicatedLlm);
     const originalMessageCount = context.messages.length;
@@ -860,14 +980,13 @@ describe("TestDedicatedLLMSummarization", () => {
     // Trigger summarization via LLM response start
     await summarizer.processFrame(new LLMFullResponseStartFrame());
 
-    // Wait for the background task to complete
-    await sleep(0.1);
+    await summariesDone();
 
     // The event should NOT have fired (dedicated LLM handles it internally)
     expect(eventFired).toBe(false);
 
     // Verify the dedicated LLM was called
-    expect(generateSummary).toHaveBeenCalledTimes(1);
+    expect(runInference).toHaveBeenCalledTimes(1);
 
     // Verify summary was applied to context (message count should decrease)
     expect(context.messages.length).toBeLessThan(originalMessageCount);
@@ -885,9 +1004,12 @@ describe("TestDedicatedLLMSummarization", () => {
   test("test_dedicated_llm_timeout", async () => {
     const dedicatedLlm = new LLMService();
 
-    svc(dedicatedLlm)._generateSummary = async (_frame: unknown) => {
+    let calls = 0;
+
+    svc(dedicatedLlm).runInference = async (..._args: unknown[]) => {
+      calls += 1;
       await sleep(10);
-      return ["summary", 1];
+      return "summary";
     };
 
     const [context, config] = createContextAndConfig(dedicatedLlm);
@@ -900,23 +1022,25 @@ describe("TestDedicatedLLMSummarization", () => {
     // Trigger summarization
     await summarizer.processFrame(new LLMFullResponseStartFrame());
 
-    // Wait for the background task to complete (timeout + some buffer)
-    await sleep(0.3);
+    await summariesDone();
 
     // Context should be unchanged (timeout = error = no summary applied)
     expect(context.messages.length).toEqual(originalMessageCount);
 
     // Summarization state should be cleared so new requests can be made
-    expect(summ(summarizer)._summarizationInProgress).toBe(false);
+    await summarizer.processFrame(new LLMFullResponseStartFrame());
+    await summariesDone();
+    expect(calls).toEqual(2);
 
     await summarizer.cleanup();
   });
 
   test("test_dedicated_llm_exception", async () => {
     const dedicatedLlm = new LLMService();
-    svc(dedicatedLlm)._generateSummary = mock(async (_frame: unknown) => {
+    const runInference = mock(async (..._args: unknown[]) => {
       throw new Error("LLM connection failed");
     });
+    svc(dedicatedLlm).runInference = runInference;
 
     const [context, config] = createContextAndConfig(dedicatedLlm);
     const summarizer = new LLMContextSummarizer({ context, config });
@@ -927,21 +1051,22 @@ describe("TestDedicatedLLMSummarization", () => {
     // Trigger summarization
     await summarizer.processFrame(new LLMFullResponseStartFrame());
 
-    // Wait for the background task to complete
-    await sleep(0.1);
+    await summariesDone();
 
     // Context should be unchanged (exception = error = no summary applied)
     expect(context.messages.length).toEqual(originalMessageCount);
 
-    // Summarization state should be cleared
-    expect(summ(summarizer)._summarizationInProgress).toBe(false);
+    // Summarization state should be cleared so new requests can be made
+    await summarizer.processFrame(new LLMFullResponseStartFrame());
+    await summariesDone();
+    expect(runInference).toHaveBeenCalledTimes(2);
 
     await summarizer.cleanup();
   });
 
   test("test_dedicated_llm_does_not_emit_event", async () => {
     const dedicatedLlm = new LLMService();
-    svc(dedicatedLlm)._generateSummary = mock(async (_frame: unknown) => ["Summary", 1]);
+    svc(dedicatedLlm).runInference = mock(async (..._args: unknown[]) => "Summary");
 
     const [context, config] = createContextAndConfig(dedicatedLlm);
     const summarizer = new LLMContextSummarizer({ context, config });
@@ -954,7 +1079,7 @@ describe("TestDedicatedLLMSummarization", () => {
     });
 
     await summarizer.processFrame(new LLMFullResponseStartFrame());
-    await sleep(0.1);
+    await summariesDone();
 
     expect(eventFired).toBe(false);
 
@@ -1158,9 +1283,14 @@ describe("TestLLMSpecificMessageHandling", () => {
       },
       new LLMSpecificMessage({ llm: "google", message: {} }),
       { role: "tool", tool_call_id: "call_123", content: '{"time": "10:30 AM"}' },
+      { role: "user", content: "Thanks" },
     ];
+    const context = new LLMContext({ messages });
 
-    const result = Util._getEarliestFunctionCallNotResolvedInRange(messages, 0, messages.length);
-    expect(result).toEqual(-1);
+    const result = LLMContextSummarizationUtil.getMessagesToSummarize(context, 1);
+
+    // The resolved call is summarized along with everything before it
+    expect(result.messages.length).toEqual(5);
+    expect(result.lastSummarizedIndex).toEqual(4);
   });
 });

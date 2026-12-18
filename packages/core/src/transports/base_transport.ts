@@ -75,6 +75,17 @@ export interface TransportParamsOptions {
   /** Number of 10ms chunks to buffer for output. */
   audioOut10msChunks?: number;
   /**
+   * Send audio as soon as it is produced instead of at the speed it plays.
+   * For peers that buffer audio and need to be kept ahead of realtime, such as
+   * some WebSocket media endpoints. The peer then sets when the audio plays, so
+   * the bot stops speaking once its last audio is sent rather than once it has
+   * played. Supported by the WebSocket transports and `TavusTransport`;
+   * transports whose SDK plays the audio, such as Daily, always send it at the
+   * speed it plays. Can't be combined with `audioOutMixer`, which needs a paced
+   * output to mix into.
+   */
+  audioOutSkipPacing?: boolean;
+  /**
    * Audio filter to apply to output audio of the default destination, before
    * the mixer. Audio the transport generates itself (mixer audio, end
    * silence, DTMF tones) is not filtered.
@@ -97,12 +108,6 @@ export interface TransportParamsOptions {
    * the transport will wait for audio data instead of inserting silence.
    */
   audioOutAutoSilence?: boolean;
-  /**
-   * How long (seconds) a single write to the transport may take before the
-   * peer is considered gone. A client that stops reading leaves the write
-   * waiting with nothing to fail, so it would otherwise never return.
-   */
-  audioOutWriteTimeoutSecs?: number;
   /** Enable audio input streaming. */
   audioInEnabled?: boolean;
   /** Input audio sample rate in Hz. */
@@ -142,6 +147,12 @@ export interface TransportParamsOptions {
   videoOutCodec?: string | null;
   /** List of video output destination identifiers. */
   videoOutDestinations?: string[];
+  /**
+   * How long (seconds) a single write to the transport may take before the
+   * peer is considered gone. A client that stops reading leaves the write
+   * waiting with nothing to fail, so it would otherwise never return.
+   */
+  writeTimeoutSecs?: number;
 }
 
 /**
@@ -150,7 +161,8 @@ export interface TransportParamsOptions {
  * See TransportParamsOptions for the meaning of each field.
  *
  * The deprecated `video_out_bitrate` parameter is not ported (use
- * provider-specific settings instead).
+ * provider-specific settings instead). Neither is the deprecated
+ * `audio_out_write_timeout_secs` (use `writeTimeoutSecs`).
  */
 export class TransportParams {
   audioOutEnabled: boolean;
@@ -158,13 +170,13 @@ export class TransportParams {
   audioOutChannels: number;
   audioOutBitrate: number;
   audioOut10msChunks: number;
+  audioOutSkipPacing: boolean;
   audioOutFilter: BaseAudioFilter | null;
   audioOutVolume: number;
   audioOutMixer: AudioOutMixer | null;
   audioOutDestinations: string[];
   audioOutEndSilenceSecs: number;
   audioOutAutoSilence: boolean;
-  audioOutWriteTimeoutSecs: number;
   audioInEnabled: boolean;
   audioInSampleRate: number | null;
   audioInChannels: number;
@@ -181,6 +193,7 @@ export class TransportParams {
   videoOutColorFormat: string;
   videoOutCodec: string | null;
   videoOutDestinations: string[];
+  writeTimeoutSecs: number;
 
   constructor(options: TransportParamsOptions = {}) {
     this.audioOutEnabled = options.audioOutEnabled ?? false;
@@ -188,13 +201,13 @@ export class TransportParams {
     this.audioOutChannels = options.audioOutChannels ?? 1;
     this.audioOutBitrate = options.audioOutBitrate ?? 96000;
     this.audioOut10msChunks = options.audioOut10msChunks ?? 4;
+    this.audioOutSkipPacing = options.audioOutSkipPacing ?? false;
     this.audioOutFilter = options.audioOutFilter ?? null;
     this.audioOutVolume = options.audioOutVolume ?? 1.0;
     this.audioOutMixer = options.audioOutMixer ?? null;
     this.audioOutDestinations = options.audioOutDestinations ?? [];
     this.audioOutEndSilenceSecs = options.audioOutEndSilenceSecs ?? 2;
     this.audioOutAutoSilence = options.audioOutAutoSilence ?? true;
-    this.audioOutWriteTimeoutSecs = options.audioOutWriteTimeoutSecs ?? 10.0;
     this.audioInEnabled = options.audioInEnabled ?? false;
     this.audioInSampleRate = options.audioInSampleRate ?? null;
     this.audioInChannels = options.audioInChannels ?? 1;
@@ -217,6 +230,7 @@ export class TransportParams {
     this.videoOutColorFormat = options.videoOutColorFormat ?? "RGB";
     this.videoOutCodec = options.videoOutCodec ?? null;
     this.videoOutDestinations = options.videoOutDestinations ?? [];
+    this.writeTimeoutSecs = options.writeTimeoutSecs ?? 10.0;
 
     if (Object.keys(this.videoInSources).length > 0 && !this.videoInEnabled) {
       throw new Error("video_in_sources requires video_in_enabled=True");

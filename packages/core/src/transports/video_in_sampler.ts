@@ -6,7 +6,7 @@
 
 /** Selection of the incoming video frames an input transport passes on. */
 
-import { time } from "@pipedog/asyncio";
+import { monotonic } from "@pipedog/asyncio";
 import type { UserImageRequestFrame } from "../frames/frames.ts";
 
 /**
@@ -132,7 +132,7 @@ export class _VideoInSampler {
     if (this._framerate === null) return [true, request];
     if (this._framerate === 0) return [request !== null, request];
 
-    const now = time();
+    const now = monotonic();
     const interval = 1 / this._framerate;
     const tolerance = Math.min(JITTER_TOLERANCE_SECS, interval / 2);
 

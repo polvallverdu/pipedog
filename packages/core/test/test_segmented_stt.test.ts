@@ -6,23 +6,28 @@
 
 import { expect, test } from "bun:test";
 
-import { sleep } from "@pipedog/asyncio";
+import { sleep, waitFor } from "@pipedog/asyncio";
 
 import {
   type Frame,
   InputAudioRawFrame,
   MetricsFrame,
+  STTMuteFrame,
   TranscriptionFrame,
   VADUserStartedSpeakingFrame,
   VADUserStoppedSpeakingFrame,
 } from "../src/frames/frames.ts";
 import { STTUsageMetricsData } from "../src/metrics/metrics.ts";
-import { PipelineParams } from "../src/pipeline/worker.ts";
+import { Pipeline } from "../src/pipeline/pipeline.ts";
+import { PipelineParams, PipelineWorker } from "../src/pipeline/worker.ts";
+import { FrameProcessor, type FrameProcessorSetup } from "../src/processors/frame_processor.ts";
 import {
   SegmentedSTTService,
   type SegmentedSTTServiceOptions,
 } from "../src/services/stt_service.ts";
-import { runTest } from "../src/tests/utils.ts";
+import { runTest, SleepFrame } from "../src/tests/utils.ts";
+import { TaskManager } from "../src/utils/asyncio/task_manager.ts";
+import { WorkerParams } from "../src/workers/base_worker.ts";
 
 const SAMPLE_RATE = 16000;
 
@@ -50,6 +55,7 @@ const DEFAULT_SILENCE = new Uint8Array(Math.trunc(SAMPLE_RATE * 0.5) * 2);
 
 interface CapturingOptions extends SegmentedSTTServiceOptions {
   wantsWav?: boolean | null;
+  segmentSampleRate?: number | null;
   transcribeSecs?: number;
 }
 
@@ -62,11 +68,13 @@ interface CapturingOptions extends SegmentedSTTServiceOptions {
  *
  * @param options.wantsWav If null, inherit the base default; otherwise force
  *   the `wantsWavSegments` contract to this value.
+ * @param options.segmentSampleRate If null, inherit the base default;
+ *   otherwise force `segmentSampleRate` to this value.
  * @param options.transcribeSecs When set, `runStt` takes this long and then
  *   yields a `TranscriptionFrame` naming the segment ("segment 1", ...).
  */
 function makeCapturingService(options: CapturingOptions = {}) {
-  const { wantsWav = null, transcribeSecs = 0.0, ...kwargs } = options;
+  const { wantsWav = null, segmentSampleRate = null, transcribeSecs = 0.0, ...kwargs } = options;
 
   class _CapturingSegmentedSTTService extends SegmentedSTTService {
     captured: Uint8Array[] = [];
@@ -95,6 +103,12 @@ function makeCapturingService(options: CapturingOptions = {}) {
   if (wantsWav !== null) {
     Object.defineProperty(_CapturingSegmentedSTTService.prototype, "wantsWavSegments", {
       get: () => wantsWav,
+      configurable: true,
+    });
+  }
+  if (segmentSampleRate !== null) {
+    Object.defineProperty(_CapturingSegmentedSTTService.prototype, "segmentSampleRate", {
+      get: () => segmentSampleRate,
       configurable: true,
     });
   }
@@ -132,32 +146,48 @@ async function driveOneSegmentWithUsage(service: SegmentedSTTService): Promise<n
   return usageData[0]!.value.audioSeconds;
 }
 
-/** Minimal equivalent of Python's `wave` reader: validate the header and return the frames. */
-function wavFrames(audio: Uint8Array): Uint8Array {
+interface WavInfo {
+  framerate: number;
+  sampwidth: number;
+  nchannels: number;
+  frames: Uint8Array;
+}
+
+/** Minimal equivalent of Python's `wave` reader. */
+function readWav(audio: Uint8Array): WavInfo {
   const view = new DataView(audio.buffer, audio.byteOffset, audio.byteLength);
   const ascii = (off: number, len: number) =>
     String.fromCharCode(...audio.subarray(off, off + len));
   expect(ascii(0, 4)).toBe("RIFF");
   expect(ascii(8, 4)).toBe("WAVE");
   let offset = 12;
-  let fmtSeen = false;
+  let fmt: Omit<WavInfo, "frames"> | null = null;
   while (offset + 8 <= audio.length) {
     const id = ascii(offset, 4);
     const size = view.getUint32(offset + 4, true);
     const body = offset + 8;
     if (id === "fmt ") {
-      fmtSeen = true;
       expect(view.getUint16(body, true)).toBe(1); // PCM
-      expect(view.getUint32(body + 4, true)).toBe(SAMPLE_RATE); // framerate
-      expect(view.getUint16(body + 14, true)).toBe(16); // sampwidth == 2
-      expect(view.getUint16(body + 2, true)).toBe(1); // nchannels
+      fmt = {
+        nchannels: view.getUint16(body + 2, true),
+        framerate: view.getUint32(body + 4, true),
+        sampwidth: view.getUint16(body + 14, true) / 8,
+      };
     } else if (id === "data") {
-      expect(fmtSeen).toBe(true);
-      return audio.subarray(body, body + size);
+      expect(fmt).not.toBeNull();
+      return { ...fmt!, frames: audio.subarray(body, body + size) };
     }
     offset = body + size + (size % 2);
   }
   throw new Error("no data chunk in WAV");
+}
+
+function wavFrames(audio: Uint8Array): Uint8Array {
+  const wav = readWav(audio);
+  expect(wav.framerate).toBe(SAMPLE_RATE);
+  expect(wav.sampwidth).toBe(2);
+  expect(wav.nchannels).toBe(1);
+  return wav.frames;
 }
 
 test("test_audio_keeps_flowing_while_a_segment_is_transcribed", async () => {
@@ -195,6 +225,73 @@ test("test_segments_are_transcribed_in_order_and_flushed_on_stop", async () => {
   expect(transcripts).toEqual(["segment 1", "segment 2", "segment 3"]);
 });
 
+test("test_cleanup_stops_the_transcription_task", async () => {
+  // A processor after the service times out setting up, so the pipeline that
+  // the service already started in is only cleaned up: no EndFrame or
+  // CancelFrame ever reaches it.
+  class _BlockedSetup extends FrameProcessor {
+    override async setup(setup: FrameProcessorSetup): Promise<void> {
+      await super.setup(setup);
+      await sleep(30);
+    }
+  }
+
+  const taskManager = new TaskManager();
+  const worker = new PipelineWorker(new Pipeline([makeCapturingService(), new _BlockedSetup()]), {
+    setupTimeoutSecs: 0.2,
+  });
+
+  await waitFor(worker.run(new WorkerParams({ taskManager })), 5.0);
+
+  expect(taskManager.currentTasks().length).toBe(0);
+});
+
+test("test_a_transcript_is_finalized_when_its_segment_is_the_latest", async () => {
+  const service = makeCapturingService({ transcribeSecs: 0.05, trailingSilenceSecs: 0 });
+
+  const [receivedDown] = await runTest(service, { framesToSend: segmentFrames() });
+
+  const transcripts = receivedDown.filter(
+    (f): f is TranscriptionFrame => f instanceof TranscriptionFrame,
+  );
+  expect(transcripts.length).toBe(1);
+  expect(transcripts[0]!.finalized).toBe(true);
+});
+
+test("test_transcripts_of_segments_spoken_past_are_not_finalized", async () => {
+  // Segments are transcribed in order, so an earlier one can finish after
+  // the user's next stop.
+  const service = makeCapturingService({ transcribeSecs: 0.2, trailingSilenceSecs: 0 });
+
+  const [receivedDown] = await runTest(service, {
+    framesToSend: [...segmentFrames(), ...segmentFrames(), ...segmentFrames()],
+  });
+
+  const finalized = receivedDown
+    .filter((f): f is TranscriptionFrame => f instanceof TranscriptionFrame)
+    .map((f) => f.finalized);
+  expect(finalized).toEqual([false, false, true]);
+});
+
+test("test_a_transcript_landing_while_the_user_speaks_again_is_not_finalized", async () => {
+  const service = makeCapturingService({ transcribeSecs: 0.1, trailingSilenceSecs: 0 });
+  const resumed = [
+    new VADUserStartedSpeakingFrame(),
+    new InputAudioRawFrame({ audio: PCM, sampleRate: SAMPLE_RATE, numChannels: 1 }),
+    new SleepFrame({ sleep: 0.3 }),
+    new VADUserStoppedSpeakingFrame(),
+  ];
+
+  const [receivedDown] = await runTest(service, {
+    framesToSend: [...segmentFrames(), ...resumed],
+  });
+
+  const finalized = receivedDown
+    .filter((f): f is TranscriptionFrame => f instanceof TranscriptionFrame)
+    .map((f) => f.finalized);
+  expect(finalized).toEqual([false, true]);
+});
+
 test("test_default_mode_wraps_segment_in_wav", async () => {
   const service = makeCapturingService({ trailingSilenceSecs: 0 });
   expect(service.wantsWavSegments).toBe(true);
@@ -215,6 +312,60 @@ test("test_passthrough_mode_preserves_exact_pcm", async () => {
   expect(service.captured.length).toBe(1);
   // Raw PCM, byte-for-byte: no WAV header prepended.
   expect(service.captured[0]).toEqual(PCM);
+});
+
+test("test_segment_is_resampled_to_the_segment_sample_rate", async () => {
+  const service = makeCapturingService({
+    wantsWav: false,
+    segmentSampleRate: SAMPLE_RATE / 2,
+    trailingSilenceSecs: 0,
+  });
+
+  await driveOneSegment(service);
+
+  // The same duration at half the rate.
+  expect(service.captured.length).toBe(1);
+  expect(service.captured[0]!.length).toBe(Math.floor(PCM.length / 2));
+});
+
+test("test_wav_segment_is_labeled_with_the_segment_sample_rate", async () => {
+  const service = makeCapturingService({
+    segmentSampleRate: SAMPLE_RATE / 2,
+    trailingSilenceSecs: 0,
+  });
+
+  await driveOneSegment(service);
+
+  const wav = readWav(service.captured[0]!);
+  expect(wav.framerate).toBe(SAMPLE_RATE / 2);
+  expect(wav.frames.length / (wav.sampwidth * wav.nchannels)).toBe(Math.floor(PCM.length / 4));
+});
+
+test("test_usage_measures_the_input_audio_of_a_resampled_segment", async () => {
+  const service = makeCapturingService({
+    segmentSampleRate: SAMPLE_RATE / 2,
+    trailingSilenceSecs: 0,
+  });
+
+  const audioSeconds = await driveOneSegmentWithUsage(service);
+
+  expect(audioSeconds).toBeCloseTo(PCM.length / (SAMPLE_RATE * 2), 6);
+});
+
+test("test_a_segment_starts_with_the_last_second_before_speech", async () => {
+  const service = makeCapturingService({ wantsWav: false, trailingSilenceSecs: 0 });
+  const earlier = new Uint8Array(SAMPLE_RATE * 2 * 2).fill(1);
+  const lastSecond = new Uint8Array(SAMPLE_RATE * 2).fill(2);
+
+  await runTest(service, {
+    framesToSend: [
+      new InputAudioRawFrame({ audio: earlier, sampleRate: SAMPLE_RATE, numChannels: 1 }),
+      new InputAudioRawFrame({ audio: lastSecond, sampleRate: SAMPLE_RATE, numChannels: 1 }),
+      ...segmentFrames(),
+    ],
+  });
+
+  expect(service.captured).toEqual([concat(lastSecond, PCM)]);
 });
 
 test("test_segment_emits_usage_for_raw_buffer_duration", async () => {
@@ -259,4 +410,89 @@ test("test_usage_includes_trailing_silence", async () => {
   const audioSeconds = await driveOneSegmentWithUsage(service);
 
   expect(audioSeconds).toBeCloseTo((PCM.length + DEFAULT_SILENCE.length) / (SAMPLE_RATE * 2), 6);
+});
+
+/** Audio whose every 16-bit sample is `sample`, to tell the phases apart. */
+function markedAudio(sample: number): InputAudioRawFrame {
+  const audio = new Uint8Array(2 * 160);
+  for (let i = 0; i < audio.length; i += 2) audio[i] = sample;
+  return new InputAudioRawFrame({ audio, sampleRate: SAMPLE_RATE, numChannels: 1 });
+}
+
+function mutedTurn(): Frame[] {
+  return [
+    new STTMuteFrame({ mute: true }),
+    new VADUserStartedSpeakingFrame(),
+    markedAudio(3),
+    new VADUserStoppedSpeakingFrame(),
+  ];
+}
+
+function muteMidSegment(): Frame[] {
+  return [
+    new VADUserStartedSpeakingFrame(),
+    markedAudio(2),
+    new STTMuteFrame({ mute: true }),
+    markedAudio(3),
+    new STTMuteFrame({ mute: false }),
+    markedAudio(4),
+    new VADUserStoppedSpeakingFrame(),
+  ];
+}
+
+function audioBeforeAMutedTurn(): Frame[] {
+  return [markedAudio(1), ...mutedTurn()];
+}
+
+function unmutedBeforeSpeech(): Frame[] {
+  return [
+    markedAudio(1),
+    new STTMuteFrame({ mute: true }),
+    markedAudio(3),
+    new STTMuteFrame({ mute: false }),
+    markedAudio(4),
+    new VADUserStartedSpeakingFrame(),
+    markedAudio(2),
+    new VADUserStoppedSpeakingFrame(),
+  ];
+}
+
+test.each([
+  ["turn spoken while muted", mutedTurn, []],
+  ["mute in the middle of a segment", muteMidSegment, [[2, 4]]],
+  ["audio before a muted turn", audioBeforeAMutedTurn, []],
+  ["unmuted before speech", unmutedBeforeSpeech, [[4, 2]]],
+] as [string, () => Frame[], number[][]][])(
+  "test_audio_received_while_muted_is_not_transcribed[%s]",
+  async (_id, frames, expected) => {
+    const service = makeCapturingService({ wantsWav: false, trailingSilenceSecs: 0 });
+
+    await runTest(service, { framesToSend: frames() });
+
+    expect(service.captured).toEqual(
+      expected.map((segment) => concat(...segment.map((sample) => markedAudio(sample).audio))),
+    );
+  },
+);
+
+test("test_a_muted_turn_is_not_sent_as_trailing_silence", async () => {
+  const service = makeCapturingService();
+
+  await runTest(service, { framesToSend: mutedTurn() });
+
+  expect(service.captured).toEqual([]);
+});
+
+test("test_a_muted_turn_leaves_the_transcript_before_it_finalized", async () => {
+  // The earlier segment is still being transcribed when the muted turn ends.
+  const service = makeCapturingService({ transcribeSecs: 0.2, trailingSilenceSecs: 0 });
+
+  const [receivedDown] = await runTest(service, {
+    framesToSend: [...segmentFrames(), ...mutedTurn()],
+  });
+
+  const finalized = receivedDown
+    .filter((f): f is TranscriptionFrame => f instanceof TranscriptionFrame)
+    .map((f) => f.finalized);
+  expect(finalized).toEqual([true]);
 });

@@ -564,9 +564,6 @@ describe("TestStartupTimingObserver", () => {
     await observer.onPushFrame(data);
     await sleep(0);
 
-    expect(
-      (observer as unknown as { _transportTimingReported: boolean })._transportTimingReported,
-    ).toBe(true);
     expect(reports.length).toEqual(1);
     expect(reports[0]!.clientConnectedSecs!).toBeCloseTo(0.25, 3);
   });

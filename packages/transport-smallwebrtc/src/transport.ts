@@ -29,10 +29,10 @@ import {
   type Frame,
   InputAudioRawFrame,
   InputTransportMessageFrame,
-  type OutputAudioRawFrame,
-  type OutputImageRawFrame,
-  type OutputTransportMessageFrame,
-  type OutputTransportMessageUrgentFrame,
+  OutputAudioRawFrame,
+  OutputImageRawFrame,
+  OutputTransportMessageFrame,
+  OutputTransportMessageUrgentFrame,
   type SpriteFrame,
   type StartFrame,
   UserImageRawFrame,
@@ -170,13 +170,7 @@ export class RawAudioTrack extends AudioStreamTrack {
     return future;
   }
 
-  /**
-   * Stop the track, completing the writes still waiting in its queue.
-   *
-   * DIVERGENCE: upstream leaves them pending, so a write in progress when the
-   * peer connection is replaced (`restart_pc`) waits until the output
-   * transport's write timeout and the pipeline fails.
-   */
+  /** Stop the track, and end the writes waiting on audio it will never send. */
   override stop(): void {
     for (const [, future] of this._chunkQueue) {
       if (future && !future.done()) future.setResult(false);
@@ -282,6 +276,7 @@ export class RawVideoTrack extends VideoStreamTrack {
 export class SmallWebRTCClient {
   protected _webrtcConnection: SmallWebRTCConnection;
   _closing = false;
+  _clientConnected = false;
   protected _callbacks: SmallWebRTCCallbacks;
 
   protected _audioOutputTrack: RawAudioTrack | null = null;
@@ -599,7 +594,11 @@ export class SmallWebRTCClient {
       this._webrtcConnection.replaceVideoTrack(this._videoOutputTrack);
     }
 
-    await this._callbacks.onClientConnected(this._webrtcConnection);
+    // A `restart_pc` reconnect needs the tracks above but isn't a new client.
+    if (!this._clientConnected) {
+      this._clientConnected = true;
+      await this._callbacks.onClientConnected(this._webrtcConnection);
+    }
   }
 
   /** Handle peer disconnection cleanup. */
@@ -969,19 +968,41 @@ export class SmallWebRTCOutputTransport extends BaseOutputTransport {
   }
 
   /** Send a transport message through the WebRTC connection. */
-  override async sendMessage(
+  protected async _sendMessage(
     frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame,
   ): Promise<void> {
     await this._client.sendMessage(frame);
   }
 
+  /**
+   * Write audio and video frames and transport messages to the WebRTC connection.
+   *
+   * @param frame The frame to write.
+   * @returns Whether the transport took the frame.
+   */
+  override async writeFrame(frame: Frame): Promise<boolean> {
+    let written = false;
+    if (frame instanceof OutputAudioRawFrame) {
+      written = await this._writeAudioFrame(frame);
+    } else if (frame instanceof OutputImageRawFrame) {
+      written = await this._writeVideoFrame(frame);
+    } else if (
+      frame instanceof OutputTransportMessageFrame ||
+      frame instanceof OutputTransportMessageUrgentFrame
+    ) {
+      await this._sendMessage(frame);
+      written = true;
+    }
+    return written;
+  }
+
   /** Write an audio frame to the WebRTC connection. */
-  override async writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
+  protected async _writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
     return await this._client.writeAudioFrame(frame);
   }
 
   /** Write a video frame to the WebRTC connection. */
-  override async writeVideoFrame(frame: OutputImageRawFrame): Promise<boolean> {
+  protected async _writeVideoFrame(frame: OutputImageRawFrame): Promise<boolean> {
     return await this._client.writeVideoFrame(frame);
   }
 }

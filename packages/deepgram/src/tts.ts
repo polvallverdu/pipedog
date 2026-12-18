@@ -11,6 +11,10 @@
  * generating speech from text using various voice models.
  *
  * Porting notes:
+ * - DIVERGENCE: upstream passes `user_agent_header=USER_AGENT` to the `websockets`
+ *   connect. The global `WebSocket` has no such option, so the value is sent as a
+ *   `User-Agent` entry of the handshake headers (runtimes that forbid setting it
+ *   ignore it).
  * - `DeepgramTTSService` connects with the global `WebSocket` through
  *   `WebsocketService._websocketConnect()`, sending the API key as the
  *   `Authorization: Token <key>` header on the opening handshake (Bun, Node
@@ -28,6 +32,7 @@
  */
 
 import { abortable, currentSignal, rethrowIfCancelled, type Task } from "@pipedog/asyncio";
+import { version as pipecatVersion } from "@pipedog/core";
 import {
   ErrorFrame,
   type Frame,
@@ -49,6 +54,8 @@ import { ipaPhones, normalizeIpa, stressBeforeVowels } from "@pipedog/core/utils
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
 import { NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import { describeRefusal } from "./_errors.ts";
+
+const USER_AGENT = `pipecat/${pipecatVersion()}`;
 
 type Dict = Record<string, any>;
 
@@ -326,14 +333,16 @@ export class DeepgramTTSService extends WebsocketTTSService {
 
       const url = `${this._baseUrl}/v1/speak?${params.join("&")}`;
 
-      const headers = { Authorization: `Token ${this._apiKey}` };
+      const headers = { Authorization: `Token ${this._apiKey}`, "User-Agent": USER_AGENT };
 
       this._websocket = await this._websocketConnect(url, {
         additionalHeaders: headers,
         webSocketFactory: this._webSocketFactory,
       });
 
-      logger.debug(`${this}: Websocket connection initialized`);
+      // The standard WebSocket API doesn't expose the handshake response, so
+      // there are no `dg-*` response headers to log.
+      logger.debug(`${this}: Websocket connection initialized: {"headers": {}}`);
 
       await this._callEventHandler("on_connected");
     } catch (e) {
@@ -484,6 +493,7 @@ export class DeepgramTTSService extends WebsocketTTSService {
       // LLM finishes a complete response via flushAudio()
       const speakMsg = { type: "Speak", text };
       await this._getWebsocket().send(pyJsonDumps(speakMsg));
+      await this.startTtsUsageMetrics(text);
     } catch (e) {
       rethrowIfCancelled(e);
       yield new ErrorFrame({ error: `Unknown error occurred: ${errorMessage(e)}` });
@@ -649,6 +659,7 @@ export class DeepgramHttpTTSService extends TTSService {
     const headers = {
       Authorization: `Token ${this._apiKey}`,
       "Content-Type": "application/json",
+      "User-Agent": USER_AGENT,
     };
 
     const params = new URLSearchParams();

@@ -14,15 +14,25 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { abortable, CancelledError } from "@pipedog/asyncio";
+import { SystemClock } from "@pipedog/core/clocks/system_clock";
 import {
   ErrorFrame,
   type Frame,
+  LLMContextAssistantTurnFrame,
+  STTUpdateSettingsFrame,
   StartFrame,
   TranscriptionFrame,
   VADUserStartedSpeakingFrame,
 } from "@pipedog/core/frames/frames";
+import {
+  FrameDirection,
+  FrameProcessorSetup,
+  type FrameProcessorSetupOptions,
+} from "@pipedog/core/processors/frame_processor";
 import { ASSEMBLYAI_SYNC_TTFS_P99 } from "@pipedog/core/services/stt_latency";
 import { Language } from "@pipedog/core/transcriptions/language";
+import { type BaseTaskManager, TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
 import { ErrorCategory } from "@pipedog/core/utils/errors";
 import { AssemblyAISyncSTTService } from "../src/stt.ts";
 
@@ -40,7 +50,7 @@ interface Captured {
   parts?: Record<string, string | Uint8Array>;
   audioType?: string;
   audioFilename?: string;
-  warmHeaders?: Record<string, string>;
+  warms?: Record<string, string>[];
   raw?: string;
 }
 
@@ -54,7 +64,7 @@ function _app(
     async fetch(request) {
       const url = new URL(request.url);
       if (url.pathname === "/v1/warm") {
-        captured.warmHeaders = Object.fromEntries(request.headers.entries());
+        captured.warms = [...(captured.warms ?? []), Object.fromEntries(request.headers.entries())];
         return Response.json({ warm: "toasty" }, { status: options.warmStatus ?? 200 });
       }
       if (url.pathname === "/v1/transcribe" && request.method === "POST") {
@@ -100,6 +110,19 @@ function _bare(
   return new AssemblyAISyncSTTService({ apiKey: "k", ...options });
 }
 
+/** Local port of upstream tests/frame_processor_helpers.py `frame_processor_setup`. */
+function frameProcessorSetup(
+  taskManager: BaseTaskManager,
+  options: Partial<FrameProcessorSetupOptions> = {},
+): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    ...options,
+    taskManager,
+  });
+}
+
 function _config(captured: Captured): Dict {
   return JSON.parse(captured.parts?.config as string);
 }
@@ -110,6 +133,49 @@ async function collect(gen: AsyncGenerator<Frame | null, void, unknown>): Promis
     if (frame !== null) out.push(frame);
   }
   return out;
+}
+
+/** Transcribe one segment and return the frames it yields. */
+async function _transcribe(service: AssemblyAISyncSTTService): Promise<Frame[]> {
+  return collect(service.runStt(WAV));
+}
+
+/** Transcribe one segment and return the conversation context its request carried. */
+async function _contextSent(
+  service: AssemblyAISyncSTTService,
+  captured: Captured,
+): Promise<string[] | undefined> {
+  await _transcribe(service);
+  return _config(captured).conversation_context;
+}
+
+async function _running(
+  service: AssemblyAISyncSTTService,
+  body: () => Promise<void>,
+): Promise<void> {
+  await service.setup(frameProcessorSetup(new TaskManager()));
+  try {
+    await service.processFrame(new StartFrame(), FrameDirection.DOWNSTREAM);
+    await body();
+  } finally {
+    await service.cleanup();
+  }
+}
+
+/** Deliver the agent's completed replies, as the assistant aggregator does. */
+async function _reply(service: AssemblyAISyncSTTService, ...replies: string[]): Promise<void> {
+  for (const text of replies) {
+    const frame = new LLMContextAssistantTurnFrame({ text, timestamp: "" });
+    await service.processFrame(frame, FrameDirection.DOWNSTREAM);
+  }
+}
+
+async function _waitUntil(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 1000;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("timed out");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 /**
@@ -136,15 +202,15 @@ describe("Settings", () => {
   test("test_defaults_use_the_sync_model_and_english", () => {
     const service = _bare();
 
-    expect((service as any)._settings.model).toBe("universal-3-6-pro");
+    expect(service.settings.model).toBe("universal-3-6-pro");
     // The base class converts the Language enum to AssemblyAI's code at init.
-    expect((service as any)._settings.language).toBe("en");
+    expect(service.settings.language).toBe("en");
   });
 
   test("test_ttfs_latency_defaults_to_the_service_constant", () => {
     const service = _bare();
 
-    expect((service as any)._ttfsP99Latency).toBe(ASSEMBLYAI_SYNC_TTFS_P99);
+    expect(service.serviceMetadataFrame().ttfsP99Latency).toBe(ASSEMBLYAI_SYNC_TTFS_P99);
   });
 
   test("test_language_converts_to_the_assemblyai_code", () => {
@@ -163,9 +229,9 @@ describe("Request construction", () => {
     const captured: Captured = {};
     const service = _service(_app(captured));
 
-    const result = await (service as any)._transcribe(WAV);
+    const [frame] = (await _transcribe(service)) as TranscriptionFrame[];
 
-    expect(result.text).toBe("Hello there");
+    expect(frame?.text).toBe("Hello there");
     expect(captured.headers?.authorization).toBe("test-key");
     expect(captured.headers?.["x-aai-model"]).toBe("universal-3-6-pro");
     expect(captured.parts?.audio).toEqual(WAV);
@@ -174,16 +240,19 @@ describe("Request construction", () => {
     expect(_config(captured)).toEqual({ language_codes: ["en"] });
   });
 
-  test("test_an_explicit_model_routes_the_request", async () => {
-    const captured: Captured = {};
-    const service = _service(_app(captured), {
-      settings: new AssemblyAISyncSTTService.Settings({ model: "universal-3-5-pro" }),
-    });
+  test.each(["universal-3-5-pro", "assemblyai-stt-3-7"])(
+    "test_an_explicit_model_routes_the_request[%s]",
+    async (model) => {
+      const captured: Captured = {};
+      const service = _service(_app(captured), {
+        settings: new AssemblyAISyncSTTService.Settings({ model }),
+      });
 
-    await (service as any)._transcribe(WAV);
+      await _transcribe(service);
 
-    expect(captured.headers?.["x-aai-model"]).toBe("universal-3-5-pro");
-  });
+      expect(captured.headers?.["x-aai-model"]).toBe(model);
+    },
+  );
 
   test("test_config_carries_prompt_and_keyterms", async () => {
     const captured: Captured = {};
@@ -194,7 +263,7 @@ describe("Request construction", () => {
       }),
     });
 
-    await (service as any)._transcribe(WAV);
+    await _transcribe(service);
 
     const config = _config(captured);
     expect(config.prompt).toBe("Transcribe this call.");
@@ -209,7 +278,7 @@ describe("Request construction", () => {
       }),
     });
 
-    await (service as any)._transcribe(WAV);
+    await _transcribe(service);
 
     expect(_config(captured).language_codes).toEqual(["en", "es"]);
   });
@@ -222,7 +291,7 @@ describe("Request construction", () => {
       }),
     });
 
-    await (service as any)._transcribe(WAV);
+    await _transcribe(service);
 
     expect(_config(captured).language_codes).toEqual(["es", "en"]);
   });
@@ -248,7 +317,7 @@ describe("Request construction", () => {
       settings: new AssemblyAISyncSTTService.Settings({ languageCodes: declared }),
     });
 
-    await (service as any)._transcribe(WAV);
+    await _transcribe(service);
 
     expect(_config(captured).language_codes.length).toBe(declared.length);
   });
@@ -262,7 +331,7 @@ describe("Request construction", () => {
       }),
     });
 
-    await (service as any)._transcribe(WAV);
+    await _transcribe(service);
 
     expect(_config(captured).language_codes).toEqual(["en", "es"]);
   });
@@ -276,7 +345,7 @@ describe("Request construction", () => {
       }),
     });
 
-    await (service as any)._transcribe(WAV);
+    await _transcribe(service);
 
     expect(_config(captured).language_codes).toEqual(["fr"]);
   });
@@ -287,7 +356,7 @@ describe("Request construction", () => {
       settings: new AssemblyAISyncSTTService.Settings({ timestamps: true }),
     });
 
-    await (service as any)._transcribe(WAV);
+    await _transcribe(service);
 
     expect(_config(captured).timestamps).toBe(true);
   });
@@ -296,7 +365,7 @@ describe("Request construction", () => {
     const captured: Captured = {};
     const service = _service(_app(captured));
 
-    await (service as any)._transcribe(WAV);
+    await _transcribe(service);
 
     expect("timestamps" in _config(captured)).toBe(false);
   });
@@ -307,7 +376,7 @@ describe("Request construction", () => {
       settings: new AssemblyAISyncSTTService.Settings({ language: null }),
     });
 
-    await (service as any)._transcribe(WAV);
+    await _transcribe(service);
 
     expect("config" in (captured.parts as Dict)).toBe(false);
   });
@@ -431,61 +500,83 @@ describe("Conversation context", () => {
   test("test_agent_replies_share_the_buffer_in_the_order_spoken", async () => {
     const captured: Captured = {};
     const service = _service(_app(captured));
+    let context: string[] | undefined;
+    await _running(service, async () => {
+      await _transcribe(service);
+      await _reply(service, "How can I help?");
 
-    await collect(service.runStt(WAV));
-    await (service as any)._processAssistantTurn("How can I help?");
-    await collect(service.runStt(WAV));
+      context = await _contextSent(service, captured);
+    });
 
-    expect(_config(captured).conversation_context).toEqual(["Hello there", "How can I help?"]);
+    expect(context).toEqual(["Hello there", "How can I help?"]);
   });
 
-  test("test_context_evicts_the_oldest_turn_past_the_turn_cap", () => {
-    const service = _bare({ maxContextTurns: 2 });
+  test("test_context_evicts_the_oldest_turn_past_the_turn_cap", async () => {
+    const captured: Captured = {};
+    const service = _service(_app(captured), { maxContextTurns: 2 });
+    let context: string[] | undefined;
+    await _running(service, async () => {
+      await _reply(service, "one", "two", "three");
 
-    for (const turn of ["one", "two", "three"]) {
-      (service as any)._appendContextTurn(turn);
-    }
+      context = await _contextSent(service, captured);
+    });
 
-    expect((service as any)._contextTurns).toEqual(["two", "three"]);
+    expect(context).toEqual(["two", "three"]);
   });
 
-  test("test_context_evicts_the_oldest_turn_past_the_char_cap", () => {
-    const service = _bare({ maxContextChars: 10 });
+  test("test_context_evicts_the_oldest_turn_past_the_char_cap", async () => {
+    const captured: Captured = {};
+    const service = _service(_app(captured), { maxContextChars: 10 });
+    let context: string[] | undefined;
+    await _running(service, async () => {
+      await _reply(service, "aaaaa", "bbbbb", "ccccc");
 
-    (service as any)._appendContextTurn("aaaaa");
-    (service as any)._appendContextTurn("bbbbb");
-    (service as any)._appendContextTurn("ccccc");
+      context = await _contextSent(service, captured);
+    });
 
     // Eviction stops as soon as the buffer is back within budget.
-    expect((service as any)._contextTurns).toEqual(["bbbbb", "ccccc"]);
+    expect(context).toEqual(["bbbbb", "ccccc"]);
   });
 
-  test("test_a_turn_longer_than_the_char_cap_is_kept_alone", () => {
-    const service = _bare({ maxContextChars: 10 });
+  test("test_a_turn_longer_than_the_char_cap_is_kept_alone", async () => {
+    const captured: Captured = {};
+    const service = _service(_app(captured), { maxContextChars: 10 });
+    let context: string[] | undefined;
+    await _running(service, async () => {
+      await _reply(service, "aaaaa", "b".repeat(40));
 
-    (service as any)._appendContextTurn("aaaaa");
-    (service as any)._appendContextTurn("b".repeat(40));
+      context = await _contextSent(service, captured);
+    });
 
-    expect((service as any)._contextTurns).toEqual(["b".repeat(40)]);
+    expect(context).toEqual(["b".repeat(40)]);
   });
 
-  test("test_blank_turns_are_not_buffered", () => {
-    const service = _bare();
+  test("test_blank_turns_are_not_buffered", async () => {
+    const captured: Captured = {};
+    const service = _service(_app(captured, { body: { text: "   ", words: [] } }));
+    let context: string[] | undefined;
+    await _running(service, async () => {
+      await _reply(service, "   ");
+      await _transcribe(service);
 
-    (service as any)._appendContextTurn("   ");
+      context = await _contextSent(service, captured);
+    });
 
-    expect((service as any)._contextTurns).toEqual([]);
+    expect(context).toBeUndefined();
   });
 
   test("test_zero_max_context_turns_disables_the_buffer", async () => {
     const captured: Captured = {};
     const service = _service(_app(captured), { maxContextTurns: 0 });
+    let context: string[] | undefined;
+    await _running(service, async () => {
+      await _transcribe(service);
+      await _reply(service, "How can I help?");
 
-    await collect(service.runStt(WAV));
-    await collect(service.runStt(WAV));
+      context = await _contextSent(service, captured);
+    });
 
-    expect((service as any)._contextTurns).toEqual([]);
-    expect("conversation_context" in _config(captured)).toBe(false);
+    expect(context).toBeUndefined();
   });
 
   test("test_an_explicit_context_is_sent_as_is_and_stops_buffering", async () => {
@@ -495,12 +586,23 @@ describe("Conversation context", () => {
         conversationContext: ["Booking a flight to Lisbon."],
       }),
     });
+    let context: string[] | undefined;
+    await _running(service, async () => {
+      await _transcribe(service);
+      await _reply(service, "How can I help?");
+      expect(await _contextSent(service, captured)).toEqual(["Booking a flight to Lisbon."]);
 
-    await collect(service.runStt(WAV));
-    await collect(service.runStt(WAV));
+      // With the explicit context cleared, nothing was buffered meanwhile.
+      await service.processFrame(
+        new STTUpdateSettingsFrame({
+          delta: new AssemblyAISyncSTTService.Settings({ conversationContext: [] }),
+        }),
+        FrameDirection.DOWNSTREAM,
+      );
+      context = await _contextSent(service, captured);
+    });
 
-    expect(_config(captured).conversation_context).toEqual(["Booking a flight to Lisbon."]);
-    expect((service as any)._contextTurns).toEqual([]);
+    expect(context).toBeUndefined();
   });
 });
 
@@ -515,8 +617,10 @@ describe("Pre-warming", () => {
 
     await service.warm();
 
-    expect(captured.warmHeaders?.["x-aai-model"]).toBe("universal-3-6-pro");
-    expect("authorization" in (captured.warmHeaders as Dict)).toBe(false);
+    expect(captured.warms?.length).toBe(1);
+    const headers = (captured.warms as Record<string, string>[])[0] as Record<string, string>;
+    expect(headers["x-aai-model"]).toBe("universal-3-6-pro");
+    expect("authorization" in headers).toBe(false);
   });
 
   test("test_a_failed_warm_is_swallowed", async () => {
@@ -528,58 +632,70 @@ describe("Pre-warming", () => {
   });
 
   test("test_speech_start_schedules_a_warm", async () => {
-    const service = _bare();
-    const scheduled: unknown[] = [];
+    const captured: Captured = {};
+    const service = _service(_app(captured));
+    await _running(service, async () => {
+      await service.processFrame(new VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM);
 
-    (service as any).createTask = (fn: unknown) => {
-      scheduled.push(fn);
-      return null;
-    };
+      await _waitUntil(() => captured.warms !== undefined);
+    });
 
-    await (service as any)._handleUserStartedSpeaking(new VADUserStartedSpeakingFrame());
-
-    expect(scheduled.length).toBe(1);
+    expect(captured.warms?.length).toBe(1);
   });
 
   test("test_speech_start_schedules_no_warm_when_pre_warming_is_off", async () => {
-    const service = _bare({ enablePrewarming: false });
-    const scheduled: unknown[] = [];
+    const captured: Captured = {};
+    const service = _service(_app(captured), { enablePrewarming: false });
+    await _running(service, async () => {
+      await service.processFrame(new VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM);
+      // Time enough for a scheduled warm to reach the server.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
 
-    (service as any).createTask = (fn: unknown) => {
-      scheduled.push(fn);
-      return null;
-    };
-
-    await (service as any)._handleUserStartedSpeaking(new VADUserStartedSpeakingFrame());
-
-    expect(scheduled).toEqual([]);
+    expect(captured.warms).toBeUndefined();
   });
 
   test("test_cleanup_cancels_a_pending_warm", async () => {
     const service = _bare();
-    const cancelled: unknown[] = [];
+    let started!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let cancelled = false;
 
-    const pending = { done: () => false };
-    (service as any)._warmTask = pending;
-    (service as any).cancelTask = async (task: unknown) => {
-      cancelled.push(task);
+    service.warm = async () => {
+      started();
+      try {
+        await abortable(new Promise<never>(() => {}));
+      } catch (e) {
+        if (e instanceof CancelledError) cancelled = true;
+        throw e;
+      }
     };
+    await _running(service, async () => {
+      await service.processFrame(new VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM);
+      await Promise.race([
+        startedPromise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("timed out")), 1000)),
+      ]);
+    });
 
-    await service.cleanup();
-
-    expect(cancelled.length).toBe(1);
-    expect((service as any)._warmTask).toBeNull();
+    expect(cancelled).toBe(true);
   });
 
   test("test_a_new_run_starts_on_an_empty_conversation_context", async () => {
-    const service = _bare();
-    (service as any)._appendContextTurn("Booking a flight to Lisbon.");
-    // start() also creates the segment transcription task; this bare service has
-    // no task manager, so stand in for it.
-    (service as any).createTask = () => null;
+    const captured: Captured = {};
+    const service = _service(_app(captured));
+    let context: string[] | undefined;
+    await _running(service, async () => {
+      await _reply(service, "Booking a flight to Lisbon.");
+      expect(await _contextSent(service, captured)).toEqual(["Booking a flight to Lisbon."]);
+    });
 
-    await service.start(new StartFrame());
+    await _running(service, async () => {
+      context = await _contextSent(service, captured);
+    });
 
-    expect((service as any)._contextTurns).toEqual([]);
+    expect(context).toBeUndefined();
   });
 });

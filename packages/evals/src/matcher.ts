@@ -14,10 +14,11 @@
  */
 
 import { monotonic, TimeoutError } from "@pipedog/asyncio";
+import { pyJsonDumps } from "@pipedog/core/utils/py_json";
 import { contextualize } from "./_log_context.ts";
 import { pyRegExp, pyStrRepr } from "./_pyutil.ts";
 import { EvalBotEndedError, type EvalEvent, type EvalEventStream } from "./events.ts";
-import type { EvalJudge } from "./judge.ts";
+import type { EvalJudge, JudgeVerdict } from "./judge.ts";
 import { EvalAssertionFailure, type EvalTrace } from "./results.ts";
 import { _pyRepr, _pyStr, _pyTruthy } from "./scenario_config.ts";
 import { type EvalExpectation, FUNCTION_CALL_EVENTS } from "./script.ts";
@@ -72,6 +73,18 @@ function _callMatches(event: EvalEvent, name: string | null, args: Dict | null):
   }
   const actual = or(event.args, {}) as Dict;
   return Object.entries(args).every(([k, v]) => pyEquals(actual[k] ?? null, v));
+}
+
+/** Python's `json.dumps(value, separators=(",", ":"))`. */
+function compactJsonDumps(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(compactJsonDumps).join(",")}]`;
+  if (isPlainDict(value)) {
+    const items = Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => `${pyJsonDumps(k)}:${compactJsonDumps(v)}`);
+    return `{${items.join(",")}}`;
+  }
+  return pyJsonDumps(value);
 }
 
 /** Python's `" ".join(s.split())`. */
@@ -190,6 +203,9 @@ export class ExpectationMatcher {
       // arriving doesn't short-circuit it).
       return await this._matchFunctionCalls(expectation, deadline, turnIdx, expIdx, since);
     }
+    if (expectation.event === "metrics") {
+      return await this._matchMetrics(expectation, deadline, since);
+    }
     return await this._matchOne(expectation, deadline, turnIdx, expIdx, since);
   }
 
@@ -280,6 +296,9 @@ export class ExpectationMatcher {
       }
       const [status, reason] = await this._evaluateAggregate(aggregate, expectation);
       this._trace.log(`eval: ${status} (aggregate=${pyStrRepr(aggregate.trim())}) ${reason}`);
+      if (status === "no_verdict") {
+        return this._failure(expectation, turnIdx, expIdx, reason, "judge_no_verdict");
+      }
       if (status === "pass") {
         const unmatched = this._textUnmatched(aggregate, expectation, turnIdx, expIdx);
         if (unmatched !== null) {
@@ -305,6 +324,35 @@ export class ExpectationMatcher {
       aggregate += " ";
       lastReason = reason;
     }
+  }
+
+  /**
+   * Match the next metrics report holding the expected kind of metric.
+   *
+   * A report without it is passed over, as an event of another type is: a
+   * bot sends several per turn, and which one comes first is not the bot's
+   * behavior.
+   */
+  protected async _matchMetrics(
+    expectation: EvalExpectation,
+    deadline: number,
+    since: number,
+  ): Promise<EvalAssertionFailure | null> {
+    this._trace.log(
+      `match: waiting for 'metrics' (${expectation.metric || "any"}` +
+        (expectation.processor ? ` from ${pyStrRepr(expectation.processor)})` : ")"),
+    );
+
+    const wanted = (event: EvalEvent): Record<string, unknown[]> =>
+      matchingMetrics(event, expectation.metric, expectation.processor);
+
+    const event = await this._stream.nextEvent("metrics", deadline, {
+      since,
+      accept: (e) => Object.keys(wanted(e)).length > 0,
+    });
+    this.lastMatchText = compactJsonDumps(wanted(event));
+    this._lastMatchAt = monotonic();
+    return null;
   }
 
   /**
@@ -527,14 +575,15 @@ export class ExpectationMatcher {
       expIdx,
       `eval ${pyStrRepr(criterion)} on ${this._matchSummary(event)}: ` +
         `judge said ${verdict.verdict} — ${verdict.reason}`,
-      "judge_no",
+      _judgeFailureKind(verdict),
     );
   }
 
   /**
    * Check the accumulated reply text: `pass`, `fail`, or `continue` for more text.
    *
-   * A missing substring is `continue`; only the judge can `fail`.
+   * A missing substring is `continue`; only the judge can `fail`, and a
+   * failed judge call is `no_verdict`.
    */
   protected async _evaluateAggregate(
     aggregate: string,
@@ -558,8 +607,11 @@ export class ExpectationMatcher {
       // The reply segments were added to the judge's conversation in the
       // aggregation loop; the judge evaluates that context, not `aggregate`.
       const verdict = await contextualize({ eval_pipeline: "judge" }, () =>
-        judge.evaluate(criterion),
+        judge.evaluate(criterion, { allowContinue: expectation.allowContinue }),
       );
+      if (verdict.verdict === "none") {
+        return ["no_verdict", `judge said none: ${verdict.reason}`];
+      }
       if (verdict.verdict === "no") {
         return ["fail", `judge said no: ${verdict.reason}`];
       }
@@ -704,14 +756,17 @@ export class ExpectationMatcher {
     }
 
     this._judge.addAssistantMessage(content as string);
-    const verdict = await this._judge.evaluate(expectation.eval);
+    const verdict = await this._judge.evaluate(expectation.eval, {
+      allowContinue: expectation.allowContinue,
+    });
     if (!verdict.passed) {
       return this._failure(
         expectation,
         turnIdx,
         expIdx,
-        `eval ${pyStrRepr(expectation.eval)}: judge said no — ${verdict.reason}`,
-        "judge_no",
+        `eval ${pyStrRepr(expectation.eval)}: judge said ` +
+          `${verdict.verdict === "none" ? "none" : "no"} — ${verdict.reason}`,
+        _judgeFailureKind(verdict),
       );
     }
 
@@ -800,4 +855,56 @@ export class ExpectationMatcher {
   protected _textContains(content: string, needle: string): boolean {
     return squash(content).includes(squash(needle));
   }
+}
+
+/**
+ * The measurements of a `metrics` event that an expectation's filters take, by kind.
+ *
+ * The zero a pipeline reports for every processor as it starts is a
+ * placeholder, not a measurement, and is left out.
+ *
+ * @param event The `metrics` event.
+ * @param metric The kind of metric to keep, or `null` for every kind.
+ * @param processor Text the measuring processor's name must contain, or
+ *   `null` for any processor.
+ * @returns The kept measurements under their kind; empty when none is kept.
+ */
+export function matchingMetrics(
+  event: EvalEvent,
+  metric: string | null = null,
+  processor: string | null = null,
+): Record<string, unknown[]> {
+  const kept: Record<string, unknown[]> = {};
+  const data = or(event.data, {}) as Dict;
+  for (const [kind, entries] of Object.entries(data)) {
+    if (metric !== null && kind !== metric) {
+      continue;
+    }
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      if (!isPlainDict(entry)) {
+        continue;
+      }
+      const value = entry.value;
+      if (typeof value === "number" && value === 0) {
+        continue;
+      }
+      const measuredBy = Object.hasOwn(entry, "processor") ? entry.processor : "";
+      if (processor !== null && !_pyStr(measuredBy).includes(processor)) {
+        continue;
+      }
+      const list = kept[kind] ?? [];
+      list.push(entry);
+      kept[kind] = list;
+    }
+  }
+  return kept;
+}
+
+/** The kind of a check the judge didn't pass: a `no`, or no verdict when its call failed. */
+function _judgeFailureKind(verdict: JudgeVerdict): string {
+  return verdict.verdict === "none" ? "judge_no_verdict" : "judge_no";
+}
+
+function isPlainDict(value: unknown): value is Dict {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

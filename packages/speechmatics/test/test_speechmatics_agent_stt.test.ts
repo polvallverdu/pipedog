@@ -315,7 +315,8 @@ describe("SpeechmaticsSTTService against a fake server", () => {
       baseUrl: `${fake.url}/agent`,
       sampleRate: 16000,
       settings: new SpeechmaticsSTTService.Settings({
-        speakerActiveFormat: "@{speaker_id}: {text}",
+        // `speakerActiveFormat` is deprecated upstream and not ported; `speakerFormat` replaces it.
+        speakerFormat: "@{speaker}: {text}",
       }),
     });
 
@@ -330,7 +331,7 @@ describe("SpeechmaticsSTTService against a fake server", () => {
 
     const final = down.filter((f): f is TranscriptionFrame => f instanceof TranscriptionFrame);
     expect(final.map((f) => f.text)).toEqual(["@S1: hello world"]);
-    expect(final[0]?.userId).toBe("S1");
+    expect(final[0]?.speaker?.label).toBe("S1");
     expect(final[0]?.finalized).toBe(true);
     // The service pushes every partial segment the server sends as an interim transcription.
     const interim = down.filter((f) => f instanceof InterimTranscriptionFrame);

@@ -32,11 +32,13 @@
  *   (use `settings` and `audioConfig`).
  */
 
-import { CancelledError, rethrowIfCancelled, sleep, type Task, time } from "@pipedog/asyncio";
+import { rethrowIfCancelled, sleep, type Task, time } from "@pipedog/asyncio";
 import type { BaseLLMAdapter } from "@pipedog/core/adapters/llm/base_llm_adapter";
 import type { DirectFunction } from "@pipedog/core/adapters/llm/schemas/direct_function";
 import type { FunctionSchema } from "@pipedog/core/adapters/llm/schemas/function_schema";
 import { ToolsSchema } from "@pipedog/core/adapters/llm/schemas/tools_schema";
+import type { BaseAudioResampler } from "@pipedog/core/audio/resamplers/base_audio_resampler";
+import { createStreamResampler } from "@pipedog/core/audio/utils";
 import {
   AggregatedTextFrame,
   type CancelFrame,
@@ -76,6 +78,7 @@ import { base64ToBytes, bytesToBase64 } from "@pipedog/core/utils/base64";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
+import { tracedRealtimeLlm } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import {
   type AWSNovaSonicConversationHistoryMessage,
@@ -292,17 +295,6 @@ export interface AWSNovaSonicLLMServiceOptions extends LLMServiceOptions {
   clientFactory?: ((service: AWSNovaSonicLLMService) => NovaSonicStreamClient) | null;
 }
 
-function truthy(value: unknown): boolean {
-  if (value === null || value === undefined || value === false || value === 0 || value === "") {
-    return false;
-  }
-  if (Array.isArray(value)) return value.length > 0;
-  if (typeof value === "object" && (value as object).constructor === Object) {
-    return Object.keys(value as object).length > 0;
-  }
-  return true;
-}
-
 /**
  * AWS Nova Sonic speech-to-speech LLM service.
  *
@@ -342,6 +334,7 @@ export class AWSNovaSonicLLMService
   protected _clientFactory: ((service: AWSNovaSonicLLMService) => NovaSonicStreamClient) | null;
   protected _client: NovaSonicStreamClient | null = null;
   protected _audioConfig: AudioConfig;
+  protected _inputResampler: BaseAudioResampler;
   protected _tools: ToolsSchema | null;
 
   protected _context: LLMContext | null = null;
@@ -424,6 +417,7 @@ export class AWSNovaSonicLLMService
 
     // Audio I/O config (hardware settings, not runtime-tunable)
     this._audioConfig = options.audioConfig ?? new AudioConfig();
+    this._inputResampler = createStreamResampler();
     // Accept a plain list of standard tools as a convenience; normalize it to a
     // ToolsSchema so the rest of the service has a single form to handle.
     let tools: ToolsSchema | null = (options.tools as ToolsSchema | null | undefined) ?? null;
@@ -625,9 +619,10 @@ export class AWSNovaSonicLLMService
    * plain text for it to take in otherwise.
    */
   protected async _handleFunctionCallResult(frame: FunctionCallResultFrame): Promise<void> {
-    const result = truthy(frame.result)
-      ? pyJsonDumps(frame.result, { ensureAscii: false })
-      : "COMPLETED";
+    const result =
+      frame.result !== null && frame.result !== undefined
+        ? pyJsonDumps(frame.result, { ensureAscii: false })
+        : "COMPLETED";
     const isFinal = frame.properties ? frame.properties.isFinal : true;
     if (isFinal) {
       await this._sendToolResult(frame.toolCallId, result);
@@ -670,8 +665,18 @@ export class AWSNovaSonicLLMService
    * Interactive text when the append asks to run, which the model answers
    * as it would the user speaking; plain text otherwise, which it takes in
    * without answering.
+   *
+   * If the session isn't set up yet, the messages aren't sent. The
+   * assistant aggregator adds them to the context, and the session is set
+   * up from that context, so the model gets them then.
+   *
+   * The messages are taken from this frame, not read from the context.
+   * `LLMUserAggregator._realtimeHandleMessagesAppend` explains why.
    */
   protected async _handleMessagesAppend(frame: LLMMessagesAppendFrame): Promise<void> {
+    if (!this._audioInputStarted) {
+      return;
+    }
     for (const message of frame.messages) {
       const text = standardMessageText(message);
       if (text) {
@@ -704,8 +709,10 @@ export class AWSNovaSonicLLMService
       return;
     }
 
+    const audio = await this._resampleInputAudio(frame);
+
     // Session continuation: let the helper buffer audio during the transition window
-    this._sc.onAudioInput(frame.audio);
+    this._sc.onAudioInput(audio);
 
     // Stop sending audio to the old stream once a handoff is in progress.
     // Audio is still being buffered above and will be replayed to the new
@@ -715,7 +722,16 @@ export class AWSNovaSonicLLMService
       return;
     }
 
-    await this._sendUserAudioEvent(frame.audio);
+    await this._sendUserAudioEvent(audio);
+  }
+
+  /** Convert the user's audio to the input rate the session declares. */
+  protected async _resampleInputAudio(frame: InputAudioRawFrame): Promise<Uint8Array> {
+    const rate = this._audioConfig.inputSampleRate;
+    if (frame.sampleRate === rate) {
+      return frame.audio;
+    }
+    return await this._inputResampler.resample(frame.audio, frame.sampleRate, rate);
   }
 
   protected async _handleInterruptionFrame(): Promise<void> {}
@@ -1031,10 +1047,12 @@ export class AWSNovaSonicLLMService
   }
 
   protected async _sendAudioInputStartEvent(): Promise<void> {
-    if (!this._promptName || !this._inputAudioContentName || !this._stream) {
+    if (!this._promptName || !this._inputAudioContentName) {
       return;
     }
-    await this.sendAudioInputStart(this._promptName, this._inputAudioContentName, this._stream);
+    if (this._stream) {
+      await this.sendAudioInputStart(this._promptName, this._inputAudioContentName, this._stream);
+    }
     this._audioInputStarted = true;
   }
 
@@ -1498,7 +1516,7 @@ export class AWSNovaSonicLLMService
         }
       }
     } catch (e) {
-      if (e instanceof CancelledError) throw e;
+      rethrowIfCancelled(e);
       if (this._disconnecting) {
         return;
       }
@@ -1917,6 +1935,9 @@ export class AWSNovaSonicLLMService
     }
 
     this._triggeringAssistantResponse = true;
+    // User audio is dropped while the trigger plays, so the audio after it
+    // must not start with the end of the audio before.
+    await this._inputResampler.reset();
 
     // Send the trigger audio, if we're fully connected and set up
     if (this._connectedTime) {
@@ -1979,6 +2000,11 @@ export class AWSNovaSonicLLMService
       // (A CancelledError would be raised in that case.)
       this._triggeringAssistantResponse = false;
     }
+  }
+
+  // Tracing, as upstream's @traced_realtime_llm decorator.
+  static {
+    tracedRealtimeLlm(AWSNovaSonicLLMService);
   }
 }
 

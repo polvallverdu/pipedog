@@ -15,9 +15,20 @@
  */
 
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import type { TranscriberOptions } from "../../moonshine/src/moonshine_voice.ts";
 import * as moonshineVoiceModule from "../../moonshine/src/moonshine_voice.ts";
 import * as stt from "../../moonshine/src/stt.ts";
-import { TranscriptionFrame } from "../src/frames/frames.ts";
+import {
+  ErrorFrame,
+  type Frame,
+  InputAudioRawFrame,
+  STTUpdateSettingsFrame,
+  TranscriptionFrame,
+  VADUserStartedSpeakingFrame,
+  VADUserStoppedSpeakingFrame,
+} from "../src/frames/frames.ts";
+import { PipelineParams } from "../src/pipeline/worker.ts";
+import { runTest, SleepFrame } from "../src/tests/utils.ts";
 import { Language } from "../src/transcriptions/language.ts";
 
 const MOONSHINE_VOICE = "../../moonshine/src/moonshine_voice.ts";
@@ -45,12 +56,14 @@ class FakeTranscriber {
 
   modelPath: string;
   modelArch: string;
+  options: TranscriberOptions | null;
   audio?: Float32Array;
   sampleRate?: number;
 
-  constructor(modelPath: string, modelArch: string) {
+  constructor(modelPath: string, modelArch: string, options: TranscriberOptions | null = null) {
     this.modelPath = modelPath;
     this.modelArch = modelArch;
+    this.options = options;
     FakeTranscriber.instances.push(this);
   }
 
@@ -63,10 +76,19 @@ class FakeTranscriber {
 
 // Upstream reassigns `stt.Transcriber`; an ES module binding cannot be
 // reassigned, so the fake module's `Transcriber` delegates to this replaceable factory.
-let makeTranscriber: (modelPath: string, modelArch: string) => FakeTranscriber;
+let makeTranscriber: (
+  modelPath: string,
+  modelArch: string,
+  options?: TranscriberOptions | null,
+) => FakeTranscriber;
 
-function Transcriber(this: unknown, modelPath: string, modelArch: string): FakeTranscriber {
-  return makeTranscriber(modelPath, modelArch);
+function Transcriber(
+  this: unknown,
+  modelPath: string,
+  modelArch: string,
+  options: TranscriberOptions | null = null,
+): FakeTranscriber {
+  return makeTranscriber(modelPath, modelArch, options);
 }
 
 function getModelForLanguage(language: string, modelArch: string | null = null): [string, string] {
@@ -96,6 +118,18 @@ async function collect(gen: AsyncGenerator<unknown>): Promise<unknown[]> {
   return frames;
 }
 
+function speech(): Frame[] {
+  // The speech frames are system frames, so the settings update ahead of them
+  // gets time to apply first.
+  return [
+    new SleepFrame({ sleep: 0.1 }),
+    new VADUserStartedSpeakingFrame(),
+    // b"\x00\x00" * 1600
+    new InputAudioRawFrame({ audio: new Uint8Array(2 * 1600), sampleRate: 16000, numChannels: 1 }),
+    new VADUserStoppedSpeakingFrame(),
+  ];
+}
+
 // The service keeps its internals protected; the tests reach in as upstream does.
 type AnyService = any;
 
@@ -104,7 +138,8 @@ function newService(options?: stt.MoonshineSTTServiceOptions): AnyService {
 }
 
 beforeEach(() => {
-  makeTranscriber = (modelPath, modelArch) => new FakeTranscriber(modelPath, modelArch);
+  makeTranscriber = (modelPath, modelArch, options) =>
+    new FakeTranscriber(modelPath, modelArch, options);
   mock.module(MOONSHINE_VOICE, () => ({
     ...originalMoonshineVoice,
     Transcriber,
@@ -125,8 +160,8 @@ describe("test_moonshine_stt", () => {
   test("test_defaults_load_the_english_streaming_model", () => {
     const service = newService();
 
-    expect(service._settings.model).toBe("small-streaming");
-    expect(service._settings.language).toBe("en");
+    expect(service.settings.model).toBe("small-streaming");
+    expect(service.settings.language).toBe("en");
     expect(FakeTranscriber.instances.at(-1)!.modelPath).toBe("/models/en-small-streaming");
     expect(FakeTranscriber.instances.at(-1)!.modelArch).toBe("small-streaming");
   });
@@ -136,7 +171,7 @@ describe("test_moonshine_stt", () => {
       settings: new stt.MoonshineSTTService.Settings({ language: Language.EN_GB }),
     });
 
-    expect(service._settings.language).toBe("en");
+    expect(service.settings.language).toBe("en");
     expect(FakeTranscriber.instances.at(-1)!.modelPath).toBe("/models/en-small-streaming");
   });
 
@@ -145,8 +180,8 @@ describe("test_moonshine_stt", () => {
       settings: new stt.MoonshineSTTService.Settings({ language: Language.UK_UA }),
     });
 
-    expect(service._settings.language).toBe("uk");
-    expect(service._settings.model).toBe("base");
+    expect(service.settings.language).toBe("uk");
+    expect(service.settings.model).toBe("base");
     expect(FakeTranscriber.instances.at(-1)!.modelPath).toBe("/models/uk-base");
   });
 
@@ -158,9 +193,25 @@ describe("test_moonshine_stt", () => {
       }),
     });
 
-    expect(service._settings.model).toBe("tiny");
+    expect(service.settings.model).toBe("tiny");
     expect(FakeTranscriber.instances.at(-1)!.modelPath).toBe("/models/ja-tiny");
   });
+
+  // @pytest.mark.parametrize("language, expected", ...)
+  for (const [language, expected] of [
+    [Language.EN, undefined],
+    [Language.ES, undefined],
+    [Language.JA, 13.0],
+    [Language.ZH, 13.0],
+    [Language.UK, 13.0],
+  ] as const) {
+    test(`test_non_latin_languages_raise_the_token_rate_cap[${language}-${expected}]`, () => {
+      newService({ settings: new stt.MoonshineSTTService.Settings({ language }) });
+
+      const options = FakeTranscriber.instances.at(-1)!.options!;
+      expect(options.maxTokensPerSecond).toBe(expected);
+    });
+  }
 
   test("test_unsupported_language_raises", () => {
     expect(() =>
@@ -212,34 +263,63 @@ describe("test_moonshine_stt", () => {
     expect(FakeTranscriber.instances.at(-1)!.sampleRate).toBe(stt.MOONSHINE_SAMPLE_RATE);
   });
 
+  test("test_8khz_input_reaches_the_model_at_16khz", async () => {
+    const service = newService({ trailingSilenceSecs: 0 });
+    // b"\x00\x00" * 8000
+    const oneSecond = new Uint8Array(2 * 8000);
+
+    await runTest(service, {
+      framesToSend: [
+        new VADUserStartedSpeakingFrame(),
+        new InputAudioRawFrame({ audio: oneSecond, sampleRate: 8000, numChannels: 1 }),
+        new VADUserStoppedSpeakingFrame(),
+      ],
+      pipelineParams: new PipelineParams({ audioInSampleRate: 8000 }),
+    });
+
+    expect(FakeTranscriber.instances.at(-1)!.audio!.length).toBe(stt.MOONSHINE_SAMPLE_RATE);
+  });
+
   test("test_language_update_reloads_the_model", async () => {
-    const service = newService();
+    const service = newService({ trailingSilenceSecs: 0 });
+    const loaded = FakeTranscriber.instances.at(-1)!;
 
-    await service._updateSettings(new stt.MoonshineSTTService.Settings({ language: Language.UK }));
+    await runTest(service, {
+      framesToSend: [
+        new STTUpdateSettingsFrame({
+          delta: new stt.MoonshineSTTService.Settings({ language: Language.UK }),
+        }),
+        ...speech(),
+      ],
+    });
 
-    expect(service._settings.language).toBe("uk");
-    expect(service._settings.model).toBe("base");
-    expect(service._transcriber).toBe(FakeTranscriber.instances.at(-1));
-    expect(service._transcriber.modelPath).toBe("/models/uk-base");
+    expect(service.settings.language).toBe("uk");
+    expect(service.settings.model).toBe("base");
+    const reloaded = FakeTranscriber.instances.at(-1)!;
+    expect(reloaded).not.toBe(loaded);
+    expect(reloaded.modelPath).toBe("/models/uk-base");
+    expect(reloaded.audio !== undefined && loaded.audio === undefined).toBe(true);
   });
 
   test("test_failed_reload_keeps_the_loaded_model", async () => {
-    const service = newService();
-    const loaded = service._transcriber;
-
-    const errors: string[] = [];
-
-    service.pushError = async (errorMsg: string, _options?: unknown) => {
-      errors.push(errorMsg);
-    };
+    const service = newService({ trailingSilenceSecs: 0 });
+    const loaded = FakeTranscriber.instances.at(-1)!;
 
     makeTranscriber = () => {
       throw new Error("boom");
     };
 
-    await service._updateSettings(new stt.MoonshineSTTService.Settings({ language: Language.JA }));
+    const [, upFrames] = await runTest(service, {
+      framesToSend: [
+        new STTUpdateSettingsFrame({
+          delta: new stt.MoonshineSTTService.Settings({ language: Language.JA }),
+        }),
+        ...speech(),
+      ],
+    });
 
-    expect(service._transcriber).toBe(loaded);
+    expect(loaded.audio).toBeDefined();
+    const errors = upFrames.filter((frame) => frame instanceof ErrorFrame).map((f) => f.error);
     expect(errors).toEqual(["Moonshine model load error: boom"]);
   });
 

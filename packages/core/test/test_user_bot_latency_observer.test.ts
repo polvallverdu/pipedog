@@ -4,11 +4,10 @@
 //
 // Ported from pipecat: tests/test_user_bot_latency_observer.py
 
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 import { sleep } from "@pipedog/asyncio";
 
-import { SystemClock } from "../src/clocks/system_clock.ts";
 import {
   BotStartedSpeakingFrame,
   ClientConnectedFrame,
@@ -20,6 +19,7 @@ import {
   LLMMarkerFrame,
   LLMTextFrame,
   MetricsFrame,
+  TextFrame,
   TranscriptionFrame,
   TTSAudioRawFrame,
   UserStoppedSpeakingFrame,
@@ -38,52 +38,16 @@ import {
   UserBotLatencyObserver,
   type UserBotLatencyObserverOptions,
 } from "../src/observers/user_bot_latency_observer.ts";
+import { PipelineParams } from "../src/pipeline/worker.ts";
 import { IdentityFilter } from "../src/processors/filters/identity_filter.ts";
-import {
-  FrameDirection,
-  FrameProcessor,
-  FrameProcessorSetup,
-  type FrameProcessorSetupOptions,
-} from "../src/processors/frame_processor.ts";
+import { FrameDirection, FrameProcessor } from "../src/processors/frame_processor.ts";
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
+import { LLMTurnCompletionLLMExtension } from "../src/turns/user_stop/llm_turn_completion/llm_extension.ts";
 import {
   USER_TURN_COMPLETE_MARKER,
   USER_TURN_INCOMPLETE_SHORT_MARKER,
-  UserTurnCompletionLLMServiceMixin,
-} from "../src/turns/user_turn_completion_mixin.ts";
-import { type BaseTaskManager, TaskManager } from "../src/utils/asyncio/task_manager.ts";
-
-// Python tests read protected attributes and replace methods on instances.
-type Loose = any;
-
-/**
- * Build a setup configuration for a processor used outside a pipeline.
- *
- * Local port of upstream tests/frame_processor_helpers.py `frame_processor_setup`.
- */
-function frameProcessorSetup(
-  taskManager: BaseTaskManager | null = null,
-  options: Partial<FrameProcessorSetupOptions> = {},
-): FrameProcessorSetup {
-  return new FrameProcessorSetup({
-    clock: new SystemClock(),
-    pipelineWorker: null,
-    ...options,
-    taskManager: taskManager as BaseTaskManager,
-  });
-}
-
-/** The smallest processor that runs the turn completion protocol. */
-/** The smallest processor that runs the turn completion protocol, as LLMService does. */
-class _MarkerProcessor extends UserTurnCompletionLLMServiceMixin(FrameProcessor) {
-  override async pushFrame(
-    frame: Frame,
-    direction: FrameDirection = FrameDirection.DOWNSTREAM,
-  ): Promise<void> {
-    await this._trackPushedFrame(frame);
-    await super.pushFrame(frame, direction);
-  }
-}
+} from "../src/turns/user_turn_completion.ts";
+import { TaskManager } from "../src/utils/asyncio/task_manager.ts";
 
 /** `assertAlmostEqual(a, b, delta=d)`. */
 function expectWithin(actual: number, expected: number, delta: number): void {
@@ -597,6 +561,87 @@ class _CycleDriver {
   /** Let the event handler task deliver the breakdown. */
   async _settle(): Promise<void> {
     await sleep(0.01);
+  }
+
+  /** Drive one turn of the given shape and return its breakdown. */
+  async _cycle(options: CycleOptions = {}): Promise<LatencyBreakdownType> {
+    const filtered = options.filtered ?? true;
+    const holds = options.holds ?? 0;
+    const tools = options.tools ?? "none";
+    const aggregation = options.aggregation ?? 0.0;
+
+    this.silenceAt = this.clock - 0.2;
+    await this._push(new VADUserStoppedSpeakingFrame({ stopSecs: 0.2, timestamp: this.clock }));
+    this._wait(0.1);
+    await this._push(
+      new TranscriptionFrame({ userId: "u", text: "hello", timestamp: "" }),
+      "STT#0",
+    );
+    this._wait(0.05);
+
+    const inference = async () => {
+      await this._push(new LLMFullResponseStartFrame(), "LLM#0");
+      this._wait(0.3);
+      await this._push(
+        new MetricsFrame({ data: [new TTFBMetricsData({ processor: "LLM#0", value: 0.3 })] }),
+      );
+    };
+
+    for (let i = 0; i < holds; i++) {
+      await inference();
+      this._wait(0.02);
+      await this._push(new LLMMarkerFrame({ marker: "◐" }));
+      this._wait(1.0);
+    }
+
+    if (tools !== "none") {
+      await inference();
+      this._wait(0.05);
+      const names = tools === "one" ? ["get_weather"] : ["get_weather", "get_food"];
+      for (const [index, name] of names.entries()) {
+        await this._push(
+          new FunctionCallInProgressFrame({
+            functionName: name,
+            toolCallId: String(index),
+            arguments: {},
+            cancelOnInterruption: false,
+          }),
+        );
+      }
+      this._wait(0.2);
+      for (const [index, name] of names.entries()) {
+        await this._push(
+          new FunctionCallResultFrame({
+            functionName: name,
+            toolCallId: String(index),
+            arguments: {},
+            result: {},
+          }),
+        );
+      }
+    }
+
+    await inference();
+    if (filtered) {
+      await this._push(new LLMMarkerFrame({ marker: "●", appendToContextImmediately: false }));
+      this._wait(0.03);
+    }
+    await this._push(new LLMTextFrame({ text: "Hello there." }), "LLM#0");
+    if (aggregation) {
+      this._wait(aggregation);
+      await this._push(
+        new MetricsFrame({
+          data: [new TextAggregationMetricsData({ processor: "TTS#0", value: aggregation })],
+        }),
+      );
+    }
+    this._wait(0.15);
+    await this._push(ttsAudio(), "TTS#0");
+    this._wait(0.01);
+    await this._push(new BotStartedSpeakingFrame(), "Transport#0");
+    this.spokeAt = this.clock;
+    await this._settle();
+    return this.lastBreakdown;
   }
 
   get lastBreakdown(): LatencyBreakdownType {
@@ -1122,92 +1167,6 @@ interface CycleOptions {
   aggregation?: number;
 }
 
-/**
- * Drive one turn of the given shape and return its breakdown.
- *
- * `TestLatencyContributionInvariants._cycle` upstream; a free function so
- * `TestObserverEdges` can drive it on its own driver, as upstream does.
- */
-async function _cycle(
-  self: _CycleDriver,
-  options: CycleOptions = {},
-): Promise<LatencyBreakdownType> {
-  const filtered = options.filtered ?? true;
-  const holds = options.holds ?? 0;
-  const tools = options.tools ?? "none";
-  const aggregation = options.aggregation ?? 0.0;
-
-  self.silenceAt = self.clock - 0.2;
-  await self._push(new VADUserStoppedSpeakingFrame({ stopSecs: 0.2, timestamp: self.clock }));
-  self._wait(0.1);
-  await self._push(new TranscriptionFrame({ userId: "u", text: "hello", timestamp: "" }), "STT#0");
-  self._wait(0.05);
-
-  const inference = async () => {
-    await self._push(new LLMFullResponseStartFrame(), "LLM#0");
-    self._wait(0.3);
-    await self._push(
-      new MetricsFrame({ data: [new TTFBMetricsData({ processor: "LLM#0", value: 0.3 })] }),
-    );
-  };
-
-  for (let i = 0; i < holds; i++) {
-    await inference();
-    self._wait(0.02);
-    await self._push(new LLMMarkerFrame({ marker: "◐" }));
-    self._wait(1.0);
-  }
-
-  if (tools !== "none") {
-    await inference();
-    self._wait(0.05);
-    const names = tools === "one" ? ["get_weather"] : ["get_weather", "get_food"];
-    for (const [index, name] of names.entries()) {
-      await self._push(
-        new FunctionCallInProgressFrame({
-          functionName: name,
-          toolCallId: String(index),
-          arguments: {},
-          cancelOnInterruption: false,
-        }),
-      );
-    }
-    self._wait(0.2);
-    for (const [index, name] of names.entries()) {
-      await self._push(
-        new FunctionCallResultFrame({
-          functionName: name,
-          toolCallId: String(index),
-          arguments: {},
-          result: {},
-        }),
-      );
-    }
-  }
-
-  await inference();
-  if (filtered) {
-    await self._push(new LLMMarkerFrame({ marker: "●", appendToContextImmediately: false }));
-    self._wait(0.03);
-  }
-  await self._push(new LLMTextFrame({ text: "Hello there." }), "LLM#0");
-  if (aggregation) {
-    self._wait(aggregation);
-    await self._push(
-      new MetricsFrame({
-        data: [new TextAggregationMetricsData({ processor: "TTS#0", value: aggregation })],
-      }),
-    );
-  }
-  self._wait(0.15);
-  await self._push(ttsAudio(), "TTS#0");
-  self._wait(0.01);
-  await self._push(new BotStartedSpeakingFrame(), "Transport#0");
-  self.spokeAt = self.clock;
-  await self._settle();
-  return self.lastBreakdown;
-}
-
 describe("TestLatencyContributionInvariants", () => {
   // Properties that hold for any shape of turn.
   //
@@ -1266,7 +1225,7 @@ describe("TestLatencyContributionInvariants", () => {
           for (const aggregation of [0.0, 0.06]) {
             // subTest(filtered, holds, tools, aggregation)
             await self._observe();
-            const breakdown = await _cycle(self, { filtered, holds, tools, aggregation });
+            const breakdown = await self._cycle({ filtered, holds, tools, aggregation });
             _assertInvariants(breakdown);
           }
         }
@@ -1450,9 +1409,9 @@ describe("TestObserverEdges", () => {
 
   test("test_one_cycle_does_not_reach_the_next", async () => {
     // Back to back turns are measured independently.
-    const first = await _cycle(self, { holds: 1 });
+    const first = await self._cycle({ holds: 1 });
     const firstTotal = first.contributions.reduce((s, c) => s + c.durationSecs, 0);
-    const second = await _cycle(self);
+    const second = await self._cycle();
     const secondTotal = second.contributions.reduce((s, c) => s + c.durationSecs, 0);
 
     expect(secondTotal).toBeCloseTo(self.spokeAt - self.silenceAt, 6);
@@ -1460,6 +1419,22 @@ describe("TestObserverEdges", () => {
     expect(second.contributions.map((c) => c.label)).not.toContain("waiting for user");
   });
 });
+
+/** Reports a half second time to first byte for every text frame. */
+class TTFBReporter extends FrameProcessor {
+  override canGenerateMetrics(): boolean {
+    return true;
+  }
+
+  override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+    await super.processFrame(frame, direction);
+    if (frame instanceof TextFrame) {
+      await this.startTtfbMetrics({ startTime: 100.0 });
+      await this.stopTtfbMetrics({ endTime: 100.5 });
+    }
+    await this.pushFrame(frame, direction);
+  }
+}
 
 describe("TestFrameContracts", () => {
   // What the observer assumes about the frames other components push.
@@ -1476,17 +1451,13 @@ describe("TestFrameContracts", () => {
     ).toBe(false);
   });
 
-  /** Run one response through the turn completion protocol. */
+  /** Run one response through the turn completion extension. */
   async function _markersPushedFor(text: string): Promise<LLMMarkerFrame[]> {
-    const processor = new _MarkerProcessor();
-    // An incomplete verdict arms a timeout, which needs somewhere to run.
-    await processor.setup(frameProcessorSetup(new TaskManager()));
-    const pushed: Frame[] = [];
-    (processor as Loose).pushFrame = mock(async (f: Frame, ..._args: unknown[]) => {
-      pushed.push(f);
-    });
-
-    await processor._pushTurnText(text);
+    const extension = new LLMTurnCompletionLLMExtension();
+    const pushed = await extension.filterPushFrame(
+      new LLMTextFrame({ text }),
+      FrameDirection.DOWNSTREAM,
+    );
     return pushed.filter((f): f is LLMMarkerFrame => f instanceof LLMMarkerFrame);
   }
 
@@ -1501,9 +1472,17 @@ describe("TestFrameContracts", () => {
     expect(complete[0]!.appendToContextImmediately).toBe(false);
   });
 
-  test("test_a_metric_names_the_processor_that_reported_it", () => {
+  test("test_a_metric_names_the_processor_that_reported_it", async () => {
     // Which is how an inference is matched to the request that opened it.
-    const processor = new IdentityFilter({ name: "LLMService#7" });
-    expect((processor as Loose)._metrics._processorName()).toEqual(processor.name);
+    const processor = new TTFBReporter({ name: "LLMService#7" });
+    const [down] = await runTest(processor, {
+      framesToSend: [new TextFrame({ text: "hello" })],
+      pipelineParams: new PipelineParams({ enableMetrics: true }),
+    });
+    const metrics = down
+      .filter((f): f is MetricsFrame => f instanceof MetricsFrame)
+      .flatMap((f) => f.data);
+    const ttfb = metrics.filter((d) => d instanceof TTFBMetricsData && d.value === 0.5);
+    expect(ttfb.map((d) => d.processor)).toEqual([processor.name]);
   });
 });

@@ -111,18 +111,15 @@ describe("TestTwilioDeserializeRobustness", () => {
   });
 
   test("test_malformed_json_is_ignored_not_raised", async () => {
-    const frame = await serializer.deserialize("not json");
-    expect(frame).toBeNull();
+    expect(await serializer.deserialize("not json")).toEqual([]);
   });
 
   test("test_media_event_missing_payload_is_ignored_not_raised", async () => {
-    const frame = await serializer.deserialize(JSON.stringify({ event: "media", media: {} }));
-    expect(frame).toBeNull();
+    expect(await serializer.deserialize(JSON.stringify({ event: "media", media: {} }))).toEqual([]);
   });
 
   test("test_message_missing_event_key_is_ignored_not_raised", async () => {
-    const frame = await serializer.deserialize(JSON.stringify({ foo: "bar" }));
-    expect(frame).toBeNull();
+    expect(await serializer.deserialize(JSON.stringify({ foo: "bar" }))).toEqual([]);
   });
 });
 

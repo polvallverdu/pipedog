@@ -37,8 +37,6 @@ import {
   InputTransportMessageFrame,
   InterruptionFrame,
   OutputAudioRawFrame,
-  type OutputTransportMessageFrame,
-  type OutputTransportMessageUrgentFrame,
   type StartFrame,
 } from "@pipedog/core/frames/frames";
 import type {
@@ -60,9 +58,9 @@ import {
   isOriginAllowed,
 } from "@pipedog/core/utils/security/allowed_origins";
 
-import { WebSocketState, type WebsocketReceiveMessage } from "./socket.ts";
+import { WebSocketDisconnect, WebSocketState, type WebsocketReceiveMessage } from "./socket.ts";
 
-export { WebSocketState } from "./socket.ts";
+export { WebSocketDisconnect, WebSocketState } from "./socket.ts";
 
 function errorName(e: unknown): string {
   return e instanceof Error ? e.constructor.name : typeof e;
@@ -306,7 +304,11 @@ export class FastAPIWebsocketClient {
       return;
     }
 
-    if (this.isConnected && !this.isClosing) {
+    if (
+      this.isConnected &&
+      !this.isClosing &&
+      this._websocket.applicationState !== WebSocketState.DISCONNECTED
+    ) {
       this._closing = true;
       this._closeTask = createTask(() => this._websocket.close(), "fastapi-ws-close");
       this._closeTask.addDoneCallback((task) => this._onCloseDone(task));
@@ -323,15 +325,24 @@ export class FastAPIWebsocketClient {
    * Log the outcome of the WebSocket close task.
    *
    * Runs whether the close completed within `wsCloseTimeout` or afterwards,
-   * so an error raised by a slow close is still surfaced.
+   * so an error raised by a slow close is still surfaced. A
+   * `WebSocketDisconnect` means the peer had already gone (the ASGI server
+   * raised an `OSError` on the close send), so it is expected and logged at
+   * DEBUG.
    */
   protected _onCloseDone(task: Task<void>): void {
     if (task.cancelled()) {
       return;
     }
     const e = task.exception();
-    if (e !== undefined) {
-      logger.error(`${this} exception while closing the websocket: ${e}`);
+    if (e instanceof WebSocketDisconnect) {
+      logger.debug(
+        `${this} peer already disconnected while closing the websocket: ${errorName(e)} (code=${e.code})`,
+      );
+    } else if (e !== undefined) {
+      logger.error(
+        `${this} exception while closing the websocket: ${errorName(e)} (${e instanceof Error ? e.message : String(e)})`,
+      );
     }
   }
 
@@ -507,18 +518,14 @@ export class FastAPIWebsocketInputTransport extends BaseInputTransport {
           continue;
         }
 
-        const frame = await this._params.serializer.deserialize(message);
-
-        if (!frame) {
-          continue;
-        }
-
-        if (frame instanceof InputAudioRawFrame) {
-          await this.pushAudioFrame(frame);
-        } else if (frame instanceof InputTransportMessageFrame) {
-          await this.broadcastFrame(InputTransportMessageFrame, { message: frame.message });
-        } else {
-          await this.pushFrame(frame);
+        for (const frame of await this._params.serializer.deserialize(message)) {
+          if (frame instanceof InputAudioRawFrame) {
+            await this.pushAudioFrame(frame);
+          } else if (frame instanceof InputTransportMessageFrame) {
+            await this.broadcastFrame(InputTransportMessageFrame, { message: frame.message });
+          } else {
+            await this.pushFrame(frame);
+          }
         }
       }
     } catch (e) {
@@ -551,7 +558,7 @@ export class FastAPIWebsocketOutputTransport extends BaseOutputTransport {
   protected _client: FastAPIWebsocketClient;
   declare protected _params: FastAPIWebsocketParams;
 
-  // write_audio_frame() is called quickly, as soon as we get audio
+  // writeFrame() is called quickly, as soon as we get audio
   // (e.g. from the TTS), and since this is just a network connection we
   // would be sending it to quickly. Instead, we want to block to emulate
   // an audio device, this is what the send interval is. It will be
@@ -596,7 +603,8 @@ export class FastAPIWebsocketOutputTransport extends BaseOutputTransport {
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
 
-    this._sendInterval = this.audioChunkSize / this.sampleRate / 2;
+    const bytesPerSecond = this.sampleRate * this._params.audioOutChannels * 2;
+    this._sendInterval = this.audioChunkSize / bytesPerSecond;
 
     await this._client.setup(setup);
 
@@ -623,7 +631,7 @@ export class FastAPIWebsocketOutputTransport extends BaseOutputTransport {
    */
   override async stop(frame: EndFrame): Promise<void> {
     await super.stop(frame);
-    await this._writeFrame(frame);
+    await this._sendFrame(frame);
     await this._client.disconnect();
   }
 
@@ -634,7 +642,7 @@ export class FastAPIWebsocketOutputTransport extends BaseOutputTransport {
    */
   override async cancel(frame: CancelFrame): Promise<void> {
     await super.cancel(frame);
-    await this._writeFrame(frame);
+    await this._sendFrame(frame);
     await this._client.disconnect();
   }
 
@@ -660,20 +668,28 @@ export class FastAPIWebsocketOutputTransport extends BaseOutputTransport {
         this._audioSendBuffer = new Uint8Array(0);
       }
 
-      await this._writeFrame(frame);
+      await this._sendFrame(frame);
       this._nextSendTime = 0;
     }
   }
 
   /**
-   * Send a transport message frame.
+   * Write a frame to the WebSocket through the serializer.
    *
-   * @param frame The transport message frame to send.
+   * Audio is paced as if played by an audio device; any other frame is
+   * handed to the serializer as it arrives.
+   *
+   * @param frame The frame to write.
+   * @returns Whether the transport took the frame.
    */
-  override async sendMessage(
-    frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame,
-  ): Promise<void> {
-    await this._writeFrame(frame);
+  override async writeFrame(frame: Frame): Promise<boolean> {
+    let written: boolean;
+    if (frame instanceof OutputAudioRawFrame) {
+      written = await this._writeAudioFrame(frame);
+    } else {
+      written = await this._sendFrame(frame);
+    }
+    return written;
   }
 
   /**
@@ -682,7 +698,7 @@ export class FastAPIWebsocketOutputTransport extends BaseOutputTransport {
    * @param frame The output audio frame to write.
    * @returns True if the audio frame was written successfully, false otherwise.
    */
-  override async writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
+  protected async _writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
     if (this._client.isClosing || !this._client.isConnected) {
       return false;
     }
@@ -701,7 +717,7 @@ export class FastAPIWebsocketOutputTransport extends BaseOutputTransport {
       });
     }
 
-    if (!(await this._writeFrame(out))) {
+    if (!(await this._sendFrame(out))) {
       return false;
     }
 
@@ -717,7 +733,7 @@ export class FastAPIWebsocketOutputTransport extends BaseOutputTransport {
    * @returns Whether the transport took the frame. A serializer that emits no
    *   payload has still taken it; see `FrameSerializer.serialize`.
    */
-  protected async _writeFrame(frame: Frame): Promise<boolean> {
+  protected async _sendFrame(frame: Frame): Promise<boolean> {
     if (this._client.isClosing || !this._client.isConnected) {
       return false;
     }
@@ -728,29 +744,8 @@ export class FastAPIWebsocketOutputTransport extends BaseOutputTransport {
 
     let success = true;
     try {
-      const payload = await this._params.serializer.serialize(frame);
-      if (payload !== null && payload.length > 0) {
-        // Optional protocol-level audio packetization:
-        // If a downstream WebSocket media endpoint requires fixed-size PCM frames,
-        // configure params.fixedAudioPacketSize (e.g. 640 for 20ms @ 16kHz PCM16 mono).
-        const packetBytes = this._params.fixedAudioPacketSize;
-
-        if (packetBytes && payload instanceof Uint8Array) {
-          const buffer = new Uint8Array(this._audioSendBuffer.length + payload.length);
-          buffer.set(this._audioSendBuffer, 0);
-          buffer.set(payload, this._audioSendBuffer.length);
-          this._audioSendBuffer = buffer;
-
-          // Send only full frames; keep remainder for the next call.
-          while (this._audioSendBuffer.length >= packetBytes) {
-            const chunk = this._audioSendBuffer.slice(0, packetBytes);
-            this._audioSendBuffer = this._audioSendBuffer.slice(packetBytes);
-            await this._client.send(chunk);
-          }
-          return true;
-        }
-
-        await this._client.send(payload);
+      for (const payload of await this._params.serializer.serialize(frame)) {
+        await this._sendPayload(payload);
       }
     } catch (e) {
       rethrowIfCancelled(e);
@@ -761,8 +756,35 @@ export class FastAPIWebsocketOutputTransport extends BaseOutputTransport {
     return success;
   }
 
+  /** Send one serialized payload, in fixed-size packets if configured. */
+  protected async _sendPayload(payload: string | Uint8Array): Promise<void> {
+    // Optional protocol-level audio packetization:
+    // If a downstream WebSocket media endpoint requires fixed-size PCM frames,
+    // configure params.fixedAudioPacketSize (e.g. 640 for 20ms @ 16kHz PCM16 mono).
+    const packetBytes = this._params.fixedAudioPacketSize;
+
+    if (packetBytes && payload instanceof Uint8Array) {
+      const buffer = new Uint8Array(this._audioSendBuffer.length + payload.length);
+      buffer.set(this._audioSendBuffer, 0);
+      buffer.set(payload, this._audioSendBuffer.length);
+      this._audioSendBuffer = buffer;
+
+      // Send only full frames; keep remainder for the next call.
+      while (this._audioSendBuffer.length >= packetBytes) {
+        const chunk = this._audioSendBuffer.slice(0, packetBytes);
+        this._audioSendBuffer = this._audioSendBuffer.slice(packetBytes);
+        await this._client.send(chunk);
+      }
+    } else {
+      await this._client.send(payload);
+    }
+  }
+
   /** Simulate audio playback timing with appropriate delays. */
   protected async _writeAudioSleep(): Promise<void> {
+    if (this._params.audioOutSkipPacing) {
+      return;
+    }
     // Simulate a clock.
     const currentTime = monotonic();
     const sleepDuration = Math.max(0, this._nextSendTime - currentTime);
@@ -858,6 +880,11 @@ export class FastAPIWebsocketTransport extends BaseTransport {
     this._registerEventHandler("on_client_connected");
     this._registerEventHandler("on_client_disconnected");
     this._registerEventHandler("on_session_timeout");
+  }
+
+  /** The frame serializer the transport encodes and decodes messages with. */
+  get serializer(): FrameSerializer | null {
+    return this._params.serializer;
   }
 
   /**

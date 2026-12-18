@@ -9,16 +9,15 @@
  *
  * `pipedog init` initializes a new pipedog project, then routes you to a build method:
  *
- * - `AGENTS.md`: the coding-agent guide (read natively by most coding agents).
- * - `CLAUDE.md`: a one-line `@AGENTS.md` import so Claude Code loads it too.
+ * - `AGENTS.md`: the coding-agent guide (read natively by Claude Code, Codex, and most other
+ *   coding agents).
  * - `GETTING_STARTED.md`: for the *developer*: how to drive the agent well (the docs MCP
  *   server, how to write the first prompt, what to expect in a session). Deliberately not in
- *   CLAUDE.md/AGENTS.md: those cost agent context every session, and this guidance is for the
- *   human. Written only on the coding-agent path: it's onboarding for commissioning a build, so
+ *   AGENTS.md: that costs agent context every session, and this guidance is for the human. Written only on the coding-agent path: it's onboarding for commissioning a build, so
  *   it doesn't fit a project that's already been scaffolded (where the README is the
  *   start-here).
  *
- * `init` is also the scaffolder. After writing AGENTS.md + CLAUDE.md it either:
+ * `init` is also the scaffolder. After writing AGENTS.md it either:
  *
  * - builds the project from flags or a config file when any scaffold option is given
  *   (`pipedog init . --bot-type web -t smallwebrtc ...`): the non-interactive path coding agents
@@ -63,7 +62,6 @@ import {
 import { readAsset, VERSION } from "./templates/assets.ts";
 
 const AGENTS_FILE = "AGENTS.md";
-const CLAUDE_FILE = "CLAUDE.md";
 const GETTING_STARTED_FILE = "GETTING_STARTED.md";
 
 /** Fixed destination for `pipedog init quickstart`. */
@@ -76,9 +74,9 @@ export const INIT_HELP = `Usage: pipedog init [OPTIONS] [TARGET]
 
 Initialize a new pipedog project, and optionally scaffold it.
 
-Writes the coding-agent guide (AGENTS.md, CLAUDE.md) and registers the docs MCP server. Pass
-scaffold options (or --config) to also build a runnable bot in place; with none, init asks how
-you want to build.
+Writes the coding-agent guide (AGENTS.md) and registers the docs MCP server. Pass scaffold
+options (or --config) to also build a runnable bot in place; with none, init asks how you want
+to build.
 
 Arguments:
   TARGET  Project directory: initialized, and scaffolded in place when scaffold options are
@@ -86,7 +84,7 @@ Arguments:
           the canned bot.
 
 Options:
-  --overwrite-guide                 Overwrite existing guide files (${AGENTS_FILE}, ${CLAUDE_FILE},
+  --overwrite-guide                 Overwrite existing guide files (${AGENTS_FILE},
                                     ${GETTING_STARTED_FILE}) and a differing MCP entry. By default
                                     existing files are kept.
   --mcp / --no-mcp                  Register the pipedog docs MCP server (@pipedog/mcp) in the
@@ -106,7 +104,7 @@ Scaffold options:
       --llm <service>               LLM service (cascade mode)
       --tts <service>               TTS service (cascade mode)
       --realtime <service>          Realtime service (realtime mode)
-      --video <service>             Video avatar service
+      --video <service>             Video avatar service (SmallWebRTC or LiveKit)
       --client-framework <name>     Client framework: 'vanilla' or 'none'
       --client-server <name>        Client dev server: 'vite'
       --runtime <runtime>           'bun' (default) or 'node'
@@ -115,11 +113,12 @@ Scaffold options:
 Scaffold features (each has a --no-<feature> form):
       --recording                   Enable recording
       --transcription               Enable transcription
-      --video-input                 Enable video input
-      --video-output                Enable video output
+      --video-input                 Enable video input (SmallWebRTC or LiveKit)
+      --video-output                Enable video output (SmallWebRTC or LiveKit)
       --observability               Enable OpenTelemetry tracing
-      --eval                        Add an 'eval' transport so \`pipedog eval\` can drive the bot
-                                    for behavioral evals. Off by default.
+      --eval                        Add starter eval scenarios and the \`pipedog eval\` tooling
+                                    for behavioral evals. On by default; --no-eval leaves them
+                                    out.
       --dockerfile                  Generate a Dockerfile
 
 Examples:
@@ -174,6 +173,8 @@ const INIT_OPTIONS = {
   config: { type: "string", short: "c" },
   "daily-pstn-mode": { type: "string" },
   "twilio-daily-sip-mode": { type: "string" },
+  "sip-mode": { type: "string" },
+  "min-agents": { type: "string" },
   ...Object.fromEntries(
     TOGGLES.flatMap((name) => [
       [name, { type: "boolean" }],
@@ -255,6 +256,17 @@ export function parseInitArgs(argv: readonly string[]): InitArgs {
   if (str("daily-pstn-mode") !== undefined) unsupported.dailyPstnMode = str("daily-pstn-mode");
   if (str("twilio-daily-sip-mode") !== undefined) {
     unsupported.twilioDailySipMode = str("twilio-daily-sip-mode");
+  }
+  if (str("sip-mode") !== undefined) unsupported.sipMode = str("sip-mode");
+  // typer's `--min-agents` is an int defaulting to 0: only a positive number asks for anything.
+  const minAgents = str("min-agents");
+  if (minAgents !== undefined) {
+    if (!/^-?\d+$/.test(minAgents)) {
+      throw new UsageError(
+        `Invalid value for '--min-agents': '${minAgents}' is not a valid integer.`,
+      );
+    }
+    if (Number(minAgents) !== 0) unsupported.minAgents = Number(minAgents);
   }
   if (flag("deploy-to-cloud") === true) unsupported.deployToCloud = true;
   if (flag("enable-krisp") === true) unsupported.enableKrisp = true;
@@ -339,10 +351,9 @@ export function stampedVersion(text: string): string | null {
 /**
  * Write one guide file under the uniform preserve-by-default rule.
  *
- * Absent: write it. Present: keep it (never clobber silently) unless `overwrite`. `stamped`
- * appends the provenance footer, so the file can be recognized and version-checked on a later
- * run; pass it for pipedog-owned guides (AGENTS.md, GETTING_STARTED.md), not the trivial
- * `@AGENTS.md` pointer in CLAUDE.md.
+ * Absent: write it. Present: keep it (never clobber silently) unless `overwrite`. The written
+ * file ends with a provenance footer, so it can be recognized and version-checked on a later
+ * run.
  *
  * Prints a per-file line and returns a status that the caller folds into a single refresh
  * summary.
@@ -350,11 +361,11 @@ export function stampedVersion(text: string): string | null {
 export function writeGuideFile(
   path: string,
   content: string,
-  options: { stamped: boolean; overwrite: boolean; io: Io; version?: string },
+  options: { overwrite: boolean; io: Io; version?: string },
 ): GuideStatus {
   const { io } = options;
   const version = options.version ?? VERSION;
-  const body = options.stamped ? content + guideFooter(version) : content;
+  const body = content + guideFooter(version);
 
   if (!existsSync(path)) {
     writeFileSync(path, body, "utf8");
@@ -375,7 +386,7 @@ export function writeGuideFile(
     io.out(`• Kept ${path} (written by @pipedog/cli ${stamped})`);
     return "kept-stale";
   }
-  if (options.stamped && stamped === null) {
+  if (stamped === null) {
     io.out(`• Kept ${path} (your own file)`);
     return "kept";
   }
@@ -406,12 +417,10 @@ function fail(io: Io, message: string): never {
 }
 
 /**
- * Write the core agent guide, AGENTS.md and CLAUDE.md, into a directory.
+ * Write the core agent guide, AGENTS.md, into a directory.
  *
- * Wanted on *every* path (coding agent, scaffold-now, quickstart), so they're written upfront.
- * Both follow the uniform rule (`writeGuideFile`): an existing file is kept unless `overwrite`.
- * AGENTS.md carries a provenance footer (so a re-run can spot a stale guide); CLAUDE.md is the
- * trivial `@AGENTS.md` pointer and is left unstamped.
+ * Wanted on *every* path (coding agent, scaffold-now, quickstart), so it's written upfront. It
+ * follows the uniform rule (`writeGuideFile`): an existing file is kept unless `overwrite`.
  *
  * Returns the per-file statuses so the caller can follow up: a passive refresh nudge, or an
  * interactive offer to refresh. The developer guide (`GETTING_STARTED.md`) is written
@@ -425,10 +434,8 @@ export function writeAgentGuide(
   deps: InitDeps,
 ): GuideStatus[] {
   let agents: string;
-  let claude: string;
   try {
     agents = readAsset(`agent_templates/${AGENTS_FILE}`);
-    claude = readAsset(`agent_templates/${CLAUDE_FILE}`);
   } catch (e) {
     // Bundled data missing: a packaging regression.
     return fail(deps.io, `bundled agent guide not found: ${e instanceof Error ? e.message : e}`);
@@ -436,10 +443,7 @@ export function writeAgentGuide(
   try {
     mkdirSync(targetDir, { recursive: true });
     const common = { overwrite, io: deps.io, ...(deps.version ? { version: deps.version } : {}) };
-    return [
-      writeGuideFile(join(targetDir, AGENTS_FILE), agents, { ...common, stamped: true }),
-      writeGuideFile(join(targetDir, CLAUDE_FILE), claude, { ...common, stamped: false }),
-    ];
+    return [writeGuideFile(join(targetDir, AGENTS_FILE), agents, common)];
   } catch (e) {
     return fail(deps.io, `writing files: ${e instanceof Error ? e.message : e}`);
   }
@@ -465,7 +469,6 @@ export function writeDeveloperGuide(targetDir: string, overwrite: boolean, deps:
   try {
     mkdirSync(targetDir, { recursive: true });
     writeGuideFile(join(targetDir, GETTING_STARTED_FILE), src, {
-      stamped: true,
       overwrite,
       io: deps.io,
       ...(deps.version ? { version: deps.version } : {}),
@@ -577,8 +580,8 @@ async function routeBuildMethod(
   }
 
   // Scaffold now: run the wizard in place. The scaffold lands in the same directory that already
-  // holds AGENTS.md/CLAUDE.md (in-place mode preserves CLAUDE.md), and its README carries the
-  // start-here guidance, so no GETTING_STARTED.md here.
+  // holds AGENTS.md, and its README carries the start-here guidance, so no GETTING_STARTED.md
+  // here.
   try {
     await scaffoldInteractive(targetDir, basename(resolve(targetDir)), true, { ...deps, prompter });
     if (args.mcp)
@@ -615,7 +618,7 @@ function handleScaffoldError(e: unknown, io: Io): never {
  */
 async function initQuickstart(args: InitArgs, deps: InitDeps): Promise<void> {
   const targetDir = resolve(deps.io.cwd, QUICKSTART_DIR);
-  // AGENTS.md + CLAUDE.md only: writeAgentGuide never writes GETTING_STARTED.md. Quickstart is a
+  // AGENTS.md only: writeAgentGuide never writes GETTING_STARTED.md. Quickstart is a
   // fixed, non-interactive preset, so a stale guide just gets the nudge.
   printRefreshSummary(writeAgentGuide(targetDir, args.overwriteGuide, deps), deps.io);
   try {

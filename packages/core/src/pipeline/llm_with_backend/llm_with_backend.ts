@@ -12,12 +12,13 @@
 import type { Task } from "@pipedog/asyncio";
 import type { FunctionSchema } from "../../adapters/llm/schemas/function_schema.ts";
 import type { FrameProcessorSetup } from "../../processors/frame_processor.ts";
-import type { FunctionCallHandler, LLMService } from "../../services/llm_service.ts";
+import type { LLMService } from "../../services/llm_service.ts";
 import { logger } from "../../utils/logger.ts";
 import { BackendLLMWorker } from "../../workers/llm/backend_llm_worker.ts";
 import { Pipeline } from "../pipeline.ts";
 import type { PipelineWorker } from "../worker.ts";
 import { BackendConnector, ConnectorContext } from "./connector.ts";
+import { BackendPairingLLMExtension } from "./llm_extension.ts";
 import type { PredictiveDelegation } from "./predictive_delegation.ts";
 
 type AnyLLMService = LLMService<any>;
@@ -132,16 +133,12 @@ export class LLMWithBackend extends Pipeline {
         );
       }
     }
-    const instruction = connector.frontendInstruction;
-    if (instruction) {
-      frontend.appendSystemInstruction(instruction);
-    }
-    for (const tool of connector.tools) {
-      frontend.registerFunction(tool.name, tool.handler as FunctionCallHandler, {
-        cancelOnInterruption: false,
-      });
-      frontend.getLlmAdapter().builtinTools[tool.name] = tool;
-    }
+    frontend.addExtension(
+      new BackendPairingLLMExtension({
+        instruction: connector.frontendInstruction,
+        tools: connector.tools,
+      }),
+    );
     if (predictiveDelegation !== null) {
       predictiveDelegation._bind(frontend, connector);
       super([predictiveDelegation, frontend]);

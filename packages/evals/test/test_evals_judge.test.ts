@@ -4,7 +4,7 @@
 //
 // Ported from pipecat: tests/test_evals_judge.py
 
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 
 import {
   BaseClassifier,
@@ -19,14 +19,13 @@ import {
 import { LLMClassifier } from "@pipedog/core/classifiers/llm/classifier";
 import type { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
 import type { LLMService } from "@pipedog/core/services/llm_service";
-
 import {
-  _Explainer,
   EvalJudge,
   type EvalJudgeOptions,
   EXPLAIN_SYSTEM_INSTRUCTION,
   JudgeVerdict,
 } from "../src/judge.ts";
+import * as realServices from "../src/services.ts";
 
 const REPLY_OPTIONS = ["yes", "no", "continue"] as const;
 const TURN_OPTIONS = ["meets", "fails", "not_applicable"] as const;
@@ -156,100 +155,108 @@ function _judge(
   ];
 }
 
-/** The turn verdicts a run asks the explainer about, by turn number. */
-function _asked(...turns: number[]): Map<number, JudgeVerdict> {
-  return new Map(
-    turns.map((turn) => [turn, new JudgeVerdict({ verdict: "no", reason: "", rawResponse: "" })]),
-  );
-}
-
 /** The explainer a judge holds (protected in the port). */
-function explainerOf(judge: EvalJudge): _Explainer | null {
-  return (judge as unknown as { _explainer: _Explainer | null })._explainer;
+function explainerOf(judge: EvalJudge): unknown {
+  return (judge as unknown as { _explainer: unknown })._explainer;
 }
+void explainerOf;
 
-describe("TestParseRunReasons", () => {
-  test("test_the_goals_reason_and_each_asked_turns", () => {
-    const out = _Explainer._parseRunReasons(
-      '{"goal": "Berlin was named.", ' +
-        '"turns": {"Politeness": {"2": "curt"}, "brevity": {"1": "short"}}}',
-      new Map([
-        ["politeness", _asked(2)],
-        ["brevity", _asked(1)],
-      ]),
+// The reasons a verdict carries when the explainer gives none: its probabilities.
+const GOAL_PROBABILITIES = "P(yes)=0.90";
+const TURN_PROBABILITIES = "P(meets)=0.90, P(fails)=0.10, P(not_applicable)=0.00";
+
+/** How the explainer's answer for a run becomes the reasons of its verdicts. */
+describe("TestRunReasons", () => {
+  /** A two-turn run's goal reason and turn reasons, every verdict explained by `answers`. */
+  const _reasons = async (
+    criteria: string[],
+    ...answers: string[]
+  ): Promise<[string, Record<string, string[]>]> => {
+    const llm = new _FakeLLMService(answers);
+    const [judge] = _judge(
+      (state, questions) =>
+        !("latest_bot_reply" in state)
+          ? { answer: new YesNoResult({ probability: 0.9 }) }
+          : Object.fromEntries(Object.keys(questions).map((name) => [name, _turn(0.9)])),
+      llm,
+      { explainBelow: 2 },
     );
-    expect(out.goal).toEqual("Berlin was named.");
-    expect(out.turns).toEqual(
-      new Map([
-        ["politeness", new Map([[2, "curt"]])],
-        ["brevity", new Map([[1, "short"]])],
-      ]),
+    judge.addUserMessage("Book a table.");
+    judge.addAssistantMessage("Sure.");
+    judge.addUserMessage("Thanks.");
+    judge.addAssistantMessage("Bye.");
+    const verdicts = await judge.evaluateRun(
+      Object.fromEntries(criteria.map((name) => [name, "is fine"])),
+      "booked",
     );
+    const turns = Object.fromEntries(
+      Object.entries(verdicts.turns).map(([name, byTurn]) => [name, byTurn.map((v) => v.reason)]),
+    );
+    return [verdicts.goal.reason, turns];
+  };
+
+  test("test_the_goals_reason_and_each_asked_turns", async () => {
+    const reasons = await _reasons(
+      ["politeness", "brevity"],
+      '{"goal": "Berlin was named.", "turns": {"Politeness": {"1": "warm", "2": "curt"}, ' +
+        '"brevity": {"1": "short", "2": "long"}}}',
+    );
+    expect(reasons).toEqual([
+      "Berlin was named.",
+      { politeness: ["warm", "curt"], brevity: ["short", "long"] },
+    ]);
   });
 
-  test("test_a_turn_is_the_number_in_its_key", () => {
-    const out = _Explainer._parseRunReasons(
-      '{"turns": {"politeness": {"bot turn 1": "warm", "Turn 2": "curt"}}}',
-      new Map([["politeness", _asked(1, 2)]]),
+  test("test_a_turn_is_the_number_in_its_key", async () => {
+    const reasons = await _reasons(
+      ["politeness"],
+      '{"goal": "booked", "turns": {"politeness": {"bot turn 1": "warm", "Turn 2": "curt"}}}',
     );
-    expect(out.turns).toEqual(
-      new Map([
-        [
-          "politeness",
-          new Map([
-            [1, "warm"],
-            [2, "curt"],
-          ]),
-        ],
-      ]),
-    );
+    expect(reasons).toEqual(["booked", { politeness: ["warm", "curt"] }]);
   });
 
-  test("test_a_reason_not_given_is_empty", () => {
-    const out = _Explainer._parseRunReasons(
+  test("test_a_reason_not_given_leaves_the_probabilities", async () => {
+    const reasons = await _reasons(
+      ["politeness"],
       '```json\n{"turns": {"politeness": {"1": "warm"}}}\n```',
-      new Map([["politeness", _asked(1, 2)]]),
+      "no json here",
     );
-    expect(out.goal).toEqual("");
-    expect(out.turns).toEqual(
-      new Map([
-        [
-          "politeness",
-          new Map([
-            [1, "warm"],
-            [2, ""],
-          ]),
-        ],
-      ]),
-    );
+    expect(reasons).toEqual([GOAL_PROBABILITIES, { politeness: ["warm", TURN_PROBABILITIES] }]);
   });
 
-  test("test_no_json_gives_no_reasons", () => {
-    const out = _Explainer._parseRunReasons("no json here", new Map([["politeness", _asked(1)]]));
-    expect([out.goal, out.turns]).toEqual(["", new Map([["politeness", new Map([[1, ""]])]])]);
+  test("test_no_json_gives_no_reasons", async () => {
+    const reasons = await _reasons(["politeness"], "no json here", "no json here");
+    expect(reasons).toEqual([
+      GOAL_PROBABILITIES,
+      { politeness: [TURN_PROBABILITIES, TURN_PROBABILITIES] },
+    ]);
   });
 });
 
-describe("TestParseReason", () => {
-  test("test_the_json_reason", () => {
-    expect(_Explainer._parseReason('{"reason": "It mentions weather."}')).toEqual(
-      "It mentions weather.",
-    );
+/** How the explainer's answer for a reply becomes the verdict's reason. */
+describe("TestReplyReason", () => {
+  const _reason = async (answer: string): Promise<string> => {
+    const llm = new _FakeLLMService([answer]);
+    const [judge] = _judge([{ verdict: _choice("no") }], llm);
+    judge.addAssistantMessage("Hello.");
+    return (await judge.evaluate("mentions weather")).reason;
+  };
+
+  test("test_the_json_reason", async () => {
+    expect(await _reason('{"reason": "It mentions weather."}')).toEqual("It mentions weather.");
   });
 
-  test("test_fenced_or_surrounded_json", () => {
+  test("test_fenced_or_surrounded_json", async () => {
     for (const response of [
       '```json\n{"reason": "ok"}\n```',
       'Sure: {"reason": "ok"}\n\nLet me know if you need more!',
     ]) {
-      expect(_Explainer._parseReason(response)).toEqual("ok");
+      expect(await _reason(response)).toEqual("ok");
     }
   });
 
-  test("test_a_plain_answer_is_the_reason", () => {
-    expect(_Explainer._parseReason("  It never mentions rain.\n")).toEqual(
-      "It never mentions rain.",
-    );
+  test("test_a_plain_answer_is_the_reason", async () => {
+    expect(await _reason("  It never mentions rain.\n")).toEqual("It never mentions rain.");
   });
 });
 
@@ -288,6 +295,24 @@ describe("TestJudgeEvaluate", () => {
     );
   });
 
+  test("test_one_reply_can_be_judged_yes_or_no_while_the_judge_allows_continue", async () => {
+    const [judge, classifier] = _judge([
+      { verdict: _choice("yes") },
+      { verdict: _choice("continue") },
+    ]);
+    judge.addUserMessage("Run the tests.");
+    judge.addAssistantMessage("Still on it, the tests are running now.");
+    let verdict = await judge.evaluate("says it is still working", { allowContinue: false });
+    expect(verdict.verdict).toEqual("yes");
+    expect(new Set(Object.keys(classifier.asked[0]?.questions.verdict?.options ?? {}))).toEqual(
+      new Set(["yes", "no"]),
+    );
+    // The same reply asked the same question with continue allowed is a new question.
+    verdict = await judge.evaluate("says it is still working");
+    expect(verdict.verdict).toEqual("continue");
+    expect(classifier.asked.length).toEqual(2);
+  });
+
   test("test_a_verdict_is_cached_by_criterion_and_conversation", async () => {
     const [judge, classifier] = _judge([{ verdict: _choice("yes") }]);
     judge.addAssistantMessage("It rains.");
@@ -296,7 +321,28 @@ describe("TestJudgeEvaluate", () => {
     expect(classifier.asked.length).toEqual(1);
   });
 
-  test("test_a_failed_question_is_asked_again_then_gives_a_no", async () => {
+  test("test_a_failed_question_is_not_cached", async () => {
+    let [judge, classifier] = _judge([
+      new ClassifierError("down"),
+      new ClassifierError("down"),
+      { verdict: _choice("yes") },
+    ]);
+    judge.addAssistantMessage("It rains.");
+    expect((await judge.evaluate("mentions weather")).verdict).toEqual("none");
+    expect((await judge.evaluate("mentions weather")).passed).toBe(true);
+    expect(classifier.asked.length).toEqual(3);
+
+    [judge, classifier] = _judge([
+      new ClassifierError("down"),
+      new ClassifierError("down"),
+      { answer: new YesNoResult({ probability: 0.9 }) },
+    ]);
+    expect((await judge.evaluateCall("book", {}, "books")).verdict).toEqual("none");
+    expect((await judge.evaluateCall("book", {}, "books")).passed).toBe(true);
+    expect(classifier.asked.length).toEqual(3);
+  });
+
+  test("test_a_failed_question_is_asked_again_then_gives_no_verdict", async () => {
     let [judge, classifier] = _judge([new ClassifierError("boom"), { verdict: _choice("yes") }]);
     judge.addAssistantMessage("It rains.");
     expect((await judge.evaluate("mentions weather")).passed).toBe(true);
@@ -305,9 +351,20 @@ describe("TestJudgeEvaluate", () => {
     [judge, classifier] = _judge([new ClassifierError("boom"), new ClassifierError("boom")]);
     judge.addAssistantMessage("anything");
     const verdict = await judge.evaluate("anything");
-    expect(verdict.verdict).toEqual("no");
-    expect(verdict.reason).toEqual("judge call failed");
+    expect(verdict.verdict).toEqual("none");
+    expect(verdict.reason).toEqual("judge call failed: boom");
     expect(classifier.asked.length).toEqual(2);
+  });
+
+  test("test_a_failed_questions_reason_masks_credentials", async () => {
+    const failure = new ClassifierError(
+      "401: invalid key sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+    );
+    const [judge] = _judge([failure, failure]);
+    judge.addAssistantMessage("anything");
+    const verdict = await judge.evaluate("anything");
+    expect(verdict.reason).not.toContain("abcdefghijklmnopqrstuvwxyz");
+    expect(verdict.reason).toContain("[REDACTED]");
   });
 
   test("test_an_answer_of_the_wrong_type_fails_the_question", async () => {
@@ -315,8 +372,8 @@ describe("TestJudgeEvaluate", () => {
     const [judge] = _judge([wrong, wrong]);
     judge.addAssistantMessage("anything");
     const verdict = await judge.evaluate("anything");
-    expect(verdict.verdict).toEqual("no");
-    expect(verdict.reason).toEqual("judge call failed");
+    expect(verdict.verdict).toEqual("none");
+    expect(verdict.reason.startsWith("judge call failed: ")).toBe(true);
   });
 });
 
@@ -460,6 +517,24 @@ describe("TestJudgeEvaluateRun", () => {
 
   const turnsAsked = (classifier: _FakeClassifier) =>
     classifier.asked.filter((a) => "latest_bot_reply" in a.state);
+
+  test("test_a_run_with_a_failed_question_is_not_cached", async () => {
+    const replies = { "Let me check. Done, six o'clock.": 0.8, "You're welcome.": 0.9 };
+    const down = _answer(0.9, replies, "goal");
+    const up = _answer(0.9, replies);
+    let current = down;
+    const [judge] = _judge((s, q) => current(s, q));
+    _converse(judge);
+
+    const failed = await judge.evaluateRun({ polite: "is polite" }, "a table is booked");
+    current = up;
+    const judged = await judge.evaluateRun({ polite: "is polite" }, "a table is booked");
+    const again = await judge.evaluateRun({ polite: "is polite" }, "a table is booked");
+
+    expect(failed.goal.verdict).toEqual("none");
+    expect(judged.goal.passed).toBe(true);
+    expect(again).toBe(judged); // a run that decided everything is cached
+  });
 
   test("test_the_goal_is_asked_over_the_whole_conversation", async () => {
     const [judge, classifier] = _judge(
@@ -779,35 +854,114 @@ describe("TestJudgeExplainerPrompts", () => {
     await judge.evaluate("describes the weather");
     expect(llm.calls[0]?.max_tokens).toEqual(64);
   });
+  const _explainRun = async (options: { maxTokens?: number } = {}): Promise<number> => {
+    const llm = new _FakeLLMService([
+      '{"goal": "never booked", "turns": {"polite": {"1": "curt", "2": "curt"}}}',
+    ]);
+    const [judge] = _judge(
+      (state, questions) =>
+        !("latest_bot_reply" in state)
+          ? { answer: new YesNoResult({ probability: 0.1 }) }
+          : Object.fromEntries(Object.keys(questions).map((name) => [name, _turn(0.1)])),
+      llm,
+      options,
+    );
+    judge.addUserMessage("Book a table at six.");
+    judge.addAssistantMessage("No.");
+    judge.addUserMessage("Please?");
+    judge.addAssistantMessage("Still no.");
+    const verdicts = await judge.evaluateRun({ polite: "is polite" }, "a table is booked");
+    expect(verdicts.goal.reason).toEqual("never booked");
+    expect(verdicts.turns.polite?.map((v) => v.reason)).toEqual(["curt", "curt"]);
+    expect(llm.calls.length).toEqual(1);
+    return llm.calls[0]?.max_tokens as number;
+  };
+
+  test("test_max_tokens_raises_the_cap_on_a_run", async () => {
+    expect(await _explainRun({ maxTokens: 2000 })).toEqual(2000);
+  });
+
+  test("test_a_run_keeps_room_for_its_reasons_under_a_small_max_tokens", async () => {
+    expect(await _explainRun({ maxTokens: 64 })).toEqual(300);
+    expect(await _explainRun()).toEqual(300);
+  });
 });
 
+/** An LLM that classifies a reply once, as `choice`, and then has nothing to say. */
+const _classifyingLlm = (choice: string): _FakeLLMService =>
+  new _FakeLLMService([JSON.stringify({ verdict: { choice, probabilities: { [choice]: 0.6 } } })]);
+
 describe("TestJudgeConfig", () => {
+  // The judge a config builds, over LLMs the services module would build.
+  const spies: { mockRestore(): void }[] = [];
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+  });
+
+  /** Build a judge from `config` over the given LLMs, and have it judge one reply. */
+  const _evaluate = async (
+    config: Record<string, unknown> | null,
+    judging: _FakeLLMService,
+    explaining: _FakeLLMService | null = null,
+  ) => {
+    const buildClassifier = spyOn(realServices, "classifierFromConfig").mockResolvedValue(
+      new LLMClassifier({ llm: asLlm(judging) }),
+    );
+    const buildLlm = spyOn(realServices, "llmServiceFromConfig").mockResolvedValue(
+      explaining as unknown as LLMService,
+    );
+    spies.push(buildClassifier, buildLlm);
+    const judge = await EvalJudge.fromConfig(config);
+    judge.addAssistantMessage("Hello.");
+    return [await judge.evaluate("mentions weather"), buildLlm] as const;
+  };
+
+  test("test_the_default_judge_classifies_with_an_llm", async () => {
+    expect((await EvalJudge.fromConfig(null)).classifier).toBeInstanceOf(LLMClassifier);
+  });
+
   test("test_the_default_judge_classifies_and_explains_with_one_llm", async () => {
-    const judge = await EvalJudge.fromConfig(null);
-    expect(judge.classifier).toBeInstanceOf(LLMClassifier);
-    expect(explainerOf(judge)?.service).toBe((judge.classifier as LLMClassifier).llm);
+    const llm = new _FakeLLMService([
+      JSON.stringify({ verdict: { choice: "no", probabilities: { no: 0.6 } } }),
+      '{"reason": "never mentions rain"}',
+    ]);
+    const [verdict] = await _evaluate(null, llm);
+    expect(verdict.reason).toEqual("never mentions rain");
+    expect(llm.calls.length).toEqual(2);
   });
 
   test("test_an_explainer_block_names_the_llm_that_gives_the_reasons", async () => {
-    const judge = await EvalJudge.fromConfig({
+    const judging = _classifyingLlm("no");
+    const explaining = new _FakeLLMService(['{"reason": "never mentions rain"}']);
+    const config = {
       service: "ollama",
       model: "a",
       explainer: { service: "ollama", model: "b" },
-    });
-    expect((judge.classifier as LLMClassifier).llm.settings.model).toEqual("a");
-    expect(explainerOf(judge)?.service.settings.model).toEqual("b");
+    };
+    const [verdict, build] = await _evaluate(config, judging, explaining);
+    expect(build).toHaveBeenCalledTimes(1);
+    expect(build).toHaveBeenCalledWith(
+      { service: "ollama", model: "b" },
+      { where: "judge.eval.explainer" },
+    );
+    expect(verdict.reason).toEqual("never mentions rain");
+    expect([judging.calls.length, explaining.calls.length]).toEqual([1, 1]);
   });
 
   test("test_explainer_false_builds_no_explainer", async () => {
-    const judge = await EvalJudge.fromConfig({ service: "ollama", explainer: false });
-    expect(explainerOf(judge)).toBeNull();
+    const judging = _classifyingLlm("no");
+    const [verdict, build] = await _evaluate({ service: "ollama", explainer: false }, judging);
+    expect(build).not.toHaveBeenCalled();
+    expect(verdict.reason).toEqual("P(yes)=0.00, P(no)=0.60, P(continue)=0.00");
+    expect(judging.calls.length).toEqual(1);
   });
 
   test("test_allow_continue_false_is_read_from_the_config", async () => {
-    const judge = await EvalJudge.fromConfig({ service: "ollama", allow_continue: false });
-    const outcomes = (judge as unknown as { _replyOutcomes: Record<string, string> })
-      ._replyOutcomes;
-    expect(Object.keys(outcomes)).not.toContain("continue");
+    const judging = _classifyingLlm("yes");
+    await _evaluate({ service: "ollama", allow_continue: false }, judging);
+    const ask = judging.calls[0]?.ask as string;
+    expect(ask).toContain("- yes:");
+    expect(ask).not.toContain("- continue:");
   });
 });
 

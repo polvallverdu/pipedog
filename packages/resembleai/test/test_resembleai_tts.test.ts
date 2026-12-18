@@ -9,13 +9,11 @@
  *
  * Porting notes:
  * - `websockets.asyncio.server.serve` is a `Bun.serve` WebSocket server on a free local port.
- * - `asyncio.wait_for(..., timeout=2)` is `waitFor(..., 2)`.
- * - The pipeline test at the end is not in upstream: it drives the service through
+ *  * - The pipeline test at the end is not in upstream: it drives the service through
  *   `runTest` against a fake that follows the documented message flow.
  */
 
 import { expect, test } from "bun:test";
-import { waitFor } from "@pipedog/asyncio";
 import { TTSAudioRawFrame, TTSSpeakFrame, TTSStoppedFrame } from "@pipedog/core/frames/frames";
 import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
 import { ResembleAITTSService } from "../src/tts.ts";
@@ -67,12 +65,14 @@ async function withWsServer<T>(
   }
 }
 
-test("test_resembleai_receive_returns_when_server_closes", async () => {
-  // A clean server close ends the receive loop so the base class can reconnect.
+test("test_resembleai_reconnects_when_server_closes", async () => {
+  // A clean server close ends the receive loop and the service reconnects.
+  let connections = 0;
   await withWsServer(
     {
       open(ws) {
-        ws.close();
+        connections += 1;
+        if (connections === 1) ws.close();
       },
     },
     async (url) => {
@@ -80,14 +80,15 @@ test("test_resembleai_receive_returns_when_server_closes", async () => {
         apiKey: "test-key",
         settings: new ResembleAITTSService.Settings({ voice: "test-voice" }),
         url,
+        reconnectBackoffMinWait: 0,
+        reconnectBackoffMaxWait: 0,
       });
-      await service._connectWebsocket();
 
-      await waitFor(() => service._receiveMessages(), 2);
-
-      await service._disconnectWebsocket();
+      await runTest(service, { framesToSend: [new SleepFrame({ sleep: 1.0 })] });
     },
   );
+
+  expect(connections).toBe(2);
 });
 
 test("test_resembleai_streams_jitter_buffered_audio_and_word_times", async () => {
@@ -137,6 +138,7 @@ test("test_resembleai_streams_jitter_buffered_audio_and_word_times", async () =>
           sample_rate: 22050,
           precision: "PCM_16",
           no_audio_header: true,
+          apply_custom_pronunciations: false,
           project_uuid: "proj-1",
         },
       ]);

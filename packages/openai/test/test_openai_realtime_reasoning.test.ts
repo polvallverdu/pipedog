@@ -17,18 +17,141 @@
 
 import { expect, test } from "bun:test";
 
-import { LLMUpdateSettingsFrame } from "@pipedog/core/frames/frames";
-import { FrameDirection } from "@pipedog/core/processors/frame_processor";
+import {
+  DataFrame,
+  type DataFrameOptions,
+  type Frame,
+  LLMUpdateSettingsFrame,
+} from "@pipedog/core/frames/frames";
+import { Pipeline } from "@pipedog/core/pipeline/pipeline";
+import { type FrameDirection, FrameProcessor } from "@pipedog/core/processors/frame_processor";
+import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
 import { logger } from "@pipedog/core/utils/logger";
 
 import * as events from "../src/realtime/events.ts";
 import { OpenAIRealtimeLLMService } from "../src/realtime/llm.ts";
 
-/** The protected members these tests reach into, as upstream does. */
-interface Internals {
-  _settings: InstanceType<typeof OpenAIRealtimeLLMService.Settings>;
-  _sendSessionUpdate: () => Promise<void>;
-  sendClientEvent: (event: events.ClientEvent) => Promise<void>;
+type Json = Record<string, any>;
+
+const SESSION_CREATED: Json = { type: "session.created", session: {} };
+
+// Porting note: upstream's `FakeRealtimeServer` (tests/openai_realtime_helpers.py)
+// patches the service module's `websocket_connect`. The service here connects
+// through core's `websocketConnect()`, so the fake server is a real local
+// `Bun.serve` websocket server, ported locally together with `ServerEventFrame`,
+// `ServerEventSender` and `run_realtime`.
+
+interface FakeConnection {
+  uri: string;
+  ws: { send(message: string): void } | null;
+}
+
+/** Local port of upstream tests/openai_realtime_helpers.py `FakeRealtimeServer`. */
+class FakeRealtimeServer {
+  readonly greeting: Json[];
+  readonly answers: Record<string, Json[]>;
+  readonly connections: FakeConnection[] = [];
+  readonly sent: Json[] = [];
+  #eventIds = 0;
+  #server: ReturnType<typeof Bun.serve> | null = null;
+
+  constructor(options: { greeting?: Json[]; answers?: Record<string, Json[]> } = {}) {
+    this.greeting = options.greeting ?? [];
+    this.answers = options.answers ?? {};
+  }
+
+  get url(): string {
+    return `ws://localhost:${this.#server!.port}/v1/realtime`;
+  }
+
+  nextEventId(): string {
+    return `evt_${this.#eventIds++}`;
+  }
+
+  /** Send a server event on the latest connection. */
+  receive(event: Json): void {
+    this.#deliver(this.connections[this.connections.length - 1]!, event);
+  }
+
+  #deliver(connection: FakeConnection, event: Json): void {
+    connection.ws?.send(JSON.stringify({ event_id: this.nextEventId(), ...event }));
+  }
+
+  /** Every client event of a type sent. */
+  events(eventType: string): Json[] {
+    return this.sent.filter((e) => e.type === eventType);
+  }
+
+  async serving<T>(body: () => Promise<T>): Promise<T> {
+    this.#server = Bun.serve({
+      port: 0,
+      fetch: (req, srv) => {
+        const connection: FakeConnection = { uri: req.url, ws: null };
+        this.connections.push(connection);
+        if (srv.upgrade(req, { data: connection })) return undefined;
+        return new Response("expected a websocket", { status: 400 });
+      },
+      websocket: {
+        open: (ws) => {
+          const connection = ws.data as FakeConnection;
+          connection.ws = ws;
+          for (const event of this.greeting) this.#deliver(connection, event);
+        },
+        message: (ws, message) => {
+          const connection = ws.data as FakeConnection;
+          const event = JSON.parse(String(message));
+          this.sent.push(event);
+          for (const answer of this.answers[event.type] ?? []) this.#deliver(connection, answer);
+        },
+      },
+    });
+    try {
+      return await body();
+    } finally {
+      await this.#server.stop(true);
+    }
+  }
+}
+
+/** A server event for the fake server to send to the service. */
+class ServerEventFrame extends DataFrame {
+  event: Json;
+
+  constructor(event: Json, options: DataFrameOptions = {}) {
+    super(options);
+    this.event = event;
+  }
+}
+
+/** Has the server send each ServerEventFrame's event once the service passes it on. */
+class ServerEventSender extends FrameProcessor {
+  constructor(readonly server: FakeRealtimeServer) {
+    super({ enableDirectMode: true });
+  }
+
+  override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+    await super.processFrame(frame, direction);
+    if (frame instanceof ServerEventFrame) {
+      this.server.receive(frame.event);
+    } else {
+      await this.pushFrame(frame, direction);
+    }
+  }
+}
+
+/** Run frames through a realtime service connected to the fake server. */
+async function runRealtime(
+  service: FrameProcessor,
+  server: FakeRealtimeServer,
+  frames: Frame[],
+): Promise<[Frame[], Frame[]]> {
+  return server.serving(async () => {
+    // The service connects to the fake server.
+    (service as any).baseUrl = server.url;
+    return runTest(new Pipeline([service, new ServerEventSender(server)]), {
+      framesToSend: frames,
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -78,25 +201,41 @@ function _captureWarnings(): { sink: { value: string }; remove: () => void } {
   return { sink, remove };
 }
 
-class _EventRecorder {
-  events: events.ClientEvent[] = [];
-
-  readonly call = async (event: events.ClientEvent): Promise<void> => {
-    this.events.push(event);
-  };
+/**
+ * Connect the service, run frames through it and return the sessions it sends.
+ *
+ * The server greets the service with `session.created`, which it answers
+ * with its first `session.update`.
+ */
+async function _sessionUpdates(
+  service: OpenAIRealtimeLLMService,
+  ...frames: Frame[]
+): Promise<events.SessionProperties[]> {
+  const server = new FakeRealtimeServer({ greeting: [SESSION_CREATED] });
+  await runRealtime(service, server, [
+    new SleepFrame({ sleep: 0.05 }),
+    ...frames,
+    new SleepFrame({ sleep: 0.05 }),
+  ]);
+  return server
+    .events("session.update")
+    .map((e) => events.SessionProperties.modelValidate(e.session));
 }
 
-/** Run `_sendSessionUpdate` and return the outgoing session payload. */
+/** Connect the service and return the session payload of its first session update. */
 async function _sendAndCapture(
   service: OpenAIRealtimeLLMService,
 ): Promise<events.SessionProperties> {
-  const sent = new _EventRecorder();
-  const internals = service as unknown as Internals;
-  internals.sendClientEvent = sent.call;
-  await internals._sendSessionUpdate();
-  const sessionUpdates = sent.events.filter((e) => e instanceof events.SessionUpdateEvent);
-  expect(sessionUpdates.length).toBe(1);
-  return (sessionUpdates[0] as events.SessionUpdateEvent).session;
+  const sessions = await _sessionUpdates(service);
+  expect(sessions.length).toBe(1);
+  return sessions[0]!;
+}
+
+function _serviceSettings(
+  service: OpenAIRealtimeLLMService,
+): InstanceType<typeof OpenAIRealtimeLLMService.Settings> {
+  expect(service.settings).toBeInstanceOf(OpenAIRealtimeLLMService.Settings);
+  return service.settings as InstanceType<typeof OpenAIRealtimeLLMService.Settings>;
 }
 
 test("test_outgoing_session_update_strips_reasoning_on_unsupported_model", async () => {
@@ -125,9 +264,10 @@ test("test_outgoing_session_update_strips_reasoning_on_unsupported_model", async
   const text = sink.value;
   expect(text).toContain("stripping `reasoning`");
   expect(text).toContain("gpt-realtime-1.5");
-  // Stored config preserved — strip happens on a copy.
-  const stored = (service as unknown as Internals)._settings
-    .sessionProperties as events.SessionProperties;
+  // Stored config preserved: the strip happens on a copy.
+  const sessionProperties = _serviceSettings(service).sessionProperties;
+  expect(sessionProperties).toBeInstanceOf(events.SessionProperties);
+  const stored = sessionProperties as events.SessionProperties;
   expect(stored.reasoning).not.toBeNull();
   expect(stored.reasoning!.effort).toBe("high");
 });
@@ -220,19 +360,16 @@ test("test_runtime_settings_update_with_reasoning_triggers_session_update", asyn
     }),
   });
 
-  const sent = new _EventRecorder();
-  (service as unknown as Internals).sendClientEvent = sent.call;
-
   // Send a runtime update that changes reasoning effort.
   const newSp = new events.SessionProperties({
     reasoning: new events.Reasoning({ effort: "high" }),
   });
   const delta = new OpenAIRealtimeLLMService.Settings({ sessionProperties: newSp });
-  await service.processFrame(new LLMUpdateSettingsFrame({ delta }), FrameDirection.DOWNSTREAM);
+  const sessionUpdates = await _sessionUpdates(service, new LLMUpdateSettingsFrame({ delta }));
 
-  const sessionUpdates = sent.events.filter((e) => e instanceof events.SessionUpdateEvent);
-  expect(sessionUpdates.length).toBe(1);
-  const sentSession = (sessionUpdates[0] as events.SessionUpdateEvent).session;
+  // The first update is sent on connect, the second for the runtime update.
+  expect(sessionUpdates.length).toBe(2);
+  const sentSession = sessionUpdates[1]!;
   expect(sentSession.reasoning).not.toBeNull();
   expect(sentSession.reasoning!.effort).toBe("high");
 });
@@ -247,23 +384,20 @@ test("test_runtime_settings_update_strips_reasoning_on_unsupported_model", async
     }),
   });
 
-  const sent = new _EventRecorder();
-  (service as unknown as Internals).sendClientEvent = sent.call;
-
   const newSp = new events.SessionProperties({
     reasoning: new events.Reasoning({ effort: "high" }),
   });
   const delta = new OpenAIRealtimeLLMService.Settings({ sessionProperties: newSp });
 
   const { sink, remove } = _captureWarnings();
+  let sessionUpdates: events.SessionProperties[];
   try {
-    await service.processFrame(new LLMUpdateSettingsFrame({ delta }), FrameDirection.DOWNSTREAM);
+    sessionUpdates = await _sessionUpdates(service, new LLMUpdateSettingsFrame({ delta }));
   } finally {
     remove();
   }
 
-  const sessionUpdates = sent.events.filter((e) => e instanceof events.SessionUpdateEvent);
-  expect(sessionUpdates.length).toBe(1);
-  expect((sessionUpdates[0] as events.SessionUpdateEvent).session.reasoning).toBeNull();
+  expect(sessionUpdates.length).toBe(2);
+  expect(sessionUpdates[1]!.reasoning).toBeNull();
   expect(sink.value).toContain("stripping `reasoning`");
 });

@@ -75,7 +75,7 @@ describe("protobuf golden vectors (upstream bytes)", () => {
   for (const { input, hex } of golden.serialize as { input: Spec; hex: string | null }[]) {
     test(`serialize ${label(input)}`, async () => {
       const out = await new ProtobufFrameSerializer().serialize(makeFrame(input));
-      expect(out === null ? null : toHex(out as Uint8Array)).toEqual(hex);
+      expect(out.length === 0 ? null : toHex(out[0] as Uint8Array)).toEqual(hex);
     });
   }
 
@@ -95,15 +95,17 @@ describe("protobuf golden vectors (upstream bytes)", () => {
     t(`deserialize ${name}`, async () => {
       const serializer = new ProtobufFrameSerializer();
       if (error !== undefined) {
-        // Upstream raises protobuf's DecodeError; core's codec throws an Error.
-        await expect(serializer.deserialize(fromHex(hex))).rejects.toThrow();
+        // Upstream logs protobuf's DecodeError and returns no frames.
+        expect(await serializer.deserialize(fromHex(hex))).toEqual([]);
         return;
       }
-      const frame = await serializer.deserialize(fromHex(hex));
+      const frames = await serializer.deserialize(fromHex(hex));
       if (expected == null) {
-        expect(frame).toBeNull();
+        expect(frames).toEqual([]);
         return;
       }
+      expect(frames).toHaveLength(1);
+      const frame = frames[0];
       expect(frame?.constructor.name).toEqual(expected.type);
       if (frame instanceof TextFrame && !(frame instanceof TranscriptionFrame)) {
         expect(frame.text).toEqual(expected.text);

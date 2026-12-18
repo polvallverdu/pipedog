@@ -4,23 +4,24 @@
 //
 // Ported from pipecat: tests/test_turn_trace_observer.py
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { sleep } from "@pipedog/asyncio";
 import {
   BotStartedSpeakingFrame,
   BotStoppedSpeakingFrame,
   UserStartedSpeakingFrame,
   UserStoppedSpeakingFrame,
 } from "../src/frames/frames.ts";
-import type { BaseObserver } from "../src/observers/base_observer.ts";
+import { FramePushed } from "../src/observers/base_observer.ts";
 import { TurnTrackingObserver } from "../src/observers/turn_tracking_observer.ts";
 import { UserBotLatencyObserver } from "../src/observers/user_bot_latency_observer.ts";
 import { IdentityFilter } from "../src/processors/filters/identity_filter.ts";
+import { FrameDirection } from "../src/processors/frame_processor.ts";
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
 import {
   getOpenTelemetry,
   type OpenTelemetryModules,
   type OtelApi,
-  type OtelTracer,
   registerOpenTelemetry,
 } from "../src/utils/tracing/setup.ts";
 import { TracingContext } from "../src/utils/tracing/tracing_context.ts";
@@ -52,13 +53,8 @@ interface InMemorySpanExporter {
   reset(): void;
 }
 
-interface TracerProvider {
-  getTracer(name: string, version?: string): OtelTracer;
-  shutdown(): Promise<void>;
-}
-
 interface OtelSdk {
-  BasicTracerProvider: new (config?: Record<string, unknown>) => TracerProvider;
+  BasicTracerProvider: new (config?: Record<string, unknown>) => unknown;
   SimpleSpanProcessor: new (exporter: unknown) => unknown;
   InMemorySpanExporter: new () => InMemorySpanExporter;
 }
@@ -74,8 +70,26 @@ try {
 }
 const HAS_OPENTELEMETRY = api !== null && sdk !== null;
 
-// Test-only access to the observer's protected members.
-const internals = (o: TurnTraceObserver): any => o;
+let _exporter: InMemorySpanExporter | null = null;
+
+/**
+ * Export the spans of the global tracer provider to memory.
+ *
+ * Upstream adds its processor to an already registered SDK provider; a v2
+ * `BasicTracerProvider` takes its processors only when built, so this always
+ * registers its own provider (test files run isolated, so it is the first).
+ */
+function _installExporter(): InMemorySpanExporter {
+  if (_exporter !== null) {
+    return _exporter;
+  }
+  const otelSdk = sdk as OtelSdk;
+  _exporter = new otelSdk.InMemorySpanExporter();
+  const processor = new otelSdk.SimpleSpanProcessor(_exporter);
+  const provider = new otelSdk.BasicTracerProvider({ spanProcessors: [processor] });
+  (api as OtelApi).trace.setGlobalTracerProvider(provider);
+  return _exporter;
+}
 
 /** The parent span id of a finished span (works with sdk-trace-base v1 and v2). */
 function parentSpanId(span: ReadableSpan): string | undefined {
@@ -85,8 +99,6 @@ function parentSpanId(span: ReadableSpan): string | undefined {
 /** Tests for TurnTraceObserver. */
 describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
   let exporter: InMemorySpanExporter;
-  let provider: TracerProvider;
-  let tracer: OtelTracer;
   let previous: OpenTelemetryModules | null = null;
 
   // Upstream's is_tracing_available() is true whenever opentelemetry imports.
@@ -99,32 +111,21 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
     registerOpenTelemetry(previous);
   });
 
-  // Set up a fresh provider and exporter for each test.
-  //
-  // We create a dedicated TracerProvider per test and inject its tracer
-  // directly into the observer, avoiding the global provider singleton.
+  // Collect the spans this test finishes.
   beforeEach(() => {
-    const otelSdk = sdk as OtelSdk;
-    exporter = new otelSdk.InMemorySpanExporter();
-    provider = new otelSdk.BasicTracerProvider({
-      spanProcessors: [new otelSdk.SimpleSpanProcessor(exporter)],
-    });
-    tracer = provider.getTracer("pipecat.turn");
-  });
-
-  // Shut down the provider to flush spans.
-  afterEach(async () => {
-    await provider.shutdown();
+    exporter = _installExporter();
+    exporter.reset();
   });
 
   /**
    * Create a standard set of turn/trace observers.
    *
-   * @returns Tuple of [turnTracker, latencyTracker, traceObserver, tracingContext].
+   * @returns Tuple of [traceObserver, observers], where observers are all the
+   *   observers runTest needs.
    */
   function _createObservers(
     options: { conversationId?: string | null; tracingContext?: TracingContext | null } = {},
-  ): [TurnTrackingObserver, UserBotLatencyObserver, TurnTraceObserver, TracingContext] {
+  ): [TurnTraceObserver, [TurnTrackingObserver, UserBotLatencyObserver, TurnTraceObserver]] {
     const tracingContext = options.tracingContext || new TracingContext();
     const turnTracker = new TurnTrackingObserver({ turnEndTimeoutSecs: 0.2 });
     const latencyTracker = new UserBotLatencyObserver();
@@ -134,18 +135,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
       conversationId: options.conversationId ?? null,
       tracingContext,
     });
-    // Inject the test tracer so spans go to our in-memory exporter
-    internals(traceObserver)._tracer = tracer;
-    return [turnTracker, latencyTracker, traceObserver, tracingContext];
-  }
-
-  /** Return the list of observers needed for runTest. */
-  function _allObservers(traceObserver: TurnTraceObserver): BaseObserver[] {
-    return [
-      internals(traceObserver)._turnTracker,
-      internals(traceObserver)._latencyTracker,
-      traceObserver,
-    ];
+    return [traceObserver, [turnTracker, latencyTracker, traceObserver]];
   }
 
   /** Return finished spans with the given name. */
@@ -155,7 +145,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
 
   test("test_conversation_span_created_on_start_frame", async () => {
     // Test that a conversation span is created when StartFrame is observed.
-    const [, , traceObserver] = _createObservers({ conversationId: "test-conv" });
+    const [traceObserver, observers] = _createObservers({ conversationId: "test-conv" });
     const processor = new IdentityFilter();
 
     const framesToSend = [
@@ -176,7 +166,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
     await runTest(processor, {
       framesToSend,
       expectedDownFrames,
-      observers: _allObservers(traceObserver),
+      observers,
     });
 
     // End conversation to flush the conversation span (normally done by PipelineWorker._cleanup)
@@ -190,7 +180,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
 
   test("test_turn_spans_created_for_each_turn", async () => {
     // Test that a turn span is created for each conversation turn.
-    const [, , traceObserver] = _createObservers();
+    const [, observers] = _createObservers();
     const processor = new IdentityFilter();
 
     const framesToSend = [
@@ -222,7 +212,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
     await runTest(processor, {
       framesToSend,
       expectedDownFrames,
-      observers: _allObservers(traceObserver),
+      observers,
     });
 
     const turnSpans = _getSpansByName("turn");
@@ -233,7 +223,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
 
   test("test_turn_spans_are_children_of_conversation", async () => {
     // Test that turn spans are parented under the conversation span.
-    const [, , traceObserver] = _createObservers();
+    const [traceObserver, observers] = _createObservers();
     const processor = new IdentityFilter();
 
     const framesToSend = [
@@ -254,7 +244,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
     await runTest(processor, {
       framesToSend,
       expectedDownFrames,
-      observers: _allObservers(traceObserver),
+      observers,
     });
 
     // End conversation to flush the conversation span
@@ -273,7 +263,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
 
   test("test_interrupted_turn_marked", async () => {
     // Test that an interrupted turn span has was_interrupted=True.
-    const [, , traceObserver] = _createObservers();
+    const [traceObserver, observers] = _createObservers();
     const processor = new IdentityFilter();
 
     const framesToSend = [
@@ -295,7 +285,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
     await runTest(processor, {
       framesToSend,
       expectedDownFrames,
-      observers: _allObservers(traceObserver),
+      observers,
     });
 
     // End conversation to flush remaining spans
@@ -311,7 +301,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
   test("test_tracing_context_updated_during_turn", async () => {
     // Test that TracingContext is populated during a turn and cleared after.
     const tracingCtx = new TracingContext();
-    const [, , traceObserver] = _createObservers({ tracingContext: tracingCtx });
+    const [, observers] = _createObservers({ tracingContext: tracingCtx });
     const processor = new IdentityFilter();
 
     const framesToSend = [
@@ -332,7 +322,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
     await runTest(processor, {
       framesToSend,
       expectedDownFrames,
-      observers: _allObservers(traceObserver),
+      observers,
     });
 
     // After the turn ends, turn context should be cleared
@@ -342,7 +332,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
   test("test_tracing_context_cleared_after_conversation_end", async () => {
     // Test that TracingContext is cleared when conversation tracing ends.
     const tracingCtx = new TracingContext();
-    const [, , traceObserver] = _createObservers({ tracingContext: tracingCtx });
+    const [traceObserver, observers] = _createObservers({ tracingContext: tracingCtx });
     const processor = new IdentityFilter();
 
     const framesToSend = [
@@ -363,7 +353,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
     await runTest(processor, {
       framesToSend,
       expectedDownFrames,
-      observers: _allObservers(traceObserver),
+      observers,
     });
 
     // Manually end conversation tracing (as PipelineWorker._cleanup does)
@@ -386,7 +376,6 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
       additionalSpanAttributes: extraAttrs,
       tracingContext: tracingCtx,
     });
-    internals(traceObserver)._tracer = tracer;
     const processor = new IdentityFilter();
 
     const framesToSend = [
@@ -424,11 +413,11 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
     const tracingCtxA = new TracingContext();
     const tracingCtxB = new TracingContext();
 
-    const [, , traceObserverA] = _createObservers({
+    const [traceObserverA, observersA] = _createObservers({
       conversationId: "conv-a",
       tracingContext: tracingCtxA,
     });
-    const [, , traceObserverB] = _createObservers({
+    const [traceObserverB, observersB] = _createObservers({
       conversationId: "conv-b",
       tracingContext: tracingCtxB,
     });
@@ -457,12 +446,12 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
       runTest(processorA, {
         framesToSend: frames,
         expectedDownFrames: expected,
-        observers: _allObservers(traceObserverA),
+        observers: observersA,
       }),
       runTest(processorB, {
         framesToSend: frames,
         expectedDownFrames: expected,
-        observers: _allObservers(traceObserverB),
+        observers: observersB,
       }),
     ]);
 
@@ -493,31 +482,43 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
 
   test("test_end_conversation_closes_active_turn", async () => {
     // Test that endConversationTracing closes any active turn span.
-    const [, , traceObserver] = _createObservers();
+    const tracingCtx = new TracingContext();
+    const [traceObserver, [turnTracker]] = _createObservers({ tracingContext: tracingCtx });
+    const processor = new IdentityFilter();
 
-    // Manually start conversation and a turn
+    // Start the conversation and a turn the user never finishes.
     traceObserver.startConversationTracing("conv-end-test");
-    await internals(traceObserver)._handleTurnStarted(1);
+    await turnTracker.onPushFrame(
+      new FramePushed({
+        source: processor,
+        destination: processor,
+        frame: new UserStartedSpeakingFrame(),
+        direction: FrameDirection.DOWNSTREAM,
+        timestamp: 0,
+      }),
+    );
+    await sleep(0.05);
 
-    expect(internals(traceObserver)._currentSpan).not.toBeNull();
-    expect(internals(traceObserver)._conversationSpan).not.toBeNull();
+    expect(traceObserver.getCurrentTurnContext()).not.toBeNull();
+    expect(tracingCtx.getConversationContext()).not.toBeNull();
 
     // End conversation — should close both turn and conversation
     traceObserver.endConversationTracing();
 
-    expect(internals(traceObserver)._currentSpan).toBeNull();
-    expect(internals(traceObserver)._conversationSpan).toBeNull();
+    expect(traceObserver.getCurrentTurnContext()).toBeNull();
+    expect(tracingCtx.getConversationContext()).toBeNull();
 
     // Check span attributes
     const turnSpans = _getSpansByName("turn");
     expect(turnSpans.length).toEqual(1);
     expect(turnSpans[0]!.attributes["turn.was_interrupted"]).toBe(true);
     expect(turnSpans[0]!.attributes["turn.ended_by_conversation_end"]).toBe(true);
+    expect(_getSpansByName("conversation").length).toEqual(1);
   });
 
   test("test_conversation_id_auto_generated", async () => {
     // Test that a conversation ID is auto-generated when none is provided.
-    const [, , traceObserver] = _createObservers({ conversationId: null });
+    const [traceObserver, observers] = _createObservers({ conversationId: null });
     const processor = new IdentityFilter();
 
     const framesToSend = [
@@ -538,7 +539,7 @@ describe.skipIf(!HAS_OPENTELEMETRY)("TestTurnTraceObserver", () => {
     await runTest(processor, {
       framesToSend,
       expectedDownFrames,
-      observers: _allObservers(traceObserver),
+      observers,
     });
 
     // End conversation to flush the conversation span

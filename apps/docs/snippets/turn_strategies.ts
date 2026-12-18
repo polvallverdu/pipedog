@@ -34,7 +34,7 @@ import {
   SpeechTimeoutUserTurnStopStrategy,
   TurnAnalyzerUserTurnStopStrategy,
 } from "@pipedog/core/turns/user_stop/index";
-import { UserTurnCompletionConfig } from "@pipedog/core/turns/user_turn_completion_mixin";
+import { UserTurnCompletionConfig } from "@pipedog/core/turns/user_turn_completion";
 import {
   EagerUserTurnStrategies,
   FilterIncompleteUserTurnStrategies,

@@ -17,22 +17,54 @@
  * function) registers without a separate `registerFunction` call, mirroring how
  * the base service syncs from the context's tools on every `LLMContextFrame`.
  *
+ * Each service is set up against a fake of its provider's connection.
  * Upstream imports each service with `pytest.importorskip` (per service) so a
  * provider whose optional dependencies aren't installed is skipped. Here each
  * module is loaded with a dynamic import; while a module is unported its tests
  * are `test.todo` naming it.
+ *
+ * Porting notes:
+ * - Upstream patches each WebSocket service module's `websocket_connect`; here
+ *   core's `websocketConnect` is replaced with `mock.module`, which every one
+ *   of those modules imports.
+ * - Upstream patches Gemini Live's `Client` and subclasses Nova Sonic to
+ *   override `create_client`; here both services are subclassed to override
+ *   `createClient()` with a fake client.
+ * - `addAsyncCleanup` maps to a cleanup list run in `afterEach`.
+ * - `frame_processor_setup` (tests/frame_processor_helpers.py) is ported locally.
  */
 
-import { describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import { Event, Queue, waitFor } from "@pipedog/asyncio";
 import { toolOptions } from "../src/adapters/llm/schemas/direct_function.ts";
 import { FunctionSchema } from "../src/adapters/llm/schemas/function_schema.ts";
 import { ToolsSchema } from "../src/adapters/llm/schemas/tools_schema.ts";
-import { LLMContext, NOT_GIVEN } from "../src/processors/aggregators/llm_context.ts";
-import type { FunctionCallParams } from "../src/services/llm_service.ts";
+import { SystemClock } from "../src/clocks/system_clock.ts";
+import { FunctionCallFromLLM, LLMContextFrame } from "../src/frames/frames.ts";
+import { LLMContext } from "../src/processors/aggregators/llm_context.ts";
+import {
+  FrameDirection,
+  FrameProcessorSetup,
+  type FrameProcessorSetupOptions,
+} from "../src/processors/frame_processor.ts";
+import type { FunctionCallParams, FunctionCallRegistryItem } from "../src/services/llm_service.ts";
+import * as websocketService from "../src/services/websocket_service.ts";
+import { type BaseTaskManager, TaskManager } from "../src/utils/asyncio/task_manager.ts";
+import { pyJsonDumps, pyJsonLoads } from "../src/utils/py_json.ts";
 
-// The service modules live in their own (not yet ported) packages.
+// The service modules live in their own packages.
 type AnyModule = any;
 type AnyService = any;
+type Dict = Record<string, any>;
+
+// `patch(f"{module}.websocket_connect", ...)`: every WebSocket service module
+// imports core's `websocketConnect`, so it is replaced here and delegates to
+// whatever connect the running test installs.
+let websocketConnectImpl: (...args: any[]) => Promise<unknown> = websocketService.websocketConnect;
+mock.module("@pipedog/core/services/websocket_service", () => ({
+  ...websocketService,
+  websocketConnect: (...args: any[]) => websocketConnectImpl(...args),
+}));
 
 /** pytest.importorskip: the module, or null when it can't be loaded (unported). */
 async function importOrSkip(path: string): Promise<AnyModule | null> {
@@ -112,6 +144,31 @@ function testWith(keys: readonly ModuleKey[], name: string, fn: () => Promise<vo
   }
 }
 
+// `self.addAsyncCleanup(...)`: run after each test, last added first.
+const cleanups: (() => Promise<void>)[] = [];
+function addAsyncCleanup(fn: () => Promise<void>): void {
+  cleanups.push(fn);
+}
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()!();
+  }
+  websocketConnectImpl = websocketService.websocketConnect;
+});
+
+/** Local port of upstream tests/frame_processor_helpers.py `frame_processor_setup`. */
+function frameProcessorSetup(
+  taskManager: BaseTaskManager | null = null,
+  options: Partial<FrameProcessorSetupOptions> = {},
+): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    ...options,
+    taskManager: taskManager as BaseTaskManager,
+  });
+}
+
 /** A sample handler bundled on a FunctionSchema. */
 async function sample_handler(params: FunctionCallParams): Promise<void> {
   await params.resultCallback({});
@@ -151,52 +208,152 @@ function _delegateSchema(): FunctionSchema {
   });
 }
 
-/** The last awaited call's args of a `mock()` (AsyncMock.await_args.args). */
-function _lastArgs(fn: ReturnType<typeof mock>): any[] {
-  const calls = fn.mock.calls;
-  expect(calls.length).toBeGreaterThan(0);
-  return calls[calls.length - 1] as any[];
+/** Hand the service a context frame, which syncs its handlers to the tools advertised. */
+async function _advertise(service: AnyService, context: LLMContext): Promise<void> {
+  await service.processFrame(new LLMContextFrame({ context }), FrameDirection.DOWNSTREAM);
 }
 
-type ServiceFactory = (tools: unknown) => AnyService;
+/**
+ * The registry item a call to `functionName` runs with.
+ *
+ * Starts the call, reads it from the calls in flight and cancels it before
+ * its handler runs.
+ */
+async function _registration(
+  service: AnyService,
+  functionName: string,
+): Promise<FunctionCallRegistryItem> {
+  await service.runFunctionCalls([
+    new FunctionCallFromLLM({
+      functionName,
+      toolCallId: "probe",
+      arguments: {},
+      context: new LLMContext(),
+    }),
+  ]);
+  const calls = service.runningFunctionCalls();
+  expect(calls.length).toBe(1);
+  const [call] = calls;
+  await service.cancelFunctionCalls();
+  return call.registryItem;
+}
 
 /**
- * Shared cases for services that auto-register their service-configured tools.
+ * Stands in for a realtime WebSocket.
  *
- * `service(tools)` builds the service with the given tools (a `ToolsSchema`,
- * a plain list of standard tools, or null) wired into its tool parameter.
+ * Records what the service sends and hands it the server events a test
+ * feeds, one at a time.
  */
-function _serviceToolSyncTests(keys: readonly ModuleKey[], service: ServiceFactory): void {
+class FakeRealtimeSocket {
+  sent: Dict[] = [];
+  readonly #events = new Queue<string | null>();
+  readonly #idle = new Event();
+
+  /** Hand the service a server event and wait until it has handled it. */
+  async feed(event: Dict): Promise<void> {
+    this.#idle.clear();
+    this.#events.putNowait(pyJsonDumps(event));
+    await waitFor(this.#idle.wait(), 5);
+  }
+
+  sessionUpdates(): Dict[] {
+    return this.sent.filter((e) => e.type === "session.update").map((e) => e.session);
+  }
+
+  async send(message: string): Promise<void> {
+    this.sent.push(pyJsonLoads(message) as Dict);
+  }
+
+  async close(): Promise<void> {
+    this.#events.putNowait(null);
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<string> {
+    while (true) {
+      if (this.#events.empty()) {
+        this.#idle.set();
+      }
+      const message = await this.#events.get();
+      if (message === null) {
+        return;
+      }
+      yield message;
+    }
+  }
+}
+
+/**
+ * A service under test: `build(tools)` builds the service with the given
+ * tools (a `ToolsSchema`, a plain list of standard tools, or null) wired into
+ * its tool parameter, and `setUp(service)` sets it up against a fake
+ * connection.
+ */
+interface ServiceHarness {
+  build(tools: unknown): AnyService;
+  setUp(service: AnyService): Promise<void>;
+}
+
+async function _service(harness: ServiceHarness, tools: unknown): Promise<AnyService> {
+  const service = harness.build(tools);
+  await harness.setUp(service);
+  return service;
+}
+
+/** Shared cases for services that auto-register their service-configured tools. */
+function _serviceToolSyncTests(keys: readonly ModuleKey[], harness: ServiceHarness): void {
   testWith(keys, "test_service_schema_handler_registers", async () => {
-    const s = service(_tools(sample_handler));
+    const service = await _service(harness, _tools(sample_handler));
     // An empty context (NOT_GIVEN tools) falls back to the service tools.
-    s._syncRegisteredToolHandlers(NOT_GIVEN);
-    expect(s.hasFunction("sample")).toBe(true);
+    await _advertise(service, new LLMContext());
+    expect(service.hasFunction("sample")).toBe(true);
   });
 
   testWith(keys, "test_service_tool_list_registers", async () => {
     // The tool parameter accepts a plain list of standard tools, not just a
     // ToolsSchema; the handler still auto-registers.
-    const s = service([_sampleSchema(sample_handler)]);
-    s._syncRegisteredToolHandlers(NOT_GIVEN);
-    expect(s.hasFunction("sample")).toBe(true);
+    const service = await _service(harness, [_sampleSchema(sample_handler)]);
+    await _advertise(service, new LLMContext());
+    expect(service.hasFunction("sample")).toBe(true);
   });
 
   testWith(keys, "test_service_async_tool_option_honored", async () => {
-    const s = service(_tools(sample_async_handler));
-    s._syncRegisteredToolHandlers(NOT_GIVEN);
-    expect(s._functions.get("sample").cancelOnInterruption).toBe(false);
+    const service = await _service(harness, _tools(sample_async_handler));
+    await _advertise(service, new LLMContext());
+    expect((await _registration(service, "sample")).cancelOnInterruption).toBe(false);
   });
 
   testWith(keys, "test_no_service_tools_is_safe", async () => {
-    const s = service(null);
-    s._syncRegisteredToolHandlers(NOT_GIVEN);
-    expect([...s._functions.keys()]).toEqual([]);
+    const service = await _service(harness, null);
+    await _advertise(service, new LLMContext());
+    expect(service.hasFunction("sample")).toBe(false);
   });
 }
 
 /**
- * Regression cases for services with a `_sendSessionUpdate`.
+ * Sets a service up against a fake WebSocket.
+ *
+ * `socket` is the fake the last `setUp` connected the service to.
+ */
+class WebSocketServiceHarness implements ServiceHarness {
+  socket!: FakeRealtimeSocket;
+
+  constructor(readonly build: (tools: unknown) => AnyService) {}
+
+  async setUp(service: AnyService): Promise<void> {
+    const socket = new FakeRealtimeSocket();
+    this.socket = socket;
+    websocketConnectImpl = mock(async () => socket);
+    try {
+      await service.setup(frameProcessorSetup(new TaskManager()));
+    } finally {
+      websocketConnectImpl = websocketService.websocketConnect;
+    }
+    addAsyncCleanup(() => service.cleanup());
+  }
+}
+
+/**
+ * Regression cases for services that send a `session.update`.
  *
  * These services (OpenAI/Grok/Inworld realtime) convert their
  * `sessionProperties.tools` from a `ToolsSchema` to the provider's list
@@ -204,53 +361,61 @@ function _serviceToolSyncTests(keys: readonly ModuleKey[], service: ServiceFacto
  * copy: mutating the stored `sessionProperties` would leave `tools` a
  * list, so the next `_serviceTools()` fallback no longer recognizes it
  * and the bundled handler silently stops registering.
+ *
+ * `sessionUpdateEvent` is the server event that has the service send its
+ * first `session.update`.
  */
 function _sessionUpdateToolPreservationTests(
   keys: readonly ModuleKey[],
-  service: ServiceFactory,
+  harness: WebSocketServiceHarness,
+  sessionUpdateEvent: Dict,
 ): void {
+  _serviceToolSyncTests(keys, harness);
+
   testWith(keys, "test_send_session_update_preserves_service_tools", async () => {
-    const s = service(_tools(sample_handler));
-    s.sendClientEvent = mock(async () => {});
-    // Mirrors reality: session.created triggers a session.update before the
-    // first (empty) context frame arrives.
-    await s._sendSessionUpdate();
+    const service = await _service(harness, _tools(sample_handler));
+    // Mirrors reality: the server's first event triggers a session.update
+    // before the first (empty) context frame arrives.
+    await harness.socket.feed(sessionUpdateEvent);
+    expect(harness.socket.sessionUpdates().length).toBe(1);
     // The stored ToolsSchema survives, so the empty-context fallback still
     // finds and registers the handler.
-    expect(s._settings.sessionProperties.tools).toBeInstanceOf(ToolsSchema);
-    s._syncRegisteredToolHandlers(NOT_GIVEN);
-    expect(s.hasFunction("sample")).toBe(true);
+    expect(service.settings.sessionProperties.tools).toBeInstanceOf(ToolsSchema);
+    await _advertise(service, new LLMContext());
+    expect(service.hasFunction("sample")).toBe(true);
   });
 
   testWith(keys, "test_built_in_tools_join_the_service_tools", async () => {
-    const s = service(_tools(sample_handler));
-    s.sendClientEvent = mock(async () => {});
-    s.getLlmAdapter().builtinTools.delegate = _delegateSchema();
-    s._context = new LLMContext();
+    const service = await _service(harness, _tools(sample_handler));
+    service.getLlmAdapter().builtinTools.delegate = _delegateSchema();
+    await _advertise(service, new LLMContext());
 
-    await s._sendSessionUpdate();
+    await harness.socket.feed(sessionUpdateEvent);
 
-    const session = _lastArgs(s.sendClientEvent)[0].session;
-    expect(_names(session.tools)).toEqual(new Set(["sample", "delegate"]));
+    const updates = harness.socket.sessionUpdates();
+    expect(updates.length).toBe(1);
+    const [session] = updates;
+    expect(_names(session!.tools)).toEqual(new Set(["sample", "delegate"]));
   });
 
   testWith(keys, "test_built_in_tools_are_sent_when_the_service_has_none", async () => {
-    const s = service(null);
-    s.sendClientEvent = mock(async () => {});
-    s.getLlmAdapter().builtinTools.delegate = _delegateSchema();
-    s._context = new LLMContext();
+    const service = await _service(harness, null);
+    service.getLlmAdapter().builtinTools.delegate = _delegateSchema();
+    await _advertise(service, new LLMContext());
 
-    await s._sendSessionUpdate();
+    await harness.socket.feed(sessionUpdateEvent);
 
-    const session = _lastArgs(s.sendClientEvent)[0].session;
-    expect(_names(session.tools)).toEqual(new Set(["delegate"]));
+    const updates = harness.socket.sessionUpdates();
+    expect(updates.length).toBe(1);
+    const [session] = updates;
+    expect(_names(session!.tools)).toEqual(new Set(["delegate"]));
   });
 
   testWith(keys, "test_session_properties_normalizes_tool_list", async () => {
     // A plain list passed to SessionProperties.tools is normalized to a
     // ToolsSchema by the field validator.
-    const s = service([_sampleSchema(sample_handler)]);
-    expect(s._settings.sessionProperties.tools).toBeInstanceOf(ToolsSchema);
+    const service = harness.build([_sampleSchema(sample_handler)]);
+    expect(service.settings.sessionProperties.tools).toBeInstanceOf(ToolsSchema);
   });
 }
 
@@ -293,24 +458,52 @@ describe("TestRealtimeSessionTools", () => {
   );
 });
 
+const SESSION_CREATED: Dict = { type: "session.created", event_id: "ev_session", session: {} };
+
+/** Stands in for a Gemini Live session that receives nothing. */
+class _FakeLiveSession {
+  close(): void {}
+}
+
 describe("TestGeminiLiveServiceToolSync", () => {
   const keys = ["geminiLive"] as const;
-  const _service: ServiceFactory = (tools) => {
-    const mod = loaded.geminiLive;
-    return new mod.GeminiLiveLLMService({ apiKey: "test-key", tools });
+  const harness: ServiceHarness = {
+    build(tools) {
+      const mod = loaded.geminiLive;
+      // Upstream patches the module's `Client`; the fake client's
+      // `live.connect` opens a session that receives nothing.
+      class FakeClientGeminiLive extends mod.GeminiLiveLLMService {
+        override createClient(): void {
+          (this as AnyService)._client = {
+            live: {
+              connect: async (_options: { model: string; config: unknown }) =>
+                new _FakeLiveSession(),
+            },
+          };
+        }
+      }
+      return new FakeClientGeminiLive({ apiKey: "test-key", tools });
+    },
+    async setUp(service) {
+      await service.setup(frameProcessorSetup(new TaskManager()));
+      addAsyncCleanup(() => service.cleanup());
+    },
   };
 
-  _serviceToolSyncTests(keys, _service);
+  _serviceToolSyncTests(keys, harness);
 
   testWith(keys, "test_raw_dict_service_tools_register_nothing", async () => {
     // Gemini accepts provider-native dict tools, which carry no handler.
-    const service = _service([{ function_declarations: [] }]);
-    service._syncRegisteredToolHandlers(NOT_GIVEN);
-    expect([...service._functions.keys()]).toEqual([]);
+    const service = await _service(harness, [
+      { function_declarations: [{ name: "native", description: "d" }] },
+    ]);
+    await _advertise(service, new LLMContext());
+    expect(service.hasFunction("native")).toBe(false);
   });
 
   testWith(keys, "test_context_tools_take_precedence", async () => {
-    const service = _service(
+    const service = await _service(
+      harness,
       new ToolsSchema({
         standardTools: [
           new FunctionSchema({
@@ -324,17 +517,20 @@ describe("TestGeminiLiveServiceToolSync", () => {
       }),
     );
     // When the context advertises tools, the service tools aren't used.
-    service._syncRegisteredToolHandlers(
-      new ToolsSchema({
-        standardTools: [
-          new FunctionSchema({
-            name: "from_context",
-            description: "d",
-            properties: {},
-            required: [],
-            handler: sample_handler,
-          }),
-        ],
+    await _advertise(
+      service,
+      new LLMContext({
+        tools: new ToolsSchema({
+          standardTools: [
+            new FunctionSchema({
+              name: "from_context",
+              description: "d",
+              properties: {},
+              required: [],
+              handler: sample_handler,
+            }),
+          ],
+        }),
       }),
     );
     expect(service.hasFunction("from_context")).toBe(true);
@@ -343,30 +539,69 @@ describe("TestGeminiLiveServiceToolSync", () => {
 });
 
 describe("TestAWSNovaSonicServiceToolSync", () => {
-  _serviceToolSyncTests(["novaSonic"], (tools) => {
-    const mod = loaded.novaSonic;
-    return new mod.AWSNovaSonicLLMService({
-      secretAccessKey: "test",
-      accessKeyId: "test",
-      region: "us-east-1",
-      tools,
-    });
-  });
+  const harness: ServiceHarness = {
+    build(tools) {
+      const mod = loaded.novaSonic;
+
+      const stream = {
+        send: mock(async (_payload: Uint8Array) => {}),
+        // The output never arrives.
+        receive: async (): Promise<Uint8Array | null> => {
+          await new Event().wait();
+          return null;
+        },
+        closeInput: mock(async () => {}),
+        close: mock(async () => {}),
+      };
+
+      class FakeStreamNovaSonic extends mod.AWSNovaSonicLLMService {
+        override createClient() {
+          return { invokeModelWithBidirectionalStream: mock(async () => stream) };
+        }
+      }
+
+      return new FakeStreamNovaSonic({
+        secretAccessKey: "test",
+        accessKeyId: "test",
+        region: "us-east-1",
+        tools,
+      });
+    },
+    async setUp(service) {
+      const taskManager = new TaskManager();
+      await service.setup(frameProcessorSetup(taskManager));
+      // Cancel the service's tasks rather than disconnect, which pauses for a
+      // second to let the stream close.
+      addAsyncCleanup(async () => {
+        for (const task of taskManager.currentTasks()) {
+          await taskManager.cancelTask(task);
+        }
+      });
+    },
+  };
+  _serviceToolSyncTests(["novaSonic"], harness);
 });
 
 describe("TestUltravoxServiceToolSync", () => {
-  _serviceToolSyncTests(["ultravox"], (tools) => {
-    const mod = loaded.ultravox;
-    return new mod.UltravoxRealtimeLLMService({
-      params: new mod.OneShotInputParams({ apiKey: "test-key", systemPrompt: "test" }),
-      oneShotSelectedTools: tools,
-    });
+  _serviceToolSyncTests(["ultravox"], {
+    build(tools) {
+      const mod = loaded.ultravox;
+      return new mod.UltravoxRealtimeLLMService({
+        params: new mod.OneShotInputParams({ apiKey: "test-key", systemPrompt: "test" }),
+        oneShotSelectedTools: tools,
+      });
+    },
+    async setUp(service) {
+      // Ultravox connects at start, so setting it up opens no connection.
+      await service.setup(frameProcessorSetup(new TaskManager()));
+      addAsyncCleanup(() => service.cleanup());
+    },
   });
 });
 
 describe("TestOpenAIRealtimeServiceToolSync", () => {
   const keys = ["openaiRealtime", "openaiRealtimeEvents"] as const;
-  const _service: ServiceFactory = (tools) => {
+  const harness = new WebSocketServiceHarness((tools) => {
     const mod = loaded.openaiRealtime;
     const events = loaded.openaiRealtimeEvents;
     const sp = new events.SessionProperties({ tools });
@@ -374,14 +609,13 @@ describe("TestOpenAIRealtimeServiceToolSync", () => {
       apiKey: "test-key",
       settings: new mod.OpenAIRealtimeLLMService.Settings({ sessionProperties: sp }),
     });
-  };
-  _serviceToolSyncTests(keys, _service);
-  _sessionUpdateToolPreservationTests(keys, _service);
+  });
+  _sessionUpdateToolPreservationTests(keys, harness, SESSION_CREATED);
 });
 
 describe("TestGrokRealtimeServiceToolSync", () => {
   const keys = ["grokRealtime", "grokRealtimeEvents"] as const;
-  const _service: ServiceFactory = (tools) => {
+  const harness = new WebSocketServiceHarness((tools) => {
     const mod = loaded.grokRealtime;
     const events = loaded.grokRealtimeEvents;
     const sp = new events.SessionProperties({ tools });
@@ -389,14 +623,18 @@ describe("TestGrokRealtimeServiceToolSync", () => {
       apiKey: "test-key",
       settings: new mod.GrokRealtimeLLMService.Settings({ sessionProperties: sp }),
     });
-  };
-  _serviceToolSyncTests(keys, _service);
-  _sessionUpdateToolPreservationTests(keys, _service);
+  });
+  // Grok configures the session once the conversation is created.
+  _sessionUpdateToolPreservationTests(keys, harness, {
+    type: "conversation.created",
+    event_id: "ev_conversation",
+    conversation: { id: "conv_1", object: "realtime.conversation" },
+  });
 });
 
 describe("TestAzureVoiceLiveServiceToolSync", () => {
   const keys = ["azureVoiceLive", "azureVoiceLiveEvents"] as const;
-  const _service: ServiceFactory = (tools) => {
+  const harness = new WebSocketServiceHarness((tools) => {
     const mod = loaded.azureVoiceLive;
     const events = loaded.azureVoiceLiveEvents;
     const sp = new events.SessionProperties({ tools });
@@ -405,45 +643,40 @@ describe("TestAzureVoiceLiveServiceToolSync", () => {
       apiKey: "test-key",
       settings: new mod.AzureVoiceLiveLLMService.Settings({ sessionProperties: sp }),
     });
-  };
-  _serviceToolSyncTests(keys, _service);
-  _sessionUpdateToolPreservationTests(keys, _service);
+  });
+  _sessionUpdateToolPreservationTests(keys, harness, SESSION_CREATED);
 });
 
 describe("TestInworldRealtimeServiceToolSync", () => {
   const keys = ["inworldRealtime", "inworldRealtimeEvents"] as const;
-  const _service: ServiceFactory = (tools) => {
+  const _build = (tools: unknown, providerData: unknown = null): AnyService => {
     const mod = loaded.inworldRealtime;
     const events = loaded.inworldRealtimeEvents;
-    const sp = new events.SessionProperties({ tools });
+    const sp = new events.SessionProperties({ tools, providerData });
     return new mod.InworldRealtimeLLMService({
       apiKey: "test-key",
       settings: new mod.InworldRealtimeLLMService.Settings({ sessionProperties: sp }),
     });
   };
-  _serviceToolSyncTests(keys, _service);
-  _sessionUpdateToolPreservationTests(keys, _service);
+  const harness = new WebSocketServiceHarness((tools) => _build(tools));
+  _sessionUpdateToolPreservationTests(keys, harness, SESSION_CREATED);
 
   testWith(keys, "test_session_update_serializes_provider_data", async () => {
-    const mod = loaded.inworldRealtime;
-    const events = loaded.inworldRealtimeEvents;
     const providerData = { stt: { voice_profile: true } };
-    const sp = new events.SessionProperties({ providerData });
-    const service = new mod.InworldRealtimeLLMService({
-      apiKey: "test-key",
-      settings: new mod.InworldRealtimeLLMService.Settings({ sessionProperties: sp }),
-    });
-    service._wsSend = mock(async () => {});
+    const service = _build(null, providerData);
+    await harness.setUp(service);
 
-    await service._sendSessionUpdate();
+    await harness.socket.feed(SESSION_CREATED);
 
-    const message = _lastArgs(service._wsSend)[0];
-    expect(message.session).not.toHaveProperty("provider_data");
-    expect(message.session.providerData).toEqual({
+    const updates = harness.socket.sessionUpdates();
+    expect(updates.length).toBe(1);
+    const [session] = updates;
+    expect(session).not.toHaveProperty("provider_data");
+    expect(session!.providerData).toEqual({
       stt: { voice_profile: true },
       metadata: { sdk: "pipecat-realtime" },
       auto_tool_response: false,
     });
-    expect(service._settings.sessionProperties.providerData).toEqual(providerData);
+    expect(service.settings.sessionProperties.providerData).toEqual(providerData);
   });
 });

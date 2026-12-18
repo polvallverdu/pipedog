@@ -48,6 +48,12 @@ function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/**
+ * The realtime transcription endpoint accepts a single input format,
+ * `pcm_s16le_16000`, so audio is sent at 16 kHz whatever the pipeline runs at.
+ */
+export const TOGETHER_SAMPLE_RATE = 16000;
+
 /** Settings for the Together AI STT service. */
 export class TogetherSTTSettings extends STTSettings {}
 
@@ -64,7 +70,8 @@ export interface TogetherSTTServiceOptions extends WebsocketSTTServiceOptions {
  * Together AI speech-to-text service.
  *
  * Provides real-time speech recognition using Together AI's WebSocket API
- * with OpenAI-compatible speech-to-text endpoints.
+ * with OpenAI-compatible speech-to-text endpoints. Audio runs at whatever rate
+ * the pipeline does and is sent at the 16 kHz the endpoint takes.
  *
  * @example
  * const stt = new TogetherSTTService({
@@ -125,6 +132,11 @@ export class TogetherSTTService extends WebsocketSTTService {
   /** Check if this service can generate processing metrics. */
   override canGenerateMetrics(): boolean {
     return true;
+  }
+
+  /** The rate audio is sent at, the 16 kHz the endpoint takes. */
+  override get sendSampleRate(): number {
+    return TOGETHER_SAMPLE_RATE;
   }
 
   /**
@@ -242,7 +254,7 @@ export class TogetherSTTService extends WebsocketSTTService {
         `${this._baseUrl}/realtime?intent=transcription` +
         `&model=${this._settings.model}` +
         "&turn_detection=none" +
-        "&input_audio_format=pcm_s16le_16000";
+        `&input_audio_format=pcm_s16le_${TOGETHER_SAMPLE_RATE}`;
       const headers = {
         Authorization: `Bearer ${this._apiKey}`,
         "OpenAI-Beta": "realtime=v1",

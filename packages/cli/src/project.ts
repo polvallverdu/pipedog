@@ -24,6 +24,7 @@ import {
   type ProjectConfig,
   type Prompter,
 } from "./questions.ts";
+import { ServiceRegistry } from "./service_metadata.ts";
 import { readAsset, VERSION } from "./templates/assets.ts";
 import { renderClientConfig, renderClientPackageJson } from "./templates/client.ts";
 import { renderGitignore } from "./templates/gitignore.ts";
@@ -233,7 +234,8 @@ export class ProjectGenerator {
     // caller selects which one: a web client picks its transport when it connects, and a
     // telephony provider connects to /ws. Telephony additionally needs a public tunnel so the
     // provider can reach the bot.
-    const hasTelephony = config.botType === "telephony";
+    const telephonyTransports = new Set(ServiceRegistry.TELEPHONY_TRANSPORTS.map((t) => t.value));
+    const hasTelephony = config.transports.some((t) => telephonyTransports.has(t));
     out(`  • Run your bot: ${run}`);
     if (config.botType === "web" && !config.generateClient) {
       out("  • Talk to it: open http://localhost:7860 and click Connect");

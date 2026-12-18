@@ -6,33 +6,24 @@
 
 /** Unit tests for AnthropicLLMService's file-message cleanup on error. */
 
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 
 import Anthropic from "@anthropic-ai/sdk";
-import { LLMContextConversionError } from "@pipedog/core/adapters/llm/base_llm_adapter";
+import { ErrorFrame, LLMContextFrame } from "@pipedog/core/frames/frames";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
 
+import { runTest } from "@pipedog/core/tests/utils";
+
 import { AnthropicLLMService } from "../src/llm.ts";
+import { FakeAnthropicClient } from "./anthropic_llm_helpers.ts";
 
-function _makeService(): AnthropicLLMService {
-  const service = new AnthropicLLMService({ apiKey: "test-key" });
-  // pushFrame is mocked, so pushed error frames go nowhere — but pushError
-  // itself stays real so error classification and the usability verdict run.
-  const s = service as any;
-  s.pushFrame = mock(async () => {});
-  s.startProcessingMetrics = mock(async () => {});
-  s.stopProcessingMetrics = mock(async () => {});
-  s.startTtfbMetrics = mock(async () => {});
-  return service;
-}
-
-async function _contextWithFileMessage(): Promise<LLMContext> {
+async function _contextWithFileMessage(format = "application/pdf"): Promise<LLMContext> {
   const context = new LLMContext();
   context.addMessage({ role: "user", content: "hello" });
   await context.addFileFrameMessage({
     type: "bytes",
-    format: "application/pdf",
-    file: "data:application/pdf;base64,ZmFrZSBwZGY=",
+    format,
+    file: `data:${format};base64,ZmFrZSBwZGY=`,
   });
   return context;
 }
@@ -49,11 +40,19 @@ function _apiStatusError(errorCls: ApiErrorClass, statusCode: number) {
   return new errorCls(statusCode, body, "bad document", new Headers());
 }
 
-function _patchCreateMessageStream(
-  service: AnthropicLLMService,
-  impl: (apiCall: unknown, params: unknown) => Promise<unknown>,
-) {
-  return spyOn(service as any, "_createMessageStream").mockImplementation(impl as any);
+/**
+ * Send the context through a service whose requests fail with error.
+ *
+ * Returns the service, to check whether it is still usable.
+ */
+async function _run(context: LLMContext, error: Error | null = null): Promise<AnthropicLLMService> {
+  const service = new AnthropicLLMService({
+    apiKey: "test-key",
+    client: new FakeAnthropicClient({ error }) as any,
+  });
+  const [, upFrames] = await runTest(service, { framesToSend: [new LLMContextFrame({ context })] });
+  expect(upFrames.some((f) => f instanceof ErrorFrame)).toBe(true);
+  return service;
 }
 
 test("test_anthropic_llm_removes_file_message_on_context_conversion_error", async () => {
@@ -64,17 +63,9 @@ test("test_anthropic_llm_removes_file_message_on_context_conversion_error", asyn
   // never surfaces as an API rejection, but it's just as much evidence the
   // file was the problem. Without this, the file stays in context forever,
   // since it was never actually sent for Anthropic to reject.
-  const service = _makeService();
-  const context = await _contextWithFileMessage();
+  const context = await _contextWithFileMessage("application/x-unsupported");
 
-  const spy = _patchCreateMessageStream(service, async () => {
-    throw new LLMContextConversionError(new Error("Unsupported 'file' MIME type"));
-  });
-  try {
-    await (service as any)._processContext(context);
-  } finally {
-    spy.mockRestore();
-  }
+  await _run(context);
 
   const messages = context.getMessages();
   expect(messages.length).toEqual(1);
@@ -86,17 +77,9 @@ test("test_anthropic_llm_removes_file_message_on_bad_request_error", async () =>
   //
   // This prevents the context from getting permanently stuck retrying a file
   // Anthropic has already rejected.
-  const service = _makeService();
   const context = await _contextWithFileMessage();
 
-  const spy = _patchCreateMessageStream(service, async () => {
-    throw _apiStatusError(Anthropic.BadRequestError as any, 400);
-  });
-  try {
-    await (service as any)._processContext(context);
-  } finally {
-    spy.mockRestore();
-  }
+  const service = await _run(context, _apiStatusError(Anthropic.BadRequestError as any, 400));
 
   const messages = context.getMessages();
   expect(messages.length).toEqual(1);
@@ -110,7 +93,6 @@ test("test_anthropic_llm_removes_image_message_on_bad_request_error", async () =
   // A rejected image (e.g. bytes that don't match the declared media type)
   // gets the same cleanup as a rejected file, so the context doesn't get
   // permanently stuck resending it.
-  const service = _makeService();
   const context = new LLMContext();
   context.addMessage({ role: "user", content: "hello" });
   await context.addImageFrameMessage({
@@ -119,14 +101,7 @@ test("test_anthropic_llm_removes_image_message_on_bad_request_error", async () =
     image: new TextEncoder().encode("RIFF webp"),
   });
 
-  const spy = _patchCreateMessageStream(service, async () => {
-    throw _apiStatusError(Anthropic.BadRequestError as any, 400);
-  });
-  try {
-    await (service as any)._processContext(context);
-  } finally {
-    spy.mockRestore();
-  }
+  const service = await _run(context, _apiStatusError(Anthropic.BadRequestError as any, 400));
 
   const messages = context.getMessages();
   expect(messages.length).toEqual(1);
@@ -137,18 +112,10 @@ test("test_anthropic_llm_removes_image_message_on_bad_request_error", async () =
 test("test_anthropic_llm_bad_request_without_a_file_marks_service_unusable", async () => {
   // With nothing to repair, an invalid request really will keep recurring,
   // so the standard permanent-error verdict stands.
-  const service = _makeService();
   const context = new LLMContext();
   context.addMessage({ role: "user", content: "hello" });
 
-  const spy = _patchCreateMessageStream(service, async () => {
-    throw _apiStatusError(Anthropic.BadRequestError as any, 400);
-  });
-  try {
-    await (service as any)._processContext(context);
-  } finally {
-    spy.mockRestore();
-  }
+  const service = await _run(context, _apiStatusError(Anthropic.BadRequestError as any, 400));
 
   expect(context.getMessages().length).toEqual(1);
   expect(service.isUsable).toBe(false);
@@ -159,17 +126,9 @@ test("test_anthropic_llm_leaves_context_alone_on_server_error", async () => {
   //
   // A server-side failure isn't evidence that our request (or its file) was
   // bad, so the message should survive to be retried.
-  const service = _makeService();
   const context = await _contextWithFileMessage();
 
-  const spy = _patchCreateMessageStream(service, async () => {
-    throw _apiStatusError(Anthropic.InternalServerError as any, 500);
-  });
-  try {
-    await (service as any)._processContext(context);
-  } finally {
-    spy.mockRestore();
-  }
+  await _run(context, _apiStatusError(Anthropic.InternalServerError as any, 500));
 
   expect(context.getMessages().length).toEqual(2);
 });
@@ -180,17 +139,9 @@ test("test_anthropic_llm_leaves_context_alone_on_rate_limit_error", async () => 
   // A rate limit is a 4xx, but it says nothing about whether the request (or
   // its file) was bad — removing the file wouldn't help the next retry
   // succeed, and would just discard it for no reason.
-  const service = _makeService();
   const context = await _contextWithFileMessage();
 
-  const spy = _patchCreateMessageStream(service, async () => {
-    throw _apiStatusError(Anthropic.RateLimitError as any, 429);
-  });
-  try {
-    await (service as any)._processContext(context);
-  } finally {
-    spy.mockRestore();
-  }
+  await _run(context, _apiStatusError(Anthropic.RateLimitError as any, 429));
 
   expect(context.getMessages().length).toEqual(2);
 });

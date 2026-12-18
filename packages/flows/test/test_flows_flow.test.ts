@@ -17,6 +17,8 @@
  */
 
 import { beforeEach, describe, expect, test } from "bun:test";
+import { inspect } from "node:util";
+import { LLMUpdateSettingsFrame } from "@pipedog/core/frames/frames";
 import { FunctionCallParams } from "@pipedog/core/services/llm_service";
 import {
   ContextStrategy,
@@ -30,12 +32,15 @@ import {
   flowsToolOptions,
   NO_RESPONSE,
   type NodeConfig,
+  type NodeEntered,
   TRANSITION_IN_YAML,
 } from "@pipedog/flows";
 import { OpenAILLMService } from "@pipedog/openai/llm";
 import {
   getAdvertisedToolHandlers,
+  getAdvertisedTools,
   getQueuedFramesBatches,
+  getQueuedTtsSpeakFrames,
   type MockWorker,
   makeMockWorker,
 } from "./flows_test_helpers.ts";
@@ -499,6 +504,42 @@ describe("TestConstruction", () => {
     ]);
   });
 
+  test("test_node_metadata", () => {
+    const cfg = config();
+    (cfg.nodes.pizza as FlowConfig["nodes"][string]).metadata = {
+      graph_node: "n2",
+      node_type: "order",
+    };
+    const f = makeFlow(cfg);
+    expect(f.node("pizza").metadata).toEqual({ graph_node: "n2", node_type: "order" });
+    expect(f.node("initial")).not.toHaveProperty("metadata");
+  });
+
+  test("test_function_metadata", () => {
+    const cfg = singleNode({ name: "report", transition_to: "next", metadata: { exit: "ok" } });
+    const a = cfg.nodes.a as FlowConfig["nodes"][string];
+    a.functions.push(
+      new FlowConfig.Function({
+        name: "skip",
+        transitionOnly: true,
+        description: "Skip ahead.",
+        transitionTo: "other",
+        metadata: { exit: "skipped" },
+      }),
+    );
+    a.functions.push(new FlowConfig.Function({ name: "stay_quiet" }));
+    cfg.globalFunctions.push(
+      new FlowConfig.Function({ name: "get_delivery_estimate", metadata: { scope: "global" } }),
+    );
+    const f = makeFlow(cfg);
+
+    const [direct, transitionOnly, plain] = f.node("a").functions as FlowsFunctionSchema[];
+    expect(direct?.metadata).toEqual({ exit: "ok" });
+    expect(transitionOnly?.metadata).toEqual({ exit: "skipped" });
+    expect(plain?.metadata ?? null).toBeNull();
+    expect((f.globalFunctions[0] as FlowsFunctionSchema).metadata).toEqual({ scope: "global" });
+  });
+
   test("test_global_functions", () => {
     const globals = flow.globalFunctions;
     expect(globals.map((g) => (g as FlowsFunctionSchema).name)).toEqual(["get_delivery_estimate"]);
@@ -667,6 +708,194 @@ describe("TestBranches", () => {
   });
 });
 
+function _node(functions: Record<string, unknown>[], extras: Record<string, unknown> = {}) {
+  const node: Record<string, unknown> = {
+    task_messages: [{ role: "developer", content: "hi" }],
+    ...extras,
+  };
+  if (functions.length > 0) node.functions = [...functions];
+  return node;
+}
+
+function _go(name: string, target: string) {
+  return { name, transition_only: true, description: "Go.", transition_to: target };
+}
+
+/** A flow that verifies the caller in a subflow, books, and closes in another. */
+function composed(overrides: Record<string, unknown> = {}): FlowConfig {
+  const data = {
+    initial_node: "start",
+    flows: {
+      verification: {
+        initial_node: "ask",
+        nodes: {
+          ask: _node([_go("answered", "check")], { metadata: { step: "ask" } }),
+          check: _node([
+            {
+              name: "report_flag",
+              transition_to: { field: "flag", cases: { true: "return", false: "ask" } },
+            },
+          ]),
+        },
+      },
+      closing: {
+        initial_node: "anything_else",
+        nodes: { anything_else: _node([_go("more", "return")]) },
+      },
+    },
+    nodes: {
+      start: _node([_go("begin", "verify")]),
+      verify: { flow: "verification", return_to: "book" },
+      book: _node([
+        {
+          name: "report",
+          transition_to: { field: "status", cases: { booked: "goodbye" } },
+        },
+      ]),
+      goodbye: { flow: "closing", return_to: "book" },
+    },
+    ...overrides,
+  };
+  return FlowConfig.modelValidate(data);
+}
+
+describe("TestSubflows", () => {
+  const flowManager = { state: {} };
+
+  /** The node the first function of `node` leads to. */
+  async function call(flow: Flow, node: string, args: Record<string, unknown> = {}) {
+    const schema = firstTool(flow.node(node));
+    const [, nextNode] = (await schema.handler(args, flowManager as any)) as [unknown, unknown];
+    return nextNode;
+  }
+
+  test("test_a_subflow_is_built_under_the_node_that_runs_it", () => {
+    const flow = makeFlow(composed());
+    for (const name of ["start", "book", "verify.ask", "verify.check", "goodbye.anything_else"]) {
+      expect(flow.node(name).name).toBe(name);
+    }
+    expect(flow.node("verify.ask").metadata).toEqual({ step: "ask" });
+    expect(() => flow.node("ask")).toThrow(FlowError);
+    expect(() => flow.node("verification.ask")).toThrow(FlowError);
+  });
+
+  test("test_a_subflow_node_names_the_node_that_runs_it", () => {
+    const flow = makeFlow(composed());
+    expect(flow.node("verify.ask").parent).toBe("verify");
+    expect(flow.node("verify.check").parent).toBe("verify");
+    expect(flow.node("goodbye.anything_else").parent).toBe("goodbye");
+    expect(flow.node("start")).not.toHaveProperty("parent");
+    expect(flow.node("book")).not.toHaveProperty("parent");
+  });
+
+  test("test_the_node_that_runs_a_subflow_is_its_first_node", () => {
+    const flow = makeFlow(composed());
+    expect(flow.node("verify")).toBe(flow.node("verify.ask"));
+    expect(flow.node("goodbye")).toBe(flow.node("goodbye.anything_else"));
+  });
+
+  test("test_a_flow_without_subflows_builds_its_own_nodes_only", () => {
+    const cfg = config();
+    const flow = makeFlow(cfg);
+    for (const name of Object.keys(cfg.nodes)) {
+      expect(flow.node(name).name).toBe(name);
+    }
+  });
+
+  test("test_entering_a_node_that_runs_a_subflow_goes_to_its_first_node", async () => {
+    const flow = makeFlow(composed());
+    expect(await call(flow, "start")).toBe(flow.node("verify.ask"));
+    expect(await call(flow, "book", { status: "booked" })).toBe(flow.node("goodbye.anything_else"));
+  });
+
+  test("test_targets_inside_a_subflow_stay_inside_it", async () => {
+    const flow = makeFlow(composed());
+    expect(await call(flow, "verify.ask")).toBe(flow.node("verify.check"));
+    expect(await call(flow, "verify.check", { flag: false })).toBe(flow.node("verify.ask"));
+  });
+
+  test("test_return_goes_to_the_return_to_of_the_node_that_ran_it", async () => {
+    const flow = makeFlow(composed());
+    expect(await call(flow, "verify.check", { flag: true })).toBe(flow.node("book"));
+    expect(await call(flow, "goodbye.anything_else")).toBe(flow.node("book"));
+  });
+
+  test("test_return_to_a_node_that_runs_a_subflow", async () => {
+    const cfg = composed();
+    (cfg.nodes.verify as FlowConfig["nodes"][string]).returnTo = "goodbye";
+    const flow = makeFlow(cfg);
+    expect(await call(flow, "verify.check", { flag: true })).toBe(
+      flow.node("goodbye.anything_else"),
+    );
+  });
+
+  test("test_initial_node_may_run_a_subflow", () => {
+    const flow = makeFlow(composed({ initial_node: "verify" }));
+    expect(flow.initialNode).toBe(flow.node("verify.ask"));
+  });
+
+  test("test_one_subflow_run_by_two_nodes", async () => {
+    const cfg = composed();
+    cfg.nodes.verify_again = new FlowConfig.Node({ flow: "verification", returnTo: "start" });
+    const flow = makeFlow(cfg);
+
+    expect(flow.node("verify.ask")).not.toBe(flow.node("verify_again.ask"));
+    expect(await call(flow, "verify.ask")).toBe(flow.node("verify.check"));
+    expect(await call(flow, "verify_again.ask")).toBe(flow.node("verify_again.check"));
+    expect(await call(flow, "verify.check", { flag: true })).toBe(flow.node("book"));
+    expect(await call(flow, "verify_again.check", { flag: true })).toBe(flow.node("start"));
+  });
+
+  test("test_a_subflow_that_never_returns_needs_no_return_to", () => {
+    const cfg = composed();
+    (cfg.flows.closing!.nodes.anything_else as any).functions[0].transitionTo = "anything_else";
+    (cfg.nodes.goodbye as any).returnTo = null;
+    const flow = makeFlow(FlowConfig.modelValidate(cfg.modelDump()));
+    expect(flow.node("goodbye").name).toBe("goodbye.anything_else");
+  });
+
+  test("test_global_function_may_enter_a_subflow", async () => {
+    const flow = makeFlow(composed({ global_functions: [_go("reverify", "verify")] }));
+    const [, nextNode] = (await (flow.globalFunctions[0] as FlowsFunctionSchema).handler(
+      {},
+      flowManager as any,
+    )) as [unknown, unknown];
+    expect(nextNode).toBe(flow.node("verify.ask"));
+  });
+
+  test("test_a_node_named_return_is_an_ordinary_node_outside_a_subflow", async () => {
+    const cfg = singleNode(_go("back", "next"));
+    const next = cfg.nodes.next as FlowConfig["nodes"][string];
+    cfg.nodes.return = Object.assign(Object.create(Object.getPrototypeOf(next)), next);
+    ((cfg.nodes.a as any).functions[0] as any).transitionTo = "return";
+    const flow = makeFlow(cfg);
+    expect(await call(flow, "a")).toBe(flow.node("return"));
+  });
+
+  test("test_problems_in_a_subflow_name_the_built_node", () => {
+    const cfg = composed();
+    (cfg.flows.verification!.nodes.check as any).functions[0].name = "no_such_tool";
+    (cfg.nodes.book as any).functions[0].name = "also_missing";
+    cfg.nodes.verify_again = new FlowConfig.Node({ flow: "verification", returnTo: "start" });
+    const e = errorOf(() => makeFlow(cfg));
+    expect(e).toBeInstanceOf(FlowReferenceError);
+    const problems = e.problems.map((p: any) => [p.code, p.node, p.function]);
+    expect(problems).toEqual([
+      ["missing_tool", "verify.check", "no_such_tool"],
+      ["missing_tool", "book", "also_missing"],
+      ["missing_tool", "verify_again.check", "no_such_tool"],
+    ]);
+    expect(e.message).toContain("node 'verify.check' references tool 'no_such_tool'");
+  });
+});
+
+describe("TestShippedExamples", () => {
+  // Every YAML example under examples/flows/yaml loads and builds. The examples
+  // pair a flow.yaml with a Python handlers.py module; neither is ported.
+  test.skip("test_examples_build", () => {});
+  test.skip("test_clinic_appointments_runs_one_subflow_from_two_nodes", () => {});
+});
+
 describe("TestWithFlowManager", () => {
   /** A configured flow driven through the real FlowManager. */
   let mockWorker: MockWorker;
@@ -769,6 +998,66 @@ describe("TestWithFlowManager", () => {
     expect(flowManager.currentNode).toBe("initial");
   });
 
+  test("test_metadata_stays_out_of_the_llm_context", async () => {
+    const cfg = config();
+    (cfg.nodes.initial as any).metadata = { graph_node: "secret-node-id" };
+    (cfg.nodes.initial as any).functions[0].metadata = { exit: "secret-exit-id" };
+    const flow = makeFlow(cfg);
+    const flowManager = makeManager(flow);
+    await flowManager.initialize(flow.initialNode);
+
+    expect(flowManager.currentNode).toBe("initial");
+    for (const frame of getQueuedFramesBatches(mockWorker).flat()) {
+      expect(inspect(frame, { depth: 8 })).not.toContain("secret-");
+    }
+    const tools = getAdvertisedTools(mockWorker) as any;
+    for (const schema of tools.standardTools) {
+      expect(JSON.stringify(schema.toDefaultDict())).not.toContain("secret-");
+    }
+  });
+
+  test("test_node_entered_through_a_subflow", async () => {
+    const flow = makeFlow(composed());
+    const flowManager = makeManager(flow);
+    const entered: NodeEntered[] = [];
+
+    flowManager.addEventHandler("on_node_entered", async (_fm: unknown, event: NodeEntered) => {
+      entered.push(event);
+    });
+
+    await flowManager.initialize(flow.initialNode);
+    await invoke("begin");
+    await invoke("answered");
+    await invoke("report_flag", { flag: false });
+    await invoke("answered");
+    await invoke("report_flag", { flag: true });
+    await invoke("report", { status: "booked" });
+    await invoke("more");
+
+    expect(entered.map((e) => [e.previousNode, e.function, e.node])).toEqual([
+      [null, null, "start"],
+      ["start", "begin", "verify.ask"],
+      ["verify.ask", "answered", "verify.check"],
+      ["verify.check", "report_flag", "verify.ask"],
+      ["verify.ask", "answered", "verify.check"],
+      ["verify.check", "report_flag", "book"],
+      ["book", "report", "goodbye.anything_else"],
+      ["goodbye.anything_else", "more", "book"],
+    ]);
+    expect(entered[1]?.metadata).toEqual({ step: "ask" });
+    expect(flowManager.currentNode).toBe("book");
+    expect(entered.map((e) => e.parent)).toEqual([
+      null,
+      "verify",
+      "verify",
+      "verify",
+      "verify",
+      null,
+      "goodbye",
+      null,
+    ]);
+  });
+
   /** Every message the manager has sent to the LLM context so far. */
   function queuedMessages(): any[] {
     return getQueuedFramesBatches(mockWorker)
@@ -788,31 +1077,39 @@ describe("TestWithFlowManager", () => {
     expect(flow.initialNode.taskMessages[0]?.content).toBe("Greet the {{ caller }}.");
   });
 
-  test("test_render_node_walks_into_mappings", () => {
+  test("test_prompts_render_from_mappings_in_state", async () => {
     const flowManager = makeManager(makeFlow(config()));
     flowManager.state.order = { size: "large", type: "cheese" };
     const node: NodeConfig = {
-      roleMessage: "You work for {{ restaurant }}.",
       taskMessages: [{ role: "developer", content: "Confirm the {{ order.size }} pizza." }],
+      roleMessage: "You work for {{ restaurant }}.",
       postActions: [
         { type: "tts_say", text: "One {{order.type}} pizza." },
         { type: "function", handler: check_kitchen_status },
       ],
+      renderPlaceholders: true,
     };
-    const rendered = flowManager._renderNode("n", node);
-    expect(rendered.roleMessage).toBe("You work for Luigi's.");
-    expect(rendered.taskMessages[0]?.content).toBe("Confirm the large pizza.");
-    expect(rendered.postActions?.[0]?.text).toBe("One cheese pizza.");
-    expect(rendered.postActions?.[1]?.handler).toBe(check_kitchen_status);
+    await flowManager.initialize(node);
+
+    const settings = getQueuedFramesBatches(mockWorker)
+      .flat()
+      .filter((frame): frame is LLMUpdateSettingsFrame => frame instanceof LLMUpdateSettingsFrame);
+    expect((settings[settings.length - 1]!.delta as any).systemInstruction).toBe(
+      "You work for Luigi's.",
+    );
+    expect(queuedMessages().map((m) => m.content)).toContain("Confirm the large pizza.");
+    expect(getQueuedTtsSpeakFrames(mockWorker).map((f) => f.text)).toEqual(["One cheese pizza."]);
+    expect(kitchenChecks.length).toBe(1);
   });
 
-  test("test_backslash_escapes_a_placeholder", () => {
+  test("test_backslash_escapes_a_placeholder", async () => {
     const flowManager = makeManager(makeFlow(config()));
     const node: NodeConfig = {
       taskMessages: [{ role: "developer", content: "Write \\{{ caller }} for {{ caller }}." }],
+      renderPlaceholders: true,
     };
-    const rendered = flowManager._renderNode("n", node);
-    expect(rendered.taskMessages[0]?.content).toBe("Write {{ caller }} for friend.");
+    await flowManager.initialize(node);
+    expect(queuedMessages().map((m) => m.content)).toContain("Write {{ caller }} for friend.");
   });
 
   test("test_missing_state_key_fails_on_entry", async () => {
@@ -822,6 +1119,94 @@ describe("TestWithFlowManager", () => {
     const e = await asyncErrorOf(() => flowManager.initialize(flow.initialNode));
     expect(e).toBeInstanceOf(FlowError);
     expect(e.message).toContain("uses '{{ caller }}', which is not in state");
+  });
+
+  test("test_flow_nodes_render_placeholders", () => {
+    const flow = makeFlow(composed());
+    expect(flow.initialNode.renderPlaceholders).toBe(true);
+    expect(flow.node("verify.ask").renderPlaceholders).toBe(true);
+  });
+
+  test("test_python_node_is_sent_as_written", async () => {
+    const flowManager = makeManager(makeFlow(config()));
+    const node: NodeConfig = {
+      name: "python",
+      taskMessages: [{ role: "developer", content: "Greet {{ caller }} at {{ not_in_state }}." }],
+    };
+    await flowManager.initialize(node);
+
+    expect(flowManager.currentNode).toBe("python");
+    const contents = queuedMessages().map((m) => m.content);
+    expect(contents).toContain("Greet {{ caller }} at {{ not_in_state }}.");
+  });
+
+  test("test_python_node_renders_when_asked", async () => {
+    const flowManager = makeManager(makeFlow(config()));
+    const node: NodeConfig = {
+      name: "python",
+      taskMessages: [{ role: "developer", content: "Greet {{ caller }}." }],
+      renderPlaceholders: true,
+    };
+    await flowManager.initialize(node);
+
+    expect(queuedMessages().map((m) => m.content)).toContain("Greet friend.");
+  });
+
+  test("test_caller_text_in_a_handler_built_node_is_not_rendered", async () => {
+    const check_availability = async (args: Record<string, any>, _flowManager: unknown) => {
+      const unavailable: NodeConfig = {
+        name: "no_availability",
+        taskMessages: [
+          { role: "developer", content: `Apologize that ${args.time} is not available.` },
+        ],
+      };
+      return [{ available: false }, unavailable];
+    };
+
+    const booking: NodeConfig = {
+      name: "booking",
+      taskMessages: [{ role: "developer", content: "Ask for a time." }],
+      functions: [
+        new FlowsFunctionSchema({
+          name: "check_availability",
+          description: "Check a reservation time.",
+          properties: { time: { type: "string" } },
+          required: ["time"],
+          handler: check_availability as any,
+        }),
+      ],
+    };
+    const flowManager = makeManager(makeFlow(config()));
+    flowManager.state.booking = { card_last4: "4242" };
+    await flowManager.initialize(booking);
+
+    await invoke("check_availability", { time: "{{ booking.card_last4 }}" });
+
+    expect(flowManager.currentNode).toBe("no_availability");
+    const contents = queuedMessages().map((m) => m.content);
+    expect(contents).toContain("Apologize that {{ booking.card_last4 }} is not available.");
+    expect(contents.some((c) => typeof c === "string" && c.includes("4242"))).toBe(false);
+  });
+
+  test("test_entering_a_node_leaves_it_unshared", async () => {
+    for (const render of [false, true]) {
+      const flowManager = makeManager(makeFlow(config()));
+      const node: NodeConfig = {
+        name: "shared",
+        taskMessages: [{ role: "developer", content: "Greet the caller." }],
+        postActions: [{ type: "function", handler: check_kitchen_status }],
+        respondImmediately: false,
+        renderPlaceholders: render,
+      };
+      await flowManager.initialize(node);
+
+      const message = node.taskMessages[0];
+      expect(queuedMessages().some((m) => m === message)).toBe(false);
+      const deferred = (flowManager._actionManager as any)._deferredPostActions;
+      expect(deferred.length).toBe(1);
+      expect(deferred).not.toBe(node.postActions);
+      expect(deferred.some((a: unknown) => a === node.postActions?.[0])).toBe(false);
+    }
   });
 
   test("test_contract_violation_reaches_llm_as_error", async () => {

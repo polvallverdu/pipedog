@@ -18,6 +18,7 @@
 
 import { afterEach, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
 import { KeypadEntry } from "@pipedog/core/audio/dtmf/types";
+import { createStreamResampler } from "@pipedog/core/audio/utils";
 import {
   InputAudioRawFrame,
   InputDTMFFrame,
@@ -232,20 +233,12 @@ describeLk("TestLiveKitAudioStreamLeakOnUnsubscribe", () => {
 
   // Return a (mockable) Task so the cleanup path can call done() and cancel().
   const makeTask = () => ({ done: () => false, cancel: mock(() => true) });
-  const client = (videoInEnabled = false) =>
-    createClient(new LiveKitParams({ videoInEnabled }), makeTask);
-  const audio = () =>
-    [
-      mockTrack(KIND_AUDIO(), "audio-track-1"),
-      { sid: "audio-track-1" },
-      { identity: "p-1" },
-    ] as const;
-  const video = () =>
-    [
-      mockTrack(KIND_VIDEO(), "video-track-1"),
-      { sid: "video-track-1" },
-      { identity: "p-1" },
-    ] as const;
+  const client = (videoInEnabled = false, audioInEnabled = true) =>
+    createClient(new LiveKitParams({ audioInEnabled, videoInEnabled }), makeTask);
+  const audio = (sid = "audio-track-1") =>
+    [mockTrack(KIND_AUDIO(), sid), { sid }, { identity: "p-1" }] as const;
+  const video = (sid = "video-track-1") =>
+    [mockTrack(KIND_VIDEO(), sid), { sid }, { identity: "p-1" }] as const;
 
   lkTest("test_audio_stream_registered_on_subscribe", async () => {
     const c = client();
@@ -260,6 +253,18 @@ describeLk("TestLiveKitAudioStreamLeakOnUnsubscribe", () => {
     // DIVERGENCE: the registry holds the SDK stream wrapped in a LiveKitMediaStream.
     expect(owned.stream).toBe(stream);
     expect(task).not.toBeNull();
+  });
+
+  lkTest("test_disabled_audio_input_does_not_start_queue_producer", async () => {
+    const c = client(false, false);
+    const [track, pub, participant] = audio();
+    const AudioStream = mockClass(mockStream());
+    patch(rtc, "AudioStream", AudioStream);
+
+    await c._asyncOnTrackSubscribed(track, pub, participant);
+
+    expect(AudioStream).not.toHaveBeenCalled();
+    expect(c._callbacks.onAudioTrackSubscribed).toHaveBeenCalledTimes(1);
   });
 
   lkTest("test_audio_stream_closed_and_task_cancelled_on_unsubscribe", async () => {
@@ -295,6 +300,57 @@ describeLk("TestLiveKitAudioStreamLeakOnUnsubscribe", () => {
     expect(first.cancel).toHaveBeenCalledTimes(1);
     expect(firstTask.cancel).toHaveBeenCalledTimes(1);
     expect(c._audioStreams.get("p-1")[0].stream).toBe(second);
+  });
+
+  lkTest("test_late_unsubscribe_of_replaced_audio_track_keeps_new_stream", async () => {
+    // A republished mic is subscribed before the old track's unsubscribe
+    // arrives; the new stream must stay open.
+    const c = client();
+    const [oldTrack, oldPub, participant] = audio("audio-track-old");
+    const [newTrack, newPub] = audio("audio-track-new");
+    const oldStream = mockStream();
+    const newStream = mockStream();
+
+    patch(rtc, "AudioStream", mockClass(oldStream));
+    await c._asyncOnTrackSubscribed(oldTrack, oldPub, participant);
+    patch(rtc, "AudioStream", mockClass(newStream));
+    await c._asyncOnTrackSubscribed(newTrack, newPub, participant);
+    const newTask = c._audioStreams.get("p-1")[1];
+
+    await c._asyncOnTrackUnsubscribed(oldTrack, oldPub, participant);
+
+    expect(newStream.cancel).not.toHaveBeenCalled();
+    expect(newTask.cancel).not.toHaveBeenCalled();
+    expect(c._audioStreams.get("p-1")[0].stream).toBe(newStream);
+    expect(c._callbacks.onAudioTrackUnsubscribed).not.toHaveBeenCalled();
+
+    await c._asyncOnTrackUnsubscribed(newTrack, newPub, participant);
+
+    expect(newStream.cancel).toHaveBeenCalledTimes(1);
+    expect(c._audioStreams.has("p-1")).toBe(false);
+    expect(c._callbacks.onAudioTrackUnsubscribed).toHaveBeenCalledTimes(1);
+  });
+
+  lkTest("test_late_unsubscribe_of_replaced_video_track_keeps_new_stream", async () => {
+    // Symmetric behaviour for a republished camera when videoInEnabled=true.
+    const c = client(true);
+    const [oldTrack, oldPub, participant] = video("video-track-old");
+    const [newTrack, newPub] = video("video-track-new");
+    const oldStream = mockStream();
+    const newStream = mockStream();
+
+    patch(rtc, "VideoStream", mockClass(oldStream));
+    await c._asyncOnTrackSubscribed(oldTrack, oldPub, participant);
+    patch(rtc, "VideoStream", mockClass(newStream));
+    await c._asyncOnTrackSubscribed(newTrack, newPub, participant);
+
+    await c._asyncOnTrackUnsubscribed(oldTrack, oldPub, participant);
+
+    const key = LiveKitTransportClient.videoKey("p-1", "camera");
+    expect(newStream.cancel).not.toHaveBeenCalled();
+    expect(c._videoStreams.get(key)[0].stream).toBe(newStream);
+    expect(c._videoTracks.get(key)).toBe(newTrack);
+    expect(c._callbacks.onVideoTrackUnsubscribed).not.toHaveBeenCalled();
   });
 
   lkTest("test_unsubscribe_without_subscribe_is_noop", async () => {
@@ -901,7 +957,7 @@ describeLk("TestLiveKitVideoOutputPublish", () => {
 });
 
 describeLk("TestLiveKitOutputTransportWriteVideoFrame", () => {
-  // LiveKitOutputTransport.writeVideoFrame conversion and dispatch.
+  // LiveKitOutputTransport.writeFrame conversion and dispatch.
 
   function output(): Any {
     const params = new LiveKitParams({
@@ -921,7 +977,7 @@ describeLk("TestLiveKitOutputTransportWriteVideoFrame", () => {
     const image = range(4 * 4 * 3);
     const frame = new OutputImageRawFrame({ image, size: [4, 4], format: "RGB" });
 
-    const result = await out.writeVideoFrame(frame);
+    const result = await out.writeFrame(frame);
 
     expect(result).toBe(true);
     expect(out._client.publishVideo).toHaveBeenCalledTimes(1);
@@ -943,7 +999,7 @@ describeLk("TestLiveKitOutputTransportWriteVideoFrame", () => {
       const image = range(4 * 4 * 4);
       const frame = new OutputImageRawFrame({ image, size: [4, 4], format: colorFormat });
 
-      const result = await out.writeVideoFrame(frame);
+      const result = await out.writeFrame(frame);
 
       expect(result).toBe(true);
       const [livekitFrame] = out._client.publishVideo.mock.calls[0];
@@ -960,7 +1016,7 @@ describeLk("TestLiveKitOutputTransportWriteVideoFrame", () => {
       format: "I420",
     });
 
-    expect(await out.writeVideoFrame(frame)).toBe(false);
+    expect(await out.writeFrame(frame)).toBe(false);
     expect(out._client.publishVideo).not.toHaveBeenCalled();
   });
 
@@ -973,8 +1029,8 @@ describeLk("TestLiveKitOutputTransportWriteVideoFrame", () => {
     });
     const error = spyOn(logger, "error").mockImplementation(() => {});
     try {
-      await out.writeVideoFrame(frame);
-      await out.writeVideoFrame(frame);
+      await out.writeFrame(frame);
+      await out.writeFrame(frame);
       expect(error).toHaveBeenCalledTimes(1);
     } finally {
       error.mockRestore();
@@ -989,7 +1045,7 @@ describeLk("TestLiveKitOutputTransportWriteVideoFrame", () => {
       format: "RGB",
     });
 
-    expect(await out.writeVideoFrame(frame)).toBe(false);
+    expect(await out.writeFrame(frame)).toBe(false);
     expect(out._client.publishVideo).not.toHaveBeenCalled();
   });
 });
@@ -1306,6 +1362,47 @@ describeLk("TestLiveKitAudioOutQueueSize", () => {
   });
 });
 
+describeLk("TestLiveKitRoomOptions", () => {
+  // roomOptions is what the room connects with.
+
+  async function connect(params: LiveKitParams): Promise<unknown> {
+    const client = createClient(params);
+    const room = mockRoom();
+    client._room = room;
+    client._outSampleRate = 16000;
+    patchSources();
+    try {
+      await client.connect();
+      expect(room.connect).toHaveBeenCalledTimes(1);
+      // DIVERGENCE: options are the third positional argument of Room.connect.
+      return room.connect.mock.calls[0][2];
+    } finally {
+      await client.cleanup();
+    }
+  }
+
+  lkTest("test_room_options_reach_room_connection", async () => {
+    const roomOptions = {
+      rtcConfig: {
+        iceTransportType: rtc.IceTransportType.TRANSPORT_RELAY,
+        iceServers: [{ urls: ["turn:turn.example.com:3478"] }],
+      },
+    } as Any;
+
+    const options = await connect(new LiveKitParams({ roomOptions }));
+
+    expect(options).toBe(roomOptions);
+  });
+
+  lkTest("test_default_room_options_subscribe_automatically", async () => {
+    const options = await connect(new LiveKitParams());
+
+    // DIVERGENCE: the JS SDK's RoomOptions also carries dynacast, which the
+    // port sets explicitly (the Python SDK's default is False).
+    expect(options).toMatchObject({ autoSubscribe: true });
+  });
+});
+
 describe("TestParticipantAudioMixer", () => {
   // Participants' audio is mixed into one stream that keeps their pace.
   // Pure TypeScript: runs without @livekit/rtc-node.
@@ -1386,6 +1483,9 @@ describeLk("TestLiveKitAudioInUserTracks", () => {
     const transport = newTransport(new LiveKitParams({ audioInEnabled: true, audioInUserTracks }));
     const input = transport.input();
     input._sampleRate = 16000;
+    // A pause in the test run, such as a garbage collection, must not clear
+    // the resampler in the middle of the stream.
+    input._mixedResampler = createStreamResampler({ clearAfterSecs: null });
     input.pushAudioFrame = asyncMock();
 
     transport._client.getNextAudioFrame = async function* () {

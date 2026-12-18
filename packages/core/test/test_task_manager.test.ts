@@ -21,6 +21,15 @@ import { getRunningLoop, TaskManager } from "../src/utils/asyncio/task_manager.t
 describe("TestTaskManagerCreateTask", () => {
   /** Tests for TaskManager.createTask() cancellation handling. */
 
+  // An explicitly passed empty Context is used, even though it is falsy.
+  // Upstream drives this through contextvars.Context / ContextVar and the
+  // `context=` argument of TaskManager(...) and create_task(...); neither the
+  // contextvars Context abstraction nor the `context` option is ported in
+  // @pipedog/asyncio / core/src/utils/asyncio/task_manager.ts.
+  test.todo(
+    "test_explicit_empty_context_is_honored (needs contextvars Context support in @pipedog/asyncio and TaskManager `context` option)",
+  );
+
   function createTaskManager(): TaskManager {
     return new TaskManager();
   }

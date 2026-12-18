@@ -15,13 +15,15 @@ import { rethrowIfCancelled } from "@pipedog/asyncio";
 import { LLMTokenUsage } from "../../../metrics/metrics.ts";
 import type { BaseTaskManager } from "../../../utils/asyncio/task_manager.ts";
 import { logger } from "../../../utils/logger.ts";
+import { pyJsonDumps } from "../../../utils/py_json.ts";
 import {
   BaseClassifier,
   type BaseClassifierOptions,
   ChoiceQuestion,
   ChoiceResult,
   ClassifierError,
-  type ClassifierImage,
+  ClassifierImage,
+  type ClassifierInput,
   type ClassifierQuestion,
   type ClassifierResult,
   type ClassifierValue,
@@ -141,8 +143,9 @@ export class OpenAIDecisionsClassifier extends BaseClassifier {
   protected async _ask(
     state: ClassifierValue,
     questions: Readonly<Record<string, ClassifierQuestion>>,
-    images: readonly ClassifierImage[] = [],
+    inputs: readonly ClassifierInput[] = [],
   ): Promise<[Record<string, ClassifierResult>, LLMTokenUsage]> {
+    const images = inputs.filter((item) => item instanceof ClassifierImage);
     if (images.length > OPENAI_DECISIONS_MAX_IMAGES) {
       throw new ClassifierError(
         `OpenAI Decisions takes at most ${OPENAI_DECISIONS_MAX_IMAGES} images, got ${images.length}`,
@@ -261,7 +264,7 @@ export class OpenAIDecisionsClassifier extends BaseClassifier {
 
   /** Text for the Decisions API: a string as is, structured data as JSON. */
   protected _text(value: unknown): string {
-    return typeof value === "string" ? value : JSON.stringify(value, null, 2);
+    return typeof value === "string" ? value : pyJsonDumps(value, { indent: 2 });
   }
 
   /** The number the API wrote under `key`, or a ClassifierError if it did not. */

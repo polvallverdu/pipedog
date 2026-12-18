@@ -69,7 +69,9 @@ function makeDate(year: number, month: number, day: number): SimpleDate {
 }
 
 function dateToSpoken(dt: SimpleDate): string {
-  const yearWords = num2words(dt.year, { lang: "en" });
+  // Read the year the way a date is said aloud ("nineteen ninety-nine"), not as
+  // a cardinal quantity ("one thousand, nine hundred and ninety-nine").
+  const yearWords = num2words(dt.year, { lang: "en", to: "year" });
   const month = MONTH_NAMES[dt.month - 1];
   const day = ordinal(dt.day);
   return `${month} ${day}, ${yearWords}`;
@@ -105,7 +107,7 @@ function usReplace(match: string, month: string, day: string, year: string): str
  * @example
  * ```ts
  * const result = await normalizeDates("Meeting on 2023-05-10", "*");
- * // "Meeting on May 10th, two thousand and twenty three"
+ * // "Meeting on May 10th, twenty twenty-three"
  * ```
  */
 export async function normalizeDates(text: string, _textType: string | TextType): Promise<string> {

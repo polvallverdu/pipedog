@@ -9,7 +9,7 @@
  *
  * PORTING NOTE: upstream's only export, `ResampyResampler`, is deprecated
  * (since 1.2.0, removed in 2.0.0) and is not ported. Use
- * `SOXRAudioResampler`, `createFileResampler()` or `createStreamResampler()`
+ * `SincAudioResampler`, `createFileResampler()` or `createStreamResampler()`
  * instead.
  */
 

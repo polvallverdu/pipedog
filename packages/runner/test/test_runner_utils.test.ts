@@ -15,14 +15,18 @@
  * `receive()`, which `parseTelephonyWebsocket` reads.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 
+import { OutputAudioRawFrame } from "@pipedog/core/frames/frames";
 import { EvalFastAPIWebsocketTransport } from "@pipedog/evals/fastapi_transport";
 import { EvalConnectionFlags, EvalSerializer, evalConnectMessage } from "@pipedog/evals/serializer";
 import { EvalTransportParams } from "@pipedog/evals/transport";
+import { ConnectA2ASerializer } from "@pipedog/serializer-amazon-connect/amazon_connect";
 import { TelnyxFrameSerializer } from "@pipedog/serializer-telnyx/telnyx";
 import { TwilioFrameSerializer } from "@pipedog/serializer-twilio/twilio";
+import * as realDailyUtils from "@pipedog/transport-daily/utils";
 import { LiveKitParams, LiveKitTransport } from "@pipedog/transport-livekit/transport";
+import { SIPParams } from "@pipedog/transport-sip/transport";
 import {
   FastAPIWebsocketParams,
   FastAPIWebsocketTransport,
@@ -30,6 +34,7 @@ import {
 import { WebsocketConnection } from "@pipedog/transport-websocket/socket";
 
 import {
+  AmazonConnectCallData,
   CallData,
   DailyRunnerArguments,
   ExotelCallData,
@@ -37,7 +42,6 @@ import {
   MOQRunnerArguments,
   RunnerArguments,
   TelnyxCallData,
-  VonageRunnerArguments,
   WebSocketRunnerArguments,
 } from "../src/types.ts";
 import {
@@ -48,7 +52,6 @@ import {
   TelephonyHandshakeError,
   type TelephonyWebsocket,
   type TelephonyWebsocketMessage,
-  TransportNotPortedError,
 } from "../src/utils.ts";
 
 /** Mock WebSocket: hands out `messages` as text, then a disconnect. */
@@ -327,6 +330,181 @@ function connectionWith(messages: unknown[], close = false): WebsocketConnection
   return connection;
 }
 
+/** Upstream's `_connect_init_message`: an A2A `INIT_SESSION` frame as Connect sends it. */
+function connectInitMessage(audio: boolean, mode: string | null = null): string {
+  const init: Record<string, unknown> = {
+    instanceArn: "arn:instance",
+    contactArn: "arn:contact",
+    supportedFinishTypes: ["COMPLETE", "ESCALATE"],
+    history: [{ messageId: "h", role: "ROLE_USER", parts: [{ text: "hi" }] }],
+    contactContext: { channel: "VOICE" },
+  };
+  if (mode) init.interactionMode = mode;
+  if (audio) {
+    const config = { encoding: "LINEAR_PCM", sampleRateHertz: 8000 };
+    init.audioInputConfiguration = config;
+    init.audioOutputConfiguration = config;
+  }
+  return JSON.stringify({
+    jsonrpc: "2.0",
+    method: "SendMessage",
+    id: "1",
+    params: {
+      message: {
+        messageId: "m-1",
+        contextId: "ctx-1",
+        role: "ROLE_USER",
+        parts: [{ data: { initSession: init }, mediaType: "application/json" }],
+        metadata: {
+          "https://docs.aws.amazon.com/connect/a2a/ext/v1/eventType": "INIT_SESSION",
+        },
+      },
+    },
+  });
+}
+
+/** A socket that has received `messages` as text and records what is sent to it. */
+function sendingConnection(
+  messages: string[],
+  headers: Record<string, string> = {},
+): { ws: WebsocketConnection; sent: string[] } {
+  const sent: string[] = [];
+  const ws = new WebsocketConnection({
+    send: (data) => {
+      sent.push(data as string);
+    },
+    close: () => ws.feedClose(1000, ""),
+    headers,
+  });
+  for (const m of messages) ws.feedMessage(m);
+  return { ws, sent };
+}
+
+describe("TestAmazonConnect", () => {
+  test("test_init_session_detected_from_the_first_message", async () => {
+    const messages = new MockWebsocket([connectInitMessage(true), "{}"]);
+
+    const [transportType, callData] = await parseTelephonyWebsocket(messages);
+
+    expect(transportType).toEqual("amazon_connect");
+    expect(callData).toBeInstanceOf(AmazonConnectCallData);
+    const cd = callData as AmazonConnectCallData;
+    expect(cd.contextId).toEqual("ctx-1");
+    expect(cd.callId).toEqual("arn:contact");
+    expect(cd.instanceArn).toEqual("arn:instance");
+    expect(cd.isAudio).toBe(true);
+    expect(cd.supportedFinishTypes).toEqual(["COMPLETE", "ESCALATE"]);
+    expect((cd.history[0] as any).parts[0].text).toEqual("hi");
+    // CHANNEL_STATE follows INIT_SESSION and is left for the serializer.
+    expect(messages.index).toEqual(1);
+  });
+
+  test("test_a_socket_admitted_without_the_connect_token_is_not_a_connect_session", async () => {
+    const ws = new MockWebsocket([connectInitMessage(true)]);
+    (ws as any).state = { pipecatGenericTelephony: true };
+
+    const error = await parseTelephonyWebsocket(ws).catch((e) => e);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error.name).toEqual("ValueError");
+  });
+
+  test("test_incomplete_init_session_is_not_detected_as_amazon_connect", async () => {
+    const incomplete = JSON.parse(connectInitMessage(true));
+    delete incomplete.params.message.parts[0].data.initSession;
+    const ws = new MockWebsocket([JSON.stringify(incomplete)]);
+
+    const [transportType] = await parseTelephonyWebsocket(ws);
+
+    expect(transportType).toEqual("unknown");
+  });
+
+  test("test_chat_session_is_not_audio", async () => {
+    const ws = new MockWebsocket([connectInitMessage(false)]);
+
+    const [, callData] = await parseTelephonyWebsocket(ws);
+
+    expect((callData as AmazonConnectCallData).isAudio).toBe(false);
+  });
+
+  test("test_interaction_mode_defaults_to_handoff_and_reads_delegate", async () => {
+    for (const [mode, delegated] of [
+      [null, false],
+      ["HANDOFF", false],
+      ["DELEGATE", true],
+    ] as const) {
+      const ws = new MockWebsocket([connectInitMessage(false, mode)]);
+
+      const [, callData] = await parseTelephonyWebsocket(ws);
+
+      const cd = callData as AmazonConnectCallData;
+      expect(cd.interactionMode).toEqual(mode ?? "HANDOFF");
+      expect(cd.isDelegated).toEqual(delegated);
+    }
+  });
+
+  async function create(audio: boolean) {
+    const { ws, sent } = sendingConnection([connectInitMessage(audio)], {
+      traceparent: `00-${"a".repeat(32)}-${"b".repeat(16)}-01`,
+    });
+    const args = new WebSocketRunnerArguments({ websocket: ws });
+
+    const transport = await createTransport(args, {
+      amazon_connect: () => new FastAPIWebsocketParams({ allowedOrigins: [] }),
+    });
+    return { ws, sent, args, transport: transport as any };
+  }
+
+  test("test_create_transport_answers_init_and_configures_voice", async () => {
+    const { sent, args, transport } = await create(true);
+
+    const reply = JSON.parse(sent[0] as string);
+    expect(reply.id).toEqual("1");
+    expect(args.transportType).toEqual("amazon_connect");
+    expect(transport._params.serializer.isAudioSession).toBe(true);
+    const params = transport.input()._params;
+    expect(params.audioInEnabled && params.audioOutEnabled).toBe(true);
+    expect(params.audioOutAutoSilence).toBe(false);
+    expect(params.audioOutSkipPacing).toBe(true);
+  });
+
+  test("test_create_transport_raises_when_the_serializer_has_no_init_reply", async () => {
+    const original = ConnectA2ASerializer.takeRawReply;
+    ConnectA2ASerializer.takeRawReply = () => null;
+    try {
+      const error = await create(true).catch((e) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.name).toEqual("ValueError");
+    } finally {
+      ConnectA2ASerializer.takeRawReply = original;
+    }
+  });
+
+  test("test_create_transport_raises_when_init_is_rejected_as_malformed", async () => {
+    const message = JSON.parse(connectInitMessage(true));
+    const init = message.params.message.parts[0].data.initSession;
+    delete init.audioOutputConfiguration.sampleRateHertz;
+    const { ws, sent } = sendingConnection([JSON.stringify(message)]);
+
+    const error = await createTransport(new WebSocketRunnerArguments({ websocket: ws }), {
+      amazon_connect: () => new FastAPIWebsocketParams({ allowedOrigins: [] }),
+    }).catch((e) => e);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error.name).toEqual("ValueError");
+    // Connect still gets the error reply.
+    expect(sent[0]).toContain("INVALID_PARAMS");
+  });
+
+  test("test_create_transport_disables_audio_for_chat", async () => {
+    const { transport } = await create(false);
+
+    expect(transport._params.serializer.isAudioSession).toBe(false);
+    const params = transport.input()._params;
+    expect(params.audioInEnabled || params.audioOutEnabled).toBe(false);
+  });
+});
+
 describe("TestCreateTransportExposesCallData", () => {
   // DIVERGENCE: upstream patches _create_telephony_transport; ES modules can't be
   // patched, so the real transport is built (a stronger check).
@@ -348,6 +526,69 @@ describe("TestCreateTransportExposesCallData", () => {
     // Both styles work: typed attribute access and dict-style subscript.
     expect(args.callData!.callId).toBe("CA9");
     expect(args.callData!.getItem("call_id")).toBe("CA9");
+  });
+});
+
+describe("TestTwilioSerializerFromEnv", () => {
+  // The Twilio serializer reads credentials and region from Twilio's env var names.
+  let before: Record<string, string | undefined> = {};
+  beforeEach(() => {
+    before = { ...process.env };
+  });
+  afterEach(() => {
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, before);
+  });
+
+  /** The serializer create_transport builds for a Twilio call under `env`. */
+  async function serializerArgs(env: Record<string, string>): Promise<any> {
+    const ws = connectionWith(
+      [{ event: "start", start: { streamSid: "MZ9", callSid: "CA9" } }],
+      true,
+    );
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, env);
+    const transport: any = await createTransport(new WebSocketRunnerArguments({ websocket: ws }));
+    return transport._params.serializer;
+  }
+
+  test("test_auth_token", async () => {
+    const args = await serializerArgs({ TWILIO_ACCOUNT_SID: "ACxxxx", TWILIO_AUTH_TOKEN: "token" });
+    expect(args._accountSid).toEqual("ACxxxx");
+    expect(args._authToken).toEqual("token");
+    expect(args._apiKeySid).toBeNull();
+  });
+
+  test("test_api_key", async () => {
+    const args = await serializerArgs({
+      TWILIO_ACCOUNT_SID: "ACxxxx",
+      TWILIO_API_KEY: "SKxxxx",
+      TWILIO_API_SECRET: "secret",
+    });
+    expect(args._apiKeySid).toEqual("SKxxxx");
+    expect(args._apiKeySecret).toEqual("secret");
+  });
+
+  test("test_region_and_edge", async () => {
+    const args = await serializerArgs({
+      TWILIO_ACCOUNT_SID: "ACxxxx",
+      TWILIO_AUTH_TOKEN: "token",
+      TWILIO_REGION: "ie1",
+      TWILIO_EDGE: "dublin",
+    });
+    expect(args._region).toEqual("ie1");
+    expect(args._edge).toEqual("dublin");
+  });
+
+  test("test_auth_token_and_api_key_rejected", async () => {
+    await expect(
+      serializerArgs({
+        TWILIO_ACCOUNT_SID: "ACxxxx",
+        TWILIO_AUTH_TOKEN: "token",
+        TWILIO_API_KEY: "SKxxxx",
+        TWILIO_API_SECRET: "secret",
+      }),
+    ).rejects.toThrow(/not both/);
   });
 });
 
@@ -416,17 +657,6 @@ describe("pipedog: createTransport", () => {
     expect(transport).toBeInstanceOf(FastAPIWebsocketTransport);
   });
 
-  test("unported transports fail clearly", async () => {
-    for (const args of [
-      new DailyRunnerArguments({ roomUrl: "https://x.daily.co/r" }),
-      new VonageRunnerArguments({ applicationId: "a", vonageSessionId: "s", token: "t" }),
-      new MOQRunnerArguments({ serve: true }),
-    ]) {
-      const any = { daily: () => ({}), livekit: () => ({}), vonage: () => ({}), moq: () => ({}) };
-      await expect(createTransport(args, any)).rejects.toBeInstanceOf(TransportNotPortedError);
-    }
-  });
-
   test("LiveKitRunnerArguments build a LiveKitTransport", async () => {
     const args = new LiveKitRunnerArguments({ roomName: "r", url: "wss://x", token: "t" });
     const transport = await createTransport(args, {
@@ -467,16 +697,21 @@ describe("TestCreateTransportEval", () => {
     const ws = connectionWith([]);
     ws.feedMessage(evalConnectMessage(flags));
     const args = new WebSocketRunnerArguments({ websocket: ws });
+    const serializer = new EvalSerializer();
 
     const transport = await createTransport(args, {
-      eval: () => new EvalTransportParams({ allowedOrigins: [] }),
+      eval: () => new EvalTransportParams({ serializer, allowedOrigins: [] }),
     });
 
     expect(transport).toBeInstanceOf(EvalFastAPIWebsocketTransport);
     expect(args.transportType).toEqual("eval");
-    const serializer = (transport as any)._params.serializer;
-    expect(serializer).toBeInstanceOf(EvalSerializer);
-    expect(serializer._captureAudio).toBe(true);
+    // The connection's capture_bot_audio flag puts the bot's audio on the wire.
+    const audio = new OutputAudioRawFrame({
+      audio: new Uint8Array([0, 0]),
+      sampleRate: 16000,
+      numChannels: 1,
+    });
+    expect((await serializer.serialize(audio)).length).toEqual(1);
   });
 
   test("test_eval_connect_without_eval_params_raises", async () => {
@@ -494,9 +729,81 @@ describe("TestCreateTransportEval", () => {
   });
 });
 
-describe("TestMaybeApplyDailyDialin", () => {
-  test.todo("test_dialin_body_populates_params (needs pipecat.transports.daily.transport)");
-  test.todo("test_noop_for_non_dialin_body (needs pipecat.transports.daily.transport)");
+// Upstream: `@unittest.skipUnless(BARESIP_AVAILABLE, "requires baresip-python")`. The SIP
+// transport's baresip binding is a stub here (@pipedog/transport-sip/baresip), so the
+// connection cannot be built.
+describe("TestCreateTransportSIP", () => {
+  test.skip("test_sip_runner_args_build_sip_transport (requires baresip-python)", () => {});
+});
+
+/** `patch.dict("os.environ", env, clear=True)`: the environment becomes exactly `env`. */
+function setEnv(env: Record<string, string>): void {
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  Object.assign(process.env, env);
+}
+
+describe("TestCreateTransportPlainArguments", () => {
+  // create_transport resolves a SIP account from plain runner arguments (the normal layer).
+  const realDaily = { ...realDailyUtils };
+  let before: Record<string, string | undefined> = {};
+  beforeEach(() => {
+    before = { ...process.env };
+  });
+  afterEach(() => {
+    setEnv(before as Record<string, string>);
+    mock.module("@pipedog/transport-daily/utils", () => realDaily);
+  });
+
+  /** `patch("pipecat.runner.sip.DailyRESTHelper")`: a class mock that records its constructions. */
+  function patchHelper(): ReturnType<typeof mock> {
+    const helperCls = mock((_options: unknown) => {});
+    class HelperMock {
+      constructor(options: unknown) {
+        helperCls(options);
+      }
+    }
+    mock.module("@pipedog/transport-daily/utils", () => ({
+      ...realDaily,
+      DailyRESTHelper: HelperMock,
+    }));
+    return helperCls;
+  }
+
+  test.skip("test_body_sip_client_builds_sip_transport (requires baresip-python)", () => {});
+
+  test.skip("test_environment_account_builds_sip_transport (requires baresip-python)", () => {});
+
+  test("test_never_provisions", async () => {
+    setEnv({ DAILY_API_KEY: "test-key" });
+    const helperCls = patchHelper();
+
+    const first = await createTransport(new RunnerArguments(), SIP_PARAMS).catch((e) => e);
+    expect(first).toBeInstanceOf(Error);
+    expect(first.name).toEqual("ValueError");
+    const second = await createTransport(
+      new RunnerArguments({ body: { transport: "sip" } }),
+      SIP_PARAMS,
+    ).catch((e) => e);
+    expect(second).toBeInstanceOf(Error);
+    expect(second.name).toEqual("ValueError");
+
+    expect(helperCls).not.toHaveBeenCalled();
+  });
+
+  test.skip("test_daily_arguments_keep_the_daily_branch (requires the daily-python SDK)", () => {});
+});
+
+function sipParams() {
+  return new SIPParams({ audioInEnabled: true, audioOutEnabled: true });
+}
+
+const SIP_PARAMS = { sip: sipParams };
+
+// Upstream: `@unittest.skipUnless(DAILY_AVAILABLE, "requires the daily-python SDK")`. The Daily
+// transport needs the native client SDK, which has no JavaScript equivalent (setDaily()).
+describe("TestCreateTransportDailyDialin", () => {
+  test.skip("test_dialin_body_populates_params (requires the daily-python SDK)", () => {});
+  test.skip("test_noop_for_non_dialin_body (requires the daily-python SDK)", () => {});
 });
 
 describe("TestGetTransportClientId", () => {

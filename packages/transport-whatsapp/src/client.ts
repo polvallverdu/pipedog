@@ -146,7 +146,7 @@ export function verifyWebhookRequest(
     throw new Error(`Invalid hub mode: expected 'subscribe', got '${mode}'`);
   }
 
-  if (verifyToken !== expectedVerificationToken) {
+  if (!compareDigest(verifyToken, expectedVerificationToken)) {
     throw new Error("Webhook verification token mismatch");
   }
 

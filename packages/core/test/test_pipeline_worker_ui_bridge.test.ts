@@ -16,8 +16,8 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { gather } from "@pipedog/asyncio";
-import { BusTTSSpeakMessage } from "../src/bus/index.ts";
+import { sleep, waitFor } from "@pipedog/asyncio";
+import { AsyncQueueBus, type BusMessage, BusTTSSpeakMessage } from "../src/bus/index.ts";
 import {
   BusUICommandMessage,
   BusUIEventMessage,
@@ -28,7 +28,7 @@ import {
   UI_CANCEL_JOB_GROUP_EVENT_NAME,
   UI_SNAPSHOT_EVENT_NAME,
 } from "../src/bus/ui/messages.ts";
-import { type Frame, TTSSpeakFrame } from "../src/frames/frames.ts";
+import { EndFrame, type Frame, TTSSpeakFrame } from "../src/frames/frames.ts";
 import { Pipeline } from "../src/pipeline/pipeline.ts";
 import { PipelineWorker, type PipelineWorkerOptions } from "../src/pipeline/worker.ts";
 import { IdentityFilter } from "../src/processors/filters/identity_filter.ts";
@@ -37,18 +37,11 @@ import {
   RTVIUICommandFrame,
   RTVIUIJobGroupFrame,
 } from "../src/processors/frameworks/rtvi/frames.ts";
-import {
-  A11yNode,
-  A11ySnapshot,
-  UICancelJobGroupData,
-  UICancelJobGroupMessage,
-  UIEventData,
-  UIEventMessage,
-  UISnapshotData,
-  UISnapshotMessage,
-} from "../src/processors/frameworks/rtvi/models.ts";
+import { A11yNode, A11ySnapshot, Message } from "../src/processors/frameworks/rtvi/models.ts";
+import { RTVIProcessor } from "../src/processors/frameworks/rtvi/processor.ts";
+import { WorkerRunner } from "../src/workers/runner.ts";
 
-/** Test access to protected state, as the Python test reads `_rtvi`. */
+/** Test access to replace methods, as the Python test monkeypatches them. */
 const internals = (o: unknown): any => o;
 
 /** A PipelineWorker with bus + frame spies installed. */
@@ -81,29 +74,55 @@ function _makeRoot({
   return [worker, sent, frames];
 }
 
-/** Fire the RTVI processor's `on_ui_message` event and drain it. */
-async function _fireUiMessage(worker: PipelineWorker, message: unknown): Promise<void> {
-  const rtvi = internals(worker.rtvi);
-  await rtvi._callEventHandler("on_ui_message", message);
-  const tasks = [...rtvi._eventTasks].map(([_name, t]: [string, unknown]) => t);
-  if (tasks.length > 0) {
-    await gather(...tasks);
+/** A bus that records every message sent on it. */
+class CaptureBus extends AsyncQueueBus {
+  sent: BusMessage[] = [];
+
+  override async send(message: BusMessage): Promise<void> {
+    this.sent.push(message);
+    await super.send(message);
   }
+}
+
+/** Send client messages to a running worker; return the UI events it republishes. */
+async function _republished(...messages: Message[]): Promise<BusUIEventMessage[]> {
+  const bus = new CaptureBus();
+  const worker = new PipelineWorker(new Pipeline([new IdentityFilter()]), {
+    name: "root",
+    cancelOnIdleTimeout: false,
+  });
+  const runner = new WorkerRunner({ bus, handleSigint: false });
+  await runner.addWorkers(worker);
+
+  const events = (): BusUIEventMessage[] =>
+    bus.sent.filter((m) => m instanceof BusUIEventMessage) as BusUIEventMessage[];
+
+  worker.eventHandler("on_pipeline_started", async (worker: PipelineWorker, _frame: Frame) => {
+    // The last event shows that everything sent before it has been handled.
+    const done = new Message({ type: "ui-event", id: "done", data: { event: "done" } });
+    for (const message of [...messages, done]) {
+      await worker.rtvi.handleMessage(message);
+    }
+    while (!events().some((e) => e.eventName === "done")) {
+      await sleep(0.01);
+    }
+    await worker.queueFrame(new EndFrame());
+  });
+
+  await waitFor(runner.run(), 5.0);
+  return events().filter((e) => e.eventName !== "done");
 }
 
 describe("TestUIBridgeInbound", () => {
   test("test_republishes_ui_event_as_broadcast_bus_message", async () => {
-    const [worker, sent] = _makeRoot();
-
-    await _fireUiMessage(
-      worker,
-      new UIEventMessage({
+    const events = await _republished(
+      new Message({
+        type: "ui-event",
         id: "m1",
-        data: new UIEventData({ event: "nav_click", payload: { view: "home" } }),
+        data: { event: "nav_click", payload: { view: "home" } },
       }),
     );
 
-    const events = sent.filter((m) => m instanceof BusUIEventMessage) as BusUIEventMessage[];
     expect(events.length).toEqual(1);
     expect(events[0]!.source).toEqual("root");
     expect(events[0]!.target).toBeNull();
@@ -112,57 +131,51 @@ describe("TestUIBridgeInbound", () => {
   });
 
   test("test_snapshot_message_routes_to_internal_event_name", async () => {
-    const [worker, sent] = _makeRoot();
     const tree = new A11ySnapshot({
       root: new A11yNode({ ref: "root", role: "document" }),
       capturedAt: 1,
     });
 
-    await _fireUiMessage(
-      worker,
-      new UISnapshotMessage({ id: "m2", data: new UISnapshotData({ tree }) }),
+    const events = await _republished(
+      new Message({
+        type: "ui-snapshot",
+        id: "m2",
+        data: { tree: tree.modelDump({ excludeNone: true }) },
+      }),
     );
 
-    const events = sent.filter((m) => m instanceof BusUIEventMessage) as BusUIEventMessage[];
     expect(events[0]!.eventName).toEqual(UI_SNAPSHOT_EVENT_NAME);
     expect(events[0]!.payload).toEqual(tree.modelDump({ excludeNone: true }));
   });
 
   test("test_cancel_task_message_routes_to_internal_event_name", async () => {
-    const [worker, sent] = _makeRoot();
-
-    await _fireUiMessage(
-      worker,
-      new UICancelJobGroupMessage({
+    const events = await _republished(
+      new Message({
+        type: "ui-cancel-job-group",
         id: "m3",
-        data: new UICancelJobGroupData({ jobId: "t-1", reason: "user" }),
+        data: { job_id: "t-1", reason: "user" },
       }),
     );
 
-    const events = sent.filter((m) => m instanceof BusUIEventMessage) as BusUIEventMessage[];
     expect(events[0]!.eventName).toEqual(UI_CANCEL_JOB_GROUP_EVENT_NAME);
     expect(events[0]!.payload).toEqual({ job_id: "t-1", reason: "user" });
   });
 
   test("test_missing_payload_becomes_none", async () => {
-    const [worker, sent] = _makeRoot();
-
-    await _fireUiMessage(
-      worker,
-      new UIEventMessage({ id: "m1", data: new UIEventData({ event: "hello" }) }),
+    const events = await _republished(
+      new Message({ type: "ui-event", id: "m1", data: { event: "hello" } }),
     );
 
-    const events = sent.filter((m) => m instanceof BusUIEventMessage) as BusUIEventMessage[];
     expect(events[0]!.eventName).toEqual("hello");
     expect(events[0]!.payload).toBeNull();
   });
 
-  test("test_unknown_message_type_is_ignored", async () => {
-    const [worker, sent] = _makeRoot();
+  test("test_other_client_messages_are_not_republished", async () => {
+    const events = await _republished(
+      new Message({ type: "client-message", id: "m1", data: { t: "hello", d: {} } }),
+    );
 
-    await _fireUiMessage(worker, {});
-
-    expect(sent.filter((m) => m instanceof BusUIEventMessage)).toEqual([]);
+    expect(events).toEqual([]);
   });
 });
 
@@ -288,7 +301,6 @@ describe("TestUIBridgeOutbound", () => {
 
   test("test_worker_without_rtvi_does_not_translate", async () => {
     const [worker, , frames] = _makeRoot({ enableRtvi: false });
-    expect(internals(worker)._rtvi).toBeNull();
 
     await worker.onBusMessage(
       new BusUICommandMessage({ source: "ui", target: null, commandName: "toast", payload: {} }),
@@ -314,7 +326,6 @@ describe("TestUISpeakBridge", () => {
   test("test_speak_message_works_without_rtvi", async () => {
     // TTS does not require RTVI; the speak branch must run regardless.
     const [worker, , frames] = _makeRoot({ enableRtvi: false });
-    expect(internals(worker)._rtvi).toBeNull();
 
     await worker.onBusMessage(
       new BusTTSSpeakMessage({ source: "ui", target: "root", text: "hello there" }),
@@ -346,15 +357,15 @@ describe("TestRTVIDefault", () => {
     });
 
   test("test_an_unbridged_worker_has_rtvi", () => {
-    expect(internals(_worker())._rtvi).not.toBeNull();
+    expect(_worker().rtvi).toBeInstanceOf(RTVIProcessor);
   });
 
   test("test_a_bridged_worker_has_no_rtvi", () => {
-    expect(internals(_worker({ bridged: [] }))._rtvi).toBeNull();
+    expect(() => _worker({ bridged: [] }).rtvi).toThrow(/RTVI is not enabled/);
   });
 
   test("test_an_explicit_choice_wins", () => {
-    expect(internals(_worker({ bridged: [], enableRtvi: true }))._rtvi).not.toBeNull();
-    expect(internals(_worker({ enableRtvi: false }))._rtvi).toBeNull();
+    expect(_worker({ bridged: [], enableRtvi: true }).rtvi).toBeInstanceOf(RTVIProcessor);
+    expect(() => _worker({ enableRtvi: false }).rtvi).toThrow(/RTVI is not enabled/);
   });
 });

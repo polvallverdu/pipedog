@@ -8,20 +8,18 @@
 
 import { abortable, currentSignal, rethrowIfCancelled } from "@pipedog/asyncio";
 import { KeypadEntry } from "@pipedog/core/audio/dtmf/types";
-import type { BaseAudioResampler } from "@pipedog/core/audio/resamplers/base_audio_resampler";
-import { createStreamResampler, pcmToUlaw, ulawToPcm } from "@pipedog/core/audio/utils";
+import { pcmToUlaw, ulawToPcm } from "@pipedog/core/audio/g711";
 import {
-  AudioRawFrame,
   CancelFrame,
   EndFrame,
   type Frame,
   InputAudioRawFrame,
   InputDTMFFrame,
   InterruptionFrame,
+  OutputAudioRawFrame,
   OutputTransportMessageFrame,
   OutputTransportMessageUrgentFrame,
 } from "@pipedog/core/frames/frames";
-import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import {
   FrameSerializer,
   FrameSerializerInputParams,
@@ -70,10 +68,6 @@ export function _buildCallResourceUrl(
 }
 
 export interface TwilioFrameSerializerInputParamsOptions extends FrameSerializerInputParamsOptions {
-  /** Sample rate used by Twilio, defaults to 8000 Hz. */
-  twilioSampleRate?: number;
-  /** Optional override for pipeline input sample rate. */
-  sampleRate?: number | null;
   /** Whether to automatically terminate call on EndFrame. */
   autoHangUp?: boolean;
 }
@@ -81,20 +75,21 @@ export interface TwilioFrameSerializerInputParamsOptions extends FrameSerializer
 /**
  * Configuration parameters for TwilioFrameSerializer.
  *
- * - `twilioSampleRate`: Sample rate used by Twilio, defaults to 8000 Hz.
- * - `sampleRate`: Optional override for pipeline input sample rate.
+ * - `audioInSampleRate`: Sample rate of the audio Twilio sends, defaults to 8000 Hz.
+ * - `audioOutSampleRate`: Sample rate of the audio sent to Twilio, defaults to 8000 Hz.
  * - `autoHangUp`: Whether to automatically terminate call on EndFrame.
  * - `ignoreRtviMessages`: Inherited from base FrameSerializer, defaults to true.
  */
+// Upstream's deprecated `twilio_sample_rate` and `sample_rate` are not ported.
 export class TwilioFrameSerializerInputParams extends FrameSerializerInputParams {
-  twilioSampleRate: number;
-  sampleRate: number | null;
   autoHangUp: boolean;
 
   constructor(options: TwilioFrameSerializerInputParamsOptions = {}) {
-    super(options);
-    this.twilioSampleRate = options.twilioSampleRate ?? 8000;
-    this.sampleRate = options.sampleRate ?? null;
+    super({
+      ...options,
+      audioInSampleRate: options.audioInSampleRate ?? 8000,
+      audioOutSampleRate: options.audioOutSampleRate ?? 8000,
+    });
     this.autoHangUp = options.autoHangUp ?? true;
   }
 }
@@ -197,10 +192,6 @@ export class TwilioFrameSerializer extends FrameSerializer {
   protected _region: string | null;
   protected _edge: string | null;
   protected _baseUrl: string | null;
-  protected _twilioSampleRate: number;
-  protected _sampleRate: number;
-  protected _inputResampler: BaseAudioResampler;
-  protected _outputResampler: BaseAudioResampler;
   protected _hangupAttempted: boolean;
 
   /**
@@ -289,26 +280,7 @@ export class TwilioFrameSerializer extends FrameSerializer {
     this._edge = options.edge ?? null;
     this._baseUrl = options.baseUrl ?? null;
 
-    this._twilioSampleRate = this._params.twilioSampleRate;
-    this._sampleRate = 0; // Pipeline input rate
-
-    this._inputResampler = createStreamResampler({
-      clearAfterSecs: this._params.resamplerClearAfterSecs,
-    });
-    this._outputResampler = createStreamResampler({
-      clearAfterSecs: this._params.resamplerClearAfterSecs,
-    });
     this._hangupAttempted = false;
-  }
-
-  /**
-   * Sets up the serializer with pipeline configuration.
-   *
-   * @param setup Configuration object containing setup parameters.
-   */
-  override async setup(setup: FrameProcessorSetup | unknown): Promise<void> {
-    // `||` on purpose: upstream uses Python `or`, so a 0 sample rate falls through.
-    this._sampleRate = this._params.sampleRate || (setup as FrameProcessorSetup).audioInSampleRate;
   }
 
   /**
@@ -318,9 +290,9 @@ export class TwilioFrameSerializer extends FrameSerializer {
    * For EndFrames, initiates call termination if `autoHangUp` is enabled.
    *
    * @param frame The Pipecat frame to serialize.
-   * @returns Serialized data as string or bytes, or null if the frame isn't handled.
+   * @returns The payloads to send, or an empty list if the frame isn't handled.
    */
-  async serialize(frame: Frame): Promise<SerializedData | null> {
+  async serialize(frame: Frame): Promise<SerializedData[]> {
     if (
       this._params.autoHangUp &&
       !this._hangupAttempted &&
@@ -328,45 +300,36 @@ export class TwilioFrameSerializer extends FrameSerializer {
     ) {
       this._hangupAttempted = true;
       await this._hangUpCall();
-      return null;
+      return [];
     } else if (frame instanceof InterruptionFrame) {
+      await this._resetAudioOut();
       const answer = { event: "clear", streamSid: this._streamSid };
-      return jsonDumps(answer);
-    } else if (frame instanceof AudioRawFrame) {
-      const data = frame.audio;
-
-      // Output: Convert PCM at frame's rate to 8kHz μ-law for Twilio
-      const serializedData = await pcmToUlaw(
-        data,
-        frame.sampleRate,
-        this._twilioSampleRate,
-        this._outputResampler,
-      );
-      if (serializedData == null || serializedData.length === 0) {
-        // Ignoring in case we don't have audio
-        return null;
+      return [jsonDumps(answer)];
+    } else if (frame instanceof OutputAudioRawFrame) {
+      const data = await this._resampleAudioOut(frame);
+      if (data.length === 0) {
+        return [];
       }
 
-      const payload = bytesToBase64(serializedData);
+      const payload = bytesToBase64(pcmToUlaw(data));
       const answer = {
         event: "media",
         streamSid: this._streamSid,
         media: { payload },
       };
 
-      return jsonDumps(answer);
+      return [jsonDumps(answer)];
     } else if (
       frame instanceof OutputTransportMessageFrame ||
       frame instanceof OutputTransportMessageUrgentFrame
     ) {
       if (this.shouldIgnoreFrame(frame)) {
-        return null;
+        return [];
       }
-      return jsonDumps(frame.message);
+      return [jsonDumps(frame.message)];
     }
 
-    // Return None for unhandled frames
-    return null;
+    return [];
   }
 
   /** Hang up the Twilio call using Twilio's REST API. */
@@ -459,9 +422,9 @@ export class TwilioFrameSerializer extends FrameSerializer {
    * Handles conversion of Twilio media events to appropriate Pipecat frames.
    *
    * @param data The raw WebSocket data from Twilio.
-   * @returns A Pipecat frame corresponding to the Twilio event, or null if unhandled.
+   * @returns The Pipecat frame for the Twilio event, or an empty list if unhandled.
    */
-  async deserialize(data: SerializedData): Promise<Frame | null> {
+  async deserialize(data: SerializedData): Promise<Frame[]> {
     let message: unknown;
     try {
       const text = typeof data === "string" ? data : new TextDecoder().decode(data);
@@ -469,7 +432,7 @@ export class TwilioFrameSerializer extends FrameSerializer {
     } catch (e) {
       rethrowIfCancelled(e);
       logger.warning(`Failed to parse JSON message: ${String(data)}`);
-      return null;
+      return [];
     }
 
     // `dictGet` raises on a non-dict, as upstream's `.get()` does.
@@ -478,38 +441,26 @@ export class TwilioFrameSerializer extends FrameSerializer {
     if (event === "media") {
       const payloadBase64 = dictGet(dictGet(message, "media", {}), "payload") as string | null;
       if (!payloadBase64) {
-        return null;
+        return [];
       }
       const payload = base64ToBytes(payloadBase64);
 
-      // Input: Convert Twilio's 8kHz μ-law to PCM at pipeline input rate
-      const deserializedData = await ulawToPcm(
-        payload,
-        this._twilioSampleRate,
-        this._sampleRate,
-        this._inputResampler,
-      );
-      if (deserializedData == null || deserializedData.length === 0) {
-        // Ignoring in case we don't have audio
-        return null;
+      const audio = await this._resampleAudioIn(ulawToPcm(payload));
+      if (audio.length === 0) {
+        return [];
       }
 
-      const audioFrame = new InputAudioRawFrame({
-        audio: deserializedData,
-        numChannels: 1,
-        sampleRate: this._sampleRate,
-      });
-      return audioFrame;
+      return [new InputAudioRawFrame({ audio, numChannels: 1, sampleRate: this._sampleRate })];
     } else if (event === "dtmf") {
       const digit = dictGet(dictGet(message, "dtmf", {}), "digit");
 
       if (typeof digit !== "string" || !KEYPAD_VALUES.includes(digit)) {
         // Handle case where string doesn't match any enum value
-        return null;
+        return [];
       }
-      return new InputDTMFFrame({ button: digit as KeypadEntry });
+      return [new InputDTMFFrame({ button: digit as KeypadEntry })];
     } else {
-      return null;
+      return [];
     }
   }
 }

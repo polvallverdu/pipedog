@@ -48,6 +48,9 @@ function errorMessage(e: unknown): string {
 // automatic language detection.
 const FUNASR_LANGUAGES: ReadonlySet<string> = new Set(["zh", "en", "ja", "ko", "yue", "nospeech"]);
 
+// FunASR models read 16 kHz audio.
+const FUNASR_SAMPLE_RATE = 16000;
+
 /**
  * Map a language value to a SenseVoice language code.
  *
@@ -128,11 +131,21 @@ export interface FunASRSTTServiceOptions extends SegmentedSTTServiceOptions {
  * multilingual (Chinese, Cantonese, English, Japanese, Korean, ...) with strong
  * Chinese accuracy and fast non-autoregressive inference.
  *
- * Audio is expected as 16 kHz, 16-bit signed PCM (the pipecat STT default).
+ * Segments are resampled to the 16 kHz the model reads.
  */
 export class FunASRSTTService extends SegmentedSTTService {
   static Settings: typeof FunASRSTTSettings = FunASRSTTSettings;
   declare protected _settings: FunASRSTTSettings;
+
+  /** Receive segments as raw 16-bit PCM, which the model reads directly. */
+  override get wantsWavSegments(): boolean {
+    return false;
+  }
+
+  /** Receive segments at 16 kHz, the rate FunASR reads. */
+  override get segmentSampleRate(): number {
+    return FUNASR_SAMPLE_RATE;
+  }
 
   protected _device: string;
   protected _model: FunASRModel | null;

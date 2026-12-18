@@ -21,10 +21,7 @@ import {
   type EagerEndOfTurnSTTServiceMixinOptions,
 } from "../src/turns/eager_end_of_turn_mixin.ts";
 import { EagerUserTurnStopStrategy, ExactMatch } from "../src/turns/user_stop/index.ts";
-import {
-  EagerUserTurnStrategies,
-  ExternalUserTurnStrategies,
-} from "../src/turns/user_turn_strategies.ts";
+import { EagerUserTurnStrategies } from "../src/turns/user_turn_strategies.ts";
 
 type PredictorOptions = FrameProcessorOptions & EagerEndOfTurnSTTServiceMixinOptions;
 
@@ -42,16 +39,31 @@ class Predictor extends EagerEndOfTurnSTTServiceMixin(FrameProcessor) {
   ): Promise<void> {
     this.pushed.push(frame);
   }
+
+  /** Reports that the user's turn has probably ended with `text`. */
+  async predict(text: string): Promise<void> {
+    await this._pushEagerEndOfTurn(text, { userId: "user" });
+  }
+
+  /** Reports that the user kept talking after a prediction. */
+  async withdraw(): Promise<void> {
+    await this._cancelEagerEndOfTurn();
+  }
+
+  /** Reports that the turn was committed. */
+  commit(): void {
+    this._clearEagerEndOfTurn();
+  }
 }
 
 describe("TestEagerEndOfTurnMixin", () => {
   test("test_a_prediction_is_followed_by_its_withdrawal", async () => {
     const service = new Predictor();
 
-    await service._pushEagerEndOfTurn("book a flight", { userId: "user" });
+    await service.predict("book a flight");
     expect(service.eagerEndOfTurnPending).toBe(true);
 
-    await service._cancelEagerEndOfTurn();
+    await service.withdraw();
 
     expect(service.pushed.length).toBe(2);
     const [prediction, withdrawal] = service.pushed;
@@ -65,11 +77,11 @@ describe("TestEagerEndOfTurnMixin", () => {
   test("test_a_committed_turn_resolves_the_prediction_without_withdrawing_it", async () => {
     const service = new Predictor();
 
-    await service._pushEagerEndOfTurn("book a flight", { userId: "user" });
-    service._clearEagerEndOfTurn();
+    await service.predict("book a flight");
+    service.commit();
     // A committed turn settles the prediction on its own; withdrawing it
     // afterwards would discard a response the committed transcript may keep.
-    await service._cancelEagerEndOfTurn();
+    await service.withdraw();
 
     expect(service.pushed.some((f) => f instanceof UserTurnResponseCancelFrame)).toBe(false);
     expect(service.eagerEndOfTurnPending).toBe(false);
@@ -78,8 +90,8 @@ describe("TestEagerEndOfTurnMixin", () => {
   test("test_withdrawing_without_a_prediction_does_nothing", async () => {
     const service = new Predictor();
 
-    await service._cancelEagerEndOfTurn();
-    service._clearEagerEndOfTurn();
+    await service.withdraw();
+    service.commit();
 
     expect(service.pushed).toEqual([]);
     expect(service.eagerEndOfTurnPending).toBe(false);
@@ -92,38 +104,42 @@ describe("TestEagerEndOfTurnIsOptIn", () => {
     // what decides whether the prediction goes anywhere.
     const service = new Predictor({ enableEagerEndOfTurn: false });
 
-    await service._pushEagerEndOfTurn("book a flight", { userId: "user" });
-    await service._cancelEagerEndOfTurn();
-    service._clearEagerEndOfTurn();
+    await service.predict("book a flight");
+    await service.withdraw();
+    service.commit();
 
     expect(service.pushed).toEqual([]);
     expect(service.eagerEndOfTurnPending).toBe(false);
     expect(service.eagerEndOfTurnEnabled).toBe(false);
   });
 
-  test("test_it_recommends_eager_strategies_only_when_enabled", () => {
+  test("test_it_builds_eager_strategies_only_when_enabled", () => {
+    expect(new Predictor().eagerUserTurnStrategies({ enableInterruptions: true })).toBeInstanceOf(
+      EagerUserTurnStrategies,
+    );
     expect(
-      new Predictor().recommendedUserTurnStrategies({ enableInterruptions: true }),
-    ).toBeInstanceOf(EagerUserTurnStrategies);
-
-    const recommended = new Predictor({
-      enableEagerEndOfTurn: false,
-    }).recommendedUserTurnStrategies({ enableInterruptions: true });
-    expect(recommended).toBeInstanceOf(ExternalUserTurnStrategies);
-    expect(recommended).not.toBeInstanceOf(EagerUserTurnStrategies);
+      new Predictor({ enableEagerEndOfTurn: false }).eagerUserTurnStrategies({
+        enableInterruptions: true,
+      }),
+    ).toBeNull();
   });
 
-  test("test_the_recommendation_carries_the_match_policy_and_interruptions", () => {
+  test("test_the_eager_strategies_carry_the_match_policy_and_interruptions", () => {
     const service = new Predictor({ eagerMatchPolicy: new ExactMatch() });
 
-    const recommended = service.recommendedUserTurnStrategies({
-      enableInterruptions: false,
-    }) as ExternalUserTurnStrategies;
+    const strategies = service.eagerUserTurnStrategies({ enableInterruptions: false });
 
-    expect(recommended.stop[0]).toBeInstanceOf(EagerUserTurnStopStrategy);
-    expect((recommended.stop[0] as EagerUserTurnStopStrategy).matchPolicy).toBeInstanceOf(
+    expect(strategies).not.toBeNull();
+    if (strategies === null) return;
+    expect(strategies.stop[0]).toBeInstanceOf(EagerUserTurnStopStrategy);
+    expect((strategies.stop[0] as EagerUserTurnStopStrategy).matchPolicy).toBeInstanceOf(
       ExactMatch,
     );
-    expect(recommended.enableInterruptions).toBe(false);
+    expect(strategies.enableInterruptions).toBe(false);
+  });
+
+  test.skip("test_the_deprecated_recommendation_falls_back_to_external_strategies", () => {
+    // Skipped: recommended_user_turn_strategies() is deprecated upstream and not ported
+    // (docs/CONVENTIONS.md: deprecated upstream APIs are not ported).
   });
 });

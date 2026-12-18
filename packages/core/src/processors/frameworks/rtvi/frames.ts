@@ -7,7 +7,7 @@
 /** RTVI pipeline frame definitions. */
 
 import { SystemFrame } from "../../../frames/frames.ts";
-import type { UIJobGroupData } from "./models.ts";
+import type { FlowNodeEnteredMessageData, UIJobGroupData } from "./models.ts";
 // Imported for typing only: observer.ts imports this module, so a runtime
 // import back would be circular.
 import type { RTVIFunctionCallReportLevel } from "./observer.ts";
@@ -68,6 +68,32 @@ export class RTVIServerMessageFrame extends SystemFrame {
 
   override toString(): string {
     return `${this.name}(data: ${formatValue(this.data)})`;
+  }
+}
+
+export interface RTVIFlowNodeEnteredFrameOptions {
+  /** The node entered, and how the flow got there. */
+  data: FlowNodeEnteredMessageData;
+}
+
+/**
+ * A frame telling the client that the conversation flow entered a node.
+ *
+ * Pipeline-side counterpart of the `flow-node-entered` RTVI message.
+ *
+ * - `data`: the node entered, and how the flow got there.
+ */
+export class RTVIFlowNodeEnteredFrame extends SystemFrame {
+  data: FlowNodeEnteredMessageData;
+
+  constructor(options: RTVIFlowNodeEnteredFrameOptions) {
+    super(options);
+    this.data = options.data;
+  }
+
+  /** String representation of the flow node frame. */
+  override toString(): string {
+    return `${this.name}(node: ${this.data.node})`;
   }
 }
 

@@ -8,6 +8,7 @@
 
 export {
   RTVIClientMessageFrame,
+  RTVIFlowNodeEnteredFrame,
   RTVISendTextFrame,
   RTVIServerMessageFrame,
   RTVIServerResponseFrame,

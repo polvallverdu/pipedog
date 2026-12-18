@@ -1,0 +1,53 @@
+{
+  "name": "@pipedog/keenable",
+  "version": "0.11.0",
+  "description": "Keenable web search for pipedog: a port of Pipecat's KeenableWebSearch. Free, low-latency web search tools for voice agents, served by Keenable's hosted MCP server.",
+  "keywords": [
+    "pipecat",
+    "pipedog",
+    "voice-ai",
+    "conversational-ai",
+    "search",
+    "web-search",
+    "keenable",
+    "mcp"
+  ],
+  "license": "BSD-2-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polvallverdu/pipedog.git",
+    "directory": "packages/keenable"
+  },
+  "homepage": "https://github.com/polvallverdu/pipedog/tree/main/packages/keenable#readme",
+  "bugs": {
+    "url": "https://github.com/polvallverdu/pipedog/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@pipedog/core": "workspace:*",
+    "@pipedog/mcp-client": "workspace:*"
+  },
+  "pipecat": {
+    "runtimes": [
+      "bun",
+      "node",
+      "deno",
+      "workerd"
+    ],
+    "upstream": [
+      "src/pipecat/services/keenable/search.py"
+    ]
+  }
+}

@@ -160,8 +160,6 @@ export const NOT_OFFERED: Record<string, string> = {
   CartesiaHttpTTSService: "the HTTP variant of CartesiaTTSService, which is offered",
   ElevenLabsHttpTTSService: "the HTTP variant of ElevenLabsTTSService, which is offered",
   RimeHttpTTSService: "the HTTP variant of RimeTTSService, which is offered",
-  RimeV1TTSService:
-    "needs a model that picks its endpoint and a protocol; RimeTTSService is offered",
   XAIHttpTTSService: "the HTTP variant of XAITTSService, which is offered",
   SarvamHttpTTSService: "the HTTP variant of SarvamTTSService, which is offered",
   InworldHttpTTSService: "the HTTP variant of InworldTTSService, which is offered",
@@ -177,7 +175,6 @@ export const NOT_OFFERED: Record<string, string> = {
   HeyGenTransport: "a transport, not a video service (HeyGenVideoService is offered)",
   WhisperSTTServiceMLX:
     "upstream doesn't offer it either; in pipedog it runs the same ONNX engine as WhisperSTTService, which is offered",
-  FunASRSTTService: "upstream doesn't offer it; a local SenseVoice model, mainly for Chinese",
   NvidiaOmniLLMService:
     "upstream doesn't offer it either; it hears the user itself, so it replaces the STT service and needs a pipeline of its own",
   PiperHttpTTSService:
@@ -233,6 +230,12 @@ export class ServiceRegistry {
       ],
     }),
   ];
+
+  /**
+   * Web transports that carry video. Video input, video output and avatar services are offered
+   * only when one of these is the main transport. (Upstream also lists `daily`, not offered.)
+   */
+  static readonly VIDEO_TRANSPORTS: ReadonlySet<string> = new Set(["livekit", "smallwebrtc"]);
 
   /** Telephony transports. The runner reads each provider's handshake and sets the serializer. */
   static readonly TELEPHONY_TRANSPORTS: ServiceDefinition[] = [
@@ -312,6 +315,9 @@ export class ServiceRegistry {
     ]),
     svc("smallest_stt", "Smallest AI", "@pipedog/smallest", ["SmallestSTTService"]),
     svc("together_stt", "Together AI", "@pipedog/together", ["TogetherSTTService"]),
+    svc("funasr_stt", "FunASR (Local)", "@pipedog/funasr", ["FunASRSTTService"], {
+      note: "Runs the SenseVoice model locally (downloaded on first use into ~/.cache/pipedog/funasr): Bun, Node and Deno, not Workers.",
+    }),
     svc("whisper_stt", "Whisper (Local)", "@pipedog/whisper", ["WhisperSTTService"], {
       extraDependencies: { "onnxruntime-node": "^1.30.0" },
       note: "Runs the model locally (downloaded on first use into ~/.cache/pipedog): Bun, Node and Deno, not Workers.",
@@ -408,6 +414,7 @@ export class ServiceRegistry {
       note: "Runs the model locally (downloaded on first use into ~/.cache/pipedog): Bun, Node and Deno, not Workers.",
     }),
     svc("rime_tts", "Rime", "@pipedog/rime", ["RimeTTSService"]),
+    svc("rime_v1_tts", "Rime (WebSocket v1)", "@pipedog/rime", ["RimeV1TTSService"]),
     svc("soniox_tts", "Soniox", "@pipedog/soniox", ["SonioxTTSService"]),
     svc("speechmatics_tts", "Speechmatics", "@pipedog/speechmatics", ["SpeechmaticsTTSService"]),
     svc("sarvam_tts", "Sarvam AI", "@pipedog/sarvam", ["SarvamTTSService"]),

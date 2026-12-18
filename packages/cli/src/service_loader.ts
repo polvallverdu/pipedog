@@ -162,13 +162,17 @@ export class ServiceLoader {
 
   /**
    * The environment variables a service reads: its `envVars`, or those its config reads
-   * (`process.env.NAME ?? ""` is required, `?? "default"` has a default, a bare read is optional).
+   * (`process.env.NAME ?? ""` is required, `?? "default"` or `|| "default"` has a default, a bare
+   * read is optional). Model and voice settings use `||`, like upstream's
+   * `os.getenv("NAME") or "default"`, so an empty value falls back to the default too.
    */
   static getEnvVars(service: ServiceDefinition): EnvVarDefinition[] {
     if (service.envVars) return service.envVars;
     const config = ServiceLoader.getServiceConfig(service.value) ?? "";
     const vars = new Map<string, EnvVarDefinition>();
-    for (const match of config.matchAll(/process\.env\.([A-Z0-9_]+)(?: \?\? "([^"]*)")?/g)) {
+    for (const match of config.matchAll(
+      /process\.env\.([A-Z0-9_]+)(?: (?:\?\?|\|\|) "([^"]*)")?/g,
+    )) {
       const name = match[1] as string;
       const fallback = match[2];
       if (vars.has(name)) continue;

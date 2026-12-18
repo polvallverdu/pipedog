@@ -46,6 +46,11 @@
  *   stun:stun.l.google.com:19302` (or set `PIPECAT_ICE_SERVERS`)
  * - Exotel: `bun bot.ts -t exotel` (no proxy needed, but an ngrok tunnel to
  *   HTTP 7860 is required)
+ * - Phone, with the Pipecat Prebuilt app: `bun bot.ts --host 0.0.0.0`, then open
+ *   the `pipecat://connect` link the runner prints (no QR code is drawn)
+ * - SIP (server: `/start` with transport `sip` and the Daily SIP-trunk webhook at
+ *   `/daily-sip-trunk-webhook`): `bun bot.ts -t sip`
+ * - SIP (direct, one bot registers at once, no server): `bun bot.ts -t sip -d`
  * - Telephony: `bun bot.ts -t twilio -x your_username.ngrok.io`
  * - WebRTC only: `bun bot.ts -t webrtc`
  *
@@ -79,7 +84,7 @@ import {
 } from "./prebuilt.ts";
 import {
   LiveKitRunnerArguments,
-  type RunnerArguments,
+  RunnerArguments,
   type RunnerWebSocket,
   SmallWebRTCRunnerArguments,
   WebSocketRunnerArguments,
@@ -89,20 +94,29 @@ import { TelephonyCallEndedError } from "./utils.ts";
 export { ArgumentParser } from "./argparse.ts";
 
 /** The telephony providers the runner serves on `/ws`. */
-export const TELEPHONY_TRANSPORTS = ["twilio", "telnyx", "plivo", "exotel"] as const;
+export const TELEPHONY_TRANSPORTS = [
+  "twilio",
+  "telnyx",
+  "plivo",
+  "exotel",
+  "amazon_connect",
+] as const;
 
 /**
- * The packages each transport's routes need. Daily and MOQ name pipedog
- * packages that don't exist yet (those transports aren't ported), so their
- * routes stay disabled, as upstream's do when an extra isn't installed.
+ * The packages each transport's routes need. Daily and MOQ also need their
+ * runner modules (`@pipedog/runner/daily`, `@pipedog/runner/moq`), which are
+ * not ported, so their routes stay disabled, as upstream's do when an extra
+ * isn't installed. `@pipedog/transport-sip` only exports subpaths, so its
+ * transport module is what gets resolved.
  */
 export const TRANSPORT_ROUTE_DEPENDENCIES: Record<string, readonly string[]> = {
-  daily: ["@pipedog/transport-daily"],
+  daily: ["@pipedog/transport-daily", "@pipedog/runner/daily"],
   livekit: ["@pipedog/transport-livekit"],
   webrtc: ["@pipedog/transport-smallwebrtc"],
   telephony: ["@pipedog/transport-websocket"],
   websocket: ["@pipedog/transport-websocket"],
-  moq: ["@pipedog/transport-moq"],
+  moq: ["@pipedog/transport-moq", "@pipedog/runner/moq"],
+  sip: ["@pipedog/transport-sip/transport"],
   whatsapp: ["@pipedog/transport-whatsapp", "@pipedog/transport-smallwebrtc"],
 };
 
@@ -114,6 +128,7 @@ export const TRANSPORT_INSTALL_HINTS: Record<string, string> = {
   telephony: "install @pipedog/transport-websocket",
   websocket: "install @pipedog/transport-websocket",
   moq: "not ported to pipedog yet",
+  sip: "install @pipedog/transport-sip",
   whatsapp: "install @pipedog/transport-whatsapp",
 };
 
@@ -620,6 +635,9 @@ const BUNDLED_DEPENDENCIES: readonly string[] = [
   "@pipedog/transport-smallwebrtc",
 ];
 
+/** Runner modules that are not ported yet; resolving them by name would wrongly succeed. */
+const UNPORTED_MODULES: readonly string[] = ["@pipedog/runner/daily", "@pipedog/runner/moq"];
+
 /**
  * Check whether a module can be resolved without importing it.
  *
@@ -632,6 +650,7 @@ export function _isModuleAvailable(module: string): boolean {
   // there, and a bundle (`bun build`) has no node_modules to resolve them from, so resolving
   // them by name would disable their routes in every bundled app.
   if (BUNDLED_DEPENDENCIES.includes(module)) return true;
+  if (UNPORTED_MODULES.includes(module)) return false;
   const meta = import.meta as { resolve?: (specifier: string) => string };
   if (typeof meta.resolve !== "function") return false;
   try {
@@ -668,9 +687,72 @@ export function _runnerUrl(args: Namespace): string {
   return `http://${args.host}:${args.port}`;
 }
 
+/**
+ * Return the address a phone on the same network reaches the runner at.
+ *
+ * DIVERGENCE: upstream picks the outgoing interface by connecting a UDP
+ * socket; here the first non-internal IPv4 address of `os.networkInterfaces()`
+ * is used (Node-compatible runtimes only; `null` elsewhere).
+ *
+ * @param host The address the runner listens on.
+ * @returns `host` itself for a specific address, this machine's LAN address
+ *   when listening on all interfaces, or `null` for a loopback address or when
+ *   no LAN address is found.
+ */
+export function _lanAddress(host: string): string | null {
+  if (host === "localhost" || host === "::1" || host.startsWith("127.")) return null;
+  if (host !== "0.0.0.0" && host !== "::") return host;
+  let address: string | null = null;
+  try {
+    // `process.getBuiltinModule` keeps this module free of a static `node:*` import.
+    const os = (globalThis as any).process?.getBuiltinModule?.("node:os");
+    outer: for (const infos of Object.values<any[] | undefined>(os?.networkInterfaces?.() ?? {})) {
+      for (const info of infos ?? []) {
+        if (info.family === "IPv4" && !info.internal) {
+          address = info.address;
+          break outer;
+        }
+      }
+    }
+  } catch (e) {
+    rethrowIfCancelled(e);
+    return null;
+  }
+  return address === null || address.startsWith("127.") ? null : address;
+}
+
+/**
+ * Return the link that opens Pipecat Prebuilt, the mobile app, on this bot.
+ *
+ * @param args Parsed runner arguments.
+ * @returns A `pipecat://connect` link, or `null` when a phone can't reach the
+ *   runner. The link names no transport: the app asks `/status` which ones
+ *   the runner supports.
+ */
+export function _mobileLink(args: Namespace): string | null {
+  let address = _lanAddress(args.host);
+  if (address === null) return null;
+  if (address.includes(":")) address = `[${address}]`;
+  const url = `http://${address}:${args.port}`;
+  // urlencode(query, safe=":/")
+  return `pipecat://connect?url=${encodeURIComponent(url).replaceAll("%3A", ":").replaceAll("%2F", "/")}`;
+}
+
+/**
+ * The lines that print the mobile link (upstream's `_print_mobile_qr`).
+ *
+ * DIVERGENCE: upstream also draws a QR code of the link when `segno` is
+ * installed; no QR encoder is bundled here, so only the link is printed.
+ */
+export function _mobileQrLines(args: Namespace): string[] {
+  const link = _mobileLink(args);
+  if (link === null) return [];
+  return [`   → Mobile: ${link}`];
+}
+
 /** Return enabled and disabled transport labels for the startup banner. */
 export function _transportStatusLists(): [string[], string[]] {
-  const transports = ["daily", "livekit", "webrtc", "telephony", "websocket", "moq"];
+  const transports = ["daily", "livekit", "webrtc", "telephony", "websocket", "moq", "sip"];
   const enabled: string[] = [];
   const disabled: string[] = [];
   for (const label of transports) {
@@ -866,8 +948,9 @@ export function _formatDevRunnerBanner(): string {
   return `${out.join("\n")}\n`;
 }
 
-function capitalize(s: string): string {
-  return s.charAt(0).toUpperCase() + s.slice(1);
+/** Python's `str.title()` for plain words. */
+function titleCase(s: string): string {
+  return s.replace(/[A-Za-z]+/g, (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
 }
 
 /** The connection information for the development runner, as upstream prints it. */
@@ -883,18 +966,37 @@ export function _formatStartupMessage(args: Namespace): string {
       lines.push(`   → Disabled transports: ${_formatTransportStatus(disabled)}`);
     }
     lines.push(..._securityStatusLines(args));
+    if (enabled.includes("webrtc") || enabled.includes("daily")) {
+      lines.push(..._mobileQrLines(args));
+    }
   } else if (t === "webrtc") {
     if (args.esp32) lines.push("🚀 Bot ready! (ESP32 mode)");
     else if (args.whatsapp) lines.push("🚀 Bot ready! (WhatsApp)");
     else lines.push("🚀 Bot ready! (WebRTC)");
-    if (_transportRoutesEnabled("webrtc")) lines.push(`   → Open: ${_runnerUrl(args)}`);
-    else lines.push(`   → WebRTC disabled (${TRANSPORT_INSTALL_HINTS.webrtc})`);
+    if (_transportRoutesEnabled("webrtc")) {
+      lines.push(`   → Open: ${_runnerUrl(args)}`);
+      if (!args.esp32 && !args.whatsapp) lines.push(..._mobileQrLines(args));
+    } else {
+      lines.push(`   → WebRTC disabled (${TRANSPORT_INSTALL_HINTS.webrtc})`);
+    }
   } else if (t === "daily") {
     lines.push("🚀 Bot ready! (Daily)");
     if (!_transportRoutesEnabled("daily")) {
       lines.push(`   → Daily disabled (${TRANSPORT_INSTALL_HINTS.daily})`);
     } else {
       lines.push(`   → Open: ${_runnerUrl(args)}`);
+      lines.push(..._mobileQrLines(args));
+    }
+  } else if (t === "sip") {
+    lines.push("🚀 Bot ready! (SIP)");
+    if (!_transportRoutesEnabled("sip")) {
+      lines.push(`   → SIP disabled (${TRANSPORT_INSTALL_HINTS.sip})`);
+    } else {
+      lines.push(`   → Start a session: POST http://${args.host}:${args.port}/start`);
+      lines.push(
+        `   → Daily SIP-trunk webhook: http://${args.host}:${args.port}/daily-sip-trunk-webhook`,
+      );
+      lines.push("   → Point the trunk's notification webhook_url at it (through a tunnel)");
     }
   } else if (t === "livekit") {
     lines.push("🚀 Bot ready! (LiveKit)");
@@ -904,7 +1006,7 @@ export function _formatStartupMessage(args: Namespace): string {
       lines.push(`   → Open: ${_runnerUrl(args)}`);
     }
   } else if ((TELEPHONY_TRANSPORTS as readonly string[]).includes(t)) {
-    lines.push(`🚀 Bot ready! (${capitalize(t)})`);
+    lines.push(`🚀 Bot ready! (${titleCase(t.replaceAll("_", " "))})`);
     if (!_transportRoutesEnabled(t)) {
       lines.push(`   → Telephony disabled (${TRANSPORT_INSTALL_HINTS.telephony})`);
     } else {
@@ -1158,6 +1260,7 @@ export async function _configureServerApp(
   _setupFileUploadsRoutes(runnerApp, activeSessions);
   await _setupWebrtcRoutes(runnerApp, args, activeSessions);
   _setupDailyRoutes(runnerApp, args);
+  _setupSipRoutes(runnerApp, args);
   _setupTelephonyRoutes(runnerApp, args, wsUsedTokens);
   _setupWebsocketRoutes(runnerApp, args, wsUsedTokens);
   _setupUnifiedStartRoute(runnerApp, args, activeSessions);
@@ -1181,7 +1284,15 @@ export function _advertisedFileUploadUrl(
 }
 
 /** All the transports `/start` knows. */
-const ALL_TRANSPORTS = ["webrtc", "daily", "livekit", ...TELEPHONY_TRANSPORTS, "websocket", "moq"];
+const ALL_TRANSPORTS = [
+  "webrtc",
+  "daily",
+  "livekit",
+  ...TELEPHONY_TRANSPORTS,
+  "websocket",
+  "moq",
+  "sip",
+];
 
 /**
  * Register the unified `POST /start` and `GET /status` endpoints.
@@ -1197,7 +1308,8 @@ export function _setupUnifiedStartRoute(
   activeSessions: Record<string, unknown>,
 ): void {
   runnerApp.get("/status", () => {
-    const transports = args.transport != null ? [args.transport] : ALL_TRANSPORTS;
+    let transports: string[] = args.transport != null ? [args.transport] : [...ALL_TRANSPORTS];
+    transports = transports.filter((t) => _transportRoutesEnabled(t));
     return { status: "ready", transports };
   });
 
@@ -1205,11 +1317,15 @@ export function _setupUnifiedStartRoute(
    * Start a bot session.
    *
    * Accepts `{"transport": "webrtc" | "livekit" | "twilio" | "telnyx" | "plivo" | "exotel" |
-   * "websocket", "enableDefaultIceServers": false, "body": {...}}`.
+   * "sip" | "websocket", "enableDefaultIceServers": false, "body": {...}}`.
    *
    * For WebRTC, `iceConfig` in the response carries the servers the runner was
    * started with (`--ice-servers` or `PIPECAT_ICE_SERVERS`). When the runner
    * has none, `enableDefaultIceServers` returns a public STUN server instead.
+   *
+   * For SIP, the account comes from `body.sip_client` (what a Daily SIP trunk
+   * sends per call), else the environment, else a provisioned Daily SIP
+   * client; see `@pipedog/runner/sip`. The bot registers at once.
    */
   runnerApp.post("/start", async (request) => {
     let requestData: Record<string, any> = {};
@@ -1249,7 +1365,7 @@ export function _setupUnifiedStartRoute(
     if (transport === "webrtc") {
       // WebRTC: register the session; the bot starts when the WebRTC offer arrives.
       const sessionId = crypto.randomUUID();
-      activeSessions[sessionId] = requestData.body ?? {};
+      activeSessions[sessionId] = pyGet(requestData, "body", {});
 
       const result: Record<string, unknown> = { sessionId };
       const uploadUrl = _advertisedFileUploadUrl(await runnerApp.getFileStorage(), sessionId);
@@ -1270,7 +1386,7 @@ export function _setupUnifiedStartRoute(
 
       const [livekitUrl, apiKey, apiSecret] = livekitCredentials();
 
-      const body = requestData.body ?? {};
+      const body = pyGet(requestData, "body", {});
       const roomName =
         env("LIVEKIT_ROOM_NAME") || `pipecat-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
       const sessionId = crypto.randomUUID();
@@ -1301,6 +1417,53 @@ export function _setupUnifiedStartRoute(
       const uploadUrl = _advertisedFileUploadUrl(await runnerApp.getFileStorage(), sessionId);
       if (uploadUrl) result.fileUploadUrl = uploadUrl;
       return result;
+    }
+
+    if (transport === "sip") {
+      // SIP: the body is what Pipecat Cloud would pass through to the bot; the account
+      // is resolved from it (or the environment, or by provisioning) and the bot
+      // registers at once and waits for its call.
+      const { cleanup, configure, sipRunnerArguments } = await import("./sip.ts");
+
+      const body = pyGet(requestData, "body", {});
+      const sessionId = crypto.randomUUID();
+      let config: Awaited<ReturnType<typeof configure>>;
+      try {
+        config = await configure({ body });
+      } catch (e) {
+        rethrowIfCancelled(e);
+        throw new HTTPException(400, `SIP account: ${(e as Error).message}`);
+      }
+
+      const deleteProvisionedClient = async () => {
+        if (!config.provisioned) return;
+        await cleanup(config);
+      };
+
+      const base = new RunnerArguments({
+        body,
+        sessionId,
+        fileStorage: await runnerApp.getFileStorage(),
+      });
+      base.cliArgs = args;
+      let runnerArgs: RunnerArguments;
+      try {
+        runnerArgs = sipRunnerArguments(config, base);
+      } catch (e) {
+        rethrowIfCancelled(e);
+        await deleteProvisionedClient();
+        throw new HTTPException(500, (e as Error).message);
+      }
+
+      const botModule = await runnerApp.getBotModule();
+      runnerApp.startBotSession(async () => {
+        try {
+          await botModule.bot(runnerArgs);
+        } finally {
+          await deleteProvisionedClient();
+        }
+      }, `runner::sip::${sessionId}`);
+      return { sessionId };
     }
 
     if ((TELEPHONY_TRANSPORTS as readonly string[]).includes(transport!)) {
@@ -1406,6 +1569,16 @@ const MIME_TYPES: Record<string, string> = {
   zip: "application/zip",
 };
 
+/** `urllib.parse.quote(text)`: percent-encode UTF-8 bytes except letters, digits, `_.-~/`. */
+function pyQuote(text: string): string {
+  let out = "";
+  for (const byte of new TextEncoder().encode(text)) {
+    const c = String.fromCharCode(byte);
+    out += /[A-Za-z0-9_.\-~/]/.test(c) ? c : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return out;
+}
+
 /** `mimetypes.guess_type(name)[0]`, for the common types. */
 function guessType(name: string): string | null {
   const dot = name.lastIndexOf(".");
@@ -1472,8 +1645,14 @@ export async function _setupWebrtcRoutes(
     }
     const { basename } = await import("node:path");
     const name = basename(filePath);
+    // Starlette's FileResponse: a plain `filename="..."` when `quote(name)` leaves the
+    // name unchanged, RFC 5987's `filename*=utf-8''...` otherwise.
+    const quoted = pyQuote(name);
     const headers: Record<string, string> = {
-      "content-disposition": `attachment; filename="${encodeURIComponent(name)}"`,
+      "content-disposition":
+        quoted !== name
+          ? `attachment; filename*=utf-8''${quoted}`
+          : `attachment; filename="${name}"`,
     };
     const mediaType = guessType(name);
     if (mediaType) headers["content-type"] = mediaType;
@@ -1532,10 +1711,10 @@ export async function _setupWebrtcRoutes(
     ["GET", "POST", "PUT", "PATCH", "DELETE"],
     "/sessions/{session_id}/{path:path}",
     async (request, { session_id: sessionId, path }) => {
-      if (!(sessionId! in activeSessions)) {
+      const activeSession = pyGet(activeSessions, sessionId!, null);
+      if (activeSession === null || activeSession === undefined) {
         return new Response("Invalid or not-yet-ready session_id", { status: 404 });
       }
-      const activeSession = activeSessions[sessionId!];
 
       if (path!.endsWith("api/offer")) {
         // Parse the request body and convert it to an offer request
@@ -1595,6 +1774,11 @@ export async function _setupWebrtcRoutes(
 
 /** Each app's SmallWebRTC request handler, for tests and diagnostics. */
 export const _webrtcHandlers = new WeakMap<RunnerApp, unknown>();
+
+/** Python's `d.get(key, default)`: an explicit `null` is kept, only a missing key defaults. */
+function pyGet(d: Record<string, unknown>, key: string, defaultValue: unknown): unknown {
+  return Object.hasOwn(d, key) ? d[key] : defaultValue;
+}
 
 /** Python's `a or b or c`: the first truthy value (empty dicts and lists are falsy), else the last. */
 function pyOr(...values: unknown[]): unknown {
@@ -1682,7 +1866,11 @@ export async function _setupWhatsappRoutes(runnerApp: RunnerApp, args: Namespace
       throw new HTTPException(503, "Service unavailable");
     }
     const params = Object.fromEntries(new URL(request.url).searchParams);
-    logger.debug(`Webhook verification request received with params: ${Object.keys(params)}`);
+    logger.debug(
+      `Webhook verification request received with params: [${Object.keys(params)
+        .map((k) => `'${k}'`)
+        .join(", ")}]`,
+    );
     try {
       const result = await whatsappClient.handleVerifyWebhookRequest(params, verificationToken);
       logger.info("Webhook verification successful");
@@ -1791,6 +1979,108 @@ export function _setupDailyRoutes(_runnerApp: RunnerApp, _args: Namespace): void
   );
 }
 
+/**
+ * Set up the Daily SIP-trunk webhook at `POST /daily-sip-trunk-webhook`.
+ *
+ * A local stand-in for Pipecat Cloud's handler of Daily SIP-trunk
+ * notifications, the way `/daily-dialin-webhook` stands in for the PSTN
+ * dial-in one. A `sip_client` trunk provisions a SIP client for each call and
+ * POSTs it to the trunk's `webhook_url`; this route starts the bot on that
+ * account and answers at once, while the registrar holds the caller until the
+ * bot's REGISTER lands. Like the dial-in route it does not verify the
+ * notification's signature; the cloud handler does.
+ *
+ * Expected notification:
+ *
+ * ```json
+ * {
+ *   "event": "sip_trunk.incoming",
+ *   "sip_client": {"username": "...", "password": "...", "domain": "...", "transport": "..."},
+ *   "call": {"sipCallIdHeader": "...", "From": "...", "To": "..."}
+ * }
+ * ```
+ *
+ * The create-time `sip_trunk.test` probe is acknowledged and starts nothing. A
+ * notification without a usable `sip_client` is refused rather than served
+ * from the environment: the caller is addressed to the per-call credential, so
+ * no other account could take the call. The whole notification reaches the bot
+ * as `runnerArgs.body`.
+ */
+export function _setupSipRoutes(runnerApp: RunnerApp, args: Namespace): void {
+  if (!_transportRoutesEnabled("sip")) return;
+
+  runnerApp.post("/daily-sip-trunk-webhook", async (request) => {
+    let data: unknown;
+    try {
+      data = await request.json();
+    } catch (e) {
+      rethrowIfCancelled(e);
+      logger.error(`Failed to parse SIP-trunk notification: ${e}`);
+      throw new HTTPException(400, "Invalid JSON payload");
+    }
+    if (typeof data !== "object" || data === null || Array.isArray(data)) {
+      throw new HTTPException(400, "Invalid JSON payload");
+    }
+    const notification = data as Record<string, any>;
+
+    if (notification.event === "sip_trunk.test") {
+      logger.debug("SIP-trunk webhook test received");
+      return { status: "OK" };
+    }
+
+    const sipClient = notification.sip_client;
+    const call = notification.call;
+    const isObject = (v: unknown) => typeof v === "object" && v !== null && !Array.isArray(v);
+    if (
+      !(
+        isObject(sipClient) &&
+        ["username", "password", "domain"].every((key) => sipClient[key]) &&
+        isObject(call) &&
+        call.sipCallIdHeader
+      )
+    ) {
+      throw new HTTPException(
+        400,
+        "Missing required fields: sip_client.username, sip_client.password, " +
+          "sip_client.domain, call.sipCallIdHeader",
+      );
+    }
+
+    const sessionId = call.sipCallIdHeader as string;
+    const signed = request.headers.has("x-siptrunk-signature");
+    logger.info(
+      `SIP-trunk call ${sessionId} from ${call.From ?? "None"} to ${call.To ?? "None"}` +
+        `${call.duplicate ? " (duplicate)" : ""}: ` +
+        `${signed ? "signed" : "unsigned"} notification, ` +
+        `registrar hint ${sipClient.preferred_registrar_ip ?? "None"}`,
+    );
+
+    const { configure, sipRunnerArguments } = await import("./sip.ts");
+
+    const config = await configure({ body: notification });
+    const base = new RunnerArguments({
+      body: notification,
+      sessionId,
+      fileStorage: await runnerApp.getFileStorage(),
+    });
+    base.cliArgs = args;
+    let runnerArgs: RunnerArguments;
+    try {
+      runnerArgs = sipRunnerArguments(config, base);
+    } catch (e) {
+      rethrowIfCancelled(e);
+      throw new HTTPException(500, (e as Error).message);
+    }
+
+    const botModule = await runnerApp.getBotModule();
+    runnerApp.startBotSession(
+      () => Promise.resolve(botModule.bot(runnerArgs)),
+      `runner::sip::${sessionId}`,
+    );
+    return { status: "OK", sessionId };
+  });
+}
+
 /** Telephony webhook responses (Exotel doesn't use XML webhooks). */
 export function _telephonyXmlTemplates(proxy: string): Record<string, string> {
   return {
@@ -1834,7 +2124,10 @@ export function _setupTelephonyRoutes(
 ): void {
   if (!_transportRoutesEnabled("telephony")) return;
 
-  if ((TELEPHONY_TRANSPORTS as readonly string[]).includes(args.transport)) {
+  if (
+    (TELEPHONY_TRANSPORTS as readonly string[]).includes(args.transport) &&
+    args.transport !== "amazon_connect"
+  ) {
     const xmlTemplates = _telephonyXmlTemplates(args.proxy);
 
     // Handle telephony webhook and return XML response.
@@ -1854,11 +2147,50 @@ export function _setupTelephonyRoutes(
     });
   }
 
+  const isAmazonConnectRequest = (request: RunnerWebSocketRequest): boolean => {
+    // Connect marks its upgrade request with the A2A extensions header, which lets the
+    // runner tell it apart from other providers before the connection is accepted.
+    if (args.transport === "amazon_connect") return true;
+    return args.transport == null && request.headers.has("a2a-extensions");
+  };
+
+  /**
+   * Authenticate with the API key Connect sends as a bearer token, then run the bot.
+   *
+   * DIVERGENCE: the route runs after the upgrade, so a rejected connection is closed
+   * with 1008 (policy violation) instead of failing the upgrade with an HTTP 403, and
+   * the `a2a-extensions` response header is not sent on the handshake.
+   */
+  const handleAmazonConnectWs = async (
+    websocket: WebsocketConnection,
+    request: RunnerWebSocketRequest,
+  ) => {
+    const { EXTENSION_URI } = await import("@pipedog/serializer-amazon-connect/amazon_connect");
+
+    const apiKey = env("AMAZON_CONNECT_A2A_API_KEY") ?? "";
+    const bearer = request.headers.get("authorization") ?? "";
+    if (!apiKey || !compareDigest(bearer, `Bearer ${apiKey}`)) {
+      logger.warning(
+        apiKey
+          ? "Amazon Connect connection rejected: invalid bearer token"
+          : "Amazon Connect connection rejected: AMAZON_CONNECT_A2A_API_KEY is not set",
+      );
+      await websocket.close(1008);
+      return;
+    }
+    logger.debug(`Amazon Connect connection accepted (extension ${EXTENSION_URI})`);
+    await _runTelephonyBot(runnerApp, websocket, args);
+  };
+
   const handleTelephonyWs = async (
     websocket: WebsocketConnection,
     request: RunnerWebSocketRequest,
     pathToken: string | null = null,
   ) => {
+    if (isAmazonConnectRequest(request)) {
+      await handleAmazonConnectWs(websocket, request);
+      return;
+    }
     if (args.ws_auth === "token") {
       const token = pathToken ?? _extractWsToken(request);
       if (!token || !(await _verifyAndConsumeWsToken(wsUsedTokens, token))) {
@@ -1874,6 +2206,13 @@ export function _setupTelephonyRoutes(
       return;
     }
     logger.debug("WebSocket connection accepted");
+    // Admitted without Connect's bearer token, so it cannot become a Connect session.
+    // (`state` is the socket's connection-state getter; shadow it on this instance
+    // with the per-connection state object `parseTelephonyWebsocket` reads.)
+    Object.defineProperty(websocket, "state", {
+      value: { pipecatGenericTelephony: true },
+      configurable: true,
+    });
     await _runTelephonyBot(runnerApp, websocket, args);
   };
 
@@ -1930,7 +2269,12 @@ export function _setupFileUploadsRoutes(
       runnerApp.sessionUploadUrls.set(sessionId, urls);
     }
     // Use original filename only for format/mime in response
-    const originalName = (file.name ?? "").split(/[\\/]/).pop() ?? "";
+    // `Path(name).name`: the last "/"-separated part, ignoring trailing slashes.
+    const originalName =
+      (file.name ?? "")
+        .split("/")
+        .filter((part) => part !== "")
+        .pop() ?? "";
     const mediaType = guessType(originalName) ?? (file.type || "application/octet-stream");
     // Matches the RTVI File format, so the client can pass it straight back in
     // a send-file message.
@@ -1946,7 +2290,7 @@ export function _setupFileUploadsRoutes(
    * Files uploaded here are deleted when the session ends.
    */
   runnerApp.post("/sessions/{session_id}/files", async (request, { session_id: sessionId }) => {
-    if (!(sessionId! in activeSessions)) {
+    if (!Object.hasOwn(activeSessions, sessionId!)) {
       throw new HTTPException(404, "Invalid or not-yet-ready session_id");
     }
     return await handleUpload(request, sessionId!);
@@ -2091,6 +2435,13 @@ export function runnerDownloadsFolder(): string | null {
   return RUNNER_DOWNLOADS_FOLDER;
 }
 
+/** Restores the module globals `main()` sets (upstream's tests patch them). */
+export function _resetRunnerGlobals(): void {
+  RUNNER_DOWNLOADS_FOLDER = null;
+  RUNNER_HOST = "localhost";
+  RUNNER_PORT = 7860;
+}
+
 /** Returns the host name of this runner. */
 export function runnerHost(): string {
   return RUNNER_HOST;
@@ -2146,6 +2497,67 @@ export async function _resolveFileStorage(
   return null;
 }
 
+/**
+ * Run a bot with the SIP transport immediately (no HTTP server).
+ *
+ * baresip registers with the SIP server itself, so there is no HTTP signaling
+ * route. The account comes from `--runner-body` (a YAML or JSON file whose
+ * `sip_client` block names it), else the environment, else a temporary Daily
+ * SIP client provisioned on the Daily domain and deleted again when the bot
+ * exits. The environment's SIP settings are applied by `sipRunnerArguments()`
+ * (`@pipedog/runner/sip`), which lists them. The body file is also what the
+ * bot receives as `runnerArgs.body` (e.g. a dial-out destination), since this
+ * mode has no `/start` request.
+ *
+ * @returns The process exit code upstream raises with `SystemExit` (0 on a normal run).
+ */
+export async function _runSip(runnerApp: RunnerApp, args: Namespace): Promise<number> {
+  logger.info("Running with SIP transport...");
+
+  const { cleanup, configure, sipRunnerArguments } = await import("./sip.ts");
+
+  let body = await _runnerBody(args);
+  if (body === null || body === undefined) body = {};
+
+  let config: Awaited<ReturnType<typeof configure>>;
+  try {
+    config = await configure({ body });
+  } catch (e) {
+    rethrowIfCancelled(e);
+    logger.error(`SIP transport: ${(e as Error).message}`);
+    return 1;
+  }
+
+  const base = new RunnerArguments({
+    body,
+    sessionId: crypto.randomUUID(),
+    fileStorage: await runnerApp.getFileStorage(),
+  });
+  base.handleSigint = true;
+  base.cliArgs = args;
+  let runnerArgs: RunnerArguments;
+  try {
+    runnerArgs = sipRunnerArguments(config, base);
+  } catch (e) {
+    rethrowIfCancelled(e);
+    logger.error(`SIP transport: ${(e as Error).message}`);
+    return 1;
+  }
+
+  const botModule = await runnerApp.getBotModule();
+
+  writeStdout(`📞 SIP account: ${config.user}@${config.domain}\n`);
+  if (config.sipUri) writeStdout(`📞 Dial-in URI: ${config.sipUri}\n`);
+  writeStdout("\n");
+
+  try {
+    await botModule.bot(runnerArgs);
+  } finally {
+    await cleanup(config);
+  }
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // The command line and main().
 // ---------------------------------------------------------------------------
@@ -2163,7 +2575,16 @@ export function _addRunnerArguments(parser: ArgumentParser): ArgumentParser {
   parser.addArgument("--host", { default: RUNNER_HOST, help: "Host address" });
   parser.addArgument("--port", { type: "int", default: RUNNER_PORT, help: "Port number" });
   parser.addArgument("-t", "--transport", {
-    choices: ["daily", "livekit", "moq", "vonage", "webrtc", "websocket", ...TELEPHONY_TRANSPORTS],
+    choices: [
+      "daily",
+      "livekit",
+      "moq",
+      "sip",
+      "vonage",
+      "webrtc",
+      "websocket",
+      ...TELEPHONY_TRANSPORTS,
+    ],
     default: null,
     help:
       "Restrict the server to a single transport and set it as the default for /start. " +
@@ -2172,7 +2593,9 @@ export function _addRunnerArguments(parser: ArgumentParser): ArgumentParser {
   parser.addArgument("-x", "--proxy", { help: "Public proxy host name" });
   parser.addArgument("-d", "--direct", {
     action: "store_true",
-    help: "Connect directly to Daily room (automatically sets transport to daily)",
+    help:
+      "Run the bot immediately with no HTTP server: join the Daily room (default, " +
+      "sets transport to daily; not ported) or register the SIP account (-t sip)",
   });
   parser.addArgument("-f", "--downloads-folder", {
     dest: "downloads_folder",
@@ -2399,9 +2822,11 @@ export interface MainOptions {
  * - `--host`: Server host address (default: localhost)
  * - `--port`: Server port (default: 7860)
  * - `-t/--transport`: Restrict to a single transport and set as default for
- *   `/start` (webrtc, livekit, websocket, twilio, telnyx, plivo, exotel; daily,
- *   moq and vonage are recognized but not ported)
+ *   `/start` (webrtc, livekit, sip, websocket, twilio, telnyx, plivo, exotel,
+ *   amazon_connect; daily, moq and vonage are recognized but not ported)
  * - `-x/--proxy`: Public proxy hostname for telephony webhooks
+ * - `-d/--direct`: Run the bot immediately with no HTTP server: register the
+ *   SIP account (`-t sip`); the Daily direct mode is not ported
  * - `-f/--downloads-folder`: Path to folder for files available for download
  * - `-u/--uploads-folder`: Path to folder for client uploads
  * - `--uploads-folder-max-files`: Max files in uploads folder (default: 10)
@@ -2458,10 +2883,12 @@ export async function main(
     return fail(`Invalid ICE server configuration: ${(e as Error).message}`);
   }
 
-  // --direct implies Daily transport
+  // --direct implies Daily transport unless SIP was asked for
   if (args.direct) {
     if (args.transport == null || args.transport === "daily") args.transport = "daily";
-    else return fail("--direct flag only works with Daily transport (-t daily)");
+    else if (args.transport !== "sip") {
+      return fail("--direct works with the Daily (-t daily) and SIP (-t sip) transports only");
+    }
   }
 
   // DIVERGENCE: upstream runs Daily (and --direct), MOQ and the Vonage Video
@@ -2469,8 +2896,8 @@ export async function main(
   if (args.transport != null && args.transport in UNPORTED_TRANSPORTS) {
     return fail(
       `The ${args.transport} transport (${UNPORTED_TRANSPORTS[args.transport]}) is not ported to ` +
-        "pipedog yet. Use -t webrtc, -t websocket or a telephony transport " +
-        "(twilio, telnyx, plivo, exotel).",
+        "pipedog yet. Use -t webrtc, -t websocket, -t sip or a telephony transport " +
+        "(twilio, telnyx, plivo, exotel, amazon_connect).",
     );
   }
 
@@ -2484,6 +2911,19 @@ export async function main(
 
   // Print overall dev runner banner
   writeStdout(_formatDevRunnerBanner());
+
+  // Handle direct connections (no HTTP server): the SIP account registers at
+  // once. (DIVERGENCE: upstream's direct Daily room join is not ported; it was
+  // rejected above.)
+  if (args.direct && args.transport === "sip") {
+    writeStdout("\n");
+    const directApp = options.app ?? app;
+    directApp.args = args;
+    if (options.bot) directApp.setBotModule({ bot: options.bot });
+    const code = await _runSip(directApp, args);
+    if (code !== 0 && proc) proc.exitCode = code;
+    return null;
+  }
 
   // Print startup message
   _printStartupMessage(args);

@@ -70,13 +70,16 @@ function pyQuote(value: string): string {
  */
 export function languageToTogetherLanguage(language: Language): string {
   const LANGUAGE_MAP: Partial<Record<Language, string>> = {
+    [Language.DE]: "de",
     [Language.EN]: "en",
     [Language.ES]: "es",
     [Language.FR]: "fr",
     [Language.HI]: "hi",
     [Language.IT]: "it",
     [Language.JA]: "ja",
+    [Language.KO]: "ko",
     [Language.PT]: "pt",
+    [Language.RU]: "ru",
     [Language.ZH]: "zh",
     [Language.ZH_HK]: "zh-hk",
   };
@@ -101,6 +104,12 @@ export interface TogetherTTSSettingsOptions extends TTSSettingsOptions {
  * - `extraParams`: Model-specific synthesis options sent in the session
  *   update, such as `pronunciation_dict`, a list of
  *   `"<source>/<replacement>"` entries.
+ *
+ *    Another way to guide pronunciation, besides `pronunciation_dict`, is to pass
+ *    `replaceText` find-and-replace rules through the `textTransforms` parameter.
+ *    Pipecat applies them before the text reaches the provider, so the same rules
+ *    can work across TTS services and depend less on what each provider supports.
+ *    They're worth trying if `pronunciation_dict` isn't giving you the results you want.
  */
 export class TogetherTTSSettings extends TTSSettings {
   maxPartialLength: number | null | NotGiven = NOT_GIVEN;
@@ -139,8 +148,8 @@ export interface TogetherTTSServiceOptions extends WebsocketTTSServiceOptions {
  * const tts = new TogetherTTSService({
  *   apiKey: "your-api-key",
  *   settings: new TogetherTTSService.Settings({
- *     voice: "tara",
- *     model: "canopylabs/orpheus-3b-0.1-ft",
+ *     voice: "ryan",
+ *     model: "Qwen/Qwen3-TTS-12Hz-1.7B",
  *   }),
  * });
  */

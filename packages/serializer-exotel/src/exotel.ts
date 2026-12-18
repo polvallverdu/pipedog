@@ -8,18 +8,15 @@
 
 import { rethrowIfCancelled } from "@pipedog/asyncio";
 import { KeypadEntry } from "@pipedog/core/audio/dtmf/types";
-import type { BaseAudioResampler } from "@pipedog/core/audio/resamplers/base_audio_resampler";
-import { createStreamResampler } from "@pipedog/core/audio/utils";
 import {
-  AudioRawFrame,
   type Frame,
   InputAudioRawFrame,
   InputDTMFFrame,
   InterruptionFrame,
+  OutputAudioRawFrame,
   OutputTransportMessageFrame,
   OutputTransportMessageUrgentFrame,
 } from "@pipedog/core/frames/frames";
-import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import {
   FrameSerializer,
   FrameSerializerInputParams,
@@ -31,28 +28,24 @@ import { base64ToBytes, bytesToBase64 } from "@pipedog/core/utils/base64";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps as jsonDumps, pyJsonLoads, pyNumberRepr } from "@pipedog/core/utils/py_json";
 
-export interface ExotelFrameSerializerInputParamsOptions extends FrameSerializerInputParamsOptions {
-  /** Sample rate used by Exotel, defaults to 8000 Hz. */
-  exotelSampleRate?: number;
-  /** Optional override for pipeline input sample rate. */
-  sampleRate?: number | null;
-}
+export interface ExotelFrameSerializerInputParamsOptions
+  extends FrameSerializerInputParamsOptions {}
 
 /**
  * Configuration parameters for ExotelFrameSerializer.
  *
- * - `exotelSampleRate`: Sample rate used by Exotel, defaults to 8000 Hz.
- * - `sampleRate`: Optional override for pipeline input sample rate.
+ * - `audioInSampleRate`: Sample rate of the audio Exotel sends, defaults to 8000 Hz.
+ * - `audioOutSampleRate`: Sample rate of the audio sent to Exotel, defaults to 8000 Hz.
  * - `ignoreRtviMessages`: Inherited from base FrameSerializer, defaults to true.
  */
+// Upstream's deprecated `exotel_sample_rate` and `sample_rate` are not ported.
 export class ExotelFrameSerializerInputParams extends FrameSerializerInputParams {
-  exotelSampleRate: number;
-  sampleRate: number | null;
-
   constructor(options: ExotelFrameSerializerInputParamsOptions = {}) {
-    super(options);
-    this.exotelSampleRate = options.exotelSampleRate ?? 8000;
-    this.sampleRate = options.sampleRate ?? null;
+    super({
+      ...options,
+      audioInSampleRate: options.audioInSampleRate ?? 8000,
+      audioOutSampleRate: options.audioOutSampleRate ?? 8000,
+    });
   }
 }
 
@@ -131,8 +124,7 @@ const KEYPAD_VALUES: readonly string[] = Object.values(KeypadEntry);
  * Serializer for Exotel Media Streams WebSocket protocol.
  *
  * This serializer handles converting between Pipecat frames and Exotel's
- * WebSocket media streams protocol. It supports audio conversion, DTMF events,
- * and automatic call termination.
+ * WebSocket media streams protocol. It supports audio conversion and DTMF events.
  *
  * Note: Ref docs for events:
  * https://support.exotel.com/support/solutions/articles/3000108630-working-with-the-stream-and-voicebot-applet
@@ -145,10 +137,6 @@ export class ExotelFrameSerializer extends FrameSerializer {
 
   protected _streamSid: string;
   protected _callSid: string | null;
-  protected _exotelSampleRate: number;
-  protected _sampleRate: number;
-  protected _inputResampler: BaseAudioResampler;
-  protected _outputResampler: BaseAudioResampler;
 
   /**
    * Initialize the ExotelFrameSerializer.
@@ -158,32 +146,12 @@ export class ExotelFrameSerializer extends FrameSerializer {
    * @param options.params Configuration parameters.
    */
   constructor(options: ExotelFrameSerializerOptions) {
-    const params = options.params || new ExotelFrameSerializerInputParams();
+    const params = options.params ?? new ExotelFrameSerializerInputParams();
     super({ ...options, params });
     this._params = params;
 
     this._streamSid = options.streamSid;
     this._callSid = options.callSid ?? null;
-
-    this._exotelSampleRate = this._params.exotelSampleRate;
-    this._sampleRate = 0; // Pipeline input rate
-
-    this._inputResampler = createStreamResampler({
-      clearAfterSecs: this._params.resamplerClearAfterSecs,
-    });
-    this._outputResampler = createStreamResampler({
-      clearAfterSecs: this._params.resamplerClearAfterSecs,
-    });
-  }
-
-  /**
-   * Sets up the serializer with pipeline configuration.
-   *
-   * @param setup Configuration object containing setup parameters.
-   */
-  override async setup(setup: FrameProcessorSetup | unknown): Promise<void> {
-    // `||` on purpose: upstream uses Python `or`, so a 0 sample rate falls through.
-    this._sampleRate = this._params.sampleRate || (setup as FrameProcessorSetup).audioInSampleRate;
   }
 
   /**
@@ -192,27 +160,20 @@ export class ExotelFrameSerializer extends FrameSerializer {
    * Handles conversion of various frame types to Exotel WebSocket messages.
    *
    * @param frame The Pipecat frame to serialize.
-   * @returns Serialized data as string or bytes, or null if the frame isn't handled.
+   * @returns The payloads to send, or an empty list if the frame isn't handled.
    */
-  async serialize(frame: Frame): Promise<SerializedData | null> {
+  async serialize(frame: Frame): Promise<SerializedData[]> {
     if (frame instanceof InterruptionFrame) {
+      await this._resetAudioOut();
       const answer = { event: "clear", stream_sid: this._streamSid };
-      return jsonDumps(answer);
-    } else if (frame instanceof AudioRawFrame) {
-      const data = frame.audio;
-
-      // Output: Exotel outputs PCM audio, but we need to resample to match requested sample_rate
-      const serializedData = await this._outputResampler.resample(
-        data,
-        frame.sampleRate,
-        this._exotelSampleRate,
-      );
-      if (serializedData == null || serializedData.length === 0) {
-        // Ignoring in case we don't have audio
-        return null;
+      return [jsonDumps(answer)];
+    } else if (frame instanceof OutputAudioRawFrame) {
+      const data = await this._resampleAudioOut(frame);
+      if (data.length === 0) {
+        return [];
       }
 
-      const payload = bytesToBase64(serializedData);
+      const payload = bytesToBase64(data);
 
       const answer = {
         event: "media",
@@ -220,18 +181,18 @@ export class ExotelFrameSerializer extends FrameSerializer {
         media: { payload },
       };
 
-      return jsonDumps(answer);
+      return [jsonDumps(answer)];
     } else if (
       frame instanceof OutputTransportMessageFrame ||
       frame instanceof OutputTransportMessageUrgentFrame
     ) {
       if (this.shouldIgnoreFrame(frame)) {
-        return null;
+        return [];
       }
-      return jsonDumps(frame.message);
+      return [jsonDumps(frame.message)];
     }
 
-    return null;
+    return [];
   }
 
   /**
@@ -240,9 +201,9 @@ export class ExotelFrameSerializer extends FrameSerializer {
    * Handles conversion of Exotel media events to appropriate Pipecat frames.
    *
    * @param data The raw WebSocket data from Exotel.
-   * @returns A Pipecat frame corresponding to the Exotel event, or null if unhandled.
+   * @returns The Pipecat frame for the Exotel event, or an empty list if unhandled.
    */
-  async deserialize(data: SerializedData): Promise<Frame | null> {
+  async deserialize(data: SerializedData): Promise<Frame[]> {
     let message: unknown;
     try {
       const text = typeof data === "string" ? data : new TextDecoder().decode(data);
@@ -250,7 +211,7 @@ export class ExotelFrameSerializer extends FrameSerializer {
     } catch (e) {
       rethrowIfCancelled(e);
       logger.warning(`Failed to parse JSON message: ${String(data)}`);
-      return null;
+      return [];
     }
 
     // `dictGet` raises on a non-dict, as upstream's `.get()` does.
@@ -259,38 +220,31 @@ export class ExotelFrameSerializer extends FrameSerializer {
     if (event === "media") {
       const payloadBase64 = dictGet(dictGet(message, "media", {}), "payload") as string | null;
       if (!payloadBase64) {
-        return null;
+        return [];
       }
-      const payload = base64ToBytes(payloadBase64);
-
-      const deserializedData = await this._inputResampler.resample(
-        payload,
-        this._exotelSampleRate,
-        this._sampleRate,
-      );
-      if (deserializedData == null || deserializedData.length === 0) {
-        // Ignoring in case we don't have audio
-        return null;
+      const audio = await this._resampleAudioIn(base64ToBytes(payloadBase64));
+      if (audio.length === 0) {
+        return [];
       }
 
-      // Input: Exotel takes PCM data, so just resample to match sample_rate
-      const audioFrame = new InputAudioRawFrame({
-        audio: deserializedData,
-        numChannels: 1, // Assuming mono audio from Exotel
-        sampleRate: this._sampleRate, // Use the configured pipeline input rate
-      });
-      return audioFrame;
+      return [
+        new InputAudioRawFrame({
+          audio,
+          numChannels: 1, // Assuming mono audio from Exotel
+          sampleRate: this._sampleRate,
+        }),
+      ];
     } else if (event === "dtmf") {
       const digit = dictGet(dictGet(message, "dtmf", {}), "digit");
 
       if (typeof digit !== "string" || !KEYPAD_VALUES.includes(digit)) {
         // Handle case where string doesn't match any enum value
         logger.info(`Invalid DTMF digit: ${pyStr(digit)}`);
-        return null;
+        return [];
       }
-      return new InputDTMFFrame({ button: digit as KeypadEntry });
+      return [new InputDTMFFrame({ button: digit as KeypadEntry })];
     }
 
-    return null;
+    return [];
   }
 }

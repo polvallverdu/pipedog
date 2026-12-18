@@ -6,7 +6,7 @@
 
 /** The judge over a Jev classifier: what goes on the wire, and what comes back. */
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 
 import type { HttpClient } from "@pipedog/core/classifiers/http_client";
 import { JevClassifier } from "@pipedog/core/classifiers/typesafe/jev/classifier";
@@ -14,6 +14,29 @@ import { DEFAULT_MODEL, JevClient } from "@pipedog/core/classifiers/typesafe/jev
 
 import { EvalJudge, type EvalJudgeOptions } from "../src/judge.ts";
 import type { ServiceConfig } from "../src/services.ts";
+import * as realServices from "../src/services.ts";
+
+// Upstream patches `llm_service_from_config` in the judge's module; here the
+// services module's export is replaced, and the judge's import follows it.
+let _buildLlm: (...args: unknown[]) => unknown = (...args) =>
+  (realServices.llmServiceFromConfig as (...a: unknown[]) => unknown)(...args);
+mock.module("../src/services.ts", () => ({
+  ...realServices,
+  llmServiceFromConfig: (...args: unknown[]) => _buildLlm(...args),
+}));
+
+/** Stands in for an LLM service, answering `runInference` from a queue. */
+class _FakeLLMService {
+  protected _responses: string[];
+  calls = 0;
+  constructor(responses: string[]) {
+    this._responses = [...responses];
+  }
+  async runInference(..._args: unknown[]): Promise<string> {
+    this.calls += 1;
+    return this._responses.shift() as string;
+  }
+}
 
 type Body = Record<string, unknown> & { state: Record<string, unknown> };
 type Reply = [number, Record<string, unknown>] | Error;
@@ -40,6 +63,8 @@ function http(client: JevClient): HttpClient {
 class _FakeApi {
   protected _responses: Reply[] | ((body: Body) => Reply);
   requests: RecordedRequest[] = [];
+  /** The HTTP connections clients opened to the API. */
+  connections: HttpClient[] = [];
 
   constructor(responses: Reply[] | ((body: Body) => Reply)) {
     this._responses = typeof responses === "function" ? responses : [...responses];
@@ -69,6 +94,7 @@ class _FakeApi {
 
   /** Swap this API in as `client`'s transport (upstream's `httpx.MockTransport`). */
   install(client: JevClient): JevClient {
+    this.connections.push(http(client));
     http(client).transport = (async (input: string | URL | Request, init?: RequestInit) =>
       this.handle(String(input), init)) as typeof fetch;
     return client;
@@ -174,9 +200,6 @@ async function _configJudge(api: _FakeApi, config: ServiceConfig): Promise<EvalJ
   });
 }
 
-/** The explainer a judge holds (protected in the port). */
-const explainerOf = (judge: EvalJudge) => (judge as unknown as { _explainer: unknown })._explainer;
-
 describe("TestJevQuestions", () => {
   test("test_a_reply_is_asked_as_a_choice_over_the_conversation", async () => {
     const [judge, api] = _judge([_ok({ verdict: _choice("yes") })]);
@@ -275,7 +298,8 @@ describe("TestJevConnection", () => {
   test("test_a_second_failure_fails_the_question", async () => {
     const [judge, api] = _judge([readTimeout("stalled"), readTimeout("stalled")]);
     const verdict = await _ask(judge);
-    expect(verdict.reason).toEqual("judge call failed");
+    expect(verdict.verdict).toEqual("none");
+    expect(verdict.reason.startsWith("judge call failed: ")).toBe(true);
     expect(api.posts.length).toEqual(2);
   });
 
@@ -292,41 +316,70 @@ describe("TestJevConnection", () => {
     const api = new _FakeApi([]);
     const judge = await _configJudge(api, { factory: _FACTORY, explainer: false });
     await judge.close();
-    expect(http((judge.classifier as JevClassifier).client).isClosed).toBe(true);
+    expect(api.connections[0]?.isClosed).toBe(true);
   });
 
   test("test_close_leaves_a_connection_the_judge_was_given_open", async () => {
     const api = new _FakeApi([]);
     const classifier = api.classifier();
     await new EvalJudge(classifier).close();
-    expect(http(classifier.client).isClosed).toBe(false);
+    expect(api.connections[0]?.isClosed).toBe(false);
+    await classifier.client.close();
   });
 });
 
 describe("TestJevConfig", () => {
+  /** Judge one reply with the judge `config` builds, its explainer `explaining`. */
+  const _evaluate = async (api: _FakeApi, config: ServiceConfig, explaining: unknown = null) => {
+    const calls: unknown[][] = [];
+    _buildLlm = (...args) => {
+      calls.push(args);
+      return explaining;
+    };
+    let judge: EvalJudge;
+    try {
+      judge = await _configJudge(api, config);
+    } finally {
+      _buildLlm = (...args) =>
+        (realServices.llmServiceFromConfig as (...a: unknown[]) => unknown)(...args);
+    }
+    judge.addAssistantMessage("It rains.");
+    const verdict = await judge.evaluate("mentions weather");
+    await judge.close();
+    return { judge, verdict, buildLlm: calls };
+  };
+
   test("test_service_typesafe_judges_with_jev_and_explains_with_an_llm", async () => {
-    const judge = await _configJudge(new _FakeApi([]), { factory: _FACTORY, model: "jev-9" });
+    const api = new _FakeApi([_ok({ verdict: _choice("no") })]);
+    const explaining = new _FakeLLMService(['{"reason": "never mentions rain"}']);
+    const { judge, verdict, buildLlm } = await _evaluate(
+      api,
+      { factory: _FACTORY, model: "jev-9" },
+      explaining,
+    );
     expect(judge.classifier).toBeInstanceOf(JevClassifier);
     expect(judge.classifier.model).toEqual("jev-9");
-    expect(explainerOf(judge)).not.toBeNull();
-    await judge.close();
+    expect(buildLlm).toEqual([[null, { where: "judge.eval.explainer" }]]);
+    expect(verdict.reason).toEqual("never mentions rain");
+    expect(explaining.calls).toEqual(1);
   });
 
   test("test_explainer_false_builds_no_explainer", async () => {
-    const judge = await _configJudge(new _FakeApi([]), { factory: _FACTORY, explainer: false });
-    expect(explainerOf(judge)).toBeNull();
-    await judge.close();
+    const api = new _FakeApi([_ok({ verdict: _choice("no") })]);
+    const { verdict, buildLlm } = await _evaluate(api, { factory: _FACTORY, explainer: false });
+    expect(buildLlm.length).toEqual(0);
+    expect(verdict.reason.startsWith("P(yes)=")).toBe(true);
   });
 
   test("test_allow_continue_is_read_from_the_config", async () => {
-    const judge = await _configJudge(new _FakeApi([]), {
-      factory: _FACTORY,
-      allow_continue: false,
-    });
-    const outcomes = (judge as unknown as { _replyOutcomes: Record<string, string> })
-      ._replyOutcomes;
-    expect(Object.keys(outcomes)).not.toContain("continue");
-    await judge.close();
+    const api = new _FakeApi([_ok({ verdict: _choice("yes") })]);
+    await _evaluate(api, { factory: _FACTORY, allow_continue: false });
+    const body = api.posts[0]?.body as Body;
+    const question = (body.questions as Record<string, Record<string, unknown>>).verdict as Record<
+      string,
+      unknown
+    >;
+    expect(new Set(Object.keys(question.criteria as object))).toEqual(new Set(["yes", "no"]));
   });
 
   test("test_a_missing_api_key_is_an_error", async () => {

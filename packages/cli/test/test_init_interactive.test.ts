@@ -21,7 +21,6 @@ const WIZARD = [
   "web",
   "none",
   "smallwebrtc",
-  false,
   "cascade",
   "deepgram_stt",
   "openai_llm",
@@ -29,7 +28,6 @@ const WIZARD = [
   "bun",
   false, // customize features
   false, // Dockerfile
-  false, // evals
 ];
 
 describe("test_init_interactive", () => {

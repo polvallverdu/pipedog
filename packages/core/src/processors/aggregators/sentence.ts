@@ -17,6 +17,7 @@ import {
   EndFrame,
   type Frame,
   InterimTranscriptionFrame,
+  InterruptionFrame,
   TextFrame,
 } from "../../frames/frames.ts";
 import { matchEndofsentence } from "../../utils/string.ts";
@@ -67,6 +68,9 @@ export class SentenceAggregator extends FrameProcessor {
         await this.pushFrame(new TextFrame({ text: this._aggregation }));
         this._aggregation = "";
       }
+    } else if (frame instanceof InterruptionFrame) {
+      this._aggregation = "";
+      await this.pushFrame(frame, direction);
     } else if (frame instanceof EndFrame) {
       if (this._aggregation) {
         await this.pushFrame(new TextFrame({ text: this._aggregation }));

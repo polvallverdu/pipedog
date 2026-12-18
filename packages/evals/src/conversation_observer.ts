@@ -8,7 +8,8 @@
  * Observer that records a bot's conversation as a conversation file holds it.
  *
  * It lets a call the harness didn't drive, such as a production one, be judged
- * with `pipedog-eval judge` against a simulation's `success` and metrics.
+ * with `pipedog-eval judge` against a rubric (`EvalRubric`) or a simulation's
+ * `success` and metrics.
  */
 
 import {

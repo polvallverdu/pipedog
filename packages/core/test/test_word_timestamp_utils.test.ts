@@ -145,4 +145,16 @@ describe("TestMergePunctTokens", () => {
     ];
     expect(mergePunctTokens(input)).toEqual([]);
   });
+
+  test("test_merged_word_ends_where_its_punctuation_ends", () => {
+    const input: [string, number, number][] = [
+      ["hello", 0.0, 0.4],
+      [", ", 0.4, 0.5],
+      ["world", 0.6, 1.0],
+    ];
+    expect(mergePunctTokens(input)).toEqual([
+      ["hello,", 0.0, 0.5],
+      ["world", 0.6, 1.0],
+    ]);
+  });
 });

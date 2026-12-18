@@ -8,8 +8,8 @@
  * Unit tests for OpenAI LLM error handling.
  *
  * Porting notes:
- * - `patch.object(OpenAILLMService, "create_client")` → `spyOn` on the
- *   prototype's `createClient`, restored after each test.
+ * - `patch.object(OpenAILLMService, "create_client", return_value=client)` →
+ *   `spyOn` on the prototype's `createClient`, restored after each test.
  * - `tests.openai_http_helpers.http` (the httpx family) has no JS counterpart:
  *   `http.TimeoutException` is the asyncio `TimeoutError` (what
  *   `TIMEOUT_EXCEPTIONS` lists), and SDK errors are built with `Headers`.
@@ -18,17 +18,22 @@
  *   `iterator.aclose()`).
  */
 
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { CancelledError, TimeoutError } from "@pipedog/asyncio";
-import { LLMContextConversionError } from "@pipedog/core/adapters/llm/base_llm_adapter";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { Event, TimeoutError } from "@pipedog/asyncio";
 import {
+  ErrorFrame,
   type Frame,
+  InterruptionFrame,
   LLMContextFrame,
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
+  MetricsFrame,
 } from "@pipedog/core/frames/frames";
+import { ProcessingMetricsData } from "@pipedog/core/metrics/metrics";
+import { PipelineParams } from "@pipedog/core/pipeline/worker";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
-import { FrameDirection } from "@pipedog/core/processors/frame_processor";
+import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
+import { ErrorCategory } from "@pipedog/core/utils/errors";
 import { TIMEOUT_EXCEPTIONS } from "@pipedog/core/utils/http";
 import {
   APIError,
@@ -39,6 +44,8 @@ import {
   UnprocessableEntityError,
 } from "openai";
 import { OpenAILLMService } from "../src/llm.ts";
+
+const PDF_DATA_URL = "data:application/pdf;base64,ZmFrZSBwZGY=";
 
 /** Build a real OpenAI API status error of the given HTTP status. */
 function _openaiStatusError(statusCode: number): APIError {
@@ -51,40 +58,88 @@ function _openaiStatusError(statusCode: number): APIError {
   return new cls(statusCode, { error: {} }, "simulated api error", new Headers());
 }
 
-let createClientSpy: ReturnType<typeof spyOn> | null = null;
-
-beforeEach(() => {
-  // patch.object(OpenAILLMService, "create_client")
-  createClientSpy = spyOn(OpenAILLMService.prototype, "createClient").mockImplementation(
-    () => ({}) as any,
+/** Build a real OpenAI `BadRequestError` carrying the given error `code`. */
+function _badRequestWithCode(code: string | null): BadRequestError {
+  return new BadRequestError(
+    400,
+    { code, message: "simulated api error" },
+    "simulated api error",
+    new Headers(),
   );
-});
+}
+
+let createClientSpy: ReturnType<typeof spyOn> | null = null;
 
 afterEach(() => {
   createClientSpy?.mockRestore();
   createClientSpy = null;
 });
 
-function newService(): any {
-  const service: any = new OpenAILLMService({
-    settings: new OpenAILLMService.Settings({ model: "gpt-4" }),
+/** An OpenAI service whose client raises `error` or returns `stream`. */
+function _makeService(options: { error?: unknown; stream?: unknown } = {}): OpenAILLMService {
+  const client = {
+    chat: {
+      completions: {
+        create: async (..._args: any[]) => {
+          if (options.error !== undefined && options.error !== null) {
+            throw options.error;
+          }
+          return options.stream;
+        },
+      },
+    },
+  };
+  createClientSpy?.mockRestore();
+  createClientSpy = spyOn(OpenAILLMService.prototype, "createClient").mockImplementation(
+    () => client as any,
+  );
+  try {
+    return new OpenAILLMService({
+      apiKey: "test-key",
+      settings: new OpenAILLMService.Settings({ model: "gpt-4" }),
+    });
+  } finally {
+    createClientSpy.mockRestore();
+    createClientSpy = null;
+  }
+}
+
+/** A streamed chunk carrying no choices. */
+function _emptyChunk() {
+  return { usage: null, model: null, choices: [] };
+}
+
+/** A context holding a user message followed by a file not yet answered. */
+async function _contextWithPendingFile(text = "hello", format = "application/pdf") {
+  const context = new LLMContext();
+  context.addMessage({ role: "user", content: text });
+  await context.addFileFrameMessage({
+    type: "bytes",
+    format,
+    file: `data:${format};base64,ZmFrZSBwZGY=`,
   });
-  service._client = {};
-  return service;
+  return context;
 }
 
-function asyncMock(impl?: (...args: any[]) => any) {
-  return mock(async (...args: any[]) => (impl ? impl(...args) : undefined));
-}
-
-function rejecting(error: unknown) {
-  return mock(async (..._args: any[]) => {
-    throw error;
+/**
+ * Run one completion for the context.
+ *
+ * @returns The response frames pushed downstream and the errors pushed upstream.
+ */
+async function _runContext(
+  service: OpenAILLMService,
+  context: LLMContext,
+  options: { pipelineParams?: PipelineParams } = {},
+): Promise<[Frame[], ErrorFrame[]]> {
+  const [down, up] = await runTest(service, {
+    framesToSend: [new LLMContextFrame({ context })],
+    ...options,
   });
-}
-
-async function addPdf(context: LLMContext, file = "data:application/pdf;base64,ZmFrZSBwZGY=") {
-  await context.addFileFrameMessage({ type: "bytes", format: "application/pdf", file });
+  const responseTypes = [LLMFullResponseStartFrame, MetricsFrame, LLMFullResponseEndFrame];
+  return [
+    down.filter((f) => responseTypes.some((t) => f instanceof t)),
+    up.filter((f): f is ErrorFrame => f instanceof ErrorFrame),
+  ];
 }
 
 describe.each(TIMEOUT_EXCEPTIONS.map((e) => [e.name, e] as const))(
@@ -94,63 +149,28 @@ describe.each(TIMEOUT_EXCEPTIONS.map((e) => [e.name, e] as const))(
       // Test that OpenAI LLM service emits ErrorFrame when a timeout occurs.
       //
       // This enables LLMSwitcher to trigger failover to backup LLMs when the
-      // primary LLM times out.
-      const service = newService();
+      // primary LLM times out. Runs against every installed HTTP client family,
+      // since a timeout mid-stream surfaces as that family's own exception.
+      const TimeoutCls = timeoutException as unknown as new (msg: string) => Error;
+      const service = _makeService({ error: new TimeoutCls("Connection timed out") });
 
-      // Track pushed frames and errors
-      const pushedFrames: Frame[] = [];
-      const pushedErrors: { errorMsg: string; exception: unknown }[] = [];
-      let timeoutHandlerCalled = false;
+      const timeouts: unknown[] = [];
 
-      const originalPushFrame = service.pushFrame.bind(service);
-
-      service.pushFrame = async (
-        frame: Frame,
-        direction: FrameDirection = FrameDirection.DOWNSTREAM,
-      ) => {
-        pushedFrames.push(frame);
-        await originalPushFrame(frame, direction);
-      };
-
-      service.pushError = async (errorMsg: string, options: { exception?: unknown } = {}) => {
-        pushedErrors.push({ errorMsg, exception: options.exception ?? null });
-      };
-
-      service._callEventHandler = asyncMock((eventName: string) => {
-        if (eventName === "on_completion_timeout") {
-          timeoutHandlerCalled = true;
-        }
+      service.eventHandler("on_completion_timeout", async (service: unknown) => {
+        timeouts.push(service);
       });
 
-      // Mock _processContext to raise TimeoutException
-      const TimeoutCls = timeoutException as unknown as new (msg: string) => Error;
-      service._processContext = rejecting(new TimeoutCls("Connection timed out"));
-
-      // Mock metrics methods
-      service.startProcessingMetrics = asyncMock();
-      service.stopProcessingMetrics = asyncMock();
-      service.startTtfbMetrics = asyncMock();
-
-      // Create a context frame to process
       const context = new LLMContext({ messages: [{ role: "user", content: "Hello" }] });
-      const frame = new LLMContextFrame({ context });
+      const [down, errors] = await _runContext(service, context);
 
-      // Process the frame
-      await service.processFrame(frame, FrameDirection.DOWNSTREAM);
-
-      // Verify timeout handler was called
-      expect(service._callEventHandler).toHaveBeenCalledWith("on_completion_timeout");
-      expect(timeoutHandlerCalled).toBe(true);
-
-      // Verify pushError was called with correct message
-      expect(pushedErrors.length).toBe(1);
-      expect(pushedErrors[0]!.errorMsg).toBe("LLM completion timeout");
-      expect(pushedErrors[0]!.exception).toBeInstanceOf(TimeoutCls);
-
-      // Verify LLMFullResponseStartFrame and LLMFullResponseEndFrame were pushed
-      const frameTypes = pushedFrames.map((f) => f.constructor);
-      expect(frameTypes).toContain(LLMFullResponseStartFrame);
-      expect(frameTypes).toContain(LLMFullResponseEndFrame);
+      expect(down.map((f) => f.constructor)).toEqual([
+        LLMFullResponseStartFrame,
+        LLMFullResponseEndFrame,
+      ]);
+      expect(timeouts).toEqual([service]);
+      expect(errors.length).toBe(1);
+      expect(errors[0]!.error).toBe("LLM completion timeout");
+      expect(errors[0]!.exception).toBeInstanceOf(TimeoutCls);
     });
   },
 );
@@ -159,44 +179,32 @@ test("test_openai_llm_timeout_still_pushes_end_frame", async () => {
   // Test that LLMFullResponseEndFrame is pushed even when timeout occurs.
   //
   // The finally block should ensure proper cleanup regardless of timeout.
-  const service = newService();
-
-  const pushedFrames: Frame[] = [];
-
-  service.pushFrame = async (frame: Frame, _direction = FrameDirection.DOWNSTREAM) => {
-    pushedFrames.push(frame);
-  };
-  service.pushError = asyncMock();
-  service._callEventHandler = asyncMock();
-  service._processContext = rejecting(new TimeoutError("Timeout"));
-  service.startProcessingMetrics = asyncMock();
-  service.stopProcessingMetrics = asyncMock();
+  const service = _makeService({ error: new TimeoutError("Timeout") });
 
   const context = new LLMContext({ messages: [{ role: "user", content: "Hello" }] });
-  const frame = new LLMContextFrame({ context });
+  const [down] = await _runContext(service, context, {
+    pipelineParams: new PipelineParams({ enableMetrics: true }),
+  });
 
-  await service.processFrame(frame, FrameDirection.DOWNSTREAM);
-
-  // Verify both start and end frames are pushed
-  const frameTypes = pushedFrames.map((f) => f.constructor);
-  expect(frameTypes).toContain(LLMFullResponseStartFrame);
-  expect(frameTypes).toContain(LLMFullResponseEndFrame);
-
-  // Verify metrics were stopped
-  expect(service.stopProcessingMetrics).toHaveBeenCalledTimes(1);
+  const start = down.findIndex((f) => f instanceof LLMFullResponseStartFrame);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(down[down.length - 1]).toBeInstanceOf(LLMFullResponseEndFrame);
+  // Processing metrics were stopped during the response.
+  const metrics = down
+    .slice(start)
+    .filter((f): f is MetricsFrame => f instanceof MetricsFrame)
+    .flatMap((f) => f.data);
+  expect(metrics.some((d) => d instanceof ProcessingMetricsData)).toBe(true);
 });
 
 test("test_openai_llm_stream_closed_on_cancellation", async () => {
-  // Test that the stream is closed when CancelledError occurs during iteration.
+  // Test that the stream is closed when the completion is cancelled mid-stream.
   //
   // This prevents socket leaks when the pipeline is interrupted (e.g., user
   // interruption). See issue #3589.
-  const service = newService();
-
-  // Track if close was called
   let streamClosed = false;
 
-  // Mock stream that tracks close calls and raises CancelledError.
+  // Stream that yields one chunk and then waits until cancelled.
   class MockAsyncStream {
     iterationCount = 0;
     controller = {
@@ -212,28 +220,23 @@ test("test_openai_llm_stream_closed_on_cancellation", async () => {
     async next(): Promise<IteratorResult<unknown>> {
       this.iterationCount += 1;
       if (this.iterationCount > 1) {
-        // Simulate cancellation during iteration
-        throw new CancelledError();
+        await new Event().wait();
       }
-      // Return a minimal chunk for first iteration
-      return { done: false, value: { usage: null, model: null, choices: [] } };
+      return { done: false, value: _emptyChunk() };
     }
   }
 
-  const mockStream = new MockAsyncStream();
-
-  // Mock the stream creation methods
-  service.getChatCompletions = asyncMock(() => mockStream);
-  service.startTtfbMetrics = asyncMock();
-  service.stopTtfbMetrics = asyncMock();
-  service.startLlmUsageMetrics = asyncMock();
+  const service = _makeService({ stream: new MockAsyncStream() });
 
   const context = new LLMContext({ messages: [{ role: "user", content: "Hello" }] });
+  await runTest(service, {
+    framesToSend: [
+      new LLMContextFrame({ context }),
+      new SleepFrame({ sleep: 0.1 }),
+      new InterruptionFrame(),
+    ],
+  });
 
-  // Process context should raise CancelledError but stream should still be closed
-  await expect(service._processContext(context)).rejects.toThrow(CancelledError);
-
-  // Verify stream was closed despite the cancellation
   expect(streamClosed).toBe(true);
 });
 
@@ -241,29 +244,15 @@ test("test_openai_llm_emits_error_frame_on_exception", async () => {
   // Test that OpenAI LLM service emits ErrorFrame when a general exception occurs.
   //
   // This enables proper error handling for API errors, rate limits, and other failures.
-  const service = newService();
-
-  const pushedErrors: { errorMsg: string; exception: unknown }[] = [];
-
-  service.pushFrame = asyncMock();
-  service.pushError = async (errorMsg: string, options: { exception?: unknown } = {}) => {
-    pushedErrors.push({ errorMsg, exception: options.exception ?? null });
-  };
-  service._callEventHandler = asyncMock();
-  service._processContext = rejecting(new Error("API Error"));
-  service.startProcessingMetrics = asyncMock();
-  service.stopProcessingMetrics = asyncMock();
+  const service = _makeService({ error: new Error("API Error") });
 
   const context = new LLMContext({ messages: [{ role: "user", content: "Hello" }] });
-  const frame = new LLMContextFrame({ context });
+  const [, errors] = await _runContext(service, context);
 
-  await service.processFrame(frame, FrameDirection.DOWNSTREAM);
-
-  // Verify pushError was called with correct message
-  expect(pushedErrors.length).toBe(1);
-  expect(pushedErrors[0]!.errorMsg).toContain("Error during completion");
-  expect(pushedErrors[0]!.errorMsg).toContain("API Error");
-  expect(pushedErrors[0]!.exception).toBeInstanceOf(Error);
+  expect(errors.length).toBe(1);
+  expect(errors[0]!.error).toContain("Error during completion");
+  expect(errors[0]!.error).toContain("API Error");
+  expect(errors[0]!.exception).toBeInstanceOf(Error);
 });
 
 test("test_openai_llm_removes_file_message_on_context_conversion_error", async () => {
@@ -273,24 +262,13 @@ test("test_openai_llm_removes_file_message_on_context_conversion_error", async (
   // message conversion, before any request reaches OpenAI at all — so it
   // never surfaces as an invalid_request_error, but it's just as much
   // evidence the file was the problem.
-  const service = newService();
+  const service = _makeService({ stream: null });
 
-  service.pushFrame = asyncMock();
-  service.pushError = asyncMock();
+  const context = await _contextWithPendingFile("hello", "application/zip");
+  const [, errors] = await _runContext(service, context);
 
-  service._processContext = rejecting(
-    new LLMContextConversionError(new Error("Unsupported 'file' MIME type")),
-  );
-  service.startProcessingMetrics = asyncMock();
-  service.stopProcessingMetrics = asyncMock();
-
-  const context = new LLMContext();
-  context.addMessage({ role: "user", content: "hello" });
-  await addPdf(context);
-  const frame = new LLMContextFrame({ context });
-
-  await service.processFrame(frame, FrameDirection.DOWNSTREAM);
-
+  expect(errors.length).toBe(1);
+  expect(errors[0]!.error).toContain("Unsupported 'file' MIME type");
   const messages = context.getMessages() as any[];
   expect(messages.length).toBe(1);
   expect(messages[0].content).toBe("hello");
@@ -303,21 +281,10 @@ test("test_openai_llm_removes_file_message_on_bad_request_error", async () => {
   // BadRequestError rather than anything file-specific. Cleanup prevents the
   // context from getting permanently stuck retrying a file OpenAI has already
   // rejected.
-  const service = newService();
+  const service = _makeService({ error: _openaiStatusError(400) });
 
-  service.pushFrame = asyncMock();
-  service.pushError = asyncMock();
-
-  service._processContext = rejecting(_openaiStatusError(400));
-  service.startProcessingMetrics = asyncMock();
-  service.stopProcessingMetrics = asyncMock();
-
-  const context = new LLMContext();
-  context.addMessage({ role: "user", content: "hello" });
-  await addPdf(context);
-  const frame = new LLMContextFrame({ context });
-
-  await service.processFrame(frame, FrameDirection.DOWNSTREAM);
+  const context = await _contextWithPendingFile();
+  await _runContext(service, context);
 
   const messages = context.getMessages() as any[];
   expect(messages.length).toBe(1);
@@ -331,21 +298,16 @@ test("test_openai_llm_removes_file_message_despite_newer_message", async () => {
   // user was mid-turn when the file was sent) can end up with a plain-text
   // message added after it, before either has gone through a completion. The
   // file should still be identified as the removal candidate.
-  const service = newService();
-
-  service.pushFrame = asyncMock();
-  service.pushError = asyncMock();
-
-  service._processContext = rejecting(_openaiStatusError(400));
-  service.startProcessingMetrics = asyncMock();
-  service.stopProcessingMetrics = asyncMock();
+  const service = _makeService({ error: _openaiStatusError(400) });
 
   const context = new LLMContext();
-  await addPdf(context);
+  await context.addFileFrameMessage({
+    type: "bytes",
+    format: "application/pdf",
+    file: PDF_DATA_URL,
+  });
   context.addMessage({ role: "user", content: "what does it say?" });
-  const frame = new LLMContextFrame({ context });
-
-  await service.processFrame(frame, FrameDirection.DOWNSTREAM);
+  await _runContext(service, context);
 
   const messages = context.getMessages() as any[];
   expect(messages.length).toBe(1);
@@ -357,23 +319,18 @@ test("test_openai_llm_leaves_a_confirmed_file_message_alone", async () => {
   //
   // Once an assistant reply has followed the file, it's no longer a removal
   // candidate — a later, unrelated turn erroring out shouldn't discard it.
-  const service = newService();
-
-  service.pushFrame = asyncMock();
-  service.pushError = asyncMock();
-
-  service._processContext = rejecting(_openaiStatusError(400));
-  service.startProcessingMetrics = asyncMock();
-  service.stopProcessingMetrics = asyncMock();
+  const service = _makeService({ error: _openaiStatusError(400) });
 
   const context = new LLMContext();
-  await addPdf(context);
+  await context.addFileFrameMessage({
+    type: "bytes",
+    format: "application/pdf",
+    file: PDF_DATA_URL,
+  });
   // Simulates an earlier, separate completion that succeeded with this file.
   context.addMessage({ role: "assistant", content: "Here's a summary." });
   context.addMessage({ role: "user", content: "what does it say?" });
-  const frame = new LLMContextFrame({ context });
-
-  await service.processFrame(frame, FrameDirection.DOWNSTREAM);
+  await _runContext(service, context);
 
   const messages = context.getMessages() as any[];
   expect(messages.length).toBe(3);
@@ -382,20 +339,10 @@ test("test_openai_llm_leaves_a_confirmed_file_message_alone", async () => {
 
 test("test_openai_llm_leaves_context_alone_on_unrelated_error", async () => {
   // Test that an unrelated error does not trigger file-message cleanup.
-  const service = newService();
+  const service = _makeService({ error: new Error("rate limited") });
 
-  service.pushFrame = asyncMock();
-  service.pushError = asyncMock();
-  service._processContext = rejecting(new Error("rate limited"));
-  service.startProcessingMetrics = asyncMock();
-  service.stopProcessingMetrics = asyncMock();
-
-  const context = new LLMContext();
-  context.addMessage({ role: "user", content: "hello" });
-  await addPdf(context);
-  const frame = new LLMContextFrame({ context });
-
-  await service.processFrame(frame, FrameDirection.DOWNSTREAM);
+  const context = await _contextWithPendingFile();
+  await _runContext(service, context);
 
   expect(context.getMessages().length).toBe(2);
 });
@@ -411,20 +358,10 @@ test.each([
     // Bad request (400), unprocessable content (422), and payload too large
     // (413) indicate the request itself was bad, so the pending file is removed;
     // rate limiting (429) says nothing about the file, so it's kept for retry.
-    const service = newService();
+    const service = _makeService({ error: _openaiStatusError(statusCode) });
 
-    service.pushFrame = asyncMock();
-    service.pushError = asyncMock();
-    service._processContext = rejecting(_openaiStatusError(statusCode));
-    service.startProcessingMetrics = asyncMock();
-    service.stopProcessingMetrics = asyncMock();
-
-    const context = new LLMContext();
-    context.addMessage({ role: "user", content: "hello" });
-    await addPdf(context, "data:application/pdf;base64,abc123");
-    const frame = new LLMContextFrame({ context });
-
-    await service.processFrame(frame, FrameDirection.DOWNSTREAM);
+    const context = await _contextWithPendingFile();
+    await _runContext(service, context);
 
     expect(context.getMessages().length).toBe(removed ? 1 : 2);
   },
@@ -436,13 +373,10 @@ test("test_openai_llm_async_iterator_closed_on_stream_end", async () => {
   // This prevents uvloop's broken asyncgen finalizer from firing on Python 3.12+
   // when async generators are garbage-collected without explicit cleanup.
   // See MagicStack/uvloop#699.
-  const service = newService();
-
-  // Track if the iterator's return (aclose) was called
   let iteratorAclosed = false;
   let streamClosed = false;
 
-  // Mock async iterator that tracks return() calls.
+  // Mock async iterator that tracks return() (aclose) calls.
   class MockAsyncIterator {
     iterationCount = 0;
 
@@ -455,8 +389,7 @@ test("test_openai_llm_async_iterator_closed_on_stream_end", async () => {
       if (this.iterationCount > 2) {
         return { done: true, value: undefined };
       }
-      // Return a minimal chunk
-      return { done: false, value: { usage: null, model: null, choices: [] } };
+      return { done: false, value: _emptyChunk() };
     }
 
     async return(): Promise<IteratorResult<unknown>> {
@@ -480,18 +413,16 @@ test("test_openai_llm_async_iterator_closed_on_stream_end", async () => {
     }
   }
 
-  const mockIterator = new MockAsyncIterator();
-  const mockStream = new MockAsyncStream(mockIterator);
-
-  service.getChatCompletions = asyncMock(() => mockStream);
-  service.startTtfbMetrics = asyncMock();
-  service.stopTtfbMetrics = asyncMock();
-  service.startLlmUsageMetrics = asyncMock();
+  const service = _makeService({ stream: new MockAsyncStream(new MockAsyncIterator()) });
 
   const context = new LLMContext({ messages: [{ role: "user", content: "Hello" }] });
+  const [down, errors] = await _runContext(service, context);
 
-  await service._processContext(context);
-
+  expect(down.map((f) => f.constructor)).toEqual([
+    LLMFullResponseStartFrame,
+    LLMFullResponseEndFrame,
+  ]);
+  expect(errors.length).toBe(0);
   // Verify the iterator was explicitly closed (prevents uvloop crash)
   expect(iteratorAclosed).toBe(true);
   // Verify the stream was also closed (releases HTTP resources)
@@ -500,32 +431,22 @@ test("test_openai_llm_async_iterator_closed_on_stream_end", async () => {
 
 test("test_openai_llm_rejected_api_key_misconfigures_the_service", async () => {
   // Test that a rejected API key marks the service as misconfigured.
-  const service = newService();
+  const service = _makeService({
+    error: new AuthenticationError(401, undefined, "Incorrect API key provided", new Headers()),
+  });
 
-  service._processContext = rejecting(
-    new AuthenticationError(401, undefined, "Incorrect API key provided", new Headers()),
-  );
-
-  await service.processFrame(
-    new LLMContextFrame({ context: new LLMContext() }),
-    FrameDirection.DOWNSTREAM,
-  );
+  await _runContext(service, new LLMContext());
 
   expect(service.isUsable).toBe(false);
 });
 
 test("test_openai_llm_server_error_leaves_the_service_usable", async () => {
   // Test that a provider-side failure leaves the service retryable.
-  const service = newService();
+  const service = _makeService({
+    error: new InternalServerError(500, undefined, "server had an error", new Headers()),
+  });
 
-  service._processContext = rejecting(
-    new InternalServerError(500, undefined, "server had an error", new Headers()),
-  );
-
-  await service.processFrame(
-    new LLMContextFrame({ context: new LLMContext() }),
-    FrameDirection.DOWNSTREAM,
-  );
+  await _runContext(service, new LLMContext());
 
   expect(service.isUsable).toBe(true);
 });
@@ -536,22 +457,75 @@ test("test_openai_llm_starts_usable", async () => {
   // The client is constructed without contacting the provider, so an invalid
   // API key builds just as happily as a valid one; only a rejected request
   // tells us anything.
-  const service: any = new OpenAILLMService({
+  const service = new OpenAILLMService({
+    apiKey: "test-key",
     settings: new OpenAILLMService.Settings({ model: "gpt-4" }),
   });
-
-  expect(service.isUsable).toBe(true);
+  try {
+    expect(service.isUsable).toBe(true);
+  } finally {
+    await service.cleanup();
+  }
 });
 
 test("test_openai_llm_unexpected_failure_leaves_the_service_usable", async () => {
   // Test that a failure of unattributable cause is not held against the service.
-  const service = newService();
-  service._processContext = rejecting(new Error("boom"));
+  const service = _makeService({ error: new Error("boom") });
 
-  await service.processFrame(
-    new LLMContextFrame({ context: new LLMContext() }),
-    FrameDirection.DOWNSTREAM,
-  );
+  await _runContext(service, new LLMContext());
 
   expect(service.isUsable).toBe(true);
+});
+
+test.each([
+  ["content_filter", true],
+  ["context_length_exceeded", false],
+  [null, false],
+])("test_openai_llm_usability_after_bad_request[%p-%p]", async (code, expectUsable) => {
+  // Test that only a content-filter rejection leaves the service usable.
+  //
+  // A content filter rejects one request's content with an HTTP 400, and the next
+  // request can succeed, so it must not cost the service its usability. Any other
+  // 400 still classifies as permanent. Goes through the real `pushErrorFrame`
+  // path, which classifies the error and flips `isUsable`.
+  const service = _makeService({ error: _badRequestWithCode(code) });
+
+  const errors: [ErrorCategory, boolean][] = [];
+
+  service.eventHandler("on_error", async (processor: any, error: any) => {
+    // pipecat marks the service unusable before on_error handlers run.
+    errors.push([error.category, processor.isUsable]);
+  });
+
+  const context = new LLMContext({ messages: [{ role: "user", content: "Hello" }] });
+  await _runContext(service, context);
+
+  expect(errors.length).toBe(1);
+  const [category, usableAtHandlerTime] = errors[0]!;
+  expect(usableAtHandlerTime).toBe(expectUsable);
+  expect(service.isUsable).toBe(expectUsable);
+  expect(category.isPermanent).toBe(!expectUsable);
+  expect(category === ErrorCategory.CONTENT_FILTERED).toBe(code === "content_filter");
+});
+
+test("test_openai_llm_content_filter_on_file_keeps_its_category", async () => {
+  // Test that a content-filter rejection reports CONTENT_FILTERED despite file cleanup.
+  //
+  // The pending file is still removed, since it may be what the filter rejected.
+  const service = _makeService({ error: _badRequestWithCode("content_filter") });
+
+  const errors: (ErrorCategory | null)[] = [];
+
+  service.eventHandler("on_error", async (_processor: unknown, error: any) => {
+    errors.push(error.category);
+  });
+
+  const context = await _contextWithPendingFile();
+  await _runContext(service, context);
+
+  expect(errors).toEqual([ErrorCategory.CONTENT_FILTERED]);
+  expect(service.isUsable).toBe(true);
+  const messages = context.getMessages() as any[];
+  expect(messages.length).toBe(1);
+  expect(messages[0].content).toBe("hello");
 });

@@ -26,7 +26,6 @@ import {
   TTSSpeakFrame,
 } from "@pipedog/core/frames/frames";
 import {
-  ConnectionClosedError,
   WebsocketClientConnection,
   type WebsocketClientConnection as WebsocketClientConnectionType,
   type WebsocketData,
@@ -159,16 +158,17 @@ function _sendsText(text: string): (m: Dict) => boolean {
   return (m) => String(m.send_text?.text ?? "").trim() === text;
 }
 
-function _fastFailures(service: InworldTTSService): void {
-  service._wsSendTimeout = 0.1;
-  service._reconnectBackoffMinWait = 0.05;
-  service._reconnectBackoffMaxWait = 0.05;
-}
+// Fails a stalled send and reconnects quickly.
+const FAST_FAILURES = {
+  wsSendTimeout: 0.1,
+  reconnectBackoffMinWait: 0.05,
+  reconnectBackoffMaxWait: 0.05,
+};
 
 async function _run(
   server: _FakeInworld,
   turns: string[],
-  configure?: (service: InworldTTSService) => void,
+  options: Dict = {},
 ): Promise<[InworldTTSService, Frame[], Frame[]]> {
   const s = Bun.serve<SocketData, never>({
     hostname: "127.0.0.1",
@@ -188,10 +188,8 @@ async function _run(
     const service = new InworldTTSService({
       apiKey: "test-key",
       url: `ws://127.0.0.1:${s.port}`,
+      ...options,
     });
-    if (configure) {
-      configure(service);
-    }
     const frames: Frame[] = [];
     for (const text of turns) {
       frames.push(new TTSSpeakFrame({ text }), new SleepFrame({ sleep: 0.5 }));
@@ -223,7 +221,7 @@ test("test_a_stalled_send_fails_its_turn_and_the_next_turn_is_spoken", async () 
   _stallSends(_sendsText(TURNS[1]!));
   const server = new _FakeInworld();
 
-  const [service, down, up] = await _run(server, TURNS, _fastFailures);
+  const [service, down, up] = await _run(server, TURNS, FAST_FAILURES);
 
   expect(server.handshakes).toEqual(2);
   expect(server.textsSent(1)).toEqual([TURNS[2]!]);
@@ -233,7 +231,8 @@ test("test_a_stalled_send_fails_its_turn_and_the_next_turn_is_spoken", async () 
 });
 
 test("test_a_turn_starting_while_reconnecting_does_not_open_a_second_connection", async () => {
-  // The second turn's context is created eagerly, as soon as the turn starts.
+  // The second turn's create stalls and drops the connection. The slow
+  // handshake keeps the receive loop reconnecting when the third turn starts.
   const sentCreates: Dict[] = [];
 
   function secondCreate(message: Dict): boolean {
@@ -244,29 +243,11 @@ test("test_a_turn_starting_while_reconnecting_does_not_open_a_second_connection"
   }
 
   _stallSends(secondCreate);
-  const server = new _FakeInworld({ handshakeDelay: 0.2 });
+  const server = new _FakeInworld({ handshakeDelay: 1.0 });
 
-  const [, down, up] = await _run(server, TURNS, _fastFailures);
+  const [, down, up] = await _run(server, TURNS, FAST_FAILURES);
 
   expect(server.handshakes).toEqual(2);
-  expect(server.textsSent(1)).toEqual([TURNS[2]!]);
-  expect(_turnsWithAudio(down)).toEqual(2);
+  expect(_turnsWithAudio(down)).toEqual(1);
   expect(up.some((f) => f instanceof ErrorFrame && f.error.includes("reconnecting"))).toBe(true);
-});
-
-test("test_a_context_whose_create_failed_is_created_again", async () => {
-  const service = new InworldTTSService({ apiKey: "test-key" });
-  const results: (Error | null)[] = [new ConnectionClosedError(null, ""), null];
-  const send = mock(async (_message: string) => {
-    const result = results.shift();
-    if (result) throw result;
-  });
-  service._websocket = { send } as unknown as WebsocketClientConnectionType;
-  const s = service as unknown as { _sendContext(contextId: string): Promise<void> };
-
-  await expect(s._sendContext("context")).rejects.toThrow(ConnectionClosedError);
-  await s._sendContext("context");
-  await s._sendContext("context");
-
-  expect(send).toHaveBeenCalledTimes(2);
 });

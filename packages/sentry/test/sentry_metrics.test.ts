@@ -99,10 +99,9 @@ describe("SentryMetrics", () => {
     expect(sentry.spans[0]?.ended).toEqual(1);
   });
 
-  test("reportOnlyInitialTtfb starts no transaction, as upstream", async () => {
-    // Upstream checks `_should_report_ttfb` after the base class has already
-    // turned it off for reportOnlyInitialTtfb, so that mode never starts a
-    // Sentry transaction. Kept as is for parity.
+  test("reportOnlyInitialTtfb starts a transaction for the initial TTFB only", async () => {
+    // The flag is read before the base class clears it, so the initial TTFB is
+    // reported and later ones are not.
     const sentry = new FakeSentry();
     const metrics = await makeMetrics(sentry);
 
@@ -112,7 +111,8 @@ describe("SentryMetrics", () => {
     await metrics.stopTtfbMetrics();
 
     await metrics.cleanup();
-    expect(sentry.spans).toEqual([]);
+    expect(sentry.spans.length).toEqual(1);
+    expect(sentry.spans[0]?.ended).toEqual(1);
   });
 
   test("a stop without a start sends nothing", async () => {

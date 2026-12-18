@@ -8,22 +8,29 @@
  * Unit tests for Google HTTP TTS's SSML construction.
  *
  * PORTING NOTES:
- * - `patch.object(GoogleHttpTTSService, "_create_client", return_value=MagicMock())`
- *   → `spyOn(GoogleHttpTTSService.prototype, "_createClient")` returning a
- *   stub, restored after construction (the `with` block scope).
+ * - `patch("...TextToSpeechAsyncClient", return_value=client)` (and `default`) →
+ *   `spyOn(GoogleHttpTTSService.prototype, "_createClient")` returning the fake
+ *   client, restored after construction (the `with` block scope).
  */
 
-import { expect, spyOn, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
+import { TTSSpeakFrame } from "@pipedog/core/frames/frames";
+import { runTest } from "@pipedog/core/tests/utils";
 import { GoogleHttpTTSService } from "../src/tts.ts";
 
 type ServiceInternals = {
   _createClient: (...args: unknown[]) => unknown;
-  _constructSsml: (text: string) => string;
 };
 
-test("test_text_is_escaped_inside_ssml", () => {
+test("test_text_is_escaped_inside_ssml", async () => {
+  // A 44-byte WAV header followed by a little silence.
+  const client = {
+    synthesizeSpeech: mock(async (_request: unknown) => ({
+      audioContent: new Uint8Array(44 + 2 * 160),
+    })),
+  };
   const proto = GoogleHttpTTSService.prototype as unknown as ServiceInternals;
-  const spy = spyOn(proto, "_createClient").mockReturnValue({});
+  const spy = spyOn(proto, "_createClient").mockReturnValue(client);
   let service: GoogleHttpTTSService;
   try {
     service = new GoogleHttpTTSService({
@@ -33,7 +40,8 @@ test("test_text_is_escaped_inside_ssml", () => {
     spy.mockRestore();
   }
 
-  const ssml = (service as unknown as ServiceInternals)._constructSsml("Q&A: is 3 < 5 > 2?");
+  await runTest(service, { framesToSend: [new TTSSpeakFrame({ text: "Q&A: is 3 < 5 > 2?" })] });
 
-  expect(ssml).toContain("Q&amp;A: is 3 &lt; 5 &gt; 2?");
+  const request = client.synthesizeSpeech.mock.calls[0]?.[0] as { input: { ssml: string } };
+  expect(request.input.ssml).toContain("Q&amp;A: is 3 &lt; 5 &gt; 2?");
 });

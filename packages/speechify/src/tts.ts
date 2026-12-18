@@ -386,8 +386,17 @@ export interface SpeechifyTTSSettingsOptions extends TTSSettingsOptions {
    * ```
    *
    * Speechify applies these on `simba-3.5` in every language it lists under
-   * `pronunciation_languages` in `GET /v1/audio/models`, which excludes English; any
-   * other model or language returns `pronunciations_unsupported`.
+   * `pronunciation_languages` in `GET /v1/audio/models`, which is every language the
+   * model speaks, English included; any other model or language returns
+   * `pronunciations_unsupported`. English `ipa` entries draw on a phone set of their
+   * own, separate from the one the other languages share, and a phone outside the
+   * request language's set is rejected.
+   *
+   * Another way to guide pronunciation is to pass `replaceText` find-and-replace rules
+   * through the `textTransforms` option. They are applied before the text reaches the
+   * provider, so the same rules can work across TTS services and depend less on what
+   * each provider supports. They're worth trying if this setting isn't giving you the
+   * results you want.
    */
   pronunciations?: Dict[] | null | NotGiven;
 }
@@ -415,8 +424,17 @@ export interface SpeechifyTTSSettingsOptions extends TTSSettingsOptions {
  *   ```
  *
  *   Speechify applies these on `simba-3.5` in every language it lists under
- *   `pronunciation_languages` in `GET /v1/audio/models`, which excludes
- *   English; any other model or language returns `pronunciations_unsupported`.
+ *   `pronunciation_languages` in `GET /v1/audio/models`, which is every
+ *   language the model speaks, English included; any other model or language
+ *   returns `pronunciations_unsupported`. English `ipa` entries draw on a
+ *   phone set of their own, separate from the one the other languages share,
+ *   and a phone outside the request language's set is rejected.
+ *
+ *   Another way to guide pronunciation is to pass `replaceText`
+ *   find-and-replace rules through the `textTransforms` option. They are
+ *   applied before the text reaches the provider, so the same rules can work
+ *   across TTS services and depend less on what each provider supports.
+ *   They're worth trying if this setting isn't giving you the results you want.
  */
 export class SpeechifyTTSSettings extends TTSSettings {
   loudnessNormalization: boolean | null | NotGiven = NOT_GIVEN;

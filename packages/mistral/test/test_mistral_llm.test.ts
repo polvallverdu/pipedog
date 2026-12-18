@@ -31,11 +31,13 @@ function buildParams(settings: MistralLLMSettings | null = null): Record<string,
 test.each([[0], [42]])("test_seed_is_sent_as_random_seed[%p]", (seed) => {
   const params = buildParams(new MistralLLMService.Settings({ seed }));
 
-  expect(params.random_seed).toBe(seed);
+  expect(params.extra_body.random_seed).toBe(seed);
+  expect("random_seed" in params).toBe(false);
 });
 
 test("test_unset_seed_is_not_sent", () => {
   const params = buildParams();
 
   expect("random_seed" in params).toBe(false);
+  expect("random_seed" in (params.extra_body ?? {})).toBe(false);
 });

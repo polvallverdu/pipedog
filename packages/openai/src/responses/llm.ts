@@ -66,6 +66,7 @@ import {
 } from "@pipedog/core/services/llm_service";
 import { LLMSettings, type LLMSettingsOptions } from "@pipedog/core/services/settings";
 import { getEnv } from "@pipedog/core/utils/env";
+import type { ErrorCategory } from "@pipedog/core/utils/errors";
 import { isTimeoutException } from "@pipedog/core/utils/http";
 import { logger } from "@pipedog/core/utils/logger";
 import { addVirtualBase, type Ctor, defineMixin } from "@pipedog/core/utils/mixin";
@@ -73,6 +74,7 @@ import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { tracedLlm } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import OpenAI, { APIConnectionTimeoutError } from "openai";
+import { classifyOpenaiError } from "../_errors.ts";
 import { OPENAI_MODEL_WITHOUT_RESPONSE_SCHEMA } from "../base_llm.ts";
 import {
   OpenAIResponsesLLMAdapter,
@@ -91,7 +93,7 @@ function errorMessage(e: unknown): string {
 
 /** `json.dumps(value, indent=2, default=str)`, for log lines. */
 function jsonIndent(value: unknown): string {
-  return JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? String(v) : v), 2);
+  return pyJsonDumps(value, { indent: 2, default: (v) => String(v) });
 }
 
 /** A copy of `value` with every dict's keys sorted, for `json.dumps(..., sort_keys=True)`. */
@@ -327,14 +329,15 @@ export class OpenAIResponsesLLMSettings extends LLMSettings {
 // Model classification
 // ---------------------------------------------------------------------------
 
-/** Whether the model is an o-series reasoning model (o1, o3, o4-mini, ...). */
+/** Whether the model is an o-series reasoning model (o3, o3-pro, ...). */
 export function _isOSeries(model: string): boolean {
   return /^o\d/.test(model.toLowerCase());
 }
 
 // The lowest reasoning effort OpenAI documents for each model, sent when the
 // caller doesn't configure `reasoning`, keyed by model name. The pro models
-// accept nothing below "medium", and gpt-5-pro only "high".
+// accept nothing below "medium", and gpt-5-pro only "high". A healthcare
+// configuration accepts the same efforts as the model it pairs with.
 export const _THINKING_DEFAULTS: Readonly<Record<string, string>> = {
   "gpt-5": "minimal",
   "gpt-5-mini": "minimal",
@@ -353,16 +356,18 @@ export const _THINKING_DEFAULTS: Readonly<Record<string, string>> = {
   "gpt-5.6-sol": "none",
   "gpt-5.6-terra": "none",
   "gpt-6-astra": "low",
+  "gpt-6-astra-healthcare": "low",
   "gpt-6-luna": "none",
   "gpt-6-sol": "none",
   "gpt-6.1-sol": "low",
+  "gpt-6.1-sol-healthcare": "low",
   "gpt-6.1-terra": "none",
-  o1: "low",
-  "o1-pro": "low",
+  "gpt-6.2-astra": "low",
+  "gpt-6.2-astra-healthcare": "low",
+  "gpt-6.2-sol": "low",
+  "gpt-6.2-sol-healthcare": "low",
   o3: "low",
-  "o3-mini": "low",
   "o3-pro": "low",
-  "o4-mini": "low",
 };
 
 /**
@@ -639,6 +644,16 @@ export const BaseOpenAIResponsesLLMServiceMixin = defineMixin<
     /** Check if this service can generate processing metrics. */
     override canGenerateMetrics(): boolean {
       return true;
+    }
+
+    /**
+     * Classify a content-filter rejection as `ErrorCategory.CONTENT_FILTERED`.
+     *
+     * @param exception The exception to classify.
+     * @returns The category, or null to fall back to the status code.
+     */
+    protected override _classifyError(exception: unknown): ErrorCategory | null {
+      return classifyOpenaiError(exception);
     }
 
     /**

@@ -6,38 +6,20 @@
 
 /** Tests for the streamed-response timeouts and retry in GoogleLLMService. */
 
-import { expect, mock, test } from "bun:test";
+import { expect, test } from "bun:test";
 
 import { ApiError, FinishReason, GenerateContentResponse, GoogleGenAI } from "@google/genai";
-import { LLMContextConversionError } from "@pipedog/core/adapters/llm/base_llm_adapter";
-import {
-  type ErrorFrame,
-  LLMFullResponseEndFrame,
-  LLMTextFrame,
-} from "@pipedog/core/frames/frames";
+import { Event, sleep } from "@pipedog/asyncio";
+import { ErrorFrame, LLMFullResponseEndFrame, LLMTextFrame } from "@pipedog/core/frames/frames";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
 import { GoogleLLMService, type GoogleLLMServiceOptions } from "../src/llm.ts";
+import { FakeGenaiModels, googleLlmService, runContext } from "./google_llm_helpers.ts";
 
 // Short enough to keep tests quick, long enough to outlast scheduling jitter.
 const IDLE_TIMEOUT = 0.2;
 const RETRY_TIMEOUT = 0.05;
 
-type Generator = (signal?: AbortSignal) => AsyncGenerator<GenerateContentResponse, void, unknown>;
-
-const sleep = (secs: number) => new Promise<void>((resolve) => setTimeout(resolve, secs * 1000));
-
-/**
- * Wait forever, the counterpart of `await asyncio.Event().wait()`.
- *
- * In Python the pending wait is cancelled when the service gives up on the
- * stream; in JS the service aborts the request's signal instead, so the wait
- * ends (with an error) when that signal fires.
- */
-function stall(signal?: AbortSignal): Promise<never> {
-  return new Promise<never>((_, reject) => {
-    signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
-  });
-}
+type Generator = () => AsyncGenerator<GenerateContentResponse, void, unknown>;
 
 /** Build a single streamed chunk, optionally carrying text. */
 function _chunk(
@@ -51,60 +33,29 @@ function _chunk(
 }
 
 /**
- * Hand out one canned stream per attempt, recording the attempts made.
+ * Run a context through the service against canned streams, one per request.
  *
- * @returns A generator factory and the list of attempts it has served. The
- *   last generator is reused if the service asks for more streams than supplied.
- */
-function _attempts(...generators: Generator[]): [Generator, null[]] {
-  const attempts: null[] = [];
-
-  const factory: Generator = (signal) => {
-    attempts.push(null);
-    return (generators[Math.min(attempts.length, generators.length) - 1] as Generator)(signal);
-  };
-
-  return [factory, attempts];
-}
-
-/**
- * Run a context through the service against a canned stream.
- *
- * @returns The pushed frames, any errors pushed upstream, and the names of any
- *   service events fired.
+ * @returns The pushed frames, any errors pushed upstream, the names of any
+ *   service events fired, and the number of requests made. The last generator
+ *   is reused if the service makes more requests than there are generators.
  */
 async function _stream(
-  generator: Generator,
+  generators: Generator[],
   timeout: number | null = IDLE_TIMEOUT,
   serviceOptions: Partial<GoogleLLMServiceOptions> = {},
-): Promise<[unknown[], string[], string[]]> {
-  const service = new GoogleLLMService({
-    apiKey: "test-key",
-    streamIdleTimeoutSecs: timeout,
-    ...serviceOptions,
-  });
-  const frames: unknown[] = [];
-  const errors: string[] = [];
+): Promise<[unknown[], string[], string[], number]> {
+  const models = new FakeGenaiModels(generators);
+  const service = googleLlmService(models, { streamIdleTimeoutSecs: timeout, ...serviceOptions });
   const events: string[] = [];
 
   service.eventHandler("on_completion_timeout", async (_) => {
     events.push("on_completion_timeout");
   });
 
-  (service as any).pushFrame = async (frame: unknown, _direction?: unknown) => {
-    frames.push(frame);
-  };
-  (service as any)._streamContent = async (_context: LLMContext, signal?: AbortSignal) =>
-    generator(signal);
-  (service as any).pushErrorFrame = async (error: ErrorFrame) => {
-    errors.push(error.error);
-  };
+  const [frames, up] = await runContext(service);
 
-  await (service as any)._processContext(new LLMContext());
-
-  // Event handlers run as background tasks, so give them a turn to finish.
-  await sleep(0.05);
-  return [frames, errors, events];
+  const errors = up.filter((f) => f instanceof ErrorFrame).map((f) => (f as ErrorFrame).error);
+  return [frames, errors, events, models.requests.length];
 }
 
 function texts(frames: unknown[]): string[] {
@@ -118,7 +69,7 @@ test("test_completed_stream_does_not_time_out", async () => {
     yield _chunk(null, FinishReason.STOP);
   }
 
-  const [frames, errors, events] = await _stream(generator);
+  const [frames, errors, events] = await _stream([generator]);
 
   expect(texts(frames)).toEqual(["Hello there."]);
   expect(errors).toEqual([]);
@@ -127,12 +78,12 @@ test("test_completed_stream_does_not_time_out", async () => {
 
 test("test_stalled_stream_times_out_and_closes_the_response", async () => {
   // A stream that stops producing without closing is bounded, not waited on forever.
-  async function* generator(signal?: AbortSignal) {
+  async function* generator() {
     yield _chunk("Starting to answer");
-    await stall(signal);
+    await new Event().wait();
   }
 
-  const [frames, errors, events] = await _stream(generator);
+  const [frames, errors, events] = await _stream([generator]);
 
   expect(errors).toEqual(["LLM completion timeout"]);
   expect(events).toEqual(["on_completion_timeout"]);
@@ -152,7 +103,7 @@ test("test_slow_stream_is_not_cut_short", async () => {
     yield _chunk(null, FinishReason.STOP);
   }
 
-  const [frames, errors, events] = await _stream(generator);
+  const [frames, errors, events] = await _stream([generator]);
 
   // Total run outlasts the idle timeout several times over without tripping it.
   expect(frames.filter((f) => f instanceof LLMTextFrame).length).toBe(5);
@@ -168,7 +119,7 @@ test("test_timeout_can_be_disabled", async () => {
     yield _chunk(null, FinishReason.STOP);
   }
 
-  const [frames, errors, events] = await _stream(generator, null);
+  const [frames, errors, events] = await _stream([generator], null);
 
   expect(texts(frames)).toEqual(["Worth the wait."]);
   expect(errors).toEqual([]);
@@ -177,23 +128,22 @@ test("test_timeout_can_be_disabled", async () => {
 
 test("test_stalled_first_chunk_is_not_retried_by_default", async () => {
   // Re-issuing a request is opt-in, since the wait covers the model's thinking.
-  async function* stalled(signal?: AbortSignal): AsyncGenerator<GenerateContentResponse> {
-    await stall(signal);
+  async function* stalled(): AsyncGenerator<GenerateContentResponse> {
+    await new Event().wait();
     yield* []; // unreachable, keeps this an async generator
   }
 
-  const [factory, attempts] = _attempts(stalled);
-  const [, errors, events] = await _stream(factory);
+  const [, errors, events, attempts] = await _stream([stalled]);
 
-  expect(attempts.length).toBe(1);
+  expect(attempts).toBe(1);
   expect(errors).toEqual(["LLM completion timeout"]);
   expect(events).toEqual(["on_completion_timeout"]);
 });
 
 test("test_stalled_first_chunk_is_retried", async () => {
   // A request that is accepted and then produces nothing is issued again.
-  async function* stalled(signal?: AbortSignal): AsyncGenerator<GenerateContentResponse> {
-    await stall(signal);
+  async function* stalled(): AsyncGenerator<GenerateContentResponse> {
+    await new Event().wait();
     yield* []; // unreachable, keeps this an async generator
   }
 
@@ -202,13 +152,12 @@ test("test_stalled_first_chunk_is_retried", async () => {
     yield _chunk(null, FinishReason.STOP);
   }
 
-  const [factory, attempts] = _attempts(stalled, answered);
-  const [frames, errors, events] = await _stream(factory, IDLE_TIMEOUT, {
+  const [frames, errors, events, attempts] = await _stream([stalled, answered], IDLE_TIMEOUT, {
     retryOnTimeout: true,
     retryTimeoutSecs: RETRY_TIMEOUT,
   });
 
-  expect(attempts.length).toBe(2);
+  expect(attempts).toBe(2);
   expect(texts(frames)).toEqual(["Second time lucky."]);
   expect(errors).toEqual([]);
   expect(events).toEqual([]);
@@ -216,18 +165,17 @@ test("test_stalled_first_chunk_is_retried", async () => {
 
 test("test_stream_that_stalls_after_its_first_chunk_is_not_retried", async () => {
   // Once a chunk is downstream, re-issuing would duplicate the response.
-  async function* generator(signal?: AbortSignal) {
+  async function* generator() {
     yield _chunk("Starting to answer");
-    await stall(signal);
+    await new Event().wait();
   }
 
-  const [factory, attempts] = _attempts(generator);
-  const [frames, errors, events] = await _stream(factory, IDLE_TIMEOUT, {
+  const [frames, errors, events, attempts] = await _stream([generator], IDLE_TIMEOUT, {
     retryOnTimeout: true,
     retryTimeoutSecs: RETRY_TIMEOUT,
   });
 
-  expect(attempts.length).toBe(1);
+  expect(attempts).toBe(1);
   expect(texts(frames)).toEqual(["Starting to answer"]);
   expect(errors).toEqual(["LLM completion timeout"]);
   expect(events).toEqual(["on_completion_timeout"]);
@@ -235,18 +183,17 @@ test("test_stream_that_stalls_after_its_first_chunk_is_not_retried", async () =>
 
 test("test_request_is_re_issued_only_once", async () => {
   // A second stall ends the turn rather than issuing a third request.
-  async function* stalled(signal?: AbortSignal): AsyncGenerator<GenerateContentResponse> {
-    await stall(signal);
+  async function* stalled(): AsyncGenerator<GenerateContentResponse> {
+    await new Event().wait();
     yield* []; // unreachable, keeps this an async generator
   }
 
-  const [factory, attempts] = _attempts(stalled);
-  const [, errors, events] = await _stream(factory, IDLE_TIMEOUT, {
+  const [, errors, events, attempts] = await _stream([stalled], IDLE_TIMEOUT, {
     retryOnTimeout: true,
     retryTimeoutSecs: RETRY_TIMEOUT,
   });
 
-  expect(attempts.length).toBe(2);
+  expect(attempts).toBe(2);
   expect(errors).toEqual(["LLM completion timeout"]);
   expect(events).toEqual(["on_completion_timeout"]);
 });
@@ -255,9 +202,9 @@ test("test_abandoned_stream_is_closed", async () => {
   // The stream left behind by a retry doesn't hold its HTTP resources open.
   const closed: string[] = [];
 
-  async function* stalled(signal?: AbortSignal): AsyncGenerator<GenerateContentResponse> {
+  async function* stalled(): AsyncGenerator<GenerateContentResponse> {
     try {
-      await stall(signal);
+      await new Event().wait();
       yield* []; // unreachable, keeps this an async generator
     } finally {
       closed.push("stalled");
@@ -273,8 +220,10 @@ test("test_abandoned_stream_is_closed", async () => {
     }
   }
 
-  const [factory] = _attempts(stalled, answered);
-  await _stream(factory, IDLE_TIMEOUT, { retryOnTimeout: true, retryTimeoutSecs: RETRY_TIMEOUT });
+  await _stream([stalled, answered], IDLE_TIMEOUT, {
+    retryOnTimeout: true,
+    retryTimeoutSecs: RETRY_TIMEOUT,
+  });
 
   expect(closed).toEqual(["stalled", "answered"]);
 });
@@ -338,31 +287,24 @@ function apiError(status: number, body: Record<string, unknown>): ApiError {
 
 const FILE = "data:application/pdf;base64,ZmFrZSBwZGY=";
 
-/** Run `_processContext` with a `_streamContent` that throws `error`. */
-async function _processWithError(service: GoogleLLMService, context: LLMContext, error: unknown) {
-  (service as any).pushFrame = mock(async () => {});
-  (service as any).pushError = mock(async () => {});
-  (service as any)._streamContent = async (_context: LLMContext) => {
-    throw error;
-  };
-  await (service as any)._processContext(context);
-}
-
 test("test_google_llm_removes_file_message_on_client_error", async () => {
   // A 4xx ClientError from Gemini triggers file-message cleanup.
   //
   // This prevents the context from getting permanently stuck retrying a file
   // Gemini has already rejected (unsupported MIME type, corrupt bytes, etc.).
-  const service = new GoogleLLMService({ apiKey: "test-key" });
-
   const context = new LLMContext();
   context.addMessage({ role: "user", content: "hello" });
   await context.addFileFrameMessage({ type: "bytes", format: "application/pdf", file: FILE });
 
-  await _processWithError(
-    service,
+  await runContext(
+    googleLlmService(
+      new FakeGenaiModels([], {
+        error: apiError(400, {
+          error: { code: 400, message: "bad file", status: "INVALID_ARGUMENT" },
+        }),
+      }),
+    ),
     context,
-    apiError(400, { error: { code: 400, message: "bad file", status: "INVALID_ARGUMENT" } }),
   );
 
   const messages = context.getMessages() as any[];
@@ -377,18 +319,20 @@ test("test_google_llm_removes_file_message_on_context_conversion_error", async (
   // conversion, before any request reaches Gemini at all — so this never
   // surfaces as a ClientError, but it's just as much evidence the file was
   // the problem.
-  const service = new GoogleLLMService({ apiKey: "test-key" });
+  const models = new FakeGenaiModels();
+  const service = googleLlmService(models);
 
   const context = new LLMContext();
   context.addMessage({ role: "user", content: "hello" });
-  await context.addFileFrameMessage({ type: "bytes", format: "application/pdf", file: FILE });
+  await context.addFileFrameMessage({
+    type: "bytes",
+    format: "application/pdf",
+    file: "data:application/pdf;base64,ZmFrZ",
+  });
 
-  await _processWithError(
-    service,
-    context,
-    new LLMContextConversionError(new Error("Incorrect padding")),
-  );
+  await runContext(service, context);
 
+  expect(models.requests).toEqual([]);
   const messages = context.getMessages() as any[];
   expect(messages.length).toBe(1);
   expect(messages[0].content).toBe("hello");
@@ -401,16 +345,19 @@ test("test_google_llm_removes_file_message_despite_newer_message", async () => {
   // user was mid-turn when the file was sent) can end up with a plain-text
   // message added after it, before either has gone through a completion. The
   // file should still be identified as the removal candidate.
-  const service = new GoogleLLMService({ apiKey: "test-key" });
-
   const context = new LLMContext();
   await context.addFileFrameMessage({ type: "bytes", format: "application/pdf", file: FILE });
   context.addMessage({ role: "user", content: "what does it say?" });
 
-  await _processWithError(
-    service,
+  await runContext(
+    googleLlmService(
+      new FakeGenaiModels([], {
+        error: apiError(400, {
+          error: { code: 400, message: "bad file", status: "INVALID_ARGUMENT" },
+        }),
+      }),
+    ),
     context,
-    apiError(400, { error: { code: 400, message: "bad file", status: "INVALID_ARGUMENT" } }),
   );
 
   const messages = context.getMessages() as any[];
@@ -423,18 +370,21 @@ test("test_google_llm_leaves_a_confirmed_file_message_alone", async () => {
   //
   // Once an assistant reply has followed the file, it's no longer a removal
   // candidate — a later, unrelated turn erroring out shouldn't discard it.
-  const service = new GoogleLLMService({ apiKey: "test-key" });
-
   const context = new LLMContext();
   await context.addFileFrameMessage({ type: "bytes", format: "application/pdf", file: FILE });
   // Simulates an earlier, separate completion that succeeded with this file.
   context.addMessage({ role: "assistant", content: "Here's a summary." });
   context.addMessage({ role: "user", content: "what does it say?" });
 
-  await _processWithError(
-    service,
+  await runContext(
+    googleLlmService(
+      new FakeGenaiModels([], {
+        error: apiError(400, {
+          error: { code: 400, message: "bad file", status: "INVALID_ARGUMENT" },
+        }),
+      }),
+    ),
     context,
-    apiError(400, { error: { code: 400, message: "bad file", status: "INVALID_ARGUMENT" } }),
   );
 
   const messages = context.getMessages() as any[];
@@ -447,16 +397,19 @@ test("test_google_llm_leaves_context_alone_on_server_error", async () => {
   //
   // A server-side failure isn't evidence that our request (or its file) was
   // bad, so the message should survive to be retried.
-  const service = new GoogleLLMService({ apiKey: "test-key" });
-
   const context = new LLMContext();
   context.addMessage({ role: "user", content: "hello" });
   await context.addFileFrameMessage({ type: "bytes", format: "application/pdf", file: FILE });
 
-  await _processWithError(
-    service,
+  await runContext(
+    googleLlmService(
+      new FakeGenaiModels([], {
+        error: apiError(500, {
+          error: { code: 500, message: "internal error", status: "INTERNAL" },
+        }),
+      }),
+    ),
     context,
-    apiError(500, { error: { code: 500, message: "internal error", status: "INTERNAL" } }),
   );
 
   expect(context.getMessages().length).toBe(2);
@@ -469,18 +422,19 @@ test("test_google_llm_leaves_context_alone_on_resource_exhausted_error", async (
   // but it says nothing about whether the request (or its file) was bad —
   // removing the file wouldn't help the next retry succeed, and would just
   // discard it for no reason.
-  const service = new GoogleLLMService({ apiKey: "test-key" });
-
   const context = new LLMContext();
   context.addMessage({ role: "user", content: "hello" });
   await context.addFileFrameMessage({ type: "bytes", format: "application/pdf", file: FILE });
 
-  await _processWithError(
-    service,
+  await runContext(
+    googleLlmService(
+      new FakeGenaiModels([], {
+        error: apiError(429, {
+          error: { code: 429, message: "rate exceeded", status: "RESOURCE_EXHAUSTED" },
+        }),
+      }),
+    ),
     context,
-    apiError(429, {
-      error: { code: 429, message: "rate exceeded", status: "RESOURCE_EXHAUSTED" },
-    }),
   );
 
   expect(context.getMessages().length).toBe(2);

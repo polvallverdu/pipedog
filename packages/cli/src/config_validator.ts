@@ -10,8 +10,9 @@
  * DIVERGENCE: the JSON config file keeps upstream's snake_case keys (`project_name`,
  * `stt_service`, ...), since it is input a person or an agent writes, and `--dry-run` prints the
  * same keys. Not ported, because they have no pipedog counterpart: Daily PSTN and Twilio + Daily
- * SIP (`--daily-pstn-mode`, `--twilio-daily-sip-mode`), `--deploy-to-cloud` and
- * `--enable-krisp` (Pipecat Cloud), and React clients (`--client-framework react`). New:
+ * SIP (`--daily-pstn-mode`, `--sip-mode`; upstream's `sip_dialin` and `sip_dialout` transports
+ * need its `SIPTransport`), `--deploy-to-cloud`, `--enable-krisp` and `--min-agents` (Pipecat
+ * Cloud), and React clients (`--client-framework react`). New:
  * `--runtime` and `--dockerfile`. Upstream's options are still recognized, so a config file written
  * for Pipecat fails with a message that says what to change, not an unknown-key error.
  */
@@ -45,6 +46,9 @@ const UNPORTED_TRANSPORTS: Record<string, string> = {
   daily: "Daily isn't ported to pipedog",
   daily_pstn: "Daily PSTN needs Daily, which isn't ported to pipedog",
   twilio_daily_sip: "Twilio + Daily SIP needs Daily, which isn't ported to pipedog",
+  sip: "SIP needs a SIP transport, which isn't ported to pipedog",
+  sip_dialin: "SIP needs a SIP transport, which isn't ported to pipedog",
+  sip_dialout: "SIP needs a SIP transport, which isn't ported to pipedog",
 };
 
 export interface ValidateConfigOptions {
@@ -74,10 +78,13 @@ export interface ValidateConfigOptions {
 /** What upstream's options that pipedog doesn't have are, and what to do instead. */
 export const UNSUPPORTED_OPTIONS: Record<string, string> = {
   dailyPstnMode: "--daily-pstn-mode isn't available: Daily isn't ported to pipedog",
+  sipMode: "--sip-mode isn't available: SIP isn't ported to pipedog",
   twilioDailySipMode: "--twilio-daily-sip-mode isn't available: Daily isn't ported to pipedog",
   deployToCloud:
     "--deploy-to-cloud isn't available: Pipecat Cloud has no pipedog counterpart. Use --dockerfile to get a Dockerfile",
   enableKrisp: "--enable-krisp isn't available: Krisp isn't ported to pipedog",
+  minAgents:
+    "--min-agents isn't available: it keeps Pipecat Cloud agents warm, and Pipecat Cloud has no pipedog counterpart",
 };
 
 /**
@@ -105,7 +112,7 @@ export function validateAndBuildConfig(options: ValidateConfigOptions = {}): Pro
     videoInput = false,
     videoOutput: videoOutputFlag = false,
     observability = false,
-    enableEval = false,
+    enableEval = true,
     runtime = null,
     dockerfile = false,
   } = options;
@@ -176,7 +183,7 @@ export function validateAndBuildConfig(options: ValidateConfigOptions = {}): Pro
       if (botType === "web" && telephonyValues.includes(t)) {
         errors.push(`Transport '${t}' is a telephony transport but bot-type is 'web'`);
       }
-      // WebRTC transports are allowed for telephony bots (local testing)
+      // Telephony bots may also serve WebRTC transports in production
     }
   }
 
@@ -219,7 +226,6 @@ export function validateAndBuildConfig(options: ValidateConfigOptions = {}): Pro
           `Valid: ${getValidValues(ServiceRegistry.VIDEO_SERVICES).join(", ")}`,
       );
     }
-    if (botType === "telephony") errors.push("Video services are only available for web bots");
   }
 
   // --- Client validation ---
@@ -251,10 +257,18 @@ export function validateAndBuildConfig(options: ValidateConfigOptions = {}): Pro
   if (clientServer && !clientFramework) errors.push("--client-server requires --client-framework");
 
   // --- Cross-field constraints ---
-  if (videoInput && botType === "telephony")
-    errors.push("--video-input is only available for web bots");
-  if (videoOutput && botType === "telephony") {
-    errors.push("--video-output is only available for web bots");
+  // Video needs a main transport that carries it; telephony and WebSocket are audio only.
+  const carriesVideo =
+    botType === "web" && resolvedTransports.some((t) => ServiceRegistry.VIDEO_TRANSPORTS.has(t));
+  const videoTransports = [...ServiceRegistry.VIDEO_TRANSPORTS].sort().join(", ");
+  for (const [flag, requested] of [
+    ["--video", video],
+    ["--video-input", videoInput],
+    ["--video-output", videoOutput],
+  ] as const) {
+    if (requested && resolvedTransports.length > 0 && !carriesVideo) {
+      errors.push(`${flag} needs a transport that carries video: ${videoTransports}`);
+    }
   }
 
   // Bail out with all errors

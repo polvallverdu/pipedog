@@ -92,6 +92,7 @@ const LANGUAGE_MAP: Partial<Record<Language, string>> = {
   [Language.HI]: "hi",
   [Language.IT]: "it",
   [Language.JA]: "ja",
+  [Language.NL]: "nl",
   [Language.PT]: "pt",
 };
 
@@ -297,6 +298,7 @@ export class RimeV1TTSService extends WebsocketTTSService {
     this._textAggregator = new SkipTagsAggregator({
       tags: [["spell(", ")"]],
       aggregationType: this._textAggregationMode,
+      language: this._textAggregator.language,
     });
 
     this._apiKey = options.apiKey;
@@ -655,6 +657,7 @@ export class RimeV1TTSService extends WebsocketTTSService {
     const aggregator = new SkipTagsAggregator({
       tags: [["spell(", ")"]],
       aggregationType: TextAggregationMode.SENTENCE,
+      language: this.textAggregationLanguage,
     });
     const sentences: string[] = [];
     for await (const aggregate of aggregator.aggregate(text)) {

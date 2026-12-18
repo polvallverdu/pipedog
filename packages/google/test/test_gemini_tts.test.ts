@@ -10,7 +10,8 @@
  * PORTING NOTES:
  * - `@patch("google.genai.Client")` → `patchGenaiClient(mock)`: a spy on
  *   `GeminiTTSService.prototype._createClient` that returns the mock for the
- *   GenAI backend (where upstream builds `genai.Client`).
+ *   GenAI backend (where upstream builds `genai.Client`) and records the
+ *   `apiKey` each construction was given (`call_args.kwargs["api_key"]`).
  * - `@patch("google.cloud.texttospeech_v1.TextToSpeechAsyncClient")` (and
  *   `Credentials.from_service_account_info`) → `patchGcpClient(mock)`: a spy on
  *   `GoogleBaseTTSService.prototype._createClient`, the GCP client factory.
@@ -34,7 +35,9 @@ import {
   TTSStartedFrame,
   TTSStoppedFrame,
   TTSTextFrame,
+  TTSUpdateSettingsFrame,
 } from "@pipedog/core/frames/frames";
+import { PipelineParams } from "@pipedog/core/pipeline/worker";
 import { runTest } from "@pipedog/core/tests/utils";
 import { logger } from "@pipedog/core/utils/logger";
 import { GeminiTTSService, GoogleBaseTTSService } from "../src/tts.ts";
@@ -43,13 +46,7 @@ type Internals = {
   _useGenai: boolean;
   _apiKey: string | null;
   _createClient: (credentials: string | null, credentialsPath: string | null) => unknown;
-  _closeClient: () => Promise<void>;
-  _updateSettings: (delta: unknown) => Promise<Record<string, unknown>>;
 };
-
-function internals(tts: GeminiTTSService): Internals {
-  return tts as unknown as Internals;
-}
 
 function mockChunk(data: Uint8Array) {
   return { candidates: [{ content: { parts: [{ inlineData: { data } }] } }] };
@@ -104,24 +101,29 @@ afterEach(() => {
 });
 
 /** `@patch("google.genai.Client")`: the GenAI backend gets `client`. */
-function patchGenaiClient(client: unknown): void {
+function patchGenaiClient(client: unknown): { calls: { apiKey: string | null }[] } {
   const proto = GeminiTTSService.prototype as unknown as Internals;
   const original = proto._createClient;
+  const calls: { apiKey: string | null }[] = [];
   const spy = spyOn(proto, "_createClient").mockImplementation(function (
     this: Internals,
     credentials,
     credentialsPath,
   ) {
-    return this._useGenai ? client : original.call(this, credentials, credentialsPath);
+    if (!this._useGenai) return original.call(this, credentials, credentialsPath);
+    calls.push({ apiKey: this._apiKey });
+    return client;
   });
   restorers.push(() => spy.mockRestore());
+  return { calls };
 }
 
 /** `@patch("google.cloud.texttospeech_v1.TextToSpeechAsyncClient")`. */
-function patchGcpClient(client: unknown): void {
+function patchGcpClient(client: unknown): Mock<() => unknown> {
   const proto = GoogleBaseTTSService.prototype as unknown as Internals;
   const spy = spyOn(proto, "_createClient").mockReturnValue(client);
   restorers.push(() => spy.mockRestore());
+  return spy as unknown as Mock<() => unknown>;
 }
 
 /** `@patch("pipecat.services.google.tts.logger")`. */
@@ -164,7 +166,7 @@ test("test_genai_backend_success", async () => {
       yield mockChunk(bytes(0x01, 4800));
     })(),
   );
-  patchGenaiClient({ models: { generateContentStream: mockStream } });
+  const genai = patchGenaiClient({ models: { generateContentStream: mockStream } });
 
   // Initialize GeminiTTSService with apiKey explicitly triggering GenAI
   const tts = new GeminiTTSService({
@@ -175,8 +177,7 @@ test("test_genai_backend_success", async () => {
     }),
   });
 
-  expect(internals(tts)._useGenai).toBe(true);
-  expect(internals(tts)._apiKey).toBe("test-api-key");
+  expect(genai.calls.at(-1)?.apiKey).toBe("test-api-key");
 
   // Run test pipeline
   const framesToSend = [new TTSSpeakFrame({ text: "Hello world." })];
@@ -203,52 +204,49 @@ test("test_env_var_does_not_select_genai_backend", () => {
   //
   // The env var is commonly set for other Google services (e.g. the LLM), so it
   // must not silently override an explicit `credentials` GCP configuration.
-  patchGcpClient({});
+  const gcp = patchGcpClient({});
+  const genai = patchGenaiClient({});
 
-  const tts = withEnv(
+  withEnv(
     { GOOGLE_API_KEY: "env-key" },
     () => new GeminiTTSService({ credentials: '{"type": "service_account"}' }),
   );
 
-  expect(internals(tts)._useGenai).toBe(false);
-  // The key is only resolved for the GenAI backend; on GCP it stays unset.
-  expect(internals(tts)._apiKey).toBeNull();
+  expect(gcp).toHaveBeenCalledTimes(1);
+  expect(genai.calls).toHaveLength(0);
 });
 
 test("test_use_genai_true_resolves_env_api_key", () => {
   // `useGenai: true` selects GenAI and resolves the key from the env.
-  patchGenaiClient({});
+  const genai = patchGenaiClient({});
 
-  const tts = withEnv(
-    { GOOGLE_API_KEY: "env-key" },
-    () => new GeminiTTSService({ useGenai: true }),
-  );
+  withEnv({ GOOGLE_API_KEY: "env-key" }, () => new GeminiTTSService({ useGenai: true }));
 
-  expect(internals(tts)._useGenai).toBe(true);
-  expect(internals(tts)._apiKey).toBe("env-key");
+  expect(genai.calls.at(-1)?.apiKey).toBe("env-key");
 });
 
 test("test_use_genai_false_overrides_api_key", () => {
   // An explicit `useGenai: false` wins even when an `apiKey` is passed.
-  patchGcpClient({});
+  const gcp = patchGcpClient({});
+  const genai = patchGenaiClient({});
 
-  const tts = new GeminiTTSService({
+  new GeminiTTSService({
     useGenai: false,
     apiKey: "explicit-key",
     credentials: '{"type": "service_account"}',
   });
 
-  expect(internals(tts)._useGenai).toBe(false);
-  expect(internals(tts)._apiKey).toBeNull();
+  expect(gcp).toHaveBeenCalledTimes(1);
+  expect(genai.calls).toHaveLength(0);
 });
 
-test("test_close_client_closes_genai_session", async () => {
-  // The GenAI client's async session is closed; the GCP path is a no-op.
+test("test_stop_closes_genai_session", async () => {
+  // The GenAI client's async session is closed when the service stops.
   const aclose = mock(async () => {});
   patchGenaiClient({ aclose });
 
   const tts = new GeminiTTSService({ apiKey: "test-api-key" });
-  await internals(tts)._closeClient();
+  await runTest(tts, { framesToSend: [] });
 
   expect(aclose).toHaveBeenCalledTimes(1);
 });
@@ -260,7 +258,11 @@ test("test_warns_for_unsupported_genai_settings_at_init", () => {
 
   new GeminiTTSService({
     apiKey: "test-api-key",
-    settings: new GeminiTTSService.Settings({ prompt: "Speak clearly", multiSpeaker: true }),
+    settings: new GeminiTTSService.Settings({
+      model: "gemini-3.1-flash-tts-preview",
+      prompt: "Speak clearly",
+      multiSpeaker: true,
+    }),
   });
 
   const warnings = warningsOf(warning);
@@ -306,12 +308,19 @@ test("test_update_settings_warns_for_unsupported_genai_prompt", async () => {
   const warning = patchLoggerWarning();
   patchGenaiClient({});
 
-  const tts = new GeminiTTSService({ apiKey: "test-api-key" });
+  const tts = new GeminiTTSService({
+    apiKey: "test-api-key",
+    settings: new GeminiTTSService.Settings({ model: "gemini-3.1-flash-tts-preview" }),
+  });
   warning.mockClear();
 
-  await internals(tts)._updateSettings(
-    new GeminiTTSService.Settings({ prompt: "Now use a style" }),
-  );
+  await runTest(tts, {
+    framesToSend: [
+      new TTSUpdateSettingsFrame({
+        delta: new GeminiTTSService.Settings({ prompt: "Now use a style" }),
+      }),
+    ],
+  });
 
   const warnings = warningsOf(warning);
   expect(warnings).toContain("Prompt");
@@ -328,12 +337,34 @@ test("test_update_settings_no_prompt_warning_on_genai_38", async () => {
   });
   warning.mockClear();
 
-  await internals(tts)._updateSettings(
-    new GeminiTTSService.Settings({ prompt: "Now use a style" }),
-  );
+  await runTest(tts, {
+    framesToSend: [
+      new TTSUpdateSettingsFrame({
+        delta: new GeminiTTSService.Settings({ prompt: "Now use a style" }),
+      }),
+    ],
+  });
 
   const warnings = warningsOf(warning);
   expect(warnings).not.toContain("Prompt");
+});
+
+test("test_default_model_on_genai_backend", () => {
+  // The Gemini API default is the 3.8 model that replaces the retiring preview one.
+  patchGenaiClient({});
+
+  const tts = new GeminiTTSService({ apiKey: "test-api-key" });
+
+  expect(tts.settings.model).toBe("gemini-3.8-flash-lite-tts");
+});
+
+test("test_default_model_on_gcp_backend", () => {
+  // Cloud Text-to-Speech serves no 3.8 model, so it keeps the preview default.
+  patchGcpClient({});
+
+  const tts = new GeminiTTSService({ credentials: '{"type": "service_account"}' });
+
+  expect(tts.settings.model).toBe("gemini-3.1-flash-tts-preview");
 });
 
 test("test_no_genai_warning_on_gcp_backend", () => {
@@ -371,8 +402,6 @@ test("test_gcp_backend_success", async () => {
     }),
   });
 
-  expect(internals(tts)._useGenai).toBe(false);
-
   // Run test pipeline
   const framesToSend = [new TTSSpeakFrame({ text: "Hello world." })];
 
@@ -388,6 +417,7 @@ test("test_gcp_backend_success", async () => {
 
   const audioFrames = downFrames.filter((f) => f instanceof TTSAudioRawFrame);
   expect(audioFrames.length).toBeGreaterThanOrEqual(1);
+  expect(mockStreamingSynthesize).toHaveBeenCalledTimes(1);
 });
 
 test("test_genai_38_request_shape", async () => {
@@ -451,6 +481,40 @@ test("test_genai_38_strips_wav_header", async () => {
   expect(Array.from(audio.slice(0, 4))).not.toEqual(Array.from(riff));
   expect(audio).toEqual(concat(payload, repeat([0x03, 0x04], 2400)));
 });
+
+for (const model of ["gemini-3.1-flash-tts-preview", "gemini-3.8-flash-tts"]) {
+  test(`test_genai_headerless_stream_resampled_to_pipeline_rate[${model}]`, async () => {
+    // A headerless 24 kHz stream is resampled to an 8 kHz pipeline, not played 3x slow.
+    // Half a second of 24 kHz 16-bit mono audio, sent as streaming does: raw L16, no RIFF.
+    const sourceAudio = repeat([0x10, 0x00], 12000);
+
+    const mockStream = mock(async (_params: unknown) =>
+      (async function* () {
+        yield mockChunk(sourceAudio);
+      })(),
+    );
+    patchGenaiClient({ models: { generateContentStream: mockStream } });
+
+    const tts = new GeminiTTSService({
+      apiKey: "test-api-key",
+      settings: new GeminiTTSService.Settings({ model, voice: "Puck" }),
+    });
+
+    const framesReceived = await runTest(tts, {
+      framesToSend: [new TTSSpeakFrame({ text: "Hello world." })],
+      pipelineParams: new PipelineParams({ audioOutSampleRate: 8000 }),
+    });
+    const audioFrames = framesReceived[0].filter((f) => f instanceof TTSAudioRawFrame);
+
+    expect(audioFrames.length).toBeGreaterThan(0);
+    expect(audioFrames.every((f) => f.sampleRate === 8000)).toBe(true);
+    // Half a second at 8 kHz is 8000 bytes, plus the few milliseconds the resampler
+    // holds until the end. Unresampled, all 24000 bytes would be stamped as 8 kHz.
+    const total = audioFrames.reduce((n, f) => n + f.audio.length, 0);
+    expect(total).toBeGreaterThanOrEqual(Math.floor(sourceAudio.length / 3));
+    expect(total).toBeLessThan(Math.floor(sourceAudio.length / 3) + 160);
+  });
+}
 
 // DIVERGENCE: upstream gates Gemini 3.8 models on the installed Python SDK
 // exposing `google.genai.types.SpeechMetadata` and reports the service unusable

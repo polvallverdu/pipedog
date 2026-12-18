@@ -51,6 +51,7 @@ import {
   PerceptionMetadataFrame,
   TextType,
   TranscriptionFrame,
+  type TranscriptionSpeaker,
   TTSAudioRawFrame,
   TTSStartedFrame,
   TTSStoppedFrame,
@@ -84,6 +85,7 @@ import { timeNowIso8601 } from "../../../utils/time.ts";
 import { FrameDirection, type FrameProcessor } from "../../frame_processor.ts";
 import {
   RTVIConfigureObserverFrame,
+  RTVIFlowNodeEnteredFrame,
   RTVISendTextFrame,
   RTVIServerMessageFrame,
   RTVIServerResponseFrame,
@@ -289,19 +291,6 @@ export interface RTVIObserverOptions extends BaseObserverOptions {
 
 type FunctionCallPhase = "started" | "in_progress" | "stopped";
 
-// Python truthiness, for `x if x else None`.
-function pyTruthy(value: unknown): boolean {
-  if (value === null || value === undefined || value === false || value === 0 || value === "") {
-    return false;
-  }
-  if (Array.isArray(value)) return value.length > 0;
-  if (value instanceof Map || value instanceof Set) return value.size > 0;
-  if (typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
-    return Object.keys(value).length > 0;
-  }
-  return true;
-}
-
 // Pydantic's `model_dump(exclude_none=True)` for the metrics models, which
 // are plain classes here: camelCase fields become their snake_case wire keys
 // and null fields are dropped, recursively.
@@ -387,7 +376,12 @@ export class RTVIObserver extends BaseObserver {
   constructor(rtvi: RTVIProcessor | null = null, options: RTVIObserverOptions = {}) {
     super(options);
     this._rtvi = rtvi;
-    this._params = options.params || new RTVIObserverParams();
+    // A copy: an RTVIConfigureObserverFrame changes this observer's settings,
+    // not those of every session the caller's params serve.
+    const params = options.params;
+    this._params = params
+      ? Object.assign(Object.create(Object.getPrototypeOf(params)) as RTVIObserverParams, params)
+      : new RTVIObserverParams();
 
     this._ignoredSources = new Set(this._params.ignoredSources);
 
@@ -410,9 +404,10 @@ export class RTVIObserver extends BaseObserver {
 
   /** Whether the connected client's protocol is `version` or later. */
   protected _clientIsAtLeast(version: number[]): boolean {
-    if (!this._rtvi) {
-      // No client has negotiated a version, so assume the current protocol, as
-      // _isLegacyClient does.
+    if (!this._rtvi?.clientReady) {
+      // No client has negotiated a version yet, so assume the current
+      // protocol: a bot may speak before client-ready, as when it greets on
+      // connect.
       return true;
     }
     return versionAtLeast(this._rtvi.clientVersion, version);
@@ -671,19 +666,13 @@ export class RTVIObserver extends BaseObserver {
           toolCallId,
           cancelled,
           functionName: named ? functionName : null,
-          result: full && !cancelled ? (pyTruthy(result) ? result : null) : null,
+          result: full && !cancelled ? result : null,
         }),
       });
     }
     await this.sendRtviMessage(message);
   }
 
-  /**
-   * Process a frame being pushed through the pipeline.
-   *
-   * @param data Frame push event data containing source, frame, direction,
-   *   and timestamp.
-   */
   /**
    * The pushes `onPushFrame` would return from at once, told apart from the
    * push alone (see `BaseObserver.acceptsPush`), so the worker doesn't wake
@@ -711,6 +700,12 @@ export class RTVIObserver extends BaseObserver {
     );
   }
 
+  /**
+   * Process a frame being pushed through the pipeline.
+   *
+   * @param data Frame push event data containing source, frame, direction,
+   *   and timestamp.
+   */
   override async onPushFrame(data: FramePushed): Promise<void> {
     const src = data.source;
     const frame = data.frame;
@@ -844,6 +839,10 @@ export class RTVIObserver extends BaseObserver {
     } else if (frame instanceof RTVIServerMessageFrame) {
       const message = new RTVI.ServerMessage({ data: frame.data });
       await this.sendRtviMessage(message);
+    } else if (frame instanceof RTVIFlowNodeEnteredFrame) {
+      if (this._clientIsAtLeast([2, 4, 0])) {
+        await this.sendRtviMessage(new RTVI.FlowNodeEnteredMessage({ data: frame.data }));
+      }
     } else if (frame instanceof RTVIUICommandFrame) {
       const message = new RTVI.UICommandMessage({
         data: new RTVI.UICommandData({ command: frame.command, payload: frame.payload }),
@@ -1014,15 +1013,21 @@ export class RTVIObserver extends BaseObserver {
       if (transformType === textType || transformType === "*") {
         const result = await transform(text, textType, accumulated, remaining);
         if (result instanceof BotOutputTransformResult) {
-          accumulated = result.accumulatedText || accumulated;
-          remaining = result.remainingText || remaining;
-          text = result.text || text;
+          if (result.accumulatedText !== null && result.accumulatedText !== undefined) {
+            accumulated = result.accumulatedText;
+          }
+          if (result.remainingText !== null && result.remainingText !== undefined) {
+            remaining = result.remainingText;
+          }
+          text = result.text;
         }
       }
     }
 
     if (this._params.botOutputEnabled) {
-      const spokenStatus: RTVI.SpokenStatus = remaining === "" ? "completed" : "in-progress";
+      // Whether speech is done comes from the frame: a transform may empty the text.
+      const spokenStatus: RTVI.SpokenStatus =
+        frame.remainingText === "" ? "completed" : "in-progress";
       const message = new RTVI.BotOutputMessage({
         data: new RTVI.BotOutputMessageData({
           text,
@@ -1243,6 +1248,7 @@ export class RTVIObserver extends BaseObserver {
         final,
         userId: frame.userId,
         perception: frame.perception,
+        speaker: frame.speaker,
       });
     }
     if (this._params.sttRawTextEnabled && this._clientSupportsRawText) {
@@ -1253,6 +1259,7 @@ export class RTVIObserver extends BaseObserver {
             userId: frame.userId,
             timestamp: frame.timestamp,
             final,
+            speaker: frame.speaker,
           }),
         }),
       );
@@ -1280,6 +1287,7 @@ export class RTVIObserver extends BaseObserver {
       userId?: string | null;
       msgId?: string | null;
       perception?: PerceptionSignal[] | null;
+      speaker?: TranscriptionSpeaker | null;
     },
   ): Promise<void> {
     let signals: RTVI.UserPerceptionSignal[] | null = null;
@@ -1304,6 +1312,7 @@ export class RTVIObserver extends BaseObserver {
         userId: options.userId ?? null,
         msgId: options.msgId ?? null,
         perception: signals,
+        speaker: options.speaker ?? null,
       }),
     });
     await this.sendRtviMessage(message);

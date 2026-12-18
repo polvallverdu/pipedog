@@ -38,14 +38,15 @@ import {
   EndFrame,
   FilterControlFrame,
   type Frame,
+  HeartbeatFrame,
+  InputFrame,
   InterruptionFrame,
   MixerControlFrame,
   OutputAudioRawFrame,
   OutputDTMFFrame,
   OutputDTMFUrgentFrame,
+  OutputFrame,
   OutputImageRawFrame,
-  OutputTransportMessageFrame,
-  OutputTransportMessageUrgentFrame,
   OutputTransportReadyFrame,
   SpeechOutputAudioRawFrame,
   SpriteFrame,
@@ -63,6 +64,7 @@ import {
   type FrameProcessorOptions,
   type FrameProcessorSetup,
 } from "../processors/frame_processor.ts";
+import { ErrorCategory } from "../utils/errors.ts";
 import { FramePriorityQueue, FrameQueue } from "../utils/frame_queue.ts";
 import { logger } from "../utils/logger.ts";
 import { nanosecondsToSeconds } from "../utils/time.ts";
@@ -133,19 +135,16 @@ export class MediaSender {
 
   // Incoming audio waiting to be cut into chunks, as runs of audio that came
   // from frames with the same `interruptible` flag, so a chunk keeps the flag
-  // of the audio it holds, along with the type of the frames it was built
-  // from (so a flushed partial chunk can be reconstructed as the same frame
-  // type).
+  // of the audio it holds, along with the type and channel count of the frames
+  // it was built from (so a flushed partial chunk can be reconstructed as the
+  // same kind of frame).
   protected _audioRuns: AudioRun[] = [];
   protected _audioBufferCls: OutputAudioFrameClass = OutputAudioRawFrame;
+  protected _audioBufferChannels: number;
 
-  // This will be used to resample incoming audio to the output sample rate.
-  // Speech boundaries are signalled explicitly (see
-  // `_enqueueFlushedAudioBuffer` and `_botStoppedSpeaking`), so the resampler
-  // must not discard its filter tail on its own: it runs ahead of playback and
-  // would otherwise treat the pause between two TTS chunks as the end of the
-  // stream.
-  protected _resampler: BaseAudioResampler = createStreamResampler({ clearAfterSecs: null });
+  // Resamples incoming audio to the output sample rate, created when audio
+  // first arrives at another rate.
+  protected _resampler: BaseAudioResampler | null = null;
 
   // The user can provide a single mixer, to be used by the default
   // destination, or a destination/mixer mapping.
@@ -220,7 +219,11 @@ export class MediaSender {
     // Upstream resizes images in a single-worker thread pool; there are no
     // threads here, so resizing runs inline (see `_resizeImage`).
 
-    this._filter = options.destination ? null : options.params.audioOutFilter;
+    this._audioBufferChannels = options.params.audioOutChannels;
+
+    // The output filter belongs to the default destination, like a single
+    // mixer.
+    this._filter = options.destination ? null : transport._audioOutFilter;
     this._volume = options.params.audioOutVolume;
   }
 
@@ -354,6 +357,15 @@ export class MediaSender {
   }
 
   /**
+   * Write a frame right away, ahead of anything queued.
+   *
+   * @param frame The frame to write.
+   */
+  async handleImmediateFrame(frame: Frame): Promise<void> {
+    await this._writeFrame(frame);
+  }
+
+  /**
    * Handle incoming audio frames by buffering and chunking.
    *
    * @param frame The output audio frame to handle.
@@ -363,14 +375,14 @@ export class MediaSender {
 
     // We might need to resample if incoming audio doesn't match the transport
     // sample rate.
-    const resampled = await this._resampler.resample(
-      frame.audio,
-      frame.sampleRate,
-      this._sampleRate,
-    );
+    let resampled = frame.audio;
+    if (frame.sampleRate !== this._sampleRate) {
+      resampled = await this._resample(frame);
+    }
 
     const cls = frame.constructor as OutputAudioFrameClass;
     this._audioBufferCls = cls;
+    this._audioBufferChannels = frame.numChannels;
     this._bufferAudio(resampled, { uninterruptible: !frame.interruptible });
     while (this._bufferedAudioBytes >= this._audioChunkSize) {
       const [audio, uninterruptible] = this._takeAudioChunk();
@@ -440,17 +452,6 @@ export class MediaSender {
     await this._audioQueue.put(frame);
   }
 
-  /**
-   * Handle audio mixer control frames.
-   *
-   * @param frame The mixer control frame to handle.
-   */
-  async handleMixerControlFrame(frame: MixerControlFrame): Promise<void> {
-    if (this._mixer) {
-      await this._mixer.processFrame(frame);
-    }
-  }
-
   //
   // Audio handling
   //
@@ -482,17 +483,7 @@ export class MediaSender {
 
     logger.debug(`Bot${this._destination ? ` [${this._destination}]` : ""} started speaking`);
 
-    const downstreamFrame = new BotStartedSpeakingFrame();
-    downstreamFrame.transportDestination = this._destination;
-    const upstreamFrame = new BotStartedSpeakingFrame();
-    upstreamFrame.transportDestination = this._destination;
-
-    // Setting the siblings id
-    upstreamFrame.broadcastSiblingId = downstreamFrame.id;
-    downstreamFrame.broadcastSiblingId = upstreamFrame.id;
-
-    await this._transport.pushFrame(downstreamFrame);
-    await this._transport.pushFrame(upstreamFrame, FrameDirection.UPSTREAM);
+    await this._writeAndBroadcast(BotStartedSpeakingFrame);
   }
 
   /**
@@ -508,7 +499,7 @@ export class MediaSender {
   protected async _enqueueFlushedAudioBuffer(): Promise<void> {
     // The resampler holds the tail of the audio it was fed, which belongs at
     // the end of this speech run, with the last run's flag.
-    const tail = await this._resampler.flush();
+    const tail = this._resampler ? await this._resampler.flush() : new Uint8Array(0);
     const lastRun = this._audioRuns[this._audioRuns.length - 1];
     const lastUninterruptible = lastRun ? lastRun[1] : false;
     this._bufferAudio(tail, { uninterruptible: lastUninterruptible });
@@ -528,6 +519,19 @@ export class MediaSender {
       padded.set(audio, 0);
       await this._enqueueAudioChunk(padded, uninterruptible);
     }
+  }
+
+  /** Resample the frame's audio to the output sample rate. */
+  protected async _resample(frame: OutputAudioRawFrame): Promise<Uint8Array> {
+    if (!this._resampler) {
+      const destination = this._destination ? ` [${this._destination}]` : "";
+      logger.debug(
+        `${this._transport}${destination}: resampling output audio from ` +
+          `${frame.sampleRate} Hz to ${this._sampleRate} Hz`,
+      );
+      this._resampler = createStreamResampler();
+    }
+    return await this._resampler.resample(frame.audio, frame.sampleRate, this._sampleRate);
   }
 
   protected get _bufferedAudioBytes(): number {
@@ -579,7 +583,7 @@ export class MediaSender {
     const frame = new this._audioBufferCls({
       audio,
       sampleRate: this._sampleRate,
-      numChannels: this._params.audioOutChannels,
+      numChannels: this._audioBufferChannels,
     });
     frame.transportDestination = this._destination;
     frame.interruptible = !uninterruptible;
@@ -598,21 +602,13 @@ export class MediaSender {
     // audio still inside the resampler, which would otherwise be prepended to
     // whatever the bot says next.
     this._clearAudioBuffer();
-    await this._resampler.reset();
+    if (this._resampler) {
+      await this._resampler.reset();
+    }
 
     logger.debug(`Bot${this._destination ? ` [${this._destination}]` : ""} stopped speaking`);
 
-    const downstreamFrame = new BotStoppedSpeakingFrame();
-    downstreamFrame.transportDestination = this._destination;
-    const upstreamFrame = new BotStoppedSpeakingFrame();
-    upstreamFrame.transportDestination = this._destination;
-
-    // Setting the siblings id
-    upstreamFrame.broadcastSiblingId = downstreamFrame.id;
-    downstreamFrame.broadcastSiblingId = upstreamFrame.id;
-
-    await this._transport.pushFrame(downstreamFrame);
-    await this._transport.pushFrame(upstreamFrame, FrameDirection.UPSTREAM);
+    await this._writeAndBroadcast(BotStoppedSpeakingFrame);
   }
 
   /** Handle bot speaking event. */
@@ -621,11 +617,25 @@ export class MediaSender {
 
     const diffTime = time() - this._botSpeakingFrameTime;
     if (diffTime >= this._botSpeakingFramePeriod) {
-      await this._transport.broadcastFrame(BotSpeakingFrame);
+      await this._writeAndBroadcast(BotSpeakingFrame);
       this._botSpeakingFrameTime = time();
     }
 
     this._botSpeechLastTime = time();
+  }
+
+  /** Write a frame for this destination and push it upstream and downstream. */
+  protected async _writeAndBroadcast(frameCls: new () => Frame): Promise<void> {
+    const downstreamFrame = new frameCls();
+    downstreamFrame.transportDestination = this._destination;
+    const upstreamFrame = new frameCls();
+    upstreamFrame.transportDestination = this._destination;
+    upstreamFrame.broadcastSiblingId = downstreamFrame.id;
+    downstreamFrame.broadcastSiblingId = upstreamFrame.id;
+
+    await this._writeFrame(downstreamFrame);
+    await this._transport.pushFrame(downstreamFrame);
+    await this._transport.pushFrame(upstreamFrame, FrameDirection.UPSTREAM);
   }
 
   protected async _maybeBotCurrentlySpeaking(frame: SpeechOutputAudioRawFrame): Promise<void> {
@@ -665,26 +675,73 @@ export class MediaSender {
       await this._setVideoImage(frame);
     } else if (frame instanceof SpriteFrame) {
       await this._setVideoImages(frame.images);
-    } else if (frame instanceof OutputTransportMessageFrame) {
-      await this._transport.sendMessage(frame);
-    } else if (frame instanceof OutputDTMFFrame) {
-      await this._transport.writeDtmf(frame);
     } else if (frame instanceof TTSStoppedFrame) {
+      await this._writeFrame(frame);
       // We will only trigger bot stopped speaking based on the
       // TTSStoppedFrame, if we have received audio from TTS
       if (this._ttsAudioReceived) {
         logger.debug("Bot stopped speaking based on TTSStoppedFrame");
         await this._botStoppedSpeaking();
       }
-    } else if (frame instanceof FilterControlFrame && this._filter) {
-      await this._filter.processFrame(frame);
+    } else if (frame instanceof FilterControlFrame) {
+      if (this._filter) {
+        await this._filter.processFrame(frame);
+      }
+    } else if (frame instanceof MixerControlFrame) {
+      if (this._mixer) {
+        await this._mixer.processFrame(frame);
+      }
     } else if (frame instanceof VolumeFrame) {
       this._volume = frame.volume;
     } else if (frame instanceof VolumeGainFrame) {
       this._volumeGain = frame.gain;
     } else {
-      await this._transport.writeTransportFrame(frame);
+      await this._writeFrame(frame);
     }
+  }
+
+  /**
+   * Write a frame to the transport, giving up if the write never returns.
+   *
+   * A client that stops reading is the common way to get there: the
+   * connection stays up and nothing fails, so the transport has neither an
+   * error to report nor state to check. That leaves how long the write takes
+   * as the only signal available.
+   *
+   * @param frame The frame to write.
+   * @returns Whether the transport took the frame.
+   */
+  protected async _writeFrame(frame: Frame): Promise<boolean> {
+    // Reporting the timeout below costs the transport its usability, so a
+    // peer is only written off once however much is still queued.
+    if (!this._transport.isUsable) return false;
+
+    const timeout = this._params.writeTimeoutSecs;
+    try {
+      // The write usually ends in a foreign await (a WebSocket, an SDK), which
+      // is not a cancellation point. `abortable` makes it one, so the timeout
+      // can actually stop waiting on a write that never returns.
+      return await waitFor(() => abortable(this._routeWrite(frame)), timeout);
+    } catch (e) {
+      if (!(e instanceof TimeoutError)) throw e;
+      await this._transport.pushError(
+        `${this._transport} timed out after ${timeout}s writing ${frame.name} to the ` +
+          "transport; the peer has stopped reading",
+        { exception: e, forceTreatAsPermanent: true },
+      );
+      return false;
+    }
+  }
+
+  /** Write a frame through DTMF handling or `writeFrame()`. */
+  protected async _routeWrite(frame: Frame): Promise<boolean> {
+    // Upstream also routes through the subclass's deprecated write overrides
+    // (`write_dtmf`, `write_audio_frame`, ...); those are not ported.
+    if (frame instanceof OutputDTMFFrame || frame instanceof OutputDTMFUrgentFrame) {
+      await this._transport._handleDtmfFrame(frame);
+      return true;
+    }
+    return await this._transport.writeFrame(frame);
   }
 
   /**
@@ -694,7 +751,16 @@ export class MediaSender {
    */
   protected async _filterAudio(frame: Frame): Promise<void> {
     if (this._filter && frame instanceof OutputAudioRawFrame) {
-      frame.audio = await this._filter.filter(frame.audio);
+      try {
+        frame.audio = await this._filter.filter(frame.audio);
+      } catch (e) {
+        rethrowIfCancelled(e);
+        // frame.audio was not reassigned, so the frame keeps its original
+        // audio. Audio the filter was still holding from earlier frames (less
+        // than one block) is lost.
+        this._filter = null;
+        await this._transport._disableAudioOutFilter("Audio output filter failed", e);
+      }
     }
   }
 
@@ -796,7 +862,7 @@ export class MediaSender {
       sampleRate: this.sampleRate,
       numChannels: 1,
     });
-    await this._internalWriteAudioFrame(silenceFrame);
+    await this._writeFrame(silenceFrame);
   }
 
   /** Main audio processing task handler. */
@@ -824,7 +890,7 @@ export class MediaSender {
       // Try to send audio to the transport.
       try {
         if (frame instanceof OutputAudioRawFrame) {
-          pushDownstream = await this._internalWriteAudioFrame(frame);
+          pushDownstream = await this._writeFrame(frame);
         }
       } catch (e) {
         rethrowIfCancelled(e);
@@ -837,38 +903,6 @@ export class MediaSender {
       if (pushDownstream) {
         await this._transport.pushFrame(frame);
       }
-    }
-  }
-
-  /**
-   * Write a frame to the transport, giving up if the write never returns.
-   *
-   * A client that stops reading is the common way to get there: the
-   * connection stays up and nothing fails, so the transport has neither an
-   * error to report nor state to check. That leaves how long the write takes
-   * as the only signal available.
-   *
-   * @returns Whether the transport took the frame.
-   */
-  protected async _internalWriteAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
-    // Reporting the timeout below costs the transport its usability, so a
-    // peer is only written off once however much audio is still queued.
-    if (!this._transport.isUsable) return false;
-
-    const timeout = this._params.audioOutWriteTimeoutSecs;
-    try {
-      // The write usually ends in a foreign await (a WebSocket, an SDK), which
-      // is not a cancellation point. `abortable` makes it one, so the timeout
-      // can actually stop waiting on a write that never returns.
-      return await waitFor(() => abortable(this._transport.writeAudioFrame(frame)), timeout);
-    } catch (e) {
-      if (!(e instanceof TimeoutError)) throw e;
-      await this._transport.pushError(
-        `${this._transport} timed out after ${timeout}s writing audio to the ` +
-          "transport; the peer has stopped reading",
-        { exception: e, forceTreatAsPermanent: true },
-      );
-      return false;
     }
   }
 
@@ -990,7 +1024,7 @@ export class MediaSender {
       return frame;
     };
 
-    await this._transport.writeVideoFrame(resizeFrame(frame));
+    await this._writeFrame(resizeFrame(frame));
   }
 
   /**
@@ -1057,7 +1091,7 @@ export class MediaSender {
           await sleep(waitTime);
         }
 
-        // Push frame downstream.
+        await this._writeFrame(frame);
         await this._transport.pushFrame(frame);
 
         this._clockFrame = null;
@@ -1081,7 +1115,11 @@ export class MediaSender {
  * communication.
  *
  * The deprecated `TransportParams.video_out_bitrate` (and its deprecation
- * warning) is not ported.
+ * warning) is not ported. Neither are the deprecated write methods
+ * (`send_message`, `write_audio_frame`, `write_video_frame`,
+ * `write_transport_frame`, `write_dtmf`) and the `__init_subclass__` hook
+ * that routes frames through a subclass's override of them: transports
+ * override `writeFrame()`.
  */
 export class BaseOutputTransport extends FrameProcessor {
   /** Upstream's nested class `BaseOutputTransport.MediaSender`. */
@@ -1091,6 +1129,11 @@ export class BaseOutputTransport extends FrameProcessor {
 
   // Output sample rate. It will be initialized during setup.
   protected _sampleRate = 0;
+
+  // The output audio filter while it works. Cleared when it fails to start or
+  // fails while filtering, so audio passes through unfiltered. Read by
+  // MediaSender, hence not `protected`.
+  _audioOutFilter: BaseAudioFilter | null;
 
   // We write 10ms*CHUNKS of audio at a time (where CHUNKS is the
   // `audioOut10msChunks` parameter). If we receive long audio frames we will
@@ -1111,6 +1154,11 @@ export class BaseOutputTransport extends FrameProcessor {
   constructor(params: TransportParams, options: FrameProcessorOptions = {}) {
     super(options);
     this._params = params;
+    this._audioOutFilter = params.audioOutFilter;
+
+    if (params.audioOutSkipPacing && params.audioOutMixer) {
+      throw new Error("`audio_out_skip_pacing` can't be combined with `audio_out_mixer`");
+    }
   }
 
   /** The current audio sample rate in Hz. */
@@ -1139,6 +1187,10 @@ export class BaseOutputTransport extends FrameProcessor {
   override async setup(setup: FrameProcessorSetup): Promise<void> {
     await super.setup(setup);
     this._sampleRate = this._params.audioOutSampleRate || setup.audioOutSampleRate;
+    if (this._params.audioOutEnabled) {
+      const source = this._params.audioOutSampleRate ? "transport params" : "pipeline";
+      logger.debug(`${this}: output audio sample rate ${this._sampleRate} Hz (from ${source})`);
+    }
 
     // We will write 10ms*CHUNKS of audio at a time (where CHUNKS is the
     // `audioOut10msChunks` parameter). If we receive long audio frames we will
@@ -1148,8 +1200,13 @@ export class BaseOutputTransport extends FrameProcessor {
 
     // Start audio filter. Paired with the stop in cleanup(), which is the only
     // other call guaranteed to happen exactly once.
-    if (this._params.audioOutFilter) {
-      await this._params.audioOutFilter.start(this._sampleRate);
+    if (this._audioOutFilter) {
+      try {
+        await this._audioOutFilter.start(this._sampleRate);
+      } catch (e) {
+        rethrowIfCancelled(e);
+        await this._disableAudioOutFilter("Audio output filter failed to start", e);
+      }
     }
   }
 
@@ -1162,6 +1219,17 @@ export class BaseOutputTransport extends FrameProcessor {
     if (this._params.audioOutFilter) {
       await this._params.audioOutFilter.stop();
     }
+  }
+
+  /**
+   * Report a failed output filter and pass audio through for the rest of the
+   * session. Called by MediaSender too, hence not `protected`.
+   */
+  async _disableAudioOutFilter(errorMsg: string, exception: unknown): Promise<void> {
+    this._audioOutFilter = null;
+    // A broken filter says nothing about the transport, so the error is
+    // reported without a category that would mark the transport unusable.
+    await this.pushError(errorMsg, { exception, category: ErrorCategory.UNKNOWN });
   }
 
   /**
@@ -1245,15 +1313,6 @@ export class BaseOutputTransport extends FrameProcessor {
   }
 
   /**
-   * Send a transport message.
-   *
-   * @param frame The transport message frame to send.
-   */
-  async sendMessage(
-    _frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame,
-  ): Promise<void> {}
-
-  /**
    * Register a video output destination.
    *
    * @param destination The destination identifier to register.
@@ -1268,49 +1327,42 @@ export class BaseOutputTransport extends FrameProcessor {
   async registerAudioDestination(_destination: string): Promise<void> {}
 
   /**
-   * Write a video frame to the transport.
+   * Write a frame to the transport.
    *
-   * @param frame The output video frame to write.
-   * @returns True if the video frame was written successfully, false otherwise.
+   * Every frame the transport receives arrives here, from either direction,
+   * except input frames and the frames the transport acts on itself
+   * (`StartFrame`, `EndFrame`, `CancelFrame`, `InterruptionFrame` and the
+   * mixer, filter and volume control frames). Output frames from upstream
+   * arrive only if they are system frames, such as urgent transport messages
+   * and DTMF: the others are written in order with the audio going
+   * downstream. System frames, heartbeats and frames from upstream arrive
+   * right away. Audio, video and timestamped frames arrive when they are due
+   * to play. Other frames arrive once the audio queued before them has been
+   * sent. The bot started, stopped and speaking frames arrive when the
+   * transport creates them. Transports override this to write the frames they
+   * support.
+   *
+   * @param frame The frame to write.
+   * @returns Whether the transport wrote the frame. The transport passes an
+   *   audio frame on only if it was written, and warns when native DTMF isn't;
+   *   the result is ignored for other frames. A frame a serializer emits no
+   *   payload for still counts as written; see `FrameSerializer.serialize`.
    */
-  async writeVideoFrame(_frame: OutputImageRawFrame): Promise<boolean> {
+  async writeFrame(_frame: Frame): Promise<boolean> {
     return false;
   }
 
   /**
-   * Write an audio frame to the transport.
-   *
-   * @param frame The output audio frame to write.
-   * @returns Whether the transport took the frame. A serializer that emits no
-   *   payload has still taken it; see `FrameSerializer.serialize`.
+   * Write a DTMF frame with native DTMF if the transport has it, or as tones.
+   * Called by MediaSender too, hence not `protected`.
    */
-  async writeAudioFrame(_frame: OutputAudioRawFrame): Promise<boolean> {
-    return false;
-  }
-
-  /**
-   * Write a DTMF tone using the transport's preferred method.
-   *
-   * @param frame The DTMF frame to write.
-   */
-  async writeDtmf(frame: OutputDTMFFrame | OutputDTMFUrgentFrame): Promise<void> {
+  async _handleDtmfFrame(frame: OutputDTMFFrame | OutputDTMFUrgentFrame): Promise<void> {
     if (this._supportsNativeDtmf()) {
       await this._writeDtmfNative(frame);
     } else {
       await this._writeDtmfAudio(frame);
     }
   }
-
-  /**
-   * Handle a queued frame after preceding audio has been sent.
-   *
-   * Override in transport subclasses to handle custom frame types that flow
-   * through the audio queue. Called by the media sender after the frame has
-   * waited for any preceding audio to finish.
-   *
-   * @param frame The frame to handle.
-   */
-  async writeTransportFrame(_frame: Frame): Promise<void> {}
 
   /**
    * Override in transport implementations that support native DTMF.
@@ -1321,13 +1373,11 @@ export class BaseOutputTransport extends FrameProcessor {
     return false;
   }
 
-  /**
-   * Override in transport implementations for native DTMF.
-   *
-   * @param frame The DTMF frame to write.
-   */
-  protected async _writeDtmfNative(_frame: OutputDTMFFrame | OutputDTMFUrgentFrame): Promise<void> {
-    throw new Error("Transport claims native DTMF support but doesn't implement it");
+  /** Write a DTMF frame with the transport's native DTMF, through `writeFrame()`. */
+  protected async _writeDtmfNative(frame: OutputDTMFFrame | OutputDTMFUrgentFrame): Promise<void> {
+    if (!(await this.writeFrame(frame))) {
+      logger.warning(`${this} supports native DTMF, but write_frame() didn't write ${frame}`);
+    }
   }
 
   /**
@@ -1344,7 +1394,7 @@ export class BaseOutputTransport extends FrameProcessor {
         sampleRate: this._sampleRate,
         numChannels: 1,
       });
-      await this.writeAudioFrame(dtmfAudioFrame);
+      await this.writeFrame(dtmfAudioFrame);
     }
   }
 
@@ -1394,14 +1444,19 @@ export class BaseOutputTransport extends FrameProcessor {
     } else if (frame instanceof InterruptionFrame) {
       await this.pushFrame(frame, direction);
       await this._handleFrame(frame);
-    } else if (frame instanceof OutputTransportMessageUrgentFrame) {
-      await this.sendMessage(frame);
-    } else if (frame instanceof OutputDTMFUrgentFrame) {
-      await this.writeDtmf(frame);
-    } else if (frame instanceof SystemFrame) {
+    } else if (frame instanceof OutputFrame && frame instanceof SystemFrame) {
+      // Written from either direction, so a processor after the transport can
+      // reach it by pushing one upstream. It goes no further.
+      await this._handleFrame(frame);
+    } else if (frame instanceof InputFrame) {
       await this.pushFrame(frame, direction);
     } else if (direction === FrameDirection.UPSTREAM) {
       await this.pushFrame(frame, direction);
+      await this._handleUpstreamFrame(frame);
+    } else if (frame instanceof SystemFrame || frame instanceof HeartbeatFrame) {
+      // Heartbeats track processor progress independently of audio playout.
+      await this.pushFrame(frame, direction);
+      await this._handleFrame(frame);
     } else {
       await this._handleFrame(frame);
     }
@@ -1409,16 +1464,13 @@ export class BaseOutputTransport extends FrameProcessor {
 
   /** Handle frames by routing them to appropriate media senders. */
   protected async _handleFrame(frame: Frame): Promise<void> {
-    const sender = this._mediaSenders.get(frame.transportDestination);
-    if (!sender) {
-      logger.warning(
-        `${this} destination [${frame.transportDestination}] not registered for frame ${frame}`,
-      );
-      return;
-    }
+    const sender = this._mediaSender(frame);
+    if (!sender) return;
 
     if (frame instanceof InterruptionFrame) {
       await sender.handleInterruptions(frame);
+    } else if (frame instanceof SystemFrame || frame instanceof HeartbeatFrame) {
+      await sender.handleImmediateFrame(frame);
     } else if (frame instanceof OutputAudioRawFrame) {
       await sender.handleAudioFrame(frame);
     } else if (frame instanceof OutputImageRawFrame || frame instanceof SpriteFrame) {
@@ -1428,8 +1480,6 @@ export class BaseOutputTransport extends FrameProcessor {
         // aggregator, say
         await sender.handleSyncFrame(frame);
       }
-    } else if (frame instanceof MixerControlFrame) {
-      await sender.handleMixerControlFrame(frame);
     } else if (frame instanceof TTSStoppedFrame) {
       await sender.handleTtsStopped(frame);
     } else if (frame.pts) {
@@ -1437,5 +1487,40 @@ export class BaseOutputTransport extends FrameProcessor {
     } else {
       await sender.handleSyncFrame(frame);
     }
+  }
+
+  /**
+   * Write a frame from upstream right away, ahead of anything queued.
+   *
+   * Output frames and the transport's own mixer, filter and volume control
+   * frames are not written. An output frame is written in its place among the
+   * frames going downstream, and an upstream frame has no such place.
+   */
+  protected async _handleUpstreamFrame(frame: Frame): Promise<void> {
+    if (
+      frame instanceof OutputFrame ||
+      frame instanceof MixerControlFrame ||
+      frame instanceof FilterControlFrame ||
+      frame instanceof VolumeFrame ||
+      frame instanceof VolumeGainFrame
+    ) {
+      return;
+    }
+
+    const sender = this._mediaSender(frame);
+    if (!sender) return;
+
+    await sender.handleImmediateFrame(frame);
+  }
+
+  /** Return the media sender for the frame's destination, if it has one. */
+  protected _mediaSender(frame: Frame): MediaSender | null {
+    const sender = this._mediaSenders.get(frame.transportDestination) ?? null;
+    if (!sender) {
+      logger.warning(
+        `${this} destination [${frame.transportDestination}] not registered for frame ${frame}`,
+      );
+    }
+    return sender;
   }
 }

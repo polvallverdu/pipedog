@@ -53,17 +53,6 @@ export class MessageFrame {
 type AnyCtor = abstract new (...args: any[]) => unknown;
 type ConcreteCtor = new (options: any) => Frame | MessageFrame;
 
-/** Python's truthiness, for the values a frame field can hold. */
-function isTruthy(value: unknown): boolean {
-  if (value instanceof Uint8Array) {
-    return value.length > 0;
-  }
-  if (Array.isArray(value)) {
-    return value.length > 0;
-  }
-  return Boolean(value);
-}
-
 /**
  * Serializer for converting Pipecat frames to/from Protocol Buffer format.
  *
@@ -116,9 +105,10 @@ export class ProtobufFrameSerializer extends FrameSerializer {
    * Serialize a frame to Protocol Buffer binary format.
    *
    * @param frame The frame to serialize.
-   * @returns Serialized frame as bytes, or null if frame type is not serializable.
+   * @returns The serialized frame as bytes, or an empty list if the frame type is not
+   *   serializable.
    */
-  async serialize(frame: Frame): Promise<SerializedData | null> {
+  async serialize(frame: Frame): Promise<SerializedData[]> {
     // Wrapping this messages as a JSONFrame to send
     let serializable: Frame | MessageFrame = frame;
     if (
@@ -126,7 +116,7 @@ export class ProtobufFrameSerializer extends FrameSerializer {
       frame instanceof OutputTransportMessageUrgentFrame
     ) {
       if (this.shouldIgnoreFrame(frame)) {
-        return null;
+        return [];
       }
       serializable = new MessageFrame({
         data: jsonDumps(frame.message),
@@ -137,8 +127,7 @@ export class ProtobufFrameSerializer extends FrameSerializer {
     const ctor = serializable.constructor as AnyCtor;
     const protoOptionalName = ProtobufFrameSerializer.SERIALIZABLE_TYPES.get(ctor);
     if (protoOptionalName === undefined) {
-      logger.warning(`Frame type ${ctor.name} is not serializable`);
-      return null;
+      return [];
     }
 
     // As protobuf's `getattr(proto_frame, name)`: the submessage only becomes
@@ -154,7 +143,7 @@ export class ProtobufFrameSerializer extends FrameSerializer {
         continue;
       }
       const value = source[field.attr];
-      if (isTruthy(value)) {
+      if (value !== null && value !== undefined) {
         protoAttr[field.attr] = value;
         anySet = true;
       }
@@ -163,27 +152,35 @@ export class ProtobufFrameSerializer extends FrameSerializer {
       (protoFrame as unknown as Record<string, unknown>)[protoOptionalName] = protoAttr;
     }
 
-    return protoFrame.serializeToString();
+    return [protoFrame.serializeToString()];
   }
 
   /**
    * Deserialize Protocol Buffer binary data to a frame.
    *
    * @param data Binary protobuf data to deserialize.
-   * @returns Deserialized frame instance, or null if deserialization fails.
+   * @returns The deserialized frame, or an empty list if deserialization fails.
    */
-  async deserialize(data: SerializedData): Promise<Frame | null> {
+  async deserialize(data: SerializedData): Promise<Frame[]> {
     if (typeof data === "string") {
       // As protobuf's `FromString`, which only accepts bytes.
       throw new TypeError("a bytes-like object is required, not 'str'");
     }
-    const proto = frame_protos.Frame.fromString(data);
+    let proto: frame_protos.Frame;
+    try {
+      proto = frame_protos.Frame.fromString(data);
+    } catch (e) {
+      rethrowIfCancelled(e);
+      // As protobuf's DecodeError.
+      logger.error(`Unable to deserialize Protobuf frame: ${e instanceof Error ? e.message : e}`);
+      return [];
+    }
     const which = proto.whichOneof("frame");
     const className =
       which === null ? undefined : ProtobufFrameSerializer.DESERIALIZABLE_FIELDS.get(which);
     if (which === null || className === undefined) {
       logger.error("Unable to deserialize a valid frame");
-      return null;
+      return [];
     }
 
     // Cast: Python reads the oneof member via getattr(proto, which), genuinely dynamic.
@@ -197,7 +194,7 @@ export class ProtobufFrameSerializer extends FrameSerializer {
     // Remove special fields if needed
     const id = args.id as number | undefined;
     const name = args.name as string | undefined;
-    const pts = args.pts as number | null | undefined;
+    const pts = "pts" in argsDict && args.pts != null ? (args.pts as number) : null;
     delete argsDict.id;
     delete argsDict.name;
     delete argsDict.pts;
@@ -212,7 +209,7 @@ export class ProtobufFrameSerializer extends FrameSerializer {
       } catch (e) {
         rethrowIfCancelled(e);
         logger.error(`Error parsing MessageFrame data: ${e instanceof Error ? e.message : e}`);
-        return null;
+        return [];
       }
     } else {
       // Normal deserialization, create the instance
@@ -226,11 +223,11 @@ export class ProtobufFrameSerializer extends FrameSerializer {
     if (name) {
       instance.name = name;
     }
-    if (pts) {
+    if (pts !== null) {
       instance.pts = pts;
     }
 
-    return instance;
+    return [instance];
   }
 }
 

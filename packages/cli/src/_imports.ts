@@ -106,6 +106,7 @@ export const IMPORTS: Record<string, readonly string[]> = {
   sarvam_realtime_stt: ['import { SarvamRealtimeSTTService } from "@pipedog/sarvam/stt";'],
   smallest_stt: ['import { SmallestSTTService } from "@pipedog/smallest/stt";'],
   together_stt: ['import { TogetherSTTService } from "@pipedog/together/stt";'],
+  funasr_stt: ['import { FunASRSTTService } from "@pipedog/funasr/stt";'],
   whisper_stt: ['import { WhisperSTTService } from "@pipedog/whisper/stt";'],
   xai_stt: ['import { XAISTTService } from "@pipedog/xai/stt";'],
   zoom_ai_stt: ['import { ZoomAISTTService } from "@pipedog/zoom-ai/stt";'],
@@ -155,6 +156,7 @@ export const IMPORTS: Record<string, readonly string[]> = {
   openai_tts: ['import { OpenAITTSService } from "@pipedog/openai/tts";'],
   piper_tts: ['import { PiperTTSService } from "@pipedog/piper/tts";'],
   pockettts_tts: ['import { PocketTTSService } from "@pipedog/pocket-tts/tts";'],
+  rime_v1_tts: ['import { RimeV1TTSService } from "@pipedog/rime/tts_v1";'],
   rime_tts: ['import { RimeTTSService } from "@pipedog/rime/tts";'],
   soniox_tts: ['import { SonioxTTSService } from "@pipedog/soniox/tts";'],
   speechmatics_tts: ['import { SpeechmaticsTTSService } from "@pipedog/speechmatics/tts";'],
@@ -181,7 +183,10 @@ export const IMPORTS: Record<string, readonly string[]> = {
   ultravox: [
     'import { OneShotInputParams, UltravoxRealtimeLLMService } from "@pipedog/ultravox/llm";',
   ],
-  xai_realtime: ['import { GrokRealtimeLLMService } from "@pipedog/xai/realtime/llm";'],
+  xai_realtime: [
+    'import { SessionProperties } from "@pipedog/xai/realtime/events";',
+    'import { GrokRealtimeLLMService } from "@pipedog/xai/realtime/llm";',
+  ],
 
   // Video avatar services
   heygen_video: [

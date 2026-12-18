@@ -32,6 +32,8 @@ export type GrokReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh";
 export interface GrokLLMSettingsOptions extends OpenAILLMSettingsOptions {
   /** How much the model thinks before answering. See `GrokLLMSettings`. */
   reasoningEffort?: GrokReasoningEffort | null | NotGiven;
+  /** Per-category content guidelines. See `GrokLLMSettings`. */
+  guidelines?: Record<string, any>[] | null | NotGiven;
 }
 
 /**
@@ -42,9 +44,16 @@ export interface GrokLLMSettingsOptions extends OpenAILLMSettingsOptions {
  *   varies (`grok-4.6` rejects "none", "xhigh" needs `grok-4.6` or later, and
  *   the non-reasoning models reject the parameter altogether). When unset,
  *   xAI's per-model default applies.
+ * - `guidelines`: per-category content guidelines, e.g.
+ *   `[{ type: "policy", category: "profanity", behavior: "decline" }]`. xAI
+ *   documents the categories "nsfw", "violence" and "profanity" and the
+ *   behavior "decline"; a category left out keeps the model's default
+ *   handling. Multi-agent models reject guidelines. When unset, xAI's default
+ *   moderation applies.
  */
 export class GrokLLMSettings extends OpenAILLMSettings {
   reasoningEffort: GrokReasoningEffort | null | NotGiven = NOT_GIVEN;
+  guidelines: Record<string, any>[] | null | NotGiven = NOT_GIVEN;
 
   constructor(options: GrokLLMSettingsOptions = {}) {
     super(options);
@@ -91,6 +100,7 @@ export class GrokLLMService extends OpenAILLMService {
     const defaultSettings = new cls.Settings({
       model: "grok-4.20-non-reasoning",
       reasoningEffort: null,
+      guidelines: null,
     });
 
     // 2. Apply settings delta (canonical API, always wins)
@@ -123,7 +133,8 @@ export class GrokLLMService extends OpenAILLMService {
   /**
    * Build parameters for Grok chat completion request.
    *
-   * Extends the base OpenAI parameters with Grok's reasoning effort control.
+   * Extends the base OpenAI parameters with Grok's reasoning effort control
+   * and content guidelines.
    *
    * @param paramsFromContext Parameters, derived from the LLM context, to use
    *   for the chat completion. Contains messages, tools, and tool choice.
@@ -138,6 +149,8 @@ export class GrokLLMService extends OpenAILLMService {
     if (isGiven(reasoningEffort) && reasoningEffort !== null && !("reasoning_effort" in params)) {
       params.reasoning_effort = reasoningEffort;
     }
+
+    GrokLLMService._mergeExtraBody(params, { guidelines: this._settings.guidelines });
 
     return params;
   }

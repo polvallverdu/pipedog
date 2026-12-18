@@ -50,6 +50,20 @@ from pipecat.serializers.telnyx import TelnyxFrameSerializer  # noqa: E402
 logger.remove()
 
 
+def one(out):
+    """The single payload or frame upstream returns in a list, or None for an empty list."""
+    assert len(out) <= 1, out
+    return out[0] if out else None
+
+
+async def ser(s, frame):
+    return one(await s.serialize(frame))
+
+
+async def deser(s, data):
+    return one(await s.deserialize(data))
+
+
 def write(package: str, data: dict):
     path = os.path.join(ROOT, "packages", package, "test", "fixtures", "golden.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -75,7 +89,7 @@ def sine_pcm(rate: int, n: int, freqs=(440.0, 1250.0), amp=9000.0, phase0=0) -> 
 async def try_serialize(s, frame):
     """The serializer's output, or the name of the exception it raised."""
     try:
-        return await s.serialize(frame)
+        return await ser(s, frame)
     except Exception as e:
         return {"error": type(e).__name__}
 
@@ -201,7 +215,7 @@ async def protobuf():
     serialize = []
     for spec in specs:
         out = await s.serialize(make_frame(spec))
-        serialize.append({"input": spec, "hex": None if out is None else out.hex()})
+        serialize.append({"input": spec, "hex": out[0].hex() if out else None})
 
     # Deserialization of upstream-produced bytes.
     def enc(**kw):
@@ -279,11 +293,8 @@ async def protobuf():
 
     deserialize = []
     for label, data in deser_inputs:
-        try:
-            frame = await s.deserialize(data)
-        except Exception as e:
-            deserialize.append({"label": label, "hex": data.hex(), "error": type(e).__name__})
-            continue
+        frames = await s.deserialize(data)
+        frame = frames[0] if frames else None
         if frame is None:
             out = None
         else:
@@ -338,20 +349,20 @@ async def telnyx():
             step = 8000 * CHUNK_MS // 1000 * 2
             messages = []
             for i in range(0, len(src), step):
-                out = await encoder.serialize(
+                out = await ser(encoder,
                     OutputAudioRawFrame(audio=src[i : i + step], sample_rate=8000, num_channels=1)
                 )
                 messages.append(out)
             in_chunks = []
             for m in messages:
-                f = await s.deserialize(m)
+                f = await deser(s, m)
                 in_chunks.append(f.audio.hex() if f is not None else None)
             # Output: PCM at the pipeline rate -> 8 kHz encoded.
             pcm = sine_pcm(rate, rate * CHUNK_MS // 1000 * 10, amp=12000)
             ostep = rate * CHUNK_MS // 1000 * 2
             out_msgs = []
             for i in range(0, len(pcm), ostep):
-                out = await s.serialize(
+                out = await ser(s,
                     OutputAudioRawFrame(audio=pcm[i : i + ostep], sample_rate=rate, num_channels=1)
                 )
                 out_msgs.append(out)
@@ -399,7 +410,7 @@ async def telnyx():
         "not json",
         json.dumps({"no": "event"}),
     ]:
-        f = await s.deserialize(raw)
+        f = await deser(s, raw)
         if f is None:
             out = None
         elif type(f).__name__ == "InputDTMFFrame":
@@ -409,7 +420,7 @@ async def telnyx():
         events.append({"input": raw, "frame": out})
 
     serialize_misc = []
-    serialize_misc.append({"input": {"kind": "interruption"}, "out": await s.serialize(InterruptionFrame())})
+    serialize_misc.append({"input": {"kind": "interruption"}, "out": await ser(s, InterruptionFrame())})
     for m in MESSAGES:
         serialize_misc.append(
             {"input": {"kind": "message", "message": m}, "out": await try_serialize(s, OutputTransportMessageFrame(message=m))}
@@ -420,7 +431,7 @@ async def telnyx():
                 "out": await try_serialize(s, OutputTransportMessageUrgentFrame(message=m)),
             }
         )
-    serialize_misc.append({"input": {"kind": "end"}, "out": await s.serialize(EndFrame())})
+    serialize_misc.append({"input": {"kind": "end"}, "out": await ser(s, EndFrame())})
 
     hangup = await telnyx_hangup()
     write(
@@ -478,8 +489,8 @@ async def telnyx_hangup():
                 call_control_id="v3:call/ctrl id",
                 api_key="KEY_123",
             )
-            out1 = await s.serialize(EndFrame())
-            out2 = await s.serialize(CancelFrame())
+            out1 = await ser(s, EndFrame())
+            out2 = await ser(s, CancelFrame())
         finally:
             aiohttp.ClientSession.post = orig_post
             logger.remove(sink)
@@ -528,7 +539,8 @@ async def rtvi_client():
             )
         else:
             f = TextFrame(text=spec["text"])
-        serialize.append({"input": spec, "out": await s.serialize(f)})
+        out = await s.serialize(f)
+        serialize.append({"input": spec, "out": out[0] if out else None})
 
     def m(t, data=None, **extra):
         d = {"label": "rtvi-ai", "type": t, "id": "x"}
@@ -537,21 +549,6 @@ async def rtvi_client():
         d.update(extra)
         return json.dumps(d)
 
-    FIELDS = {
-        "LLMFullResponseStartFrame": [],
-        "LLMFullResponseEndFrame": [],
-        "LLMTextFrame": ["text"],
-        "LLMMarkerResponseFrame": ["raw", "marker", "kind", "markers"],
-        "TTSTextFrame": ["text", "text_type"],
-        "BotStartedSpeakingFrame": [],
-        "BotStoppedSpeakingFrame": [],
-        "InterruptionFrame": [],
-        "FunctionCallInProgressFrame": ["function_name", "tool_call_id", "arguments"],
-        "FunctionCallCancelFrame": ["function_name", "tool_call_id"],
-        "FunctionCallResultFrame": ["function_name", "tool_call_id", "arguments", "result"],
-        "TranscriptionFrame": ["text", "user_id", "timestamp"],
-        "InterimTranscriptionFrame": ["text", "user_id", "timestamp"],
-    }
     deser_inputs = [
         m("bot-llm-started"),
         m("bot-llm-text", {"text": "Hi 👋"}),
@@ -590,12 +587,10 @@ async def rtvi_client():
     ]
     deserialize = []
     for raw in deser_inputs:
-        try:
-            f = await s.deserialize(raw)
-        except Exception as e:
-            deserialize.append({"input": raw, "error": type(e).__name__})
-            continue
-        out = None if f is None else frame_fields(f, FIELDS[type(f).__name__])
+        frames = await s.deserialize(raw)
+        out = None
+        if frames:
+            out = {"type": type(frames[0]).__name__, "message": json.dumps(frames[0].message)}
         deserialize.append({"input": raw, "frame": out})
     write("serializer-rtvi-client", {"serialize": serialize, "deserialize": deserialize})
 

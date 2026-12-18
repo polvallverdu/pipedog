@@ -1,8 +1,8 @@
 # Getting Started — Building pipedog Bots with a Coding Agent
 
-**This file is for you**: how to drive your coding agent well. The other
-files here (`AGENTS.md`, `CLAUDE.md`) are the agent's guide, instructing
-it how to write, run, and test pipedog code.
+**This file is for you**: how to drive your coding agent well. `AGENTS.md`
+is the agent's guide, instructing it how to write, run, and test pipedog
+code.
 
 ## The docs MCP server
 
@@ -96,7 +96,7 @@ Why this works:
 ## Testing your bot
 
 A voice bot can't be eyeballed, but you don't need a live call to test it. The
-project can scaffold with a **headless eval harness** (`--eval`) — the agent
+project scaffolds with a **headless eval harness** (on by default; `--no-eval` leaves it out) — the agent
 verifies its own work by running scripted conversations against the bot, so
 after any change "run the evals" is a fair ask.
 

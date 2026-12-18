@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { monotonic, sleep } from "@pipedog/asyncio";
+import { Future, monotonic, sleep } from "@pipedog/asyncio";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import {
@@ -23,12 +23,9 @@ import {
 } from "../src/results.ts";
 import { EvalKind } from "../src/scenario.ts";
 import {
-  _appendResult,
   _Process,
-  _RunFiles,
-  _resultFromDict,
+  type _ProcessSpawnOptions,
   _resultToDict,
-  _simulationResultFromDict,
   capturePipelineLogs,
   contextualize,
   DEFAULT_CONCURRENCY,
@@ -69,8 +66,121 @@ function manifestOf(runs: EvalRun[], concurrency: number, extra: Partial<EvalMan
     runsDir: null,
     record: false,
     cacheDir: null,
+
     ...extra,
   });
+}
+
+type Dict = Record<string, unknown>;
+
+/** A spawned bot that runs until the suite stops it. */
+class FakeBot {
+  returncode: number | null = null;
+  readonly #stopped = new Future<void>();
+
+  terminate(): void {
+    this.#stop(-15);
+  }
+
+  kill(): void {
+    this.#stop(-9);
+  }
+
+  async wait(): Promise<number | null> {
+    await this.#stopped;
+    return this.returncode;
+  }
+
+  #stop(returncode: number): void {
+    if (this.returncode === null) this.returncode = returncode;
+    if (!this.#stopped.done()) this.#stopped.setResult(undefined);
+  }
+}
+
+/** A harness worker that writes back its run's result after a while. */
+class FakeWorker {
+  returncode: number | null = null;
+  readonly #config: Dict;
+  readonly #processes: SuiteProcesses;
+
+  constructor(config: Dict, processes: SuiteProcesses) {
+    this.#config = config;
+    this.#processes = processes;
+  }
+
+  kill(): void {
+    this.returncode = -9;
+  }
+
+  async wait(): Promise<number | null> {
+    if (this.returncode === null) {
+      await this.#processes.beforeResult();
+      const name = this.#config.scenario_name as string;
+      const result =
+        this.#processes.results[name] ??
+        workerJson(new EvalScriptResult({ scenarioName: name, passed: true }));
+      fs.writeFileSync(this.#config.result_path as string, JSON.stringify(result), "utf8");
+      this.returncode = 0;
+    }
+    return this.returncode;
+  }
+}
+
+/**
+ * Stands in for the processes an `EvalSuite` spawns while `patched`.
+ *
+ * Each harness worker waits `hold` seconds, then writes back the result given
+ * for its scenario, or a passing one. A bot is a stand-in that runs until the
+ * suite stops it, or with `realBots` the manifest's own spawn command, whose
+ * exit the workers wait for when `waitForBots` is set.
+ */
+class SuiteProcesses {
+  readonly hold: number;
+  readonly results: Record<string, Dict>;
+  readonly realBots: boolean;
+  readonly waitForBots: boolean;
+  readonly bots: (FakeBot | _Process)[] = [];
+
+  constructor(
+    options: {
+      hold?: number;
+      results?: Record<string, Dict>;
+      realBots?: boolean;
+      waitForBots?: boolean;
+    } = {},
+  ) {
+    this.hold = options.hold ?? 0;
+    this.results = options.results ?? {};
+    this.realBots = options.realBots ?? false;
+    this.waitForBots = options.waitForBots ?? false;
+  }
+
+  async patched(body: () => Promise<void>): Promise<void> {
+    const original = _Process.spawn;
+    const spawn = async (argv: string[], options: _ProcessSpawnOptions = {}) => {
+      // The harness worker runs the session subprocess module; a bot runs from its file.
+      if (argv.some((arg) => /_session_subprocess\.[jt]s$/.test(arg))) {
+        const config = JSON.parse(fs.readFileSync(argv[argv.length - 1]!, "utf8")) as Dict;
+        return new FakeWorker(config, this) as unknown as _Process;
+      }
+      const bot = this.realBots ? await original.call(_Process, argv, options) : new FakeBot();
+      this.bots.push(bot);
+      return bot as _Process;
+    };
+    (_Process as any).spawn = spawn;
+    try {
+      await body();
+    } finally {
+      (_Process as any).spawn = original;
+    }
+  }
+
+  async beforeResult(): Promise<void> {
+    await sleep(this.hold);
+    if (this.waitForBots) {
+      await Promise.all(this.bots.map((bot) => bot.wait()));
+    }
+  }
 }
 
 describe("TestEvalManifestLoad", () => {
@@ -293,6 +403,7 @@ describe("TestBotConcurrency", () => {
 
   beforeEach(() => {
     logsDir = tempDir();
+    fs.writeFileSync(path.join(logsDir, "s.yaml"), "name: s\n");
   });
 
   afterEach(() => {
@@ -300,35 +411,53 @@ describe("TestBotConcurrency", () => {
   });
 
   function makeSuite(runs: EvalRun[], concurrency: number, repeat = 1): EvalSuite {
+    for (const run of runs) {
+      expect(run.botPath).not.toBeNull();
+      fs.writeFileSync(run.botPath!, "");
+    }
     return new EvalSuite(manifestOf(runs, concurrency, { repeat }));
   }
 
-  /** Stand in for the bot and the harness, recording the most runs held at once per `key` (the bot) and in all. */
+  async function runSuite(suite: EvalSuite, hold = 0.05): Promise<void> {
+    await new SuiteProcesses({ hold }).patched(async () => {
+      await suite.run(logsDir);
+    });
+  }
+
+  /** Record the most runs going at once per `key` (the bot) and in all. */
   function countOverlap(
     suite: EvalSuite,
-    hold = 0.05,
     key: (run: EvalRun) => string | number = (run) => run.bot,
   ): Map<string | number, number> {
     const active = new Map<string | number, number>();
     const peak = new Map<string | number, number>([["total", 0]]);
 
-    const s = suite as any;
-    s._spawnBot = async (run: EvalRun) => {
+    suite.eventHandler("on_update", async (_suite: unknown, run: EvalRun) => {
       const k = key(run);
-      active.set(k, (active.get(k) ?? 0) + 1);
-      peak.set(k, Math.max(peak.get(k) ?? 0, active.get(k)!));
-      const total = [...active.values()].reduce((a, b) => a + b, 0);
-      peak.set("total", Math.max(peak.get("total")!, total));
-      await sleep(hold);
-      active.set(k, active.get(k)! - 1);
-      return null;
-    };
-    s._runHarness = async () => null;
-    s._finish = async (run: EvalRun) => {
-      run.status = "done";
-    };
-    s._missingFile = () => null;
+      if (run.status === "running") {
+        active.set(k, (active.get(k) ?? 0) + 1);
+        peak.set(k, Math.max(peak.get(k) ?? 0, active.get(k)!));
+        const total = [...active.values()].reduce((a, b) => a + b, 0);
+        peak.set("total", Math.max(peak.get("total")!, total));
+      } else if (run.status === "done") {
+        active.set(k, active.get(k)! - 1);
+      }
+    });
+
     return peak;
+  }
+
+  /** Record each run as it starts, as `describe` gives it. */
+  function recordStarts<T>(suite: EvalSuite, describeRun: (run: EvalRun) => T): T[] {
+    const started: T[] = [];
+
+    suite.eventHandler("on_update", async (_suite: unknown, run: EvalRun) => {
+      if (run.status === "running") {
+        started.push(describeRun(run));
+      }
+    });
+
+    return started;
   }
 
   function makeRuns(bots: Record<string, number>, caps: Record<string, number> = {}): EvalRun[] {
@@ -350,12 +479,31 @@ describe("TestBotConcurrency", () => {
     return runs;
   }
 
+  function entryRun(
+    label: string,
+    scenario: string,
+    entry: number,
+    attempt = 1,
+    concurrency: number | null = null,
+  ): EvalRun {
+    return new EvalRun({
+      bot: "bot.py",
+      name: label,
+      scenario,
+      botPath: path.join(logsDir, "bot.py"),
+      scenarioPath: path.join(logsDir, "s.yaml"),
+      entry,
+      attempt,
+      concurrency,
+    });
+  }
+
   test("test_one_entry_fills_every_slot", async () => {
     const runs = makeRuns({ "a.py": 10 });
     const suite = makeSuite(runs, 4);
     const peak = countOverlap(suite);
 
-    await suite.run(logsDir);
+    await runSuite(suite);
 
     expect(peak.get("a.py")).toEqual(4);
     expect(runs.map((r) => r.status)).toEqual(Array(10).fill("done"));
@@ -366,11 +514,32 @@ describe("TestBotConcurrency", () => {
     const suite = makeSuite(runs, 4);
     const peak = countOverlap(suite);
 
-    await suite.run(logsDir);
+    await runSuite(suite);
 
     expect(peak.get("capped.py")).toEqual(1);
     expect(peak.get("total")).toEqual(4);
     expect(runs.map((r) => r.status)).toEqual(Array(6).fill("done"));
+  });
+
+  test("test_each_entry_has_its_own_cap_and_none_without_one", async () => {
+    const runs: EvalRun[] = [];
+    (
+      [
+        ["a", 3],
+        ["b", 2],
+        ["c", null],
+      ] as const
+    ).forEach(([label, cap], entry) => {
+      for (let i = 0; i < 5; i++) {
+        runs.push(entryRun(label, `s${i}`, entry, 1, cap));
+      }
+    });
+    const suite = makeSuite(runs, 15);
+    const peak = countOverlap(suite, (run) => run.entry);
+
+    await runSuite(suite);
+
+    expect([peak.get(0), peak.get(1), peak.get(2)]).toEqual([3, 2, 5]);
   });
 
   test("test_an_entry_cap_holds_across_attempts", async () => {
@@ -393,7 +562,7 @@ describe("TestBotConcurrency", () => {
     const suite = makeSuite(runs, 2, 3);
     const peak = countOverlap(suite);
 
-    await suite.run(logsDir);
+    await runSuite(suite);
 
     expect(peak.get("capped.py")).toEqual(1);
     expect(peak.get("total")).toEqual(2);
@@ -417,9 +586,9 @@ describe("TestBotConcurrency", () => {
       }
     }
     const suite = makeSuite(runs, 4);
-    const peak = countOverlap(suite, 0.05, (run) => run.entry);
+    const peak = countOverlap(suite, (run) => run.entry);
 
-    await suite.run(logsDir);
+    await runSuite(suite);
 
     expect(peak.get(0)).toEqual(1);
     expect(peak.get(1)).toEqual(3);
@@ -449,20 +618,9 @@ describe("TestBotConcurrency", () => {
         }),
     );
     const suite = makeSuite(runs, 1);
-    const started: [string, string][] = [];
+    const started = recordStarts(suite, (run): [string, string] => [run.bot, run.scenario]);
 
-    const s = suite as any;
-    s._spawnBot = async (run: EvalRun) => {
-      started.push([run.bot, run.scenario]);
-      return null;
-    };
-    s._runHarness = async () => null;
-    s._finish = async (run: EvalRun) => {
-      run.status = "done";
-    };
-    s._missingFile = () => null;
-
-    await suite.run(logsDir);
+    await runSuite(suite, 0);
 
     // One at a time, each entry's scenarios run together, in manifest
     // order, and a bot's second entry waits for its place.
@@ -476,33 +634,109 @@ describe("TestBotConcurrency", () => {
       ["a.py", "s4"],
     ]);
   });
+
+  test("test_a_labels_second_entry_keeps_its_manifest_place", async () => {
+    const runs = [
+      entryRun("a", "s1", 0),
+      entryRun("a", "s2", 0),
+      entryRun("b", "s1", 1),
+      entryRun("a", "s3", 2),
+      entryRun("c", "s1", 3),
+    ];
+    const suite = makeSuite(runs, 1);
+    const started = recordStarts(suite, (run): [string, string] => [run.label, run.scenario]);
+
+    await runSuite(suite, 0);
+
+    expect(started).toEqual([
+      ["a", "s1"],
+      ["a", "s2"],
+      ["b", "s1"],
+      ["a", "s3"],
+      ["c", "s1"],
+    ]);
+  });
+
+  test("test_attempts_run_attempt_major", async () => {
+    const runs = [
+      entryRun("a", "s1", 0, 1),
+      entryRun("a", "s2", 0, 1),
+      entryRun("b", "s1", 1, 1),
+      entryRun("a", "s1", 0, 2),
+      entryRun("a", "s2", 0, 2),
+      entryRun("b", "s1", 1, 2),
+    ];
+    // Given entry-major, the suite still takes every first attempt first.
+    runs.sort((a, b) => a.entry - b.entry);
+    const suite = makeSuite(runs, 1, 2);
+    const started = recordStarts(suite, (run): [string, string, number] => [
+      run.label,
+      run.scenario,
+      run.attempt,
+    ]);
+
+    await runSuite(suite, 0);
+
+    expect(started).toEqual([
+      ["a", "s1", 1],
+      ["a", "s2", 1],
+      ["b", "s1", 1],
+      ["a", "s1", 2],
+      ["a", "s2", 2],
+      ["b", "s1", 2],
+    ]);
+  });
 });
 
 describe("TestRunFiles", () => {
-  test("test_prefix_carries_the_bot_and_the_name_when_the_entry_has_one", () => {
-    const logs = "/logs";
-    const run = new EvalRun({ bot: "turns/bot.py", scenario: "scripted/turn", scenarioPath: "x" });
-    expect(_RunFiles.forRun(run, logs, null).prefix).toEqual("turns_bot.py__scripted__turn");
-    const named = new EvalRun({
-      bot: "turns/bot.py",
-      name: "groq/llama",
-      scenario: "scripted/turn",
-      scenarioPath: "x",
-    });
-    expect(_RunFiles.forRun(named, logs, null).prefix).toEqual(
-      "turns_bot.py__groq_llama__scripted__turn",
-    );
-    const repeated = new EvalRun({
-      bot: "turns/bot.py",
-      name: "groq/llama",
-      scenario: "turn",
-      scenarioPath: "x",
-      attempts: 2,
-      attempt: 2,
-    });
-    expect(_RunFiles.forRun(repeated, logs, null).prefix).toEqual(
-      "turns_bot.py__groq_llama__turn__002",
-    );
+  test("test_prefix_carries_the_bot_and_the_name_when_the_entry_has_one", async () => {
+    const base = tempDir();
+    try {
+      fs.writeFileSync(path.join(base, "bot.py"), "");
+      fs.writeFileSync(path.join(base, "s.yaml"), "");
+
+      const run = (options: Partial<ConstructorParameters<typeof EvalRun>[0]>) =>
+        new EvalRun({
+          bot: "turns/bot.py",
+          scenario: "",
+          botPath: path.join(base, "bot.py"),
+          scenarioPath: path.join(base, "s.yaml"),
+          ...options,
+        });
+
+      const suite = new EvalSuite(
+        manifestOf(
+          [
+            run({ scenario: "scripted/turn" }),
+            run({ name: "groq/llama", scenario: "scripted/turn" }),
+            run({ name: "groq/llama", scenario: "turn", attempts: 2, attempt: 2 }),
+          ],
+          1,
+        ),
+      );
+      await new SuiteProcesses().patched(async () => {
+        await suite.run(path.join(base, "logs"), {
+          resultsPath: path.join(base, "results.jsonl"),
+        });
+      });
+      const lines = fs
+        .readFileSync(path.join(base, "results.jsonl"), "utf8")
+        .split("\n")
+        .filter((line) => line);
+      const logs = new Set(
+        lines.map((line) => path.basename((pyJsonLoads(line) as any).artifacts.log)),
+      );
+
+      expect(logs).toEqual(
+        new Set([
+          "turns_bot.py__scripted__turn.log",
+          "turns_bot.py__groq_llama__scripted__turn.log",
+          "turns_bot.py__groq_llama__turn__002.log",
+        ]),
+      );
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
 });
 
@@ -514,6 +748,7 @@ describe("TestSpawnWithRunnerBody", () => {
   beforeEach(() => {
     base = tempDir();
     fs.mkdirSync(path.join(base, "bodies"));
+    fs.writeFileSync(path.join(base, "x.yaml"), "");
     // The "bot" records its argv and working directory, then exits.
     // DIVERGENCE: a JS bot run by the current runtime, where upstream's is a Python script.
     bot = path.join(base, "bot.js");
@@ -527,15 +762,17 @@ describe("TestSpawnWithRunnerBody", () => {
     fs.rmSync(base, { recursive: true, force: true });
   });
 
+  /** What the bot saw when the suite spawned it for `run`. */
   async function spawn(run: EvalRun): Promise<{ argv: string[]; cwd: string }> {
     const suite = new EvalSuite(
       manifestOf([run], 1, { spawn: "{python} {bot} --port {port}", python: process.execPath }),
     );
-    const files = _RunFiles.forRun(run, path.join(base, "logs"), null);
-    fs.mkdirSync(path.dirname(files.log), { recursive: true });
-    const proc = (await suite._spawnBot(run, 7900, files))!;
-    await proc.wait();
-    return JSON.parse(fs.readFileSync(files.log, "utf8"));
+    const results = path.join(base, "results.jsonl");
+    await new SuiteProcesses({ realBots: true, waitForBots: true }).patched(async () => {
+      await suite.run(path.join(base, "logs"), { resultsPath: results });
+    });
+    const log = (pyJsonLoads(fs.readFileSync(results, "utf8")) as any).artifacts.log as string;
+    return JSON.parse(fs.readFileSync(log, "utf8"));
   }
 
   test("test_inline_body_is_written_for_the_bot", async () => {
@@ -574,23 +811,48 @@ describe("TestSpawnWithRunnerBody", () => {
 
 // A run's bot is terminated as soon as the run ends: its dev runner outlives the session.
 describe("TestStopBot", () => {
+  let base: string;
+
+  beforeEach(() => {
+    base = tempDir();
+    fs.writeFileSync(path.join(base, "x.yaml"), "");
+  });
+
+  afterEach(() => {
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+
+  /** Run a scenario against a bot running `botCode`; return the bot's process. */
+  async function runScenario(botCode: string, waitForBots: boolean): Promise<FakeBot | _Process> {
+    // DIVERGENCE: a JS bot run by the current runtime, where upstream's is a Python script.
+    const botPath = path.join(base, "bot.js");
+    fs.writeFileSync(botPath, botCode);
+    const run = new EvalRun({
+      bot: "bot.js",
+      scenario: "x",
+      scenarioPath: path.join(base, "x.yaml"),
+      botPath,
+    });
+    const processes = new SuiteProcesses({ realBots: true, waitForBots });
+    await processes.patched(async () => {
+      await new EvalSuite(manifestOf([run], 1)).run(path.join(base, "logs"));
+    });
+    return processes.bots[0]!;
+  }
+
   test("test_running_bot_is_terminated_promptly", async () => {
-    const proc = await _Process.spawn([process.execPath, "-e", "setTimeout(() => {}, 60000)"]);
     const started = monotonic();
 
-    await EvalSuite._stopBot(proc);
+    const bot = await runScenario("setTimeout(() => {}, 60000);\n", false);
 
-    expect(proc.returncode).not.toBeNull();
+    expect(bot.returncode).not.toBeNull();
     expect(monotonic() - started).toBeLessThan(5);
   });
 
   test("test_exited_bot_is_left_alone", async () => {
-    const proc = await _Process.spawn([process.execPath, "-e", "0"]);
-    await proc.wait();
+    const bot = await runScenario("0;\n", true);
 
-    await EvalSuite._stopBot(proc);
-
-    expect(proc.returncode).toEqual(0);
+    expect(bot.returncode).toEqual(0);
   });
 });
 
@@ -654,6 +916,15 @@ describe("TestManifestSimulations", () => {
     expect(m.runs.map((r) => r.attempt)).toEqual([1, 1, 1, 2, 3]);
   });
 
+  test("test_a_rubric_entry_has_no_run", async () => {
+    fs.writeFileSync(
+      path.join(base, "scenarios", "mixed.yaml"),
+      `${SCRIPT("mixed")}  - name: production\n    success: it got done\n`,
+    );
+    const m = await manifest("suite:\n  - bot: bot.py\n    scenarios: [mixed]\n");
+    expect(m.runs.map((r) => r.scenario)).toEqual(["mixed/mixed"]);
+  });
+
   test("test_repeat_overrides_a_simulations_runs", async () => {
     const m = await manifest("suite:\n  - bot: bot.py\n    scenarios: [book]\n", { repeat: 2 });
     expect(m.runs.map((r) => r.attempt)).toEqual([1, 2]);
@@ -693,6 +964,12 @@ describe("TestManifestSimulations", () => {
     expect(m.runs[0]!.scenario).toEqual("nope");
     expect(m.runs[0]!.kind).toEqual("script");
     expect(m.runs[0]!.attempts).toEqual(1);
+  });
+
+  test("test_a_scenario_that_is_not_valid_yaml_still_gets_a_run", async () => {
+    fs.writeFileSync(path.join(base, "scenarios", "broken.yaml"), "name: broken\nscenarios: [\n");
+    const m = await manifest("suite:\n  - bot: bot.py\n    scenarios: [broken]\n");
+    expect(m.runs.map((r) => r.scenario)).toEqual(["broken"]);
   });
 
   // Each scenario runs under its own name and as its own kind.
@@ -797,6 +1074,34 @@ describe("TestManifestSimulations", () => {
   test.skip("test_a_flat_file_still_loads_and_warns", () => {});
 });
 
+/** Run `runs` with their workers writing back `results`; return the results.jsonl records. */
+async function runWithResults(
+  base: string,
+  runs: EvalRun[],
+  results: Record<string, Dict>,
+): Promise<any[]> {
+  for (const run of runs) {
+    expect(run.botPath).not.toBeNull();
+    fs.writeFileSync(run.botPath!, "");
+    fs.writeFileSync(run.scenarioPath, "");
+  }
+  await new SuiteProcesses({ results }).patched(async () => {
+    await new EvalSuite(manifestOf(runs, 1)).run(base, {
+      resultsPath: path.join(base, "results.jsonl"),
+    });
+  });
+  return fs
+    .readFileSync(path.join(base, "results.jsonl"), "utf8")
+    .split("\n")
+    .filter((line) => line)
+    .map((line) => pyJsonLoads(line) as any);
+}
+
+/** A result as the harness worker writes it back. */
+function workerJson(result: EvalScriptResult | EvalSimulationResult): Dict {
+  return pyJsonLoads(pyJsonDumps(_resultToDict(result))) as Dict;
+}
+
 describe("TestScenarioRecords", () => {
   function result(): EvalScriptResult {
     return new EvalScriptResult({
@@ -825,28 +1130,37 @@ describe("TestScenarioRecords", () => {
         }),
       ],
       durationMs: 60,
+      botMetrics: [{ at: 1.2, data: { ttfb: [{ processor: "STT#0", value: 0.31 }] } }],
     });
   }
 
-  test("test_result_roundtrips_through_the_worker_json", () => {
+  function makeRun(base: string, options: { name?: string } = {}): EvalRun {
+    return new EvalRun({
+      bot: "voice/x.py",
+      scenario: "greet",
+      scenarioPath: path.join(base, "greet.yaml"),
+      botPath: path.join(base, "x.py"),
+      ...options,
+    });
+  }
+
+  test("test_result_roundtrips_through_the_worker_json", async () => {
     const r = result();
-    const rebuilt = _resultFromDict(pyJsonLoads(pyJsonDumps(_resultToDict(r))) as any);
-    expect(rebuilt).toEqual(r);
+    const base = tempDir();
+    try {
+      const run = makeRun(base);
+      await runWithResults(base, [run], { greet: workerJson(r) });
+      expect(run.result).toEqual(r);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
 
   test("test_results_jsonl_record_keeps_what_each_expectation_matched", async () => {
     const base = tempDir();
     try {
-      const run = new EvalRun({
-        bot: "voice/x.py",
-        name: "openai/gpt-4o-mini",
-        scenario: "greet",
-        scenarioPath: path.join(base, "greet.yaml"),
-        status: "done",
-        result: result(),
-      });
-      await _appendResult(path.join(base, "results.jsonl"), run, "voice_x.py__greet", base, null);
-      const record = pyJsonLoads(fs.readFileSync(path.join(base, "results.jsonl"), "utf8")) as any;
+      const run = makeRun(base, { name: "openai/gpt-4o-mini" });
+      const [record] = await runWithResults(base, [run], { greet: workerJson(result()) });
       expect(record.passed).toBe(true);
       expect([record.bot, record.name]).toEqual(["voice/x.py", "openai/gpt-4o-mini"]);
       expect(record.turns[0].expectations).toEqual([
@@ -858,10 +1172,40 @@ describe("TestScenarioRecords", () => {
       fs.rmSync(base, { recursive: true, force: true });
     }
   });
+
+  test("test_results_jsonl_record_keeps_the_bot_metrics_of_a_passed_run", async () => {
+    const base = tempDir();
+    try {
+      const [record] = await runWithResults(base, [makeRun(base)], {
+        greet: workerJson(result()),
+      });
+      expect(record.passed).toBe(true);
+      expect(record.bot_metrics).toEqual([
+        { at: 1.2, data: { ttfb: [{ processor: "STT#0", value: 0.31 }] } },
+      ]);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
 });
 
+function simulationRun(
+  base: string,
+  scenario = "book",
+  options: { attempts?: number; attempt?: number } = {},
+): EvalRun {
+  return new EvalRun({
+    bot: "flows/x.py",
+    scenario,
+    scenarioPath: path.join(base, "book.yaml"),
+    botPath: path.join(base, "x.py"),
+    kind: EvalKind.SIMULATION,
+    ...options,
+  });
+}
+
 describe("TestSimulationRecords", () => {
-  test("test_result_roundtrips_through_the_worker_json", () => {
+  test("test_result_roundtrips_through_the_worker_json", async () => {
     const result = new EvalSimulationResult({
       simulationName: "book",
       succeeded: true,
@@ -899,50 +1243,73 @@ describe("TestSimulationRecords", () => {
       confidence: 0.8,
       probabilities: { yes: 0.8, no: 0.2 },
       success: "the bot booked a table",
+      botMetrics: [{ at: 0.5, data: { tokens: [{ prompt_tokens: 12 }] } }],
     });
-    const rebuilt = _simulationResultFromDict(
-      pyJsonLoads(pyJsonDumps(_resultToDict(result))) as any,
+    const base = tempDir();
+    try {
+      const run = simulationRun(base);
+      await runWithResults(base, [run], { book: workerJson(result) });
+      expect(run.result).toEqual(result);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test("test_a_failed_runs_kind_is_saved_and_read_back", async () => {
+    const result = new EvalSimulationResult({
+      simulationName: "book",
+      succeeded: false,
+      reason: "server rejected WebSocket connection: HTTP 403",
+      error: "server rejected WebSocket connection: HTTP 403",
+      failureKind: "connect_failed",
+    });
+    const saved = workerJson(result);
+    // A saved result without the field reads back without a kind.
+    const withoutKind = Object.fromEntries(
+      Object.entries(saved).filter(([k]) => k !== "failure_kind"),
     );
-    expect(rebuilt).toEqual(result);
+    const base = tempDir();
+    try {
+      const run = simulationRun(base);
+      const oldRun = simulationRun(base, "old");
+      const records = await runWithResults(base, [run, oldRun], {
+        book: saved,
+        old: withoutKind,
+      });
+      expect(run.result).toBeInstanceOf(EvalSimulationResult);
+      expect(oldRun.result).toBeInstanceOf(EvalSimulationResult);
+      expect((run.result as EvalSimulationResult).failureKind).toEqual("connect_failed");
+      expect((oldRun.result as EvalSimulationResult).failureKind).toBeNull();
+      const byScenario = new Map(records.map((record) => [record.scenario, record]));
+      expect(byScenario.get("book").failure_kind).toEqual("connect_failed");
+      expect(byScenario.get("old").failure_kind).toBeNull();
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
 
   test("test_results_jsonl_record_for_a_simulation_run", async () => {
+    const result = new EvalSimulationResult({
+      simulationName: "book",
+      succeeded: false,
+      reason: "no table",
+      turns: 3,
+      endedBy: "bot",
+      eventsSeen: [{ type: "llm_started" }],
+      botMetrics: [{ at: 0.5, data: { tokens: [{ prompt_tokens: 12 }] } }],
+      success: "the bot booked a table",
+      metrics: [
+        new EvalSimulationMetricScore({
+          name: "politeness",
+          score: 1.0,
+          criterion: "stays polite",
+        }),
+      ],
+    });
     const base = tempDir();
     try {
-      const run = new EvalRun({
-        bot: "flows/x.py",
-        scenario: "book",
-        scenarioPath: path.join(base, "book.yaml"),
-        kind: EvalKind.SIMULATION,
-        attempts: 3,
-        attempt: 2,
-        status: "done",
-        durationMs: 1234,
-        result: new EvalSimulationResult({
-          simulationName: "book",
-          succeeded: false,
-          reason: "no table",
-          turns: 3,
-          endedBy: "bot",
-          eventsSeen: [{ type: "llm_started" }],
-          success: "the bot booked a table",
-          metrics: [
-            new EvalSimulationMetricScore({
-              name: "politeness",
-              score: 1.0,
-              criterion: "stays polite",
-            }),
-          ],
-        }),
-      });
-      await _appendResult(
-        path.join(base, "results.jsonl"),
-        run,
-        "flows_x.py__book__002",
-        base,
-        null,
-      );
-      const record = pyJsonLoads(fs.readFileSync(path.join(base, "results.jsonl"), "utf8")) as any;
+      const run = simulationRun(base, "book", { attempts: 3, attempt: 2 });
+      const [record] = await runWithResults(base, [run], { book: workerJson(result) });
       expect(record.scenario).toEqual("book");
       expect(record.name).toEqual("flows/x.py");
       expect(record.kind).toEqual("simulation");
@@ -953,6 +1320,7 @@ describe("TestSimulationRecords", () => {
       expect(record.reason).toEqual("no table");
       expect(record.success).toEqual("the bot booked a table");
       expect(record.metrics[0].criterion).toEqual("stays polite");
+      expect(record.bot_metrics).toEqual([{ at: 0.5, data: { tokens: [{ prompt_tokens: 12 }] } }]);
       expect(record.events_seen).toEqual([{ type: "llm_started" }]);
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
@@ -967,106 +1335,20 @@ describe("TestSimulationConversationFile", () => {
       { role: "tool_call", name: "book", arguments: { time: "6" }, cancelled: false },
       { role: "assistant", content: "Booked." },
     ];
+    const result = new EvalSimulationResult({
+      simulationName: "book",
+      succeeded: true,
+      conversation,
+    });
     const base = tempDir();
     try {
-      const run = new EvalRun({
-        bot: "flows/x.py",
-        scenario: "book",
-        scenarioPath: path.join(base, "book.yaml"),
-        kind: EvalKind.SIMULATION,
-        result: new EvalSimulationResult({
-          simulationName: "book",
-          succeeded: true,
-          conversation,
-        }),
-      });
-      const suite = new EvalSuite(manifestOf([run], 1));
-      const files = _RunFiles.forRun(run, base, null);
-      await suite._finish(run, files, null, null, path.join(base, "results.jsonl"), base, null);
-      expect(JSON.parse(fs.readFileSync(files.conversation, "utf8"))).toEqual(conversation);
-      const record = pyJsonLoads(fs.readFileSync(path.join(base, "results.jsonl"), "utf8")) as any;
-      expect(record.artifacts.conversation).toEqual(files.conversation);
+      const run = simulationRun(base);
+      const [record] = await runWithResults(base, [run], { book: workerJson(result) });
+      const conversationPath = record.artifacts.conversation as string;
+      expect(path.dirname(conversationPath)).toEqual(base);
+      expect(JSON.parse(fs.readFileSync(conversationPath, "utf8"))).toEqual(conversation);
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }
-  });
-});
-
-// Each entry gets its own queue, in manifest order, with its cap.
-describe("TestEntryQueues", () => {
-  function run(
-    label: string,
-    scenario: string,
-    entry: number,
-    attempt = 1,
-    concurrency: number | null = null,
-  ): EvalRun {
-    return new EvalRun({
-      bot: "bot.py",
-      name: label,
-      scenario,
-      loaded: null,
-      botPath: "bot.py",
-      scenarioPath: `${scenario}.yaml`,
-      entry,
-      attempt,
-      concurrency,
-    });
-  }
-
-  test("test_one_queue_per_entry_in_manifest_order", () => {
-    const runs = [
-      run("a", "s1", 0),
-      run("a", "s2", 0),
-      run("b", "s1", 1),
-      run("a", "s3", 2),
-      run("c", "s1", 3),
-    ];
-    const queues = EvalSuite._entryQueues(runs);
-    // A label's second entry is a queue of its own, in its manifest place.
-    expect(queues.map(([, , q]) => q.map((r) => [r.label, r.scenario]))).toEqual([
-      [
-        ["a", "s1"],
-        ["a", "s2"],
-      ],
-      [["b", "s1"]],
-      [["a", "s3"]],
-      [["c", "s1"]],
-    ]);
-    expect(queues.map(([entry, cap]) => [entry, cap])).toEqual([
-      [0, null],
-      [1, null],
-      [2, null],
-      [3, null],
-    ]);
-  });
-
-  test("test_attempts_form_their_own_queues_attempt_major", () => {
-    const runs = [
-      run("a", "s1", 0, 1),
-      run("a", "s2", 0, 1),
-      run("b", "s1", 1, 1),
-      run("a", "s1", 0, 2),
-      run("a", "s2", 0, 2),
-      run("b", "s1", 1, 2),
-    ];
-    const queues = EvalSuite._entryQueues(runs);
-    expect(queues.map(([, , q]) => q.map((r) => [r.label, r.scenario, r.attempt]))).toEqual([
-      [
-        ["a", "s1", 1],
-        ["a", "s2", 1],
-      ],
-      [["b", "s1", 1]],
-      [
-        ["a", "s1", 2],
-        ["a", "s2", 2],
-      ],
-      [["b", "s1", 2]],
-    ]);
-  });
-
-  test("test_each_entry_has_its_own_cap_and_none_without_one", () => {
-    const runs = [run("a", "s1", 0, 1, 3), run("a", "s2", 1, 1, 2), run("b", "s1", 2)];
-    expect(EvalSuite._entryQueues(runs).map(([, cap]) => cap)).toEqual([3, 2, null]);
   });
 });

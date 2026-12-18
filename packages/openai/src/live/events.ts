@@ -26,6 +26,7 @@
  * - Models with `extra="allow"` keep unknown wire keys in `modelExtra`.
  */
 
+import { rethrowIfCancelled } from "@pipedog/asyncio";
 import { pyJsonLoads } from "@pipedog/core/utils/py_json";
 
 type Dict = Record<string, any>;
@@ -574,6 +575,8 @@ export interface SessionConfigOptions {
   input?: (InputItem | InputItemOptions)[] | null;
   /** Whether the server keeps the session for 30 days. Startup-only. */
   store?: boolean | null;
+  /** Stable identifier for the end user the session serves. */
+  safetyIdentifier?: string | null;
 }
 
 /**
@@ -590,6 +593,8 @@ export interface SessionConfigOptions {
  * - `store`: whether the server keeps the session for 30 days, as a
  *   downloadable recording and as a source for a fork. Startup-only; the
  *   server default is false.
+ * - `safetyIdentifier`: stable identifier for the end user the session
+ *   serves, used by OpenAI for safety monitoring and abuse detection.
  */
 export class SessionConfig extends LiveModel {
   static override readonly fields: FieldSpecs = {
@@ -599,6 +604,7 @@ export class SessionConfig extends LiveModel {
     delegation: field(delegationParser, () => null),
     input: field(P.optional(P.list(P.model(() => InputItem))), () => null),
     store: field(P.optional(P.bool()), () => null),
+    safetyIdentifier: field(P.optional(P.str()), () => null),
   };
   declare model: string;
   declare instructions: string | null;
@@ -606,6 +612,7 @@ export class SessionConfig extends LiveModel {
   declare delegation: DelegationConfig | null;
   declare input: InputItem[] | null;
   declare store: boolean | null;
+  declare safetyIdentifier: string | null;
 
   constructor(options: SessionConfigOptions) {
     super(options);
@@ -1419,6 +1426,7 @@ export function parseServerEvent(message: string | Uint8Array): ServerEvent {
   try {
     data = pyJsonLoads(text);
   } catch (e) {
+    rethrowIfCancelled(e);
     throw new Error(`Invalid server event JSON: ${e instanceof Error ? e.message : String(e)}`, {
       cause: e,
     });
@@ -1434,6 +1442,7 @@ export function parseServerEvent(message: string | Uint8Array): ServerEvent {
   try {
     return model.modelValidate(data);
   } catch (e) {
+    rethrowIfCancelled(e);
     throw new Error(
       `Invalid ${eventType} server event: ${e instanceof Error ? e.message : String(e)}`,
       { cause: e },

@@ -29,7 +29,6 @@ import {
   VADUserTurnStartStrategy,
 } from "../src/turns/user_start/index.ts";
 import {
-  _WakeState,
   WakePhraseUserTurnStartStrategy,
   type WakePhraseUserTurnStartStrategyOptions,
 } from "../src/turns/user_start/wake_phrase_user_turn_start_strategy.ts";
@@ -89,7 +88,7 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
       new TranscriptionFrame({ text: "hey pipecat", userId: "user1", timestamp: "" }),
     );
     expect(result).toBeUndefined();
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     await strategy.cleanup();
   });
@@ -103,7 +102,7 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
       new InterimTranscriptionFrame({ text: "hey pipecat", userId: "user1", timestamp: "" }),
     );
     expect(result).toBeUndefined();
-    expect(strategy.state).toEqual(_WakeState.IDLE);
+    expect(strategy.state).toEqual("idle");
 
     await strategy.cleanup();
   });
@@ -116,9 +115,26 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
       new TranscriptionFrame({ text: "hello world", userId: "user1", timestamp: "" }),
     );
     expect(result).toBeUndefined();
-    expect(strategy.state).toEqual(_WakeState.IDLE);
+    expect(strategy.state).toEqual("idle");
 
     await strategy.cleanup();
+  });
+
+  test("test_blank_wake_phrases_do_not_start_a_turn", async () => {
+    for (const phrase of ["", " \t", "!!!"]) {
+      const strategy = createStrategy({ phrases: [phrase] });
+      await setupStrategy(strategy);
+      try {
+        const result = await strategy.processFrame(
+          new TranscriptionFrame({ text: "hello world", userId: "user1", timestamp: "" }),
+        );
+
+        expect(result).toBeUndefined();
+        expect(strategy.state).toEqual("idle");
+      } finally {
+        await strategy.cleanup();
+      }
+    }
   });
 
   test("test_non_matching_text_resets_aggregation", async () => {
@@ -146,7 +162,7 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
 
     const result = await strategy.processFrame(new VADUserStartedSpeakingFrame());
     expect(result).toBeUndefined();
-    expect(strategy.state).toEqual(_WakeState.IDLE);
+    expect(strategy.state).toEqual("idle");
 
     await strategy.cleanup();
   });
@@ -159,7 +175,7 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
     await strategy.processFrame(
       new TranscriptionFrame({ text: "hey pipecat", userId: "user1", timestamp: "" }),
     );
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     // Subsequent frames should return CONTINUE.
     let result = await strategy.processFrame(new VADUserStartedSpeakingFrame());
@@ -181,13 +197,13 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
       new TranscriptionFrame({ text: "hey", userId: "user1", timestamp: "" }),
     );
     expect(result).toBeUndefined();
-    expect(strategy.state).toEqual(_WakeState.IDLE);
+    expect(strategy.state).toEqual("idle");
 
     result = await strategy.processFrame(
       new TranscriptionFrame({ text: "pipecat", userId: "user1", timestamp: "" }),
     );
     expect(result).toBeUndefined();
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     await strategy.cleanup();
   });
@@ -200,7 +216,7 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
       new TranscriptionFrame({ text: "ok computer", userId: "user1", timestamp: "" }),
     );
     expect(result).toBeUndefined();
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     await strategy.cleanup();
   });
@@ -214,9 +230,30 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
       new TranscriptionFrame({ text: "Hey, Pipecat!", userId: "user1", timestamp: "" }),
     );
     expect(result).toBeUndefined();
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     await strategy.cleanup();
+  });
+
+  test("test_phrase_with_punctuation_matches", async () => {
+    // A phrase written with punctuation matches the transcript with or without it.
+    for (const [phrase, text] of [
+      ["let's talk", "Let's talk."],
+      ["hey wall-e", "Hey Wall-E"],
+      ["hey, pipecat", "Hey, Pipecat!"],
+      ["hey, pipecat", "hey pipecat"],
+    ] as const) {
+      const strategy = createStrategy({ phrases: [phrase] });
+      await setupStrategy(strategy);
+
+      const result = await strategy.processFrame(
+        new TranscriptionFrame({ text, userId: "user1", timestamp: "" }),
+      );
+      expect(result).toBeUndefined();
+      expect(strategy.state).toEqual("awake");
+
+      await strategy.cleanup();
+    }
   });
 
   test("test_turn_start_preserves_inactive_state", async () => {
@@ -226,10 +263,10 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
     await strategy.processFrame(
       new TranscriptionFrame({ text: "hey pipecat", userId: "user1", timestamp: "" }),
     );
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     await strategy.handleUserTurnStarted();
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     await strategy.cleanup();
   });
@@ -242,12 +279,12 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
     await strategy.processFrame(
       new TranscriptionFrame({ text: "hey pipecat", userId: "user1", timestamp: "" }),
     );
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     // Wait for timeout to expire.
     await sleep(0.3);
 
-    expect(strategy.state).toEqual(_WakeState.IDLE);
+    expect(strategy.state).toEqual("idle");
 
     await strategy.cleanup();
   });
@@ -260,27 +297,27 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
     await strategy.processFrame(
       new TranscriptionFrame({ text: "hey pipecat", userId: "user1", timestamp: "" }),
     );
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     // Send activity before timeout.
     await sleep(0.1);
     await strategy.processFrame(new UserSpeakingFrame());
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     // Send more activity.
     await sleep(0.1);
     await strategy.processFrame(new BotSpeakingFrame());
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     // Wait for timeout to expire after last activity.
     await sleep(0.3);
-    expect(strategy.state).toEqual(_WakeState.IDLE);
+    expect(strategy.state).toEqual("idle");
 
     await strategy.cleanup();
   });
 
   test("test_wake_phrase_detected_event", async () => {
-    const strategy = createStrategy();
+    const strategy = createStrategy({ phrases: ["!!!", "Hey, Pipecat!"] });
     await setupStrategy(strategy);
 
     let detectedPhrase: string | null = null;
@@ -295,7 +332,7 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
 
     // Event fires in a background task, give it a moment.
     await sleep(0.05);
-    expect(detectedPhrase as string | null).toEqual("hey pipecat");
+    expect(detectedPhrase as string | null).toEqual("Hey, Pipecat!");
 
     await strategy.cleanup();
   });
@@ -331,12 +368,12 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
       new TranscriptionFrame({ text: "hey pipecat", userId: "user1", timestamp: "" }),
     );
     expect(result).toBeUndefined();
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     // Simulate turn start (the controller notifies all start strategies).
     await strategy.handleUserTurnStarted();
     // State remains INACTIVE so frames continue to flow.
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     // Subsequent frames should pass through (CONTINUE).
     result = await strategy.processFrame(new VADUserStartedSpeakingFrame());
@@ -359,11 +396,11 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
     await strategy.processFrame(
       new TranscriptionFrame({ text: "hey pipecat", userId: "user1", timestamp: "" }),
     );
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     // Wait for keepalive timeout to expire.
     await sleep(0.3);
-    expect(strategy.state).toEqual(_WakeState.IDLE);
+    expect(strategy.state).toEqual("idle");
 
     // Frames should now be blocked again.
     const result = await strategy.processFrame(new VADUserStartedSpeakingFrame());
@@ -381,9 +418,9 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
     await strategy.processFrame(
       new TranscriptionFrame({ text: "hey pipecat", userId: "user1", timestamp: "" }),
     );
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
     await sleep(0.3);
-    expect(strategy.state).toEqual(_WakeState.IDLE);
+    expect(strategy.state).toEqual("idle");
 
     // Without wake phrase, frames are blocked.
     let result = await strategy.processFrame(
@@ -396,7 +433,7 @@ describe("TestWakePhraseUserTurnStartStrategy", () => {
       new TranscriptionFrame({ text: "hey pipecat", userId: "user1", timestamp: "" }),
     );
     expect(result).toBeUndefined();
-    expect(strategy.state).toEqual(_WakeState.AWAKE);
+    expect(strategy.state).toEqual("awake");
 
     await strategy.cleanup();
   });
@@ -491,7 +528,7 @@ describe("TestWakePhraseWithAllStartMode", () => {
 
     await say("what is the weather");
 
-    expect(wake.state).toEqual(_WakeState.IDLE);
+    expect(wake.state).toEqual("idle");
     expect(starts).toEqual(1);
   });
 });

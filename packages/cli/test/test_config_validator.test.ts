@@ -300,7 +300,32 @@ describe("TestCrossFieldConstraints", () => {
       transport: ["twilio"],
       video: "heygen_video",
     });
-    expect(errors.some((e) => e.toLowerCase().includes("web bots"))).toBe(true);
+    expect(errors.some((e) => e.includes("--video needs a transport that carries video"))).toBe(
+      true,
+    );
+  });
+
+  test("test_video_needs_a_video_transport", () => {
+    for (const flag of ["videoInput", "videoOutput"] as const) {
+      const errors = errorsOf({ ...base, transport: ["websocket"], [flag]: true });
+      expect(errors.some((e) => e.includes("needs a transport that carries video"))).toBe(true);
+    }
+    const config = validateAndBuildConfig({
+      ...base,
+      transport: ["smallwebrtc", "websocket"],
+      videoInput: true,
+    });
+    expect(config.videoInput).toBe(true);
+  });
+
+  test("NEW: --min-agents and --sip-mode are rejected, and why", () => {
+    const errors = errorsOf({
+      ...base,
+      transport: ["smallwebrtc"],
+      unsupported: { minAgents: 1, sipMode: "dial-in" },
+    });
+    expect(errors.some((e) => e.includes("--min-agents"))).toBe(true);
+    expect(errors.some((e) => e.includes("--sip-mode"))).toBe(true);
   });
 
   // Krisp (and the Pipecat Cloud deployment it requires) isn't available: see the NEW test below.

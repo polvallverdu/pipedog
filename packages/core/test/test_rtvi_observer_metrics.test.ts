@@ -18,14 +18,24 @@ import {
   TTFBMetricsData,
   TTSUsageMetricsData,
 } from "../src/metrics/metrics.ts";
+import { FramePushed } from "../src/observers/base_observer.ts";
+import { FrameDirection, FrameProcessor } from "../src/processors/frame_processor.ts";
 import { RTVIObserver, RTVIObserverParams } from "../src/processors/frameworks/rtvi/observer.ts";
 
 type SentMessage = { data: Record<string, Record<string, unknown>[]> };
 
-// `_handleMetrics` is protected; tests call it directly, as upstream does.
-function handleMetrics(observer: RTVIObserver, frame: MetricsFrame): Promise<void> {
-  return (observer as unknown as { _handleMetrics(f: MetricsFrame): Promise<void> })._handleMetrics(
-    frame,
+/** Show the observer a frame pushed in the pipeline. */
+async function push(observer: RTVIObserver, frame: MetricsFrame): Promise<void> {
+  const source = new FrameProcessor();
+  await observer.onPushFrame(
+    new FramePushed({
+      source,
+      destination: source,
+      frame,
+      direction: FrameDirection.DOWNSTREAM,
+      timestamp: 0,
+      firstPush: true,
+    }),
   );
 }
 
@@ -46,7 +56,7 @@ describe("TestRTVIObserverMetrics", () => {
     // both must reach RTVI clients.
     const { observer, sent } = newObserver();
 
-    await handleMetrics(
+    await push(
       observer,
       new MetricsFrame({
         data: [
@@ -54,7 +64,7 @@ describe("TestRTVIObserverMetrics", () => {
         ],
       }),
     );
-    await handleMetrics(
+    await push(
       observer,
       new MetricsFrame({
         data: [
@@ -82,7 +92,7 @@ describe("TestRTVIObserverMetrics", () => {
     // carries the nested token-usage value, not the wrapper.
     const { observer, sent } = newObserver();
 
-    await handleMetrics(
+    await push(
       observer,
       new MetricsFrame({
         data: [

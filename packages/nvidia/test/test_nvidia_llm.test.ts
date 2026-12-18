@@ -10,22 +10,24 @@
  * Porting notes:
  * - `patch.object(NvidiaLLMService, "create_client")` → `spyOn` on the
  *   prototype's `createClient`, restored after construction.
- * - `patch.object(FrameProcessor, "metrics_enabled", new_callable=PropertyMock)`
- *   → the getter is redefined on `FrameProcessor.prototype` and restored after.
  * - `pytest.mark.parametrize` → `test.each` with the upstream ids.
  */
 
-import { describe, expect, mock, spyOn, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   type Frame,
+  LLMContextFrame,
+  LLMFullResponseStartFrame,
+  LLMTextFrame,
   LLMThoughtEndFrame,
   LLMThoughtStartFrame,
   LLMThoughtTextFrame,
   MetricsFrame,
 } from "@pipedog/core/frames/frames";
+import { TTFBMetricsData } from "@pipedog/core/metrics/metrics";
+import { PipelineParams } from "@pipedog/core/pipeline/worker";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
-import { FrameProcessor } from "@pipedog/core/processors/frame_processor";
-import { OpenAILLMService } from "@pipedog/openai/llm";
+import { runTest } from "@pipedog/core/tests/utils";
 import { NvidiaLLMService } from "../src/llm.ts";
 
 /** Minimal asynchronous completion stream for service tests. */
@@ -49,6 +51,18 @@ class _FakeStream {
   async close(): Promise<void> {}
 }
 
+/** An OpenAI client that streams the same chunks for every request. */
+class _FakeClient {
+  chat: { completions: { create: (...args: unknown[]) => Promise<_FakeStream> } };
+
+  constructor(chunks: unknown[]) {
+    const create = async (..._args: unknown[]) => new _FakeStream(chunks);
+    this.chat = { completions: { create } };
+  }
+
+  async close(): Promise<void> {}
+}
+
 /** Build an OpenAI-compatible chunk containing NVIDIA reasoning output. */
 function _reasoningChunk(options: { reasoningContent: string | null; content: string | null }) {
   return {
@@ -66,37 +80,41 @@ function _reasoningChunk(options: { reasoningContent: string | null; content: st
   };
 }
 
-/** Create an NVIDIA service with its API client disabled. */
-function _service(): any {
+/** Complete a context against a stream of one chunk and return the response's frames. */
+async function _run(chunk: unknown): Promise<Frame[]> {
   const spy = spyOn(NvidiaLLMService.prototype, "createClient").mockImplementation(
-    () => ({}) as any,
+    () => new _FakeClient([chunk]) as any,
   );
+  let service: NvidiaLLMService;
   try {
-    return new NvidiaLLMService({
+    service = new NvidiaLLMService({
       apiKey: "test-key",
       settings: new NvidiaLLMService.Settings({ model: "test-model" }),
     });
   } finally {
     spy.mockRestore();
   }
+  const context = new LLMContext({ messages: [{ role: "user", content: "Hi" }] });
+  const [downFrames] = await runTest(service, {
+    framesToSend: [new LLMContextFrame({ context })],
+    pipelineParams: new PipelineParams({ enableMetrics: true }),
+  });
+  // The service reports zeroed metrics at start, before the response.
+  const start = downFrames.findIndex((frame) => frame instanceof LLMFullResponseStartFrame);
+  return downFrames.slice(start);
 }
 
-/** Run `fn` with `getChatCompletions` and `metricsEnabled` patched. */
-async function _withPatches(stream: _FakeStream, fn: () => Promise<void>): Promise<void> {
-  const completionsSpy = spyOn(OpenAILLMService.prototype, "getChatCompletions").mockImplementation(
-    (async () => stream) as any,
-  );
-  const descriptor = Object.getOwnPropertyDescriptor(FrameProcessor.prototype, "metricsEnabled")!;
-  Object.defineProperty(FrameProcessor.prototype, "metricsEnabled", {
-    configurable: true,
-    get: () => true,
+function _ttfbIndexes(frames: Frame[]): number[] {
+  const indexes: number[] = [];
+  frames.forEach((frame, index) => {
+    if (
+      frame instanceof MetricsFrame &&
+      frame.data.some((data) => data instanceof TTFBMetricsData)
+    ) {
+      indexes.push(index);
+    }
   });
-  try {
-    await fn();
-  } finally {
-    Object.defineProperty(FrameProcessor.prototype, "metricsEnabled", descriptor);
-    completionsSpy.mockRestore();
-  }
+  return indexes;
 }
 
 describe("test_reasoning_output_reports_ttfb_before_thought_frames", () => {
@@ -107,55 +125,29 @@ describe("test_reasoning_output_reports_ttfb_before_thought_frames", () => {
     "test_reasoning_output_reports_ttfb_before_thought_frames[%s]",
     async (_id, reasoningContent, content) => {
       // Reasoning is observable only after its TTFB metric is reported.
-      const service = _service();
-      const pushed: Frame[] = [];
+      const frames = await _run(_reasoningChunk({ reasoningContent, content }));
 
-      service.pushFrame = async (frame: Frame, ..._args: unknown[]) => {
-        pushed.push(frame);
-      };
-      service._pushLlmText = mock(async (_text: string) => {});
-
-      const stream = new _FakeStream([_reasoningChunk({ reasoningContent, content })]);
-      await _withPatches(stream, async () => {
-        await service._processContext(
-          new LLMContext({ messages: [{ role: "user", content: "Hi" }] }),
-        );
-      });
-
-      const ttfbFrames = pushed.filter((frame) => frame instanceof MetricsFrame);
-      expect(ttfbFrames.length).toEqual(1);
-      expect(pushed[0]).toBeInstanceOf(MetricsFrame);
-      expect(pushed[1]).toBeInstanceOf(LLMThoughtStartFrame);
+      const ttfbIndexes = _ttfbIndexes(frames);
+      const thoughtStart = frames.findIndex((f) => f instanceof LLMThoughtStartFrame);
+      expect(thoughtStart).toBeGreaterThanOrEqual(0);
+      expect(ttfbIndexes.length).toEqual(1);
+      expect(ttfbIndexes[0]!).toBeLessThan(thoughtStart);
     },
   );
 });
 
 test("test_non_reasoning_output_reports_ttfb_without_thought_frames", async () => {
   // A normal response reports TTFB without emitting thought frames.
-  const service = _service();
-  const pushed: Frame[] = [];
+  const frames = await _run(_reasoningChunk({ reasoningContent: null, content: "Answer" }));
 
-  service.pushFrame = async (frame: Frame, ..._args: unknown[]) => {
-    pushed.push(frame);
-  };
-  service._pushLlmText = mock(async (_text: string) => {});
-
-  const stream = new _FakeStream([_reasoningChunk({ reasoningContent: null, content: "Answer" })]);
-  await _withPatches(stream, async () => {
-    await service._processContext(new LLMContext({ messages: [{ role: "user", content: "Hi" }] }));
-  });
-
-  const ttfbFrames = pushed.filter((frame) => frame instanceof MetricsFrame);
-  expect(ttfbFrames.length).toEqual(1);
+  expect(_ttfbIndexes(frames).length).toEqual(1);
   expect(
-    pushed.some(
+    frames.some(
       (frame) =>
         frame instanceof LLMThoughtStartFrame ||
         frame instanceof LLMThoughtTextFrame ||
         frame instanceof LLMThoughtEndFrame,
     ),
   ).toBe(false);
-  // assert_awaited_once_with("Answer")
-  expect(service._pushLlmText).toHaveBeenCalledTimes(1);
-  expect(service._pushLlmText).toHaveBeenCalledWith("Answer");
+  expect(frames.filter((f) => f instanceof LLMTextFrame).map((f) => f.text)).toEqual(["Answer"]);
 });

@@ -8,18 +8,15 @@
 
 import { rethrowIfCancelled } from "@pipedog/asyncio";
 import { KeypadEntry } from "@pipedog/core/audio/dtmf/types";
-import type { BaseAudioResampler } from "@pipedog/core/audio/resamplers/base_audio_resampler";
-import { createStreamResampler } from "@pipedog/core/audio/utils";
 import {
-  AudioRawFrame,
   type Frame,
   InputAudioRawFrame,
   InputDTMFFrame,
   InterruptionFrame,
+  OutputAudioRawFrame,
   OutputTransportMessageFrame,
   OutputTransportMessageUrgentFrame,
 } from "@pipedog/core/frames/frames";
-import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import {
   FrameSerializer,
   FrameSerializerInputParams,
@@ -30,32 +27,26 @@ import {
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps as jsonDumps, pyJsonLoads, pyNumberRepr } from "@pipedog/core/utils/py_json";
 
-export interface VonageFrameSerializerInputParamsOptions extends FrameSerializerInputParamsOptions {
-  /**
-   * Sample rate used by Vonage, defaults to 16000 Hz. Common values: 8000,
-   * 16000, 24000 Hz.
-   */
-  vonageSampleRate?: number;
-  /** Optional override for pipeline input sample rate. */
-  sampleRate?: number | null;
-}
+export interface VonageFrameSerializerInputParamsOptions
+  extends FrameSerializerInputParamsOptions {}
 
 /**
  * Configuration parameters for VonageFrameSerializer.
  *
- * - `vonageSampleRate`: Sample rate used by Vonage, defaults to 16000 Hz.
- *   Common values: 8000, 16000, 24000 Hz.
- * - `sampleRate`: Optional override for pipeline input sample rate.
+ * - `audioInSampleRate`: Sample rate of the audio Vonage sends, defaults to
+ *   16000 Hz. Common values: 8000, 16000, 24000 Hz.
+ * - `audioOutSampleRate`: Sample rate of the audio sent to Vonage, defaults to
+ *   16000 Hz.
  * - `ignoreRtviMessages`: Inherited from base FrameSerializer, defaults to true.
  */
+// Upstream's deprecated `vonage_sample_rate` and `sample_rate` are not ported.
 export class VonageFrameSerializerInputParams extends FrameSerializerInputParams {
-  vonageSampleRate: number;
-  sampleRate: number | null;
-
   constructor(options: VonageFrameSerializerInputParamsOptions = {}) {
-    super(options);
-    this.vonageSampleRate = options.vonageSampleRate ?? 16000;
-    this.sampleRate = options.sampleRate ?? null;
+    super({
+      ...options,
+      audioInSampleRate: options.audioInSampleRate ?? 16000,
+      audioOutSampleRate: options.audioOutSampleRate ?? 16000,
+    });
   }
 }
 
@@ -147,11 +138,6 @@ export class VonageFrameSerializer extends FrameSerializer {
 
   declare protected _params: VonageFrameSerializerInputParams;
 
-  protected _vonageSampleRate: number;
-  protected _sampleRate: number;
-  protected _inputResampler: BaseAudioResampler;
-  protected _outputResampler: BaseAudioResampler;
-
   /**
    * Initialize the VonageFrameSerializer.
    *
@@ -161,26 +147,6 @@ export class VonageFrameSerializer extends FrameSerializer {
     const params = options.params || new VonageFrameSerializerInputParams();
     super({ ...options, params });
     this._params = params;
-
-    this._vonageSampleRate = this._params.vonageSampleRate;
-    this._sampleRate = 0; // Pipeline input rate
-
-    this._inputResampler = createStreamResampler({
-      clearAfterSecs: this._params.resamplerClearAfterSecs,
-    });
-    this._outputResampler = createStreamResampler({
-      clearAfterSecs: this._params.resamplerClearAfterSecs,
-    });
-  }
-
-  /**
-   * Sets up the serializer with pipeline configuration.
-   *
-   * @param setup Configuration object containing setup parameters.
-   */
-  override async setup(setup: FrameProcessorSetup | unknown): Promise<void> {
-    // `||` on purpose: upstream uses Python `or`, so a 0 sample rate falls through.
-    this._sampleRate = this._params.sampleRate || (setup as FrameProcessorSetup).audioInSampleRate;
   }
 
   /**
@@ -189,42 +155,35 @@ export class VonageFrameSerializer extends FrameSerializer {
    * Handles conversion of various frame types to Vonage WebSocket messages.
    *
    * @param frame The Pipecat frame to serialize.
-   * @returns Serialized data as string (JSON commands) or bytes (audio), or
-   *   null if the frame isn't handled.
+   * @returns JSON commands as strings or audio as bytes, or an empty list if
+   *   the frame isn't handled.
    */
-  async serialize(frame: Frame): Promise<SerializedData | null> {
+  async serialize(frame: Frame): Promise<SerializedData[]> {
     if (frame instanceof InterruptionFrame) {
+      await this._resetAudioOut();
       // Clear the audio buffer to stop playback immediately
       const answer = { action: "clear" };
-      return jsonDumps(answer);
-    } else if (frame instanceof AudioRawFrame) {
-      const data = frame.audio;
-
-      // Output: Convert PCM at frame's rate to Vonage's sample rate (16-bit linear PCM)
-      const serializedData = await this._outputResampler.resample(
-        data,
-        frame.sampleRate,
-        this._vonageSampleRate,
-      );
-      if (serializedData == null || serializedData.length === 0) {
-        // Ignoring in case we don't have audio
-        return null;
+      return [jsonDumps(answer)];
+    } else if (frame instanceof OutputAudioRawFrame) {
+      const data = await this._resampleAudioOut(frame);
+      if (data.length === 0) {
+        return [];
       }
 
       // Vonage expects raw binary PCM data (not base64 encoded)
-      return serializedData;
+      return [data];
     } else if (
       frame instanceof OutputTransportMessageFrame ||
       frame instanceof OutputTransportMessageUrgentFrame
     ) {
       if (this.shouldIgnoreFrame(frame)) {
-        return null;
+        return [];
       }
       // Allow sending custom JSON commands (e.g., notify)
-      return jsonDumps(frame.message);
+      return [jsonDumps(frame.message)];
     }
 
-    return null;
+    return [];
   }
 
   /**
@@ -235,31 +194,24 @@ export class VonageFrameSerializer extends FrameSerializer {
    * - Text messages contain JSON events (websocket:connected, websocket:cleared, dtmf, etc.)
    *
    * @param data The raw WebSocket data from Vonage.
-   * @returns A Pipecat frame corresponding to the Vonage event, or null if unhandled.
+   * @returns The Pipecat frame for the Vonage event, or an empty list if unhandled.
    */
-  async deserialize(data: SerializedData): Promise<Frame | null> {
+  async deserialize(data: SerializedData): Promise<Frame[]> {
     // Check if this is binary audio data
     if (data instanceof Uint8Array) {
       // Binary message = audio data (16-bit linear PCM)
-      const payload = data;
-
-      // Input: Convert Vonage's PCM audio to pipeline sample rate
-      const deserializedData = await this._inputResampler.resample(
-        payload,
-        this._vonageSampleRate,
-        this._sampleRate,
-      );
-      if (deserializedData == null || deserializedData.length === 0) {
-        // Ignoring in case we don't have audio
-        return null;
+      const audio = await this._resampleAudioIn(data);
+      if (audio.length === 0) {
+        return [];
       }
 
-      const audioFrame = new InputAudioRawFrame({
-        audio: deserializedData,
-        numChannels: 1, // Vonage uses mono audio
-        sampleRate: this._sampleRate, // Use the configured pipeline input rate
-      });
-      return audioFrame;
+      return [
+        new InputAudioRawFrame({
+          audio,
+          numChannels: 1, // Vonage uses mono audio
+          sampleRate: this._sampleRate,
+        }),
+      ];
     }
 
     // Text message = JSON event
@@ -269,7 +221,7 @@ export class VonageFrameSerializer extends FrameSerializer {
     } catch (e) {
       rethrowIfCancelled(e);
       logger.warning(`Failed to parse JSON message from Vonage: ${data}`);
-      return null;
+      return [];
     }
     // `dictGet` raises on a non-dict, as upstream's `.get()` does.
     const event = dictGet(message, "event");
@@ -279,13 +231,13 @@ export class VonageFrameSerializer extends FrameSerializer {
       logger.debug(
         `Vonage WebSocket connected: content-type=${pyStr(dictGet(message, "content-type"))}`,
       );
-      return null;
+      return [];
     } else if (event === "websocket:cleared") {
       logger.debug("Vonage audio buffer cleared");
-      return null;
+      return [];
     } else if (event === "websocket:notify") {
       logger.debug(`Vonage notify event: ${pyStr(dictGet(message, "payload"))}`);
-      return null;
+      return [];
     } else if (event === "websocket:dtmf") {
       // Handle DTMF input
       // Vonage may send digit in different formats, try both
@@ -293,19 +245,19 @@ export class VonageFrameSerializer extends FrameSerializer {
       if (!truthy(digit)) digit = dictGet(dictGet(message, "dtmf", {}), "digit");
       if (digit === null) {
         logger.warning(`DTMF event received but no digit found: ${pyRepr(message)}`);
-        return null;
+        return [];
       }
 
       const digitStr = pyStr(digit);
       logger.debug(`Received DTMF digit: ${digitStr}`);
       if (!KEYPAD_VALUES.includes(digitStr)) {
         logger.warning(`Invalid DTMF digit received: ${digitStr}`);
-        return null;
+        return [];
       }
-      return new InputDTMFFrame({ button: digitStr as KeypadEntry });
+      return [new InputDTMFFrame({ button: digitStr as KeypadEntry })];
     } else {
       logger.debug(`Vonage event: ${pyStr(event)}`);
-      return null;
+      return [];
     }
   }
 }

@@ -6,7 +6,7 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { nanosecondsToStr } from "../src/utils/time.ts";
+import { nanosecondsToStr, secondsToNanoseconds } from "../src/utils/time.ts";
 
 describe("TestNanosecondsToStr", () => {
   test("test_zero", () => {
@@ -32,5 +32,29 @@ describe("TestNanosecondsToStr", () => {
 
   test("test_long_durations", () => {
     expect(nanosecondsToStr(100 * 3600 * 1_000_000_000)).toEqual("100:00:00.000000");
+  });
+});
+
+describe("TestSecondsToNanoseconds", () => {
+  test("test_whole_and_zero", () => {
+    expect(secondsToNanoseconds(0)).toEqual(0);
+    expect(secondsToNanoseconds(2)).toEqual(2_000_000_000);
+  });
+
+  test("test_rounds_float_error", () => {
+    // Float products such as 1.001 * 1e9 land just below the exact value.
+    expect(secondsToNanoseconds(1.001)).toEqual(1_001_000_000);
+    expect(secondsToNanoseconds(0.57)).toEqual(570_000_000);
+    expect(secondsToNanoseconds(4.35)).toEqual(4_350_000_000);
+  });
+
+  test("test_every_millisecond_is_exact", () => {
+    for (let ms = 0; ms < 10_000; ms++) {
+      expect(secondsToNanoseconds(ms / 1000)).toEqual(ms * 1_000_000);
+    }
+  });
+
+  test("test_round_trips_through_nanoseconds_to_str", () => {
+    expect(nanosecondsToStr(secondsToNanoseconds(1.001))).toEqual("0:00:01.001000");
   });
 });

@@ -97,6 +97,14 @@ export interface AWSBedrockLLMSettingsOptions extends LLMSettingsOptions {
    */
   effort?: string | null | NotGiven;
   /**
+   * Which service tier serves the request — "reserved", "priority",
+   * "default" or "flex". Sent as Converse's `serviceTier.type`; a model that
+   * does not offer the tier rejects the request, and omitting it serves the
+   * request on the standard tier. See:
+   * https://docs.aws.amazon.com/bedrock/latest/userguide/service-tiers-inference.html
+   */
+  serviceTier?: "reserved" | "priority" | "default" | "flex" | (string & {}) | null | NotGiven;
+  /**
    * Whether to enable prompt caching by adding cachePoint markers to system
    * prompts and tool definitions. Can reduce TTFT by up to 85% for multi-turn
    * conversations. See:
@@ -113,6 +121,7 @@ export interface AWSBedrockLLMSettingsOptions extends LLMSettingsOptions {
  * - `stopSequences`: list of strings that stop generation.
  * - `latency`: performance mode - "standard" or "optimized".
  * - `effort`: how much reasoning the model spends before answering.
+ * - `serviceTier`: which service tier serves the request.
  * - `enablePromptCaching`: whether to add cachePoint markers.
  * - `additionalModelRequestFields`: additional model-specific parameters.
  */
@@ -120,6 +129,7 @@ export class AWSBedrockLLMSettings extends LLMSettings {
   stopSequences: string[] | null | NotGiven = NOT_GIVEN;
   latency: string | null | NotGiven = NOT_GIVEN;
   effort: string | null | NotGiven = NOT_GIVEN;
+  serviceTier: string | null | NotGiven = NOT_GIVEN;
   enablePromptCaching: boolean | NotGiven = NOT_GIVEN;
   additionalModelRequestFields: Record<string, unknown> | NotGiven = NOT_GIVEN;
 
@@ -304,6 +314,7 @@ export class AWSBedrockLLMService extends LLMService<AWSBedrockLLMAdapter> {
       stopSequences: null,
       latency: null,
       effort: null,
+      serviceTier: null,
       enablePromptCaching: false,
       additionalModelRequestFields: {},
     });
@@ -432,6 +443,10 @@ export class AWSBedrockLLMService extends LLMService<AWSBedrockLLMAdapter> {
 
     if (assertGiven(this._settings.effort)) {
       requestParams.outputConfig = { effort: this._settings.effort };
+    }
+
+    if (assertGiven(this._settings.serviceTier)) {
+      requestParams.serviceTier = { type: this._settings.serviceTier };
     }
 
     if (system && system.length > 0) {
@@ -647,6 +662,10 @@ export class AWSBedrockLLMService extends LLMService<AWSBedrockLLMAdapter> {
 
       if (assertGiven(this._settings.effort)) {
         requestParams.outputConfig = { effort: this._settings.effort };
+      }
+
+      if (assertGiven(this._settings.serviceTier)) {
+        requestParams.serviceTier = { type: this._settings.serviceTier };
       }
 
       // Add cache checkpoints to system prompts and tool definitions.

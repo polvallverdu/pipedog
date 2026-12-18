@@ -20,9 +20,10 @@
 
 import { describe, expect, test } from "bun:test";
 import { TTSService, WebsocketTTSService } from "@pipedog/core/services/tts_service";
+import { DeepgramFluxHttpTTSService } from "../../deepgram/src/flux/tts.ts";
 import { DeepgramHttpTTSService, DeepgramTTSService } from "../../deepgram/src/tts.ts";
 import { ElevenLabsHttpTTSService, ElevenLabsTTSService } from "../../elevenlabs/src/tts.ts";
-import { OpenAITTSService } from "../../openai/src/tts.ts";
+import { OpenAIRealtimeTTSService, OpenAITTSService } from "../../openai/src/tts.ts";
 import { CartesiaHttpTTSService, CartesiaTTSService } from "../src/tts.ts";
 
 type ServiceClass = abstract new (...args: any[]) => TTSService;
@@ -30,6 +31,7 @@ type ServiceClass = abstract new (...args: any[]) => TTSService;
 // Services whose runTts completes synthesis before returning.
 const SYNCHRONOUS: ServiceClass[] = [
   CartesiaHttpTTSService,
+  DeepgramFluxHttpTTSService,
   DeepgramHttpTTSService,
   ElevenLabsHttpTTSService,
   OpenAITTSService,
@@ -37,7 +39,12 @@ const SYNCHRONOUS: ServiceClass[] = [
 
 // Services whose runTts sends the text and returns, leaving audio to arrive
 // on the receive task.
-const HANDS_OFF: ServiceClass[] = [CartesiaTTSService, DeepgramTTSService, ElevenLabsTTSService];
+const HANDS_OFF: ServiceClass[] = [
+  CartesiaTTSService,
+  DeepgramTTSService,
+  ElevenLabsTTSService,
+  OpenAIRealtimeTTSService,
+];
 
 function newWithoutInit(cls: ServiceClass): TTSService {
   return Object.create(cls.prototype) as TTSService;

@@ -14,7 +14,12 @@
 
 import { Event, rethrowIfCancelled, TimeoutError, waitFor } from "@pipedog/asyncio";
 import { FunctionSchema } from "../../adapters/llm/schemas/function_schema.ts";
-import { FunctionCallResultProperties, LLMMessagesAppendFrame } from "../../frames/frames.ts";
+import {
+  BackgroundWorkFinishedFrame,
+  BackgroundWorkStartedFrame,
+  FunctionCallResultProperties,
+  LLMMessagesAppendFrame,
+} from "../../frames/frames.ts";
 import type { LLMContextMessage } from "../../processors/aggregators/llm_context.ts";
 import { RTVIServerMessageFrame } from "../../processors/frameworks/rtvi/frames.ts";
 import type { FunctionCallParams, LLMService } from "../../services/llm_service.ts";
@@ -180,6 +185,7 @@ export class BackendConnector {
   protected _context: ConnectorContext | null = null;
   protected _tools: FunctionSchema[] = [];
   protected _session: _BackendSession | null = null;
+  protected _backendWorking = false;
   protected _sessionOpen = new Event();
 
   /**
@@ -315,6 +321,9 @@ export class BackendConnector {
       this._session = null;
       this._sessionOpen.clear();
     }
+    // The session ended on its own, with the frontend still running: work
+    // it was in the middle of is over.
+    await this._finishWork(frontend);
   }
 
   /** The session, once it is open; waits for it up to the timeout. */
@@ -360,6 +369,7 @@ export class BackendConnector {
       { status: "delegated", backend: status },
       { properties: new FunctionCallResultProperties({ runLlm: this._respondOnDelegate }) },
     );
+    await this._startWork(params.llm);
   }
 
   /**
@@ -415,6 +425,7 @@ export class BackendConnector {
     } else if (event instanceof BackendError) {
       await this._trace(frontend, { event: "error", error: event.error });
       logger.warning(`Backend error: ${event.error}`);
+      await this._finishWork(frontend);
       await this._append(
         frontend,
         new LLMMessagesAppendFrame({
@@ -430,7 +441,30 @@ export class BackendConnector {
     } else if (event instanceof BackendIdle) {
       await this._trace(frontend, { event: "idle" });
       logger.debug("Backend is idle");
+      await this._finishWork(frontend);
     }
+  }
+
+  /** Tell the pipeline the backend's background work has started, once per lull. */
+  protected async _startWork(frontend: AnyLLMService): Promise<void> {
+    const context = this._context;
+    if (context === null) throw new Error("connector not bound");
+    if (this._backendWorking) {
+      return;
+    }
+    this._backendWorking = true;
+    await frontend.broadcastFrame(BackgroundWorkStartedFrame, { workId: context.backendName });
+  }
+
+  /** Tell the pipeline the backend's background work is over, if any was in progress. */
+  protected async _finishWork(frontend: AnyLLMService): Promise<void> {
+    const context = this._context;
+    if (context === null) throw new Error("connector not bound");
+    if (!this._backendWorking) {
+      return;
+    }
+    this._backendWorking = false;
+    await frontend.broadcastFrame(BackgroundWorkFinishedFrame, { workId: context.backendName });
   }
 
   /** Send one exchange with the backend to the client, when tracing is on. */

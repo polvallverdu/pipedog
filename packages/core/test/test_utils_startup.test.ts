@@ -5,11 +5,11 @@
 // Ported from pipecat: tests/test_utils_startup.py
 
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 
-import { _setupFilePaths } from "../src/utils/startup.ts";
+import { runSetupHook } from "../src/utils/startup.ts";
 
 const restores: (() => void)[] = [];
 
@@ -17,11 +17,20 @@ afterEach(() => {
   while (restores.length > 0) restores.pop()?.();
 });
 
-test("test_setup_file_paths_uses_platform_path_separator", () => {
+test("test_setup_files_are_split_by_the_platform_path_separator", async () => {
   const tmpPath = mkdtempSync(join(tmpdir(), "pipecat-startup-"));
   restores.push(() => rmSync(tmpPath, { recursive: true, force: true }));
-  const first = join(tmpPath, "first.py");
-  const second = join(tmpPath, "second.py");
+
+  // Setup files are ES modules in the TS port (Python modules upstream).
+  const paths: string[] = [];
+  for (const name of ["first", "second"]) {
+    const path = join(tmpPath, `${name}.mjs`);
+    writeFileSync(
+      path,
+      `export async function hook(target) {\n  target.push(${JSON.stringify(name)});\n}\n`,
+    );
+    paths.push(path);
+  }
 
   // monkeypatch.setattr(startup.os, "pathsep", ";"): the TS port derives the
   // separator from the platform, so pretend to be on Windows.
@@ -30,11 +39,14 @@ test("test_setup_file_paths_uses_platform_path_separator", () => {
   restores.push(() => Object.defineProperty(process, "platform", platform));
 
   const previous = process.env.PIPECAT_SETUP_FILES;
-  process.env.PIPECAT_SETUP_FILES = `${first};${second}`;
+  process.env.PIPECAT_SETUP_FILES = paths.join(";");
   restores.push(() => {
     if (previous === undefined) delete process.env.PIPECAT_SETUP_FILES;
     else process.env.PIPECAT_SETUP_FILES = previous;
   });
 
-  expect(_setupFilePaths()).toEqual([resolve(first), resolve(second)]);
+  const ran: string[] = [];
+  await runSetupHook({ target: ran, functionName: "hook" });
+
+  expect(ran).toEqual(["first", "second"]);
 });

@@ -8,25 +8,156 @@
  * Tests for the requests and usage of PerplexityAgentHttpLLMService.
  *
  * Porting notes:
- * - The OpenAI JS SDK streams events as plain objects, so the `MagicMock(spec=...)`
- *   events are objects with the event's `type` (and their item's `type`).
- * - `AsyncStream.close()` is the JS stream's `controller.abort()`, so the fake
- *   stream's controller records the close.
- * - `ResponseUsage.construct(...)` is a plain usage object.
+ * - The fake body, like a real `fetch` response, is closed when its request is
+ *   aborted (the JS SDK aborts the request to close a stream).
+ * - Upstream answers the OpenAI SDK's HTTP requests through an httpx
+ *   `MockTransport` (`answered_by`). Here `globalThis.fetch`, which the JS SDK
+ *   captures when its client is built, is replaced while the service is
+ *   constructed, and answers with a `Response`.
+ * - `EventStream.aclose()` is the response body's `cancel()`.
  */
 
-import { expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { sleep } from "@pipedog/asyncio";
 import { FunctionSchema } from "@pipedog/core/adapters/llm/schemas/function_schema";
 import { ToolsSchema } from "@pipedog/core/adapters/llm/schemas/tools_schema";
+import {
+  ErrorFrame,
+  type Frame,
+  FunctionCallInProgressFrame,
+  InterruptionFrame,
+  LLMContextFrame,
+  LLMTextFrame,
+  LLMUpdateSettingsFrame,
+  MetricsFrame,
+} from "@pipedog/core/frames/frames";
+import { LLMUsageMetricsData } from "@pipedog/core/metrics/metrics";
+import { PipelineParams } from "@pipedog/core/pipeline/worker";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
+import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
 import { LOG_LEVELS, type LogLevel, type LogRecord, logger } from "@pipedog/core/utils/logger";
-import { _WithoutServerToolCalls, PerplexityAgentHttpLLMService } from "../src/llm.ts";
+import { PerplexityAgentHttpLLMService } from "../src/llm.ts";
 
 type Dict = Record<string, any>;
 
-/** Access the service's protected members, as upstream's tests do. */
-function internals(service: PerplexityAgentHttpLLMService): any {
-  return service as any;
+// Request fields that are Perplexity's own rather than the Responses protocol's.
+const _PERPLEXITY_FIELDS = ["preset", "max_steps", "language_preference"];
+
+const _RESPONSE = {
+  id: "resp_1",
+  object: "response",
+  created_at: 0,
+  model: "openai/gpt-5.6-luna",
+  status: "completed",
+  output: [
+    {
+      type: "message",
+      id: "msg_1",
+      role: "assistant",
+      status: "completed",
+      content: [{ type: "output_text", text: "Hi", annotations: [] }],
+    },
+  ],
+};
+
+/**
+ * A streamed response body of server-sent events, recording whether it's closed.
+ *
+ * With `hang` it waits for more events forever after the last one.
+ */
+class EventStream {
+  events: Dict[];
+  hang: boolean;
+  closed = false;
+
+  constructor(events: Dict[], hang: boolean) {
+    this.events = events;
+    this.hang = hang;
+  }
+
+  body(signal?: AbortSignal | null): ReadableStream<Uint8Array> {
+    // A real `fetch` tears the response body down when its request is aborted.
+    const aborted = new Promise<void>((resolve) => {
+      signal?.addEventListener("abort", () => {
+        this.closed = true;
+        resolve();
+      });
+    });
+    const encoder = new TextEncoder();
+    let number = 0;
+    return new ReadableStream<Uint8Array>({
+      pull: async (controller) => {
+        if (number < this.events.length) {
+          const event = { ...this.events[number]!, sequence_number: number };
+          number += 1;
+          controller.enqueue(
+            encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`),
+          );
+        } else if (this.hang) {
+          await aborted;
+          controller.error(new DOMException("Aborted", "AbortError"));
+        } else {
+          controller.close();
+        }
+      },
+      cancel: () => {
+        this.closed = true;
+      },
+    });
+  }
+}
+
+/**
+ * Answers the service's Agent API requests locally, recording each request body.
+ *
+ * A streamed request gets `events`; any other gets a one-message response.
+ */
+class AgentServer {
+  events: Dict[];
+  hang: boolean;
+  requests: Dict[] = [];
+  streams: EventStream[] = [];
+
+  constructor(events: Dict[] | null = null, hang = false) {
+    this.events = events ?? [];
+    this.hang = hang;
+  }
+
+  handle = async (_input: unknown, init?: RequestInit): Promise<Response> => {
+    const body = JSON.parse(init?.body as string) as Dict;
+    this.requests.push(body);
+    if (!body.stream) {
+      return Response.json(_RESPONSE);
+    }
+    const stream = new EventStream(this.events, this.hang);
+    this.streams.push(stream);
+    return new Response(stream.body(init?.signal), {
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+}
+
+/** A service whose requests `server` answers. */
+function _service(
+  server: AgentServer | null = null,
+  options: Dict = {},
+): PerplexityAgentHttpLLMService {
+  const answering = server ?? new AgentServer();
+  const original = globalThis.fetch;
+  globalThis.fetch = answering.handle as unknown as typeof fetch;
+  try {
+    return new PerplexityAgentHttpLLMService({ apiKey: "test-key", ...options });
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+function _perplexityFields(body: Dict): Dict {
+  const fields: Dict = {};
+  for (const name of _PERPLEXITY_FIELDS) {
+    if (name in body) fields[name] = body[name];
+  }
+  return fields;
 }
 
 /** Collect INFO-and-above log records emitted within `fn`. */
@@ -51,35 +182,51 @@ async function _capturedLogs(fn: () => Promise<void>): Promise<LogRecord[]> {
   return records;
 }
 
+/** The body of the request the service sends for one inference. */
 async function _request(
   service: PerplexityAgentHttpLLMService,
+  server: AgentServer,
   context: LLMContext | null = null,
 ): Promise<Dict> {
   const ctx = context ?? new LLMContext({ messages: [{ role: "user", content: "Hi" }] });
-  const invocationParams = await service.getLlmAdapter().getLlmInvocationParams(ctx);
-  return internals(service)._buildResponseParams(invocationParams);
+  await service.runInference(ctx);
+  return server.requests.at(-1)!;
 }
 
-test("test_default_request_uses_the_fast_preset_with_a_pinned_model", async () => {
-  const params = await _request(new PerplexityAgentHttpLLMService({ apiKey: "test-key" }));
+/** The body of the request a service built with `options` sends for one inference. */
+async function _requestWith(context: LLMContext | null = null, options: Dict = {}): Promise<Dict> {
+  const server = new AgentServer();
+  return _request(_service(server, options), server, context);
+}
 
-  expect(params.model).toBe("openai/gpt-5.6-luna");
-  expect(params.extra_body).toEqual({ preset: "fast" });
+// The service captures `globalThis.fetch` when built, and runs inference later.
+// Answer every request through the server whose service is being used.
+let _originalFetch: typeof fetch;
+beforeEach(() => {
+  _originalFetch = globalThis.fetch;
+});
+afterEach(() => {
+  globalThis.fetch = _originalFetch;
+});
+
+test("test_default_request_uses_the_fast_preset_with_a_pinned_model", async () => {
+  const body = await _requestWith();
+
+  expect(body.model).toBe("openai/gpt-5.6-luna");
+  expect(_perplexityFields(body)).toEqual({ preset: "fast" });
   // The preset decides how much to reason.
-  expect("reasoning" in params).toBe(false);
-  expect(params.tools).toEqual([{ type: "web_search" }]);
+  expect("reasoning" in body).toBe(false);
+  expect(body.tools).toEqual([{ type: "web_search" }]);
 });
 
 test("test_preset_alone_chooses_the_model", async () => {
-  const service = new PerplexityAgentHttpLLMService({
-    apiKey: "test-key",
+  const body = await _requestWith(null, {
     settings: new PerplexityAgentHttpLLMService.Settings({ model: null, preset: "fast" }),
   });
-  const params = await _request(service);
 
-  expect("model" in params).toBe(false);
-  expect(params.extra_body).toEqual({ preset: "fast" });
-  expect("reasoning" in params).toBe(false);
+  expect("model" in body).toBe(false);
+  expect(_perplexityFields(body)).toEqual({ preset: "fast" });
+  expect("reasoning" in body).toBe(false);
 });
 
 test("test_neither_model_nor_preset_is_rejected", () => {
@@ -93,15 +240,19 @@ test("test_neither_model_nor_preset_is_rejected", () => {
 });
 
 test("test_update_leaving_neither_model_nor_preset_reports_an_error", async () => {
-  const service = new PerplexityAgentHttpLLMService({ apiKey: "test-key" });
-  const pushError = mock(async (..._args: unknown[]) => {});
-  service.pushError = pushError as any;
+  const service = _service();
 
-  await internals(service)._updateSettings(
-    new PerplexityAgentHttpLLMService.Settings({ model: null }),
-  );
+  const [, up] = await runTest(service, {
+    framesToSend: [
+      new LLMUpdateSettingsFrame({
+        delta: new PerplexityAgentHttpLLMService.Settings({ model: null }),
+      }),
+    ],
+  });
 
-  expect(pushError).toHaveBeenCalledTimes(1);
+  const errors = up.filter((f): f is ErrorFrame => f instanceof ErrorFrame);
+  expect(errors.length).toBe(1);
+  expect(errors[0]!.error).toContain("needs a `model`, a `preset`");
 });
 
 for (const model of [
@@ -111,15 +262,13 @@ for (const model of [
   "xai/grok-4.6",
 ]) {
   test(`test_every_model_gets_the_fast_preset[${model}]`, async () => {
-    const service = new PerplexityAgentHttpLLMService({
-      apiKey: "test-key",
+    const body = await _requestWith(null, {
       settings: new PerplexityAgentHttpLLMService.Settings({ model }),
     });
-    const params = await _request(service);
 
-    expect(params.model).toBe(model);
-    expect(params.extra_body).toEqual({ preset: "fast" });
-    expect("reasoning" in params).toBe(false);
+    expect(body.model).toBe(model);
+    expect(_perplexityFields(body)).toEqual({ preset: "fast" });
+    expect("reasoning" in body).toBe(false);
   });
 }
 
@@ -134,40 +283,35 @@ test("test_web_search_joins_context_tools_once", async () => {
     messages: [{ role: "user", content: "Hi" }],
     tools: new ToolsSchema({ standardTools: [weather] }),
   });
-  const params = await _request(new PerplexityAgentHttpLLMService({ apiKey: "test-key" }), context);
+  const body = await _requestWith(context);
 
-  expect((params.tools as Dict[]).map((tool) => tool.type)).toEqual(["function", "web_search"]);
+  expect((body.tools as Dict[]).map((tool) => tool.type)).toEqual(["function", "web_search"]);
 });
 
 test("test_web_search_can_be_turned_off", async () => {
-  const service = new PerplexityAgentHttpLLMService({
-    apiKey: "test-key",
+  const body = await _requestWith(null, {
     settings: new PerplexityAgentHttpLLMService.Settings({ webSearch: false }),
   });
 
-  expect("tools" in (await _request(service))).toBe(false);
+  expect("tools" in body).toBe(false);
 });
 
-test("test_perplexity_fields_join_extra_body", async () => {
-  const service = new PerplexityAgentHttpLLMService({
-    apiKey: "test-key",
+test("test_perplexity_fields_join_the_request_body", async () => {
+  const body = await _requestWith(null, {
     settings: new PerplexityAgentHttpLLMService.Settings({
       maxSteps: 2,
       extra: { extra_body: { language_preference: "en" } },
     }),
   });
 
-  expect((await _request(service)).extra_body).toEqual({
+  expect(_perplexityFields(body)).toEqual({
     language_preference: "en",
     preset: "fast",
     max_steps: 2,
   });
 });
 
-test("test_usage_reports_cache_creation_tokens", () => {
-  // A plain object mirrors the SDK's lenient decode of a streamed usage
-  // payload, which keeps fields it doesn't know and skips ones Perplexity
-  // leaves out.
+test("test_usage_reports_cache_creation_tokens", async () => {
   const usage = {
     input_tokens: 3046,
     input_tokens_details: {
@@ -179,109 +323,116 @@ test("test_usage_reports_cache_creation_tokens", () => {
     output_tokens_details: { reasoning_tokens: 0 },
     total_tokens: 3075,
   };
-  const tokens = internals(new PerplexityAgentHttpLLMService({ apiKey: "test-key" }))._tokenUsage(
-    usage,
-  );
+  const server = new AgentServer([
+    { type: "response.completed", response: { ..._RESPONSE, output: [], usage } },
+  ]);
+  const context = new LLMContext({ messages: [{ role: "user", content: "Hi" }] });
 
-  expect(tokens.promptTokens).toBe(3046);
-  expect(tokens.cacheReadInputTokens).toBe(1780);
-  expect(tokens.cacheCreationInputTokens).toBe(1263);
-  expect(tokens.totalTokens).toBe(3075);
+  const service = _service(server);
+  const [down] = await runTest(service, {
+    framesToSend: [new LLMContextFrame({ context })],
+    pipelineParams: new PipelineParams({ enableMetrics: true, enableUsageMetrics: true }),
+  });
+
+  const tokens = down
+    .filter((frame): frame is MetricsFrame => frame instanceof MetricsFrame)
+    .flatMap((frame) => frame.data)
+    .filter((data): data is LLMUsageMetricsData => data instanceof LLMUsageMetricsData)
+    .map((data) => data.value);
+  expect(tokens.length).toBe(1);
+  expect(tokens[0]!.promptTokens).toBe(3046);
+  expect(tokens[0]!.cacheReadInputTokens).toBe(1780);
+  expect(tokens[0]!.cacheCreationInputTokens).toBe(1263);
+  expect(tokens[0]!.totalTokens).toBe(3075);
 });
 
 test("test_a_preset_keeps_the_model_unless_it_is_cleared", async () => {
-  let service = new PerplexityAgentHttpLLMService({
-    apiKey: "test-key",
+  let body = await _requestWith(null, {
     settings: new PerplexityAgentHttpLLMService.Settings({ preset: "high" }),
   });
-  expect((await _request(service)).model).toBe("openai/gpt-5.6-luna");
+  expect(body.model).toBe("openai/gpt-5.6-luna");
 
-  service = new PerplexityAgentHttpLLMService({
-    apiKey: "test-key",
+  body = await _requestWith(null, {
     settings: new PerplexityAgentHttpLLMService.Settings({ preset: "high", model: null }),
   });
-  expect("model" in (await _request(service))).toBe(false);
+  expect("model" in body).toBe(false);
 });
 
 test("test_an_explicit_model_with_a_preset_keeps_the_preset_reasoning", async () => {
-  const service = new PerplexityAgentHttpLLMService({
-    apiKey: "test-key",
+  const body = await _requestWith(null, {
     settings: new PerplexityAgentHttpLLMService.Settings({
       preset: "high",
       model: "openai/gpt-5.5",
     }),
   });
-  const params = await _request(service);
 
-  expect(params.model).toBe("openai/gpt-5.5");
-  expect("reasoning" in params).toBe(false);
+  expect(body.model).toBe("openai/gpt-5.5");
+  expect("reasoning" in body).toBe(false);
 });
 
 test("test_explicit_reasoning_is_sent_as_configured", async () => {
-  const service = new PerplexityAgentHttpLLMService({
-    apiKey: "test-key",
+  const body = await _requestWith(null, {
     settings: new PerplexityAgentHttpLLMService.Settings({
       reasoning: new PerplexityAgentHttpLLMService.ReasoningConfig({ effort: "low" }),
     }),
   });
 
-  const params = await _request(service);
-
-  expect(params.reasoning).toEqual({ effort: "low" });
-  expect("extra_body" in params).toBe(false);
+  expect(body.reasoning).toEqual({ effort: "low" });
+  expect(_perplexityFields(body)).toEqual({});
 });
 
 test("test_a_preset_in_extra_is_left_alone", async () => {
-  const service = new PerplexityAgentHttpLLMService({
-    apiKey: "test-key",
+  const body = await _requestWith(null, {
     settings: new PerplexityAgentHttpLLMService.Settings({
       extra: { extra_body: { preset: "high" } },
     }),
   });
 
-  expect((await _request(service)).extra_body).toEqual({ preset: "high" });
+  expect(_perplexityFields(body)).toEqual({ preset: "high" });
 });
 
 test("test_a_preset_update_leaves_the_model_alone", async () => {
-  const service = new PerplexityAgentHttpLLMService({ apiKey: "test-key" });
+  const service = _service();
 
-  await internals(service)._updateSettings(
-    new PerplexityAgentHttpLLMService.Settings({ preset: "high" }),
-  );
+  await runTest(service, {
+    framesToSend: [
+      new LLMUpdateSettingsFrame({
+        delta: new PerplexityAgentHttpLLMService.Settings({ preset: "high" }),
+      }),
+    ],
+  });
 
-  expect(internals(service)._settings.model).toBe("openai/gpt-5.6-luna");
+  expect(service.settings.model).toBe("openai/gpt-5.6-luna");
 });
 
 test("test_provider_thinking_default_sends_no_preset", async () => {
-  const service = new PerplexityAgentHttpLLMService({
-    apiKey: "test-key",
+  const body = await _requestWith(null, {
     settings: new PerplexityAgentHttpLLMService.Settings({ useProviderThinkingDefault: true }),
   });
-  const params = await _request(service);
 
-  expect(params.model).toBe("openai/gpt-5.6-luna");
-  expect("extra_body" in params).toBe(false);
-  expect("reasoning" in params).toBe(false);
+  expect(body.model).toBe("openai/gpt-5.6-luna");
+  expect(_perplexityFields(body)).toEqual({});
+  expect("reasoning" in body).toBe(false);
 });
 
 test("test_provider_thinking_default_keeps_a_chosen_preset", async () => {
-  const service = new PerplexityAgentHttpLLMService({
-    apiKey: "test-key",
+  const body = await _requestWith(null, {
     settings: new PerplexityAgentHttpLLMService.Settings({
       preset: "fast",
       useProviderThinkingDefault: true,
     }),
   });
 
-  expect((await _request(service)).extra_body).toEqual({ preset: "fast" });
+  expect(_perplexityFields(body)).toEqual({ preset: "fast" });
 });
 
 test("test_the_default_preset_is_logged_once", async () => {
-  const service = new PerplexityAgentHttpLLMService({ apiKey: "test-key" });
+  const server = new AgentServer();
+  const service = _service(server);
 
   const records = await _capturedLogs(async () => {
-    await _request(service);
-    await _request(service);
+    await _request(service, server);
+    await _request(service, server);
   });
 
   const infos = records
@@ -292,54 +443,28 @@ test("test_the_default_preset_is_logged_once", async () => {
 });
 
 test("test_a_chosen_preset_is_not_logged", async () => {
-  const service = new PerplexityAgentHttpLLMService({
-    apiKey: "test-key",
+  const server = new AgentServer();
+  const service = _service(server, {
     settings: new PerplexityAgentHttpLLMService.Settings({ preset: "high" }),
   });
 
   const records = await _capturedLogs(async () => {
-    await _request(service);
+    await _request(service, server);
   });
 
   expect(records.filter((r) => r.message.includes("preset"))).toEqual([]);
 });
 
-/** Stand-in for the OpenAI SDK's stream that yields preset events. */
-class _FakeStream {
-  #events: Dict[];
-  closed = false;
-  iteratorClosed = false;
-  // `AsyncStream.close()` is `controller.abort()` in the JS SDK.
-  controller = new AbortController();
-
-  constructor(events: Iterable<Dict>) {
-    this.#events = [...events];
-    this.controller.signal.addEventListener("abort", () => {
-      this.closed = true;
-    });
-  }
-
-  async *#iterator(): AsyncGenerator<Dict, void, undefined> {
-    try {
-      for (const event of this.#events) {
-        yield event;
-      }
-    } finally {
-      this.iteratorClosed = true;
-    }
-  }
-
-  [Symbol.asyncIterator](): AsyncGenerator<Dict, void, undefined> {
-    return this.#iterator();
-  }
-}
-
 function _callAdded(outputIndex: number, itemId: string, name: string): Dict {
-  return {
-    type: "response.output_item.added",
-    output_index: outputIndex,
-    item: { type: "function_call", id: itemId, name, call_id: `call_${itemId}` },
+  const item = {
+    type: "function_call",
+    id: itemId,
+    call_id: `call_${itemId}`,
+    name,
+    arguments: "",
+    status: "in_progress",
   };
+  return { type: "response.output_item.added", output_index: outputIndex, item };
 }
 
 function _argumentsDelta(outputIndex: number, itemId: string, delta: string): Dict {
@@ -352,103 +477,118 @@ function _argumentsDelta(outputIndex: number, itemId: string, delta: string): Di
 }
 
 function _callDone(outputIndex: number, itemId: string, name: string, args: string): Dict {
-  return {
-    type: "response.output_item.done",
-    output_index: outputIndex,
-    item: { type: "function_call", id: itemId, name, call_id: `call_${itemId}`, arguments: args },
+  const item = {
+    type: "function_call",
+    id: itemId,
+    call_id: `call_${itemId}`,
+    name,
+    arguments: args,
+    status: "completed",
   };
+  return { type: "response.output_item.done", output_index: outputIndex, item };
 }
 
 function _searchResultsDone(outputIndex: number): Dict {
-  return {
-    type: "response.output_item.done",
-    output_index: outputIndex,
-    item: { type: "search_results" }, // a search_results item, with no id
-  };
+  const item = { type: "search_results", results: [] };
+  return { type: "response.output_item.done", output_index: outputIndex, item };
 }
 
 function _textDelta(delta: string): Dict {
-  return { type: "response.output_text.delta", delta };
+  return {
+    type: "response.output_text.delta",
+    item_id: "msg_1",
+    output_index: 2,
+    content_index: 0,
+    delta,
+    logprobs: [],
+  };
 }
 
-async function _filtered(...events: Dict[]): Promise<Dict[]> {
-  const out: Dict[] = [];
-  for await (const event of new _WithoutServerToolCalls(new _FakeStream(events) as any)) {
-    out.push(event as Dict);
-  }
-  return out;
+/**
+ * Run a service against `server` with every function registered.
+ *
+ * Returns the downstream frames and the calls the service ran.
+ */
+async function _respond(
+  server: AgentServer,
+  framesAfter: Frame[] = [],
+): Promise<[Frame[], [string, unknown][]]> {
+  const service = _service(server);
+  const calls: [string, unknown][] = [];
+
+  service.registerFunction(null, async (params) => {
+    calls.push([params.functionName, params.arguments]);
+    await params.resultCallback(null);
+  });
+  const context = new LLMContext({
+    messages: [{ role: "user", content: "Weather in Paris?" }],
+  });
+  const [down] = await runTest(service, {
+    framesToSend: [new LLMContextFrame({ context }), ...framesAfter],
+  });
+  return [down, calls];
+}
+
+function _text(down: Frame[]): string {
+  return down
+    .filter((f): f is LLMTextFrame => f instanceof LLMTextFrame)
+    .map((f) => f.text)
+    .join("");
 }
 
 test("test_a_search_the_server_runs_is_dropped", async () => {
-  const searchAdded = _callAdded(0, "fc_1", "search_web");
-  const searchDone = _searchResultsDone(0);
-  const text = _textDelta("Sunny.");
+  const server = new AgentServer([
+    _callAdded(0, "fc_1", "search_web"),
+    _searchResultsDone(0),
+    _textDelta("Sunny."),
+  ]);
 
-  const result = await _filtered(searchAdded, searchDone, text);
-  expect(result.length).toBe(2);
-  expect(result[0]).toBe(searchDone);
-  expect(result[1]).toBe(text);
+  const [down, calls] = await _respond(server);
+
+  expect(calls).toEqual([]);
+  expect(down.filter((f) => f instanceof FunctionCallInProgressFrame)).toEqual([]);
+  expect(_text(down)).toBe("Sunny.");
 });
 
-test("test_a_function_call_passes_through_in_order", async () => {
-  const added = _callAdded(1, "fc_2", "get_weather");
-  const delta = _argumentsDelta(1, "fc_2", '{"city": "Paris"}');
-  const text = _textDelta("Checking.");
-  const done = _callDone(1, "fc_2", "get_weather", '{"city": "Paris"}');
+test("test_a_function_call_passes_through", async () => {
+  const server = new AgentServer([
+    _callAdded(1, "fc_2", "get_weather"),
+    _argumentsDelta(1, "fc_2", '{"city": "Paris"}'),
+    _textDelta("Checking."),
+    _callDone(1, "fc_2", "get_weather", '{"city": "Paris"}'),
+  ]);
 
-  // The announcement waits for the call's output to complete; other events don't.
-  const result = await _filtered(added, delta, text, done);
-  expect(result.length).toBe(4);
-  expect(result[0]).toBe(delta);
-  expect(result[1]).toBe(text);
-  expect(result[2]).toBe(added);
-  expect(result[3]).toBe(done);
-});
+  const [down, calls] = await _respond(server);
 
-test("test_closing_the_filter_closes_the_stream", async () => {
-  const stream = new _FakeStream([_textDelta("a"), _textDelta("b")]);
-  const filtered = new _WithoutServerToolCalls(stream as any);
-  const events = filtered[Symbol.asyncIterator]();
-
-  await events.next();
-  await events.return?.();
-  await filtered.close();
-
-  expect(stream.iteratorClosed).toBe(true);
-  expect(stream.closed).toBe(true);
+  expect(calls).toEqual([["get_weather", { city: "Paris" }]]);
+  expect(_text(down)).toBe("Checking.");
 });
 
 test("test_only_application_function_calls_run", async () => {
-  const service = new PerplexityAgentHttpLLMService({ apiKey: "test-key" });
-  const s = internals(service);
-  s.startTtfbMetrics = mock(async () => {});
-  s.stopTtfbMetrics = mock(async () => {});
-  s.startLlmUsageMetrics = mock(async () => {});
-  s._pushLlmText = mock(async () => {});
-  const runFunctionCalls = mock(async (..._args: unknown[]) => {});
-  s.runFunctionCalls = runFunctionCalls;
-  const adapter = {
-    getMessagesForLogging: mock(() => []),
-    getLlmInvocationParams: mock(async () => ({})),
-  };
-  s.getLlmAdapter = mock(() => adapter);
-  s._buildResponseParams = mock(() => ({}));
-  s._client = {
-    responses: {
-      create: mock(
-        async () =>
-          new _FakeStream([
-            _callAdded(0, "fc_1", "search_web"),
-            _searchResultsDone(0),
-            _callAdded(1, "fc_2", "get_weather"),
-            _callDone(1, "fc_2", "get_weather", '{"city": "Paris"}'),
-          ]),
-      ),
-    },
-  };
+  const server = new AgentServer([
+    _callAdded(0, "fc_1", "search_web"),
+    _searchResultsDone(0),
+    _callAdded(1, "fc_2", "get_weather"),
+    _callDone(1, "fc_2", "get_weather", '{"city": "Paris"}'),
+  ]);
 
-  await s._processContext(new LLMContext());
+  const [down, calls] = await _respond(server);
 
-  const functionCalls = runFunctionCalls.mock.calls.at(-1)![0] as Dict[];
-  expect(functionCalls.map((fc) => fc.functionName)).toEqual(["get_weather"]);
+  expect(calls).toEqual([["get_weather", { city: "Paris" }]]);
+  const inProgress = down.filter(
+    (f): f is FunctionCallInProgressFrame => f instanceof FunctionCallInProgressFrame,
+  );
+  expect(inProgress.map((f) => f.functionName)).toEqual(["get_weather"]);
+});
+
+test("test_an_interruption_closes_the_stream", async () => {
+  const server = new AgentServer([_textDelta("a")], true);
+
+  const [down] = await _respond(server, [new SleepFrame({ sleep: 0.2 }), new InterruptionFrame()]);
+  // Let the aborted response body finish cancelling.
+  await sleep(0.05);
+
+  expect(_text(down)).toBe("a");
+  expect(server.streams.length).toBe(1);
+  expect(server.streams[0]!.closed).toBe(true);
 });

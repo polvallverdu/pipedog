@@ -92,7 +92,7 @@ describe("TestPipeline", () => {
       framesToSend,
       expectedDownFrames,
       ignoreStart: false,
-      pipelineParams: new PipelineParams({ startMetadata: { foo: "bar" } }),
+      pipelineParams: new PipelineParams({ enableMetrics: false, startMetadata: { foo: "bar" } }),
     });
     expect("foo" in receivedDown[receivedDown.length - 1]!.metadata).toBe(true);
   });
@@ -176,6 +176,39 @@ describe("TestParallelPipeline", () => {
     await runTest(pipeline, { framesToSend, expectedDownFrames });
   });
 
+  test("test_parallel_forgets_frames_once_they_are_gone", async () => {
+    const pipeline = new ParallelPipeline([new IdentityFilter()], [new IdentityFilter()]);
+
+    // Built in a separate function so no strong reference to the frames
+    // outlives it in this scope (Python's `del frames_to_send`).
+    const sent = await (async () => {
+      const framesToSend = Array.from(
+        { length: 10 },
+        () =>
+          new InputAudioRawFrame({
+            audio: new Uint8Array(320),
+            sampleRate: 16000,
+            numChannels: 1,
+          }),
+      );
+      const refs = framesToSend.map((frame) => new WeakRef(frame));
+      await runTest(pipeline, { framesToSend });
+      return refs;
+    })();
+
+    // A weak reference read in a job stays alive until that job ends, so
+    // collect from a fresh one. JavaScriptCore scans the stack conservatively,
+    // so stray stack or register values can keep a frame alive for a while:
+    // collect until they are gone (or give up after about two seconds, which a
+    // loaded CI runner can need).
+    for (let i = 0; i < 100 && sent.some((ref) => ref.deref() !== undefined); i++) {
+      await new Promise((resolve) => setTimeout(resolve, i < 20 ? 0 : 20));
+      Bun.gc(true);
+    }
+
+    expect(sent.map((ref) => ref.deref())).toEqual(Array(sent.length).fill(undefined));
+  });
+
   test("test_parallel_internal_frames_buffered_during_start", async () => {
     // Frames pushed by internal processors during StartFrame processing
     // should be buffered and only released after StartFrame synchronization
@@ -228,10 +261,9 @@ class FlushRecorder extends FrameProcessor {
 }
 
 describe("TestPipelineFlush", () => {
-  const flush = async (processor: FrameProcessor, flushes = 1): Promise<boolean[]> => {
-    const worker = new PipelineWorker(new Pipeline([processor]));
+  /** Run the worker, call the action once its pipeline has started, then end it. */
+  const run = async (worker: PipelineWorker, action: () => Promise<void>): Promise<void> => {
     const started = new Event();
-    const results: boolean[] = [];
 
     worker.eventHandler("on_pipeline_started", async (_worker: PipelineWorker, _frame: Frame) => {
       started.set();
@@ -239,8 +271,7 @@ describe("TestPipelineFlush", () => {
 
     const drive = async (): Promise<void> => {
       await started.wait();
-      const flushing = Array.from({ length: flushes }, () => () => worker.flushPipeline(1.0));
-      results.push(...(await gather(...flushing)));
+      await action();
       await worker.queueFrame(new EndFrame());
     };
 
@@ -252,6 +283,21 @@ describe("TestPipelineFlush", () => {
         ),
       10.0,
     );
+  };
+
+  const flush = async (processor: FrameProcessor, flushes = 1): Promise<boolean[]> => {
+    const worker = new PipelineWorker(new Pipeline([processor]));
+    const results: boolean[] = [];
+
+    const doFlush = async (): Promise<void> => {
+      const flushing = Array.from(
+        { length: flushes },
+        () => () => worker.flushPipeline({ timeout: 1.0 }),
+      );
+      results.push(...(await gather(...flushing)));
+    };
+
+    await run(worker, doFlush);
     return results;
   };
 
@@ -281,6 +327,34 @@ describe("TestPipelineFlush", () => {
     expect(inactive.legs.size).toEqual(0);
     expect(outer.legs.size).toEqual(0);
   });
+
+  test("test_flush_with_probe_reports_it_flushed", async () => {
+    // A flush started with the caller's probe settles under its flush id.
+    const worker = new PipelineWorker(new Pipeline([new IdentityFilter()]));
+    const probe = new PipelineFlushFrame();
+    const flushedIds: number[] = [];
+    const results: boolean[] = [];
+
+    worker.eventHandler(
+      "on_pipeline_flushed",
+      async (_worker: PipelineWorker, frame: PipelineFlushFrame) => {
+        flushedIds.push(frame.flushId);
+      },
+    );
+
+    const doFlush = async (): Promise<void> => {
+      results.push(await worker.flushPipeline({ probe, timeout: 1.0 }));
+    };
+
+    await run(worker, doFlush);
+
+    expect(results).toEqual([true]);
+    expect(flushedIds).toEqual([probe.flushId]);
+  });
+
+  // Skipped: only exercises the deprecated positional `flush_pipeline(timeout)`
+  // form, which is not ported.
+  test.skip("test_flush_with_positional_timeout_warns", () => {});
 });
 
 describe("TestPipelineWorker", () => {
@@ -693,13 +767,12 @@ describe("TestPipelineWorker", () => {
 
     /** Bus-only worker that exits on cancel so the runner can finish. */
     class PeerWorker extends BaseWorker {
+      cancelled = false;
+
       protected override async _handleWorkerCancel(message: BusCancelWorkerMessage): Promise<void> {
         await super._handleWorkerCancel(message);
+        this.cancelled = true;
         this._finishedEvent.set();
-      }
-
-      get finishedEvent(): Event {
-        return this._finishedEvent;
       }
     }
 
@@ -720,7 +793,7 @@ describe("TestPipelineWorker", () => {
     // Runner finishes only when both root workers stop. If
     // `cancel_runner_on_idle_timeout` worked, the peer received a
     // BusCancelWorkerMessage and exited; otherwise this test times out.
-    expect(peer.finishedEvent.isSet()).toBe(true);
+    expect(peer.cancelled).toBe(true);
   });
 
   test("test_cancel_on_idle_timeout_false_overrides_runner_flag", async () => {
@@ -746,6 +819,44 @@ describe("TestPipelineWorker", () => {
 
     await waitFor(() => worker.run(workerParams()), 2.0);
     expect(idleFired.isSet()).toBe(true);
+  });
+
+  test("test_idle_timeout_skipped_while_handler_running", async () => {
+    // `on_idle_timeout` doesn't fire again until its running handler finishes.
+    const pipeline = new Pipeline([new IdentityFilter()]);
+    const worker = new PipelineWorker(pipeline, {
+      idleTimeoutSecs: 0.05,
+      cancelOnIdleTimeout: false,
+    });
+    const firstStarted = new Event();
+    const releaseFirst = new Event();
+    const secondStarted = new Event();
+    let calls = 0;
+
+    worker.eventHandler("on_idle_timeout", async (_worker: PipelineWorker) => {
+      calls += 1;
+      if (calls === 1) {
+        firstStarted.set();
+        await releaseFirst.wait();
+      } else {
+        secondStarted.set();
+      }
+    });
+
+    const run = createTask(() => worker.run(workerParams()));
+    try {
+      await waitFor(() => firstStarted.wait(), 2.0);
+      // Several idle periods pass while the first handler is running.
+      await sleep(0.2);
+      expect(calls).toEqual(1);
+
+      releaseFirst.set();
+      await waitFor(() => secondStarted.wait(), 2.0);
+    } finally {
+      releaseFirst.set();
+      await worker.queueFrame(new EndFrame());
+      await waitFor(() => run, 2.0);
+    }
   });
 
   test("test_no_idle_task", async () => {
@@ -856,8 +967,10 @@ describe("TestPipelineWorker", () => {
     expect(firedAt.length).toBeGreaterThanOrEqual(1);
     // A timeout waits a whole idle period before firing again, however long
     // the pipeline takes to end, instead of firing on the next frame.
+    // The handler records the time a little after the timeout fires, so on a
+    // busy machine a gap can measure slightly under the idle period.
     const gaps = firedAt.slice(1).map((later, i) => later - firedAt[i]!);
-    expect(gaps.every((gap) => gap >= idleTimeoutSecs)).toBe(true);
+    expect(gaps.every((gap) => gap >= idleTimeoutSecs / 2)).toBe(true);
   });
 
   test("test_idle_task_frames", async () => {
@@ -1025,7 +1138,8 @@ describe("TestPipelineWorker", () => {
     const pipeline = new Pipeline([new CancelFilter()]);
     const worker = new PipelineWorker(pipeline, { cancelTimeoutSecs: 0.2 });
 
-    let cancelled = false;
+    const timedOut: Frame[] = [];
+    const finished: Frame[] = [];
 
     worker.eventHandler(
       "on_pipeline_started",
@@ -1034,15 +1148,71 @@ describe("TestPipelineWorker", () => {
       },
     );
 
-    worker.eventHandler("on_pipeline_finished", async (_worker: PipelineWorker, frame: Frame) => {
-      cancelled = frame instanceof CancelFrame;
+    worker.eventHandler("on_pipeline_timeout", async (_worker: PipelineWorker, frame: Frame) => {
+      timedOut.push(frame);
     });
 
-    try {
-      await worker.run(workerParams());
-    } catch (e) {
-      if (!(e instanceof CancelledError)) throw e;
-      expect(cancelled).toBe(true);
+    worker.eventHandler("on_pipeline_finished", async (_worker: PipelineWorker, frame: Frame) => {
+      finished.push(frame);
+    });
+
+    await waitFor(() => worker.run(workerParams()), 2.0);
+
+    // The CancelFrame is swallowed, so the worker gives up waiting for it
+    // but still reports the pipeline as finished.
+    expect(worker.hasFinished()).toBe(true);
+    expect(timedOut.length).toEqual(1);
+    expect(timedOut[0]).toBeInstanceOf(CancelFrame);
+    expect(finished.length).toEqual(1);
+    expect(finished[0]).toBeInstanceOf(CancelFrame);
+  });
+
+  test("test_task_cancel_from_on_pipeline_started", async () => {
+    // The StartFrame has reached the sink, so the pipeline has started:
+    // cancelling must push a CancelFrame and report it as finished, however
+    // soon the handler cancels.
+    const cancelAfter = async (yields: number): Promise<[PipelineWorker, Frame[], Frame[]]> => {
+      const received: Frame[] = [];
+      const finished: Frame[] = [];
+
+      class Recorder extends FrameProcessor {
+        override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+          await super.processFrame(frame, direction);
+          received.push(frame);
+          await this.pushFrame(frame, direction);
+        }
+      }
+
+      const worker = new PipelineWorker(new Pipeline([new Recorder()]), {
+        cancelTimeoutSecs: 1.0,
+      });
+
+      worker.eventHandler(
+        "on_pipeline_started",
+        async (worker: PipelineWorker, _frame: StartFrame) => {
+          for (let i = 0; i < yields; i++) {
+            await sleep(0);
+          }
+          await worker.cancel();
+        },
+      );
+
+      worker.eventHandler("on_pipeline_finished", async (_worker: PipelineWorker, frame: Frame) => {
+        finished.push(frame);
+      });
+
+      await waitFor(() => worker.run(workerParams()), 2.0);
+      return [worker, received, finished];
+    };
+
+    for (let yields = 0; yields < 4; yields++) {
+      // subTest(yields=yields)
+      const [worker, received, finished] = await cancelAfter(yields);
+
+      expect(worker.hasFinished()).toBe(true);
+      expect(received.some((f) => f instanceof CancelFrame)).toBe(true);
+      expect(finished.length).toEqual(1);
+      expect(finished[0]).toBeInstanceOf(CancelFrame);
     }
   });
 

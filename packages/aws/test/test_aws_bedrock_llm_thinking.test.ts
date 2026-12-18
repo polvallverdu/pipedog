@@ -12,11 +12,13 @@
  * a tool call. Either way it is emitted as thoughts and must not reach TTS.
  */
 
-import { expect, mock, test } from "bun:test";
+import { expect, test } from "bun:test";
 
 import {
   type Frame,
   type FunctionCallFromLLM,
+  FunctionCallsStartedFrame,
+  LLMContextFrame,
   LLMTextFrame,
   LLMThoughtEndFrame,
   LLMThoughtStartFrame,
@@ -24,7 +26,10 @@ import {
 } from "@pipedog/core/frames/frames";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
 
+import { runTest } from "@pipedog/core/tests/utils";
+
 import { AWSBedrockLLMService } from "../src/llm.ts";
+import { bedrockService, FakeBedrockClient } from "./aws_bedrock_llm_helpers.ts";
 
 type Dict = Record<string, any>;
 
@@ -78,34 +83,27 @@ function _toolEvents(): Dict[] {
   ];
 }
 
-function makeService(model: string): AWSBedrockLLMService {
-  return new AWSBedrockLLMService({
-    awsAccessKey: "test",
-    awsSecretKey: "test",
-    awsRegion: "us-east-1",
+/** Run one completion on the fake client; return the frames pushed downstream. */
+async function _run(
+  client: FakeBedrockClient,
+  model = "us.amazon.nova-lite-v1:0",
+): Promise<Frame[]> {
+  const service = bedrockService(client, {
     settings: new AWSBedrockLLMService.Settings({ model }),
   });
-}
-
-async function _run(events: Dict[]): Promise<[any, Frame[]]> {
-  const service: any = makeService("us.amazon.nova-lite-v1:0");
-  const frames: Frame[] = [];
-  service.pushFrame = mock(async (frame: Frame) => {
-    frames.push(frame);
-  });
-  service.runFunctionCalls = mock(async () => {});
-
-  async function* stream() {
-    for (const event of events) {
-      yield event;
-    }
-  }
-
   const context = new LLMContext();
   context.addMessage({ role: "user", content: "Get the weather in Paris and in Tokyo." });
-  service._createConverseStream = mock(async () => ({ stream: stream() }));
-  await service._processContext(context);
-  return [service, frames];
+  const [frames] = await runTest(service, {
+    framesToSend: [new LLMContextFrame({ context })],
+  });
+  return frames;
+}
+
+/** The function calls the service started. */
+function _functionCalls(frames: Frame[]): FunctionCallFromLLM[] {
+  const started = frames.filter((f) => f instanceof FunctionCallsStartedFrame);
+  expect(started.length).toBe(1);
+  return [...(started[0] as FunctionCallsStartedFrame).functionCalls];
 }
 
 function texts(frames: Frame[], cls: typeof LLMTextFrame | typeof LLMThoughtTextFrame): string {
@@ -120,7 +118,9 @@ function count(frames: Frame[], cls: abstract new (...args: any[]) => Frame): nu
 }
 
 test("test_nova_thinking_tags_are_emitted_as_thoughts_not_text", async () => {
-  const [service, frames] = await _run([..._textEvents(NOVA_THINKING_DELTAS), ..._toolEvents()]);
+  const frames = await _run(
+    new FakeBedrockClient([..._textEvents(NOVA_THINKING_DELTAS), ..._toolEvents()]),
+  );
 
   const spoken = texts(frames, LLMTextFrame);
   const thought = texts(frames, LLMThoughtTextFrame);
@@ -130,9 +130,7 @@ test("test_nova_thinking_tags_are_emitted_as_thoughts_not_text", async () => {
   expect(count(frames, LLMThoughtStartFrame)).toBe(1);
   expect(count(frames, LLMThoughtEndFrame)).toBe(1);
 
-  const lastArgs = service.runFunctionCalls.mock.lastCall;
-  expect(lastArgs.length).toBe(1);
-  const calls: FunctionCallFromLLM[] = lastArgs[0];
+  const calls = _functionCalls(frames);
   expect(calls.map((c) => [c.functionName, c.arguments])).toEqual([
     ["get_weather", { city: "Paris" }],
   ]);
@@ -140,7 +138,7 @@ test("test_nova_thinking_tags_are_emitted_as_thoughts_not_text", async () => {
 
 test("test_text_after_thinking_block_is_still_spoken", async () => {
   const deltas = [...NOVA_THINKING_DELTAS, "Let", " me", " check", "."];
-  const [, frames] = await _run([..._textEvents(deltas), ..._toolEvents()]);
+  const frames = await _run(new FakeBedrockClient([..._textEvents(deltas), ..._toolEvents()]));
 
   const spoken = texts(frames, LLMTextFrame);
   expect(spoken.trim()).toBe("Let me check.");
@@ -148,14 +146,14 @@ test("test_text_after_thinking_block_is_still_spoken", async () => {
 
 test("test_text_without_thinking_tags_is_unchanged", async () => {
   const deltas = ["Sure", "! I'll", " fetch", " the", " weather", "."];
-  const [, frames] = await _run([..._textEvents(deltas), ..._toolEvents()]);
+  const frames = await _run(new FakeBedrockClient([..._textEvents(deltas), ..._toolEvents()]));
 
   expect(texts(frames, LLMTextFrame)).toBe("Sure! I'll fetch the weather.");
   expect(frames.some((f) => f instanceof LLMThoughtTextFrame)).toBe(false);
 });
 
 test("test_short_text_that_is_a_tag_prefix_is_flushed_at_the_end", async () => {
-  const [, frames] = await _run([..._textEvents(["<"]), ..._toolEvents()]);
+  const frames = await _run(new FakeBedrockClient([..._textEvents(["<"]), ..._toolEvents()]));
 
   expect(texts(frames, LLMTextFrame)).toBe("<");
 });
@@ -177,7 +175,7 @@ const CLAUDE_REASONING_EVENTS: Dict[] = [
 ];
 
 test("test_reasoning_content_is_emitted_as_a_thought_for_the_context", async () => {
-  const [service, frames] = await _run([...CLAUDE_REASONING_EVENTS, ..._toolEvents()]);
+  const frames = await _run(new FakeBedrockClient([...CLAUDE_REASONING_EVENTS, ..._toolEvents()]));
 
   const starts = frames.filter((f) => f instanceof LLMThoughtStartFrame) as LLMThoughtStartFrame[];
   const ends = frames.filter((f) => f instanceof LLMThoughtEndFrame) as LLMThoughtEndFrame[];
@@ -192,29 +190,15 @@ test("test_reasoning_content_is_emitted_as_a_thought_for_the_context", async () 
   expect(thought).toBe("The user is asking for the weather in Paris.");
   expect(frames.some((f) => f instanceof LLMTextFrame)).toBe(false);
 
-  const lastArgs = service.runFunctionCalls.mock.lastCall;
-  expect(lastArgs.length).toBe(1);
-  const calls: FunctionCallFromLLM[] = lastArgs[0];
+  const calls = _functionCalls(frames);
   expect(calls.map((c) => c.functionName)).toEqual(["get_weather"]);
 });
 
 test("test_reasoning_cut_short_is_closed_without_a_signature", async () => {
-  async function* failingStream() {
-    for (const event of CLAUDE_REASONING_EVENTS.slice(0, 2)) {
-      yield event;
-    }
-    throw new Error("stream dropped");
-  }
-
-  const service: any = makeService("us.anthropic.claude-haiku-4-5");
-  const frames: Frame[] = [];
-  service.pushFrame = mock(async (frame: Frame) => {
-    frames.push(frame);
+  const client = new FakeBedrockClient(CLAUDE_REASONING_EVENTS.slice(0, 2), {
+    streamError: new Error("stream dropped"),
   });
-  const context = new LLMContext();
-  context.addMessage({ role: "user", content: "What's the weather in Paris?" });
-  service._createConverseStream = mock(async () => ({ stream: failingStream() }));
-  await service._processContext(context);
+  const frames = await _run(client, "us.anthropic.claude-haiku-4-5");
 
   const ends = frames.filter((f) => f instanceof LLMThoughtEndFrame) as LLMThoughtEndFrame[];
   expect(ends.length).toBe(1);
@@ -257,7 +241,7 @@ test("test_each_text_block_can_open_with_a_thought", async () => {
     ...toolBlock(3, "Tokyo"),
     { messageStop: { stopReason: "tool_use" } },
   ];
-  const [service, frames] = await _run(events);
+  const frames = await _run(new FakeBedrockClient(events));
 
   const thoughts: string[] = [];
   for (const f of frames) {
@@ -271,8 +255,6 @@ test("test_each_text_block_can_open_with_a_thought", async () => {
   expect(count(frames, LLMThoughtEndFrame)).toBe(2);
   expect(frames.some((f) => f instanceof LLMTextFrame)).toBe(false);
 
-  const lastArgs = service.runFunctionCalls.mock.lastCall;
-  expect(lastArgs.length).toBe(1);
-  const calls: FunctionCallFromLLM[] = lastArgs[0];
+  const calls = _functionCalls(frames);
   expect(calls.map((c) => c.arguments.city)).toEqual(["Paris", "Tokyo"]);
 });

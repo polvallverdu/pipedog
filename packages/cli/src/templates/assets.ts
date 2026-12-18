@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 /**
- * Files the package ships next to its code: `agent_templates/` (AGENTS.md, CLAUDE.md,
+ * Files the package ships next to its code: `agent_templates/` (AGENTS.md,
  * GETTING_STARTED.md) and `templates/` (the Vite client's static files). They are plain files so
  * they can be diffed against upstream's and read as they are; `package.json` lists the two
  * directories in `files`.

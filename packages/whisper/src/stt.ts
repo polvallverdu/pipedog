@@ -73,6 +73,14 @@ function pcm16ToFloat32(audio: Uint8Array): Float32Array {
   return out;
 }
 
+// Speech does not repeat, so a segment that compresses far better than speech is
+// the model hallucinating a loop. Whisper's own decoding treats output past this
+// ratio as repetitive, and a computed ratio is never equal to a fixed value.
+const HALLUCINATION_COMPRESSION_RATIO = 2.4;
+
+// Whisper models read 16 kHz audio.
+const WHISPER_SAMPLE_RATE = 16000;
+
 /**
  * Whisper model selection options for Faster Whisper.
  *
@@ -365,6 +373,11 @@ export class WhisperSTTService extends SegmentedSTTService {
     return false;
   }
 
+  /** Receive segments at 16 kHz, the rate Whisper reads. */
+  override get segmentSampleRate(): number {
+    return WHISPER_SAMPLE_RATE;
+  }
+
   /** The default settings; `WhisperSTTServiceMLX` overrides them. */
   protected static _defaultSettings(): STTSettings {
     return new WhisperSTTSettings({
@@ -561,7 +574,7 @@ export class WhisperSTTService extends SegmentedSTTService {
    * @yields Either a TranscriptionFrame containing the transcribed text or an
    *   ErrorFrame if transcription fails.
    */
-  override async *runStt(audio: Uint8Array): AsyncGenerator<Frame, void, unknown> {
+  override async *runStt(audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
     if (!this._model) {
       yield new ErrorFrame({ error: "Whisper model not available" });
       return;
@@ -723,7 +736,7 @@ export class WhisperSTTServiceMLX extends WhisperSTTService {
    * @yields Either a TranscriptionFrame containing the transcribed text or an
    *   ErrorFrame if transcription fails.
    */
-  override async *runStt(audio: Uint8Array): AsyncGenerator<Frame, void, unknown> {
+  override async *runStt(audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
     try {
       await this.startProcessingMetrics();
 
@@ -745,7 +758,7 @@ export class WhisperSTTServiceMLX extends WhisperSTTService {
       const noSpeechProbThreshold = assertGiven(this._settings.noSpeechProb);
       for await (const segment of segments) {
         // Drop likely hallucinations
-        if (segment.compressionRatio === 0.5555555555555556) {
+        if ((segment.compressionRatio ?? 0.0) > HALLUCINATION_COMPRESSION_RATIO) {
           continue;
         }
 

@@ -5,7 +5,7 @@
 // a temp directory (a cascade bot with an eval transport and two transports), and checks what it
 // wrote.
 
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Io } from "../src/_io.ts";
@@ -58,7 +58,7 @@ export default async function smoke(): Promise<void> {
     check(bot.includes("DeepgramSTTService") && bot.includes("createTransport"), "bot.ts");
     const pkg = JSON.parse(readFileSync(join(dir, "server", "package.json"), "utf8"));
     check(pkg.name === "smoke", "package.json");
-    check(readFileSync(join(dir, "CLAUDE.md"), "utf8").trim() === "@AGENTS.md", "CLAUDE.md");
+    check(!existsSync(join(dir, "CLAUDE.md")), "no CLAUDE.md");
     const mcp = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8"));
     check(mcp.mcpServers.pipedog.args[1] === "@pipedog/mcp", ".mcp.json");
   } finally {

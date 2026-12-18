@@ -57,13 +57,13 @@ describe("RNNoise WASM", () => {
     rnnoise.destroy();
   });
 
-  test("a failing denoiser factory leaves the filter passing audio through", async () => {
+  test("a failing denoiser factory raises from start and leaves the filter passing audio through", async () => {
     const filter = new RNNoiseFilter({
       rnnoise: () => {
         throw new Error("no rnnoise");
       },
     });
-    await filter.start(48000);
+    await expect(filter.start(48000)).rejects.toThrow("no rnnoise");
     const audio = new Uint8Array([1, 2, 3, 4]);
     expect(await filter.filter(audio)).toEqual(audio);
   });

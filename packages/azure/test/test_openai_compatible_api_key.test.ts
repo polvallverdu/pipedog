@@ -23,11 +23,11 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-
 import * as openaiPkg from "@pipedog/openai";
 import { BaseOpenAILLMService } from "@pipedog/openai/base_llm";
 import { OpenAILLMService } from "@pipedog/openai/llm";
 import { OpenAISTTService } from "@pipedog/openai/stt";
+import OpenAI from "openai";
 
 import * as basetenPkg from "../../baseten/src/index.ts";
 import { BasetenLLMService } from "../../baseten/src/llm.ts";
@@ -130,7 +130,35 @@ function isSubclassOf(cls: unknown, base: abstract new (...args: never[]) => unk
   return typeof cls === "function" && cls !== base && cls.prototype instanceof base;
 }
 
-type WithClient = { _client: { apiKey: string } };
+/**
+ * The API key of every OpenAI SDK client created during the test.
+ *
+ * Python patches `AsyncOpenAI.__init__`; the JS client assigns `apiKey` in its
+ * constructor, so an accessor on the prototype sees each assignment.
+ */
+let clientApiKeys: string[] = [];
+const apiKeyDescriptor = Object.getOwnPropertyDescriptor(OpenAI.prototype, "apiKey");
+
+beforeEach(() => {
+  clientApiKeys = [];
+  Object.defineProperty(OpenAI.prototype, "apiKey", {
+    configurable: true,
+    set(this: object, value: string) {
+      clientApiKeys.push(value);
+      Object.defineProperty(this, "apiKey", {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    },
+  });
+});
+
+afterEach(() => {
+  if (apiKeyDescriptor) Object.defineProperty(OpenAI.prototype, "apiKey", apiKeyDescriptor);
+  else delete (OpenAI.prototype as { apiKey?: string }).apiKey;
+});
 
 test("test_every_provider_service_requires_api_key", () => {
   const modules: Record<string, unknown>[] = [
@@ -205,22 +233,22 @@ describe("test_missing_api_key_raises", () => {
 describe("test_explicit_api_key_is_used", () => {
   for (const cls of [...PROVIDER_SERVICES, NvidiaLLMService] as AnyService[]) {
     test(cls.name, () => {
-      const service = new cls({ apiKey: "provider-key" }) as WithClient;
-      expect(service._client.apiKey).toBe("provider-key");
+      new cls({ apiKey: "provider-key" });
+      expect(clientApiKeys).toEqual(["provider-key"]);
     });
   }
 });
 
 test("test_openai_services_read_openai_api_key", () => {
-  expect((new OpenAILLMService() as unknown as WithClient)._client.apiKey).toBe("openai-key");
-  expect((new OpenAISTTService() as unknown as WithClient)._client.apiKey).toBe("openai-key");
+  new OpenAILLMService();
+  new OpenAISTTService();
+  expect(clientApiKeys).toEqual(["openai-key", "openai-key"]);
 });
 
 test("test_nvidia_local_nim_without_key_does_not_use_openai_key", () => {
-  const service = new NvidiaLLMService({
-    baseUrl: "http://localhost:8000/v1",
-  }) as unknown as WithClient;
-  expect(service._client.apiKey).not.toBe("openai-key");
+  new NvidiaLLMService({ baseUrl: "http://localhost:8000/v1" });
+  expect(clientApiKeys).toHaveLength(1);
+  expect(clientApiKeys[0]).not.toBe("openai-key");
 });
 
 test("test_nvidia_local_nim_without_any_key_constructs", () => {

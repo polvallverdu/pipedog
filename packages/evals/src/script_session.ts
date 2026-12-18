@@ -46,8 +46,21 @@ export interface EvalScriptSessionOptions {
   judge?: EvalJudge | null;
   /** The user-audio TTS, or `null` for text mode. */
   userTts?: CachingTTSService | null;
-  /** The bot-audio STT for the `response` transcription, or `null` when the scenario has none. */
+  /**
+   * The bot-audio STT for the `response` transcription, or `null` when the
+   * scenario has none. `EvalClient` refuses one that is not a
+   * `SegmentedSTTService`.
+   */
   botStt?: STTService | null;
+}
+
+const _REPORT_LEVELS: ReadonlyArray<string | null> = [null, "name", "full"];
+
+/** The function-call report level that covers each of `levels`. */
+function _mostDetailed(...levels: Array<string | null>): string | null {
+  return levels.reduce((best, level) =>
+    _REPORT_LEVELS.indexOf(level) > _REPORT_LEVELS.indexOf(best) ? level : best,
+  );
 }
 
 /**
@@ -93,7 +106,10 @@ export class EvalScriptSession extends EvalSession<EvalScriptResult> {
         userSpeech: scenario.userSpeech,
         captureBotAudio: scenario.wantsResponse(),
         captureBotImages: scenario.needsBotImages(),
-        reportLevel: scenario.requiredReportLevel(),
+        reportLevel: _mostDetailed(
+          scenario.requiredReportLevel(),
+          this._params.functionCallReportLevel,
+        ),
         vadEvents: scenario.needsVadEvents(),
         markerEvents: scenario.needsMarkerEvents(),
         context: [...(scenario.context ?? [])],

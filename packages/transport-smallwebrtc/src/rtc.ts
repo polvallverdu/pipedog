@@ -348,10 +348,12 @@ export class RTCRtpReceiver {
     this.#transceiver = transceiver;
     this.#options = options;
     this.track = new RemoteStreamTrack(transceiver.kind === "audio" ? "audio" : "video");
+    // Video holds 512 packets, as aiortc >= 1.17 does (enough for a keyframe of
+    // a detailed, high-resolution screen share).
     this._jitterBuffer =
       this.track.kind === "audio"
         ? new JitterBuffer({ capacity: 16, prefetch: 4 })
-        : new JitterBuffer({ capacity: 128, isVideo: true });
+        : new JitterBuffer({ capacity: 512, isVideo: true });
     this._subscribe(native.track);
     for (const track of native.tracks) this._subscribe(track);
     transceiver.onTrack.subscribe((track) => this._subscribe(track));

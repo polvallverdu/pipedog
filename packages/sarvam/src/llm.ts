@@ -31,12 +31,20 @@ import { OpenAILLMService, type OpenAILLMServiceOptions } from "@pipedog/openai/
 import { sdkHeaders } from "./_sdk.ts";
 
 /** Sarvam's `reasoning_effort` values. */
-export type SarvamReasoningEffort = "low" | "medium" | "high";
+export type SarvamReasoningEffort = "none" | "low" | "medium" | "high" | "max";
 
 export interface SarvamLLMSettingsOptions extends OpenAILLMSettingsOptions {
   /** Sarvam wiki grounding toggle. */
   wikiGrounding?: boolean | null | NotGiven;
-  /** Reasoning effort level (low, medium, high). */
+  /** Reasoning effort level. `"none"` turns reasoning off
+   * on the models that allow it (`sarvam-105b`, `gemma4`, the
+   * `deepseekv4.1-flash` models and `qwen38-27b`); `glm5.3` and
+   * `glm5.3-flash` always reason, and accept `"low"`, `"high"` and `"max"`.
+   * Left unset, every `/v2` model other than `sarvam-105b` is sent its lowest
+   * setting (see `useProviderThinkingDefault`), while `sarvam-105b` keeps
+   * Sarvam's default and reasons. `"none"` makes `sarvam-105b` reply sooner,
+   * but it then calls tools less reliably on some Hindi and Hinglish requests,
+   * answering in text instead. */
   reasoningEffort?: SarvamReasoningEffort | null | NotGiven;
 }
 
@@ -44,7 +52,15 @@ export interface SarvamLLMSettingsOptions extends OpenAILLMSettingsOptions {
  * Settings for SarvamLLMService.
  *
  * - `wikiGrounding`: Sarvam wiki grounding toggle.
- * - `reasoningEffort`: Reasoning effort level (low, medium, high).
+ * - `reasoningEffort`: Reasoning effort level. `"none"` turns reasoning off
+ *   on the models that allow it (`sarvam-105b`, `gemma4`, the
+ *   `deepseekv4.1-flash` models and `qwen38-27b`); `glm5.3` and
+ *   `glm5.3-flash` always reason, and accept `"low"`, `"high"` and `"max"`.
+ *   Left unset, every `/v2` model other than `sarvam-105b` is sent its lowest
+ *   setting (see `useProviderThinkingDefault`), while `sarvam-105b` keeps
+ *   Sarvam's default and reasons. `"none"` makes `sarvam-105b` reply sooner,
+ *   but it then calls tools less reliably on some Hindi and Hinglish requests,
+ *   answering in text instead.
  */
 export class SarvamLLMSettings extends OpenAILLMSettings {
   wikiGrounding: boolean | null | NotGiven = NOT_GIVEN;
@@ -55,6 +71,23 @@ export class SarvamLLMSettings extends OpenAILLMSettings {
     this._assignOptions(options);
   }
 }
+
+/**
+ * The lowest reasoning setting each model takes on Sarvam's /v2 API, sent when
+ * the caller configures no reasoning, keyed by model name. "none" turns
+ * thinking off; the glm5.3 models always reason, and reject anything below
+ * "low". sarvam-105b is left out: without reasoning it skips some tool calls on
+ * Hindi and Hinglish requests, so it keeps Sarvam's default unless configured.
+ */
+const _THINKING_DEFAULTS: Readonly<Record<string, string>> = {
+  "deepseekv4.1-flash": "none",
+  "deepseekv4.1-flash-1017": "none",
+  "deepseekv4.1-flash-1017-interactive": "none",
+  gemma4: "none",
+  "glm5.3": "low",
+  "glm5.3-flash": "low",
+  "qwen38-27b": "none",
+};
 
 export interface SarvamLLMServiceOptions extends OpenAILLMServiceOptions {
   /** Sarvam API key used for both OpenAI auth and Sarvam subscription header. */
@@ -85,16 +118,24 @@ export class SarvamLLMService extends OpenAILLMService {
 
   static readonly _SUPPORTED_MODELS: ReadonlySet<string> = new Set([
     "deepseekv4.1-flash",
+    "deepseekv4.1-flash-1017",
+    "deepseekv4.1-flash-1017-interactive",
     "gemma4",
     "glm5.3",
+    "glm5.3-flash",
+    "qwen38-27b",
     "sarvam-105b",
     "sarvam-105b-conversations",
   ]);
-  static readonly _VISION_MODELS: ReadonlySet<string> = new Set(["gemma4"]);
+  static readonly _VISION_MODELS: ReadonlySet<string> = new Set(["gemma4", "qwen38-27b"]);
   static readonly _REASONING_MODELS: ReadonlySet<string> = new Set([
     "deepseekv4.1-flash",
+    "deepseekv4.1-flash-1017",
+    "deepseekv4.1-flash-1017-interactive",
     "gemma4",
     "glm5.3",
+    "glm5.3-flash",
+    "qwen38-27b",
     "sarvam-105b",
   ]);
   static readonly _WIKI_GROUNDING_MODELS: ReadonlySet<string> = new Set(["gemma4", "sarvam-105b"]);
@@ -148,7 +189,12 @@ export class SarvamLLMService extends OpenAILLMService {
     }
 
     super({ ...options, baseUrl, settings: defaultSettings });
+    // The /v2 defaults don't apply on /v1, which accepts only low/medium/high.
+    this._usesV1Api = baseUrl.replace(/\/+$/, "").endsWith("/v1");
   }
+
+  /** Whether the service talks to Sarvam's `/v1` API. */
+  protected _usesV1Api: boolean;
 
   /**
    * Create OpenAI-compatible client for Sarvam API endpoint.
@@ -245,8 +291,15 @@ export class SarvamLLMService extends OpenAILLMService {
   ): Record<string, any> {
     const params = super.buildChatCompletionParams(paramsFromContext);
     delete params.stream_options;
-    delete params.max_completion_tokens;
     delete params.service_tier;
+
+    // Sarvam documents only `max_tokens`, so `max_completion_tokens` is sent
+    // under that name. An explicit `max_tokens` wins.
+    const maxCompletionTokens = params.max_completion_tokens;
+    delete params.max_completion_tokens;
+    if (Number.isInteger(maxCompletionTokens) && !Number.isInteger(params.max_tokens)) {
+      params.max_tokens = maxCompletionTokens;
+    }
 
     const cls = this.constructor as typeof SarvamLLMService;
     const model = this._settings.model as string;
@@ -262,7 +315,39 @@ export class SarvamLLMService extends OpenAILLMService {
       params.reasoning_effort = reasoningEffort;
     }
 
+    this._maybeApplyThinkingDefault(params);
+
     return params;
+  }
+
+  /**
+   * Send the model's lowest reasoning setting when no reasoning is configured.
+   *
+   * Applies the model's entry in `_THINKING_DEFAULTS`, if it has one. A request
+   * that already sets `reasoning_effort`, from the settings or from `extra`, is
+   * left as it is. So is every request when `useProviderThinkingDefault` is
+   * set. No default is sent to Sarvam's `/v1` API, which accepts only `low`,
+   * `medium` and `high`. The first request for each model logs the setting
+   * sent, or that the model runs at Sarvam's default.
+   *
+   * @param params The chat completion params dict (modified in place).
+   */
+  protected _maybeApplyThinkingDefault(params: Record<string, any>): void {
+    if ("reasoning_effort" in params || "reasoning_effort" in (params.extra_body ?? {})) {
+      return;
+    }
+    const cls = this.constructor as typeof SarvamLLMService;
+    const model = (assertGiven(this._settings.model) as string | null) || "";
+    let defaultParams: Record<string, Record<string, unknown>> | null = null;
+    const effort = Object.hasOwn(_THINKING_DEFAULTS, model) ? _THINKING_DEFAULTS[model] : undefined;
+    if (!this._usesV1Api && effort !== undefined) {
+      defaultParams = { extra_body: { reasoning_effort: effort } };
+    }
+    this._applyThinkingDefault(params, model, defaultParams, {
+      canThink: cls._REASONING_MODELS.has(model),
+      provider: "Sarvam",
+      settingsFields: "`reasoning_effort`",
+    });
   }
 
   /**
@@ -288,8 +373,11 @@ export class SarvamLLMService extends OpenAILLMService {
   }
 
   static _validateModel(model: string): void {
-    if (!SarvamLLMService._SUPPORTED_MODELS.has(model)) {
-      const allowed = [...SarvamLLMService._SUPPORTED_MODELS].sort().join(", ");
+    // The subclass it is called on (Python's `self`) decides the supported models.
+    // biome-ignore lint/complexity/noThisInStatic: polymorphic static, like Python's self lookup.
+    const supported = this._SUPPORTED_MODELS;
+    if (!supported.has(model)) {
+      const allowed = [...supported].sort().join(", ");
       throw new Error(`Unsupported Sarvam LLM model '${model}'. Allowed values: ${allowed}.`);
     }
   }

@@ -25,6 +25,7 @@ import {
   type FrameProcessorSetup,
 } from "../processors/frame_processor.ts";
 import { logger } from "../utils/logger.ts";
+import { WeakValueMap } from "../utils/weak_value_map.ts";
 import { BasePipeline } from "./base_pipeline.ts";
 import { Pipeline } from "./pipeline.ts";
 
@@ -166,7 +167,8 @@ export interface SyncParallelPipelineOptions {
  *
  * System frames (except `EndFrame`) bypass this mechanism entirely — they are
  * forwarded through each pipeline and pushed immediately, since system frames
- * are expected to race ahead of regular data frames.
+ * are expected to race ahead of regular data frames. The copies that later
+ * come out of the pipelines are dropped.
  *
  * By default, output frames are pushed in the order they arrive from any
  * pipeline (`FrameOrder.ARRIVAL`). Set `frameOrder: FrameOrder.PIPELINE` to
@@ -184,6 +186,11 @@ export class SyncParallelPipeline extends BasePipeline {
 
   protected _upQueue = new Queue<Frame>();
   protected _downQueue = new Queue<Frame>();
+
+  // Frames already pushed, so the copies that come out of the pipelines
+  // later are dropped. Held weakly: a frame no pipeline holds can't come
+  // out again, so an entry goes away with its frame.
+  protected _seenFrames = new WeakValueMap<number, Frame>();
 
   /**
    * Initialize the synchronous parallel pipeline.
@@ -320,7 +327,7 @@ export class SyncParallelPipeline extends BasePipeline {
           await s.processor.processFrame(frame, direction);
         }
       }
-      await this.pushFrame(frame, direction);
+      await this._pushFrameOnce(frame, direction);
       return;
     }
 
@@ -348,37 +355,26 @@ export class SyncParallelPipeline extends BasePipeline {
 
       await processor.processFrame(frame, direction);
 
+      // An EndFrame is the last frame out of a pipeline, so it marks the
+      // end of the output itself. It is pushed once, after every
+      // pipeline's output.
+      let sentinel: typeof EndFrame | typeof SyncFrame;
       if (frame instanceof EndFrame) {
-        let newFrame = await queue.get();
-        if (newFrame instanceof EndFrame) {
-          if (usePipelineOrder) {
-            outputFrames.push(newFrame);
-          } else {
-            await mainQueue.put(newFrame);
-          }
-        } else {
-          while (!(newFrame instanceof EndFrame)) {
-            if (usePipelineOrder) {
-              outputFrames.push(newFrame);
-            } else {
-              await mainQueue.put(newFrame);
-            }
-            queue.taskDone();
-            newFrame = await queue.get();
-          }
-        }
+        sentinel = EndFrame;
       } else {
         await processor.processFrame(new SyncFrame(), direction);
-        let newFrame = await queue.get();
-        while (!(newFrame instanceof SyncFrame)) {
-          if (usePipelineOrder) {
-            outputFrames.push(newFrame);
-          } else {
-            await mainQueue.put(newFrame);
-          }
-          queue.taskDone();
-          newFrame = await queue.get();
+        sentinel = SyncFrame;
+      }
+
+      let newFrame = await queue.get();
+      while (!(newFrame instanceof sentinel)) {
+        if (usePipelineOrder) {
+          outputFrames.push(newFrame);
+        } else {
+          await mainQueue.put(newFrame);
         }
+        queue.taskDone();
+        newFrame = await queue.get();
       }
 
       return outputFrames;
@@ -398,38 +394,39 @@ export class SyncParallelPipeline extends BasePipeline {
     }
 
     if (usePipelineOrder) {
-      // Push frames in pipeline definition order, deduplicating by id.
-      const seenIds = new Set<number>();
+      // Push frames in pipeline definition order.
       for (const pipelineFrames of framesPerPipeline) {
         for (const f of pipelineFrames) {
-          if (!seenIds.has(f.id)) {
-            await this.pushFrame(f, direction);
-            seenIds.add(f.id);
-          }
+          await this._pushFrameOnce(f, direction);
         }
       }
     } else {
       // ARRIVAL mode: drain the shared queues in the order frames arrived.
-      let seenIds = new Set<number>();
       while (!this._upQueue.empty()) {
         const f = await this._upQueue.get();
-        if (!seenIds.has(f.id)) {
-          await this.pushFrame(f, FrameDirection.UPSTREAM);
-          seenIds.add(f.id);
-        }
+        await this._pushFrameOnce(f, FrameDirection.UPSTREAM);
         this._upQueue.taskDone();
       }
 
-      seenIds = new Set<number>();
       while (!this._downQueue.empty()) {
         const f = await this._downQueue.get();
-        if (!seenIds.has(f.id)) {
-          await this.pushFrame(f, FrameDirection.DOWNSTREAM);
-          seenIds.add(f.id);
-        }
+        await this._pushFrameOnce(f, FrameDirection.DOWNSTREAM);
         this._downQueue.taskDone();
       }
     }
+
+    if (frame instanceof EndFrame) {
+      await this.pushFrame(frame, direction);
+    }
+  }
+
+  /** Push a frame unless it has already been pushed. */
+  protected async _pushFrameOnce(frame: Frame, direction: FrameDirection): Promise<void> {
+    if (this._seenFrames.has(frame.id)) {
+      return;
+    }
+    this._seenFrames.set(frame.id, frame);
+    await this.pushFrame(frame, direction);
   }
 
   /** Start every pipeline, then pass the StartFrame on once it is through all of them. */

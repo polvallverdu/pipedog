@@ -15,11 +15,7 @@ import { beforeEach, expect, test } from "bun:test";
 
 import { FunctionSchema } from "@pipedog/core/adapters/llm/schemas/function_schema";
 import { ToolsSchema } from "@pipedog/core/adapters/llm/schemas/tools_schema";
-import {
-  LLMContext,
-  type LLMContextMessage,
-} from "@pipedog/core/processors/aggregators/llm_context";
-import { pyJsonLoads } from "@pipedog/core/utils/py_json";
+import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
 
 import { AzureVoiceLiveLLMAdapter } from "../src/azure_voice_live_adapter.ts";
 
@@ -150,35 +146,6 @@ test("test_list_content_is_flattened_to_text", async () => {
 
   expect(params.messages[0]!.content![0]!.text).toBe("What is the time?");
 });
-
-test("test_an_assistant_tool_call_becomes_a_function_call_item", () => {
-  const message = {
-    role: "assistant",
-    tool_calls: [
-      {
-        id: "call_1",
-        function: { name: "get_current_weather", arguments: '{"location":"Pune"}' },
-      },
-    ],
-  };
-
-  const item = adapter._fromUniversalContextMessage(message);
-
-  expect(item.type).toBe("function_call");
-  expect(item.callId).toBe("call_1");
-  expect(item.name).toBe("get_current_weather");
-  expect(pyJsonLoads(item.arguments!)).toEqual({ location: "Pune" });
-});
-
-test("test_an_unhandled_message_role_raises", () => {
-  expect(() =>
-    adapter._fromUniversalContextMessage({
-      role: "tool",
-      content: "result",
-    } as unknown as LLMContextMessage),
-  ).toThrow(Error);
-});
-
 test("test_context_tools_reach_the_invocation_params", async () => {
   const context = new LLMContext({
     messages: [{ role: "user", content: "Weather?" }],

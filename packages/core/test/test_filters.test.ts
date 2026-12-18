@@ -4,7 +4,7 @@
 //
 // Ported from pipecat: tests/test_filters.py
 
-import { describe, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import {
   EndFrame,
@@ -82,6 +82,25 @@ describe("TestFunctionFilter", () => {
     await runTest(filter, { framesToSend, expectedDownFrames });
   });
 
+  test("test_filter_is_not_called_for_unfiltered_frames", async () => {
+    // Frames that pass through unfiltered are never handed to the filter.
+    const seen: Frame[] = [];
+
+    const hideComments = async (frame: Frame) => {
+      seen.push(frame);
+      return !(frame instanceof TextFrame && frame.text.startsWith("#"));
+    };
+
+    const filter = new FunctionFilter({
+      filter: hideComments,
+      direction: FrameDirection.DOWNSTREAM,
+    });
+    const framesToSend = [new TextFrame({ text: "Hello!" }), new TextFrame({ text: "# hidden" })];
+    const expectedDownFrames = [TextFrame];
+    await runTest(filter, { framesToSend, expectedDownFrames });
+    expect(seen.map((f) => f.constructor)).toEqual([TextFrame, TextFrame]);
+  });
+
   test("test_no_direction_filters_both_directions", async () => {
     // When direction is None, frames in both directions are filtered.
     const blockText = async (frame: Frame) => !(frame instanceof TextFrame);
@@ -130,6 +149,9 @@ describe("TestFunctionFilter", () => {
 describe("TestWakeCheckFilter", () => {
   // WakeCheckFilter is deprecated upstream (since 0.0.106, removed in 2.0.0;
   // use WakePhraseUserTurnStartStrategy) and is therefore not ported.
+  test.skip("test_blank_wake_phrases_do_not_pass_unrelated_speech", () => {});
+
+  // WakeCheckFilter is deprecated upstream and is therefore not ported.
   test.skip("test_no_wake_word", () => {});
 
   // WakeCheckFilter is deprecated upstream and is therefore not ported.

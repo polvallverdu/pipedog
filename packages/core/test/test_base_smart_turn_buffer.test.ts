@@ -7,9 +7,9 @@
 /**
  * Tests for BaseSmartTurn's audio buffer behavior.
  *
- * The buffer holds int16 PCM views and defers the float32 conversion to
- * _processSpeechSegment so it runs once per turn instead of once per
- * appended audio frame. These tests verify:
+ * The buffer holds int16 PCM views and defers the float32 conversion to the
+ * end-of-turn analysis so it runs once per turn instead of once per appended
+ * audio frame. These tests verify:
  *
  *   1. The deferred float32 segment is bit-identical to the eager version that
  *      converted each chunk in appendAudio.
@@ -19,7 +19,7 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { monotonic, sleep } from "@pipedog/asyncio";
+import { sleep } from "@pipedog/asyncio";
 
 import { EndOfTurnState } from "../src/audio/turn/base_turn_analyzer.ts";
 import {
@@ -27,7 +27,6 @@ import {
   SmartTurnParams,
   type SmartTurnPrediction,
 } from "../src/audio/turn/smart_turn/base_smart_turn.ts";
-import type { MetricsData } from "../src/metrics/metrics.ts";
 
 // Upstream: `ort = pytest.importorskip("onnxruntime")` is only needed by real
 // BaseSmartTurn subclasses; the test double below needs no model runtime.
@@ -43,17 +42,6 @@ class _RecordingSmartTurn extends BaseSmartTurn {
     return { prediction: 1, probability: 0.99 };
   }
 }
-
-/** Test-only view of the analyzer's protected state (Python reads it directly). */
-interface Internals {
-  _audioBuffer: [number, Int16Array][];
-  _speechTriggered: boolean;
-  _speechStartTime: number;
-  _processSpeechSegment(
-    audioBuffer: [number, Int16Array][],
-  ): Promise<[EndOfTurnState, MetricsData | null]>;
-}
-const internals = (a: _RecordingSmartTurn): Internals => a as unknown as Internals;
 
 /** Pack an int16 array into PCM bytes, the wire format appendAudio expects. */
 function _pcmBytes(values: Int16Array): Uint8Array {
@@ -141,59 +129,34 @@ test("test_segment_matches_eager_conversion_bit_identical", () => {
   expect(eagerSegment).toEqual(deferredSegment);
 });
 
-/** After appendAudio, _audioBuffer entries should be int16, not float32. */
-test("test_buffer_holds_int16_views_after_append", () => {
+/** The analyzed segment is the appended int16 audio, scaled to float32. */
+test("test_segment_holds_the_appended_audio", async () => {
   const analyzer = new _RecordingSmartTurn({ sampleRate: 16_000, params: new SmartTurnParams() });
   analyzer.setSampleRate(16_000);
   const chunk = new Int16Array([100, -200, 300, -400]);
   analyzer.appendAudio(_pcmBytes(chunk), true);
 
-  const audioBuffer = internals(analyzer)._audioBuffer;
-  expect(audioBuffer.length).toEqual(1);
-  const [, stored] = audioBuffer[0] as [number, Int16Array];
-  expect(stored).toBeInstanceOf(Int16Array);
-  expect(Array.from(stored)).toEqual(Array.from(chunk));
+  await analyzer.analyzeEndOfTurn();
+
+  expect(analyzer.capturedSegment).not.toBeNull();
+  expect(analyzer.capturedSegment).toEqual(toFloat32(chunk));
 });
 
-/** When a turn completes, _processSpeechSegment must emit float32 in [-1, 1]. */
+/** The end-of-turn analysis gets float32 audio in [-1, 1]. */
 test("test_segment_audio_is_normalized_float32", async () => {
   const analyzer = new _RecordingSmartTurn({ sampleRate: 16_000, params: new SmartTurnParams() });
   analyzer.setSampleRate(16_000);
 
-  // Feed a speech-then-silence sequence: a few speech frames, then enough
-  // silence to cross stop_secs (default 3 s) so the turn closes.
   const chunkSize = 320; // 20 ms @ 16 kHz
   const speech = new Int16Array(chunkSize).fill(16_000); // constant 0.488...
-  const silence = new Int16Array(chunkSize);
-
-  // Two speech chunks (40 ms) to trigger.
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 4; i++) {
     analyzer.appendAudio(_pcmBytes(speech), true);
   }
-  // Then ~3.1 s of silence to exceed stop_secs.
-  let state: EndOfTurnState = EndOfTurnState.INCOMPLETE;
-  for (let i = 0; i < 160; i++) {
-    // 160 * 20 ms = 3.2 s
-    state = analyzer.appendAudio(_pcmBytes(silence), false);
-    if (state === EndOfTurnState.COMPLETE) {
-      break;
-    }
-  }
 
-  // Run the segment processor directly. We rebuild the audio buffer first by
-  // re-feeding, because _clear() emptied it when stop_secs fired. Easier path:
-  // drive a fresh sequence and call _processSpeechSegment directly.
-  const analyzer2 = new _RecordingSmartTurn({ sampleRate: 16_000, params: new SmartTurnParams() });
-  analyzer2.setSampleRate(16_000);
-  internals(analyzer2)._speechTriggered = true;
-  internals(analyzer2)._speechStartTime = monotonic();
-  for (let i = 0; i < 4; i++) {
-    analyzer2.appendAudio(_pcmBytes(speech), true);
-  }
+  await analyzer.analyzeEndOfTurn();
 
-  await internals(analyzer2)._processSpeechSegment(internals(analyzer2)._audioBuffer);
-  expect(analyzer2.capturedSegment).not.toBeNull();
-  const segment = analyzer2.capturedSegment as Float32Array;
+  expect(analyzer.capturedSegment).not.toBeNull();
+  const segment = analyzer.capturedSegment as Float32Array;
   expect(segment).toBeInstanceOf(Float32Array);
   expect(segment.reduce((m, v) => Math.max(m, Math.abs(v)), 0)).toBeLessThanOrEqual(1.0);
   // The constant 16000 / 32768 ≈ 0.48828125 should appear throughout.
@@ -206,17 +169,23 @@ test("test_pre_speech_buffer_trim_still_bounds_growth", async () => {
   const analyzer = new _RecordingSmartTurn({ sampleRate: 16_000, params });
   analyzer.setSampleRate(16_000);
 
-  const chunk = new Int16Array(320);
-  // Feed chunks of non-speech; all timestamps are taken via monotonic() inside
-  // appendAudio, and any chunk older than 0.8 s gets popped on each call.
+  // Chunks of 1 ms of audio, so the buffer stays well under maxDurationSecs
+  // of samples and the analysis gets all of it.
+  const chunkSize = 16;
+  const chunk = new Int16Array(chunkSize);
+  // All timestamps are taken via monotonic() inside appendAudio, and any
+  // chunk older than 0.8 s gets popped on each call.
   for (let i = 0; i < 50; i++) {
     analyzer.appendAudio(_pcmBytes(chunk), false);
     await sleep(0.02); // advance monotonic clock past the trim window cumulatively
   }
 
+  await analyzer.analyzeEndOfTurn();
+
   // max_buffer_time is 0.1 + 0.2 + 0.5 = 0.8 s; at 50 Hz that caps the buffer
-  // well below 50 entries. We're conservative — anything < 50 proves the trim ran.
-  expect(internals(analyzer)._audioBuffer.length).toBeLessThan(50);
+  // well below 50 entries. We're conservative: anything < 50 proves the trim ran.
+  expect(analyzer.capturedSegment).not.toBeNull();
+  expect((analyzer.capturedSegment as Float32Array).length).toBeLessThan(50 * chunkSize);
 });
 
 /**
@@ -275,17 +244,17 @@ test("test_clear_drops_pre_clear_audio_from_next_segment", async () => {
     analyzer.appendAudio(_pcmBytes(fresh), true);
   }
 
-  await internals(analyzer)._processSpeechSegment(internals(analyzer)._audioBuffer);
+  await analyzer.analyzeEndOfTurn();
   expect(analyzer.capturedSegment).not.toBeNull();
   // Only the post-clear constant may appear in the segment.
   expect(allClose(analyzer.capturedSegment as Float32Array, 2_000 / 32768.0)).toBe(true);
 });
 
 describe("cleanup", () => {
-  // DIVERGENCE: upstream runs the model on a lazily-created ThreadPoolExecutor
-  // (`_executor`) that cleanup() shuts down. There are no threads in the port
-  // (docs/CONVENTIONS.md, "WASM and Cloudflare Workers"), so there is no
-  // `_executor` to assert on. Behavior after cleanup is still covered by
+  // DIVERGENCE: upstream runs the model on a dedicated thread that cleanup()
+  // stops, and asserts the thread is joined. There are no threads in the port
+  // (docs/CONVENTIONS.md, "WASM and Cloudflare Workers"), so there is no model
+  // thread to assert on. Behavior after cleanup is still covered by
   // test_analyzing_works_again_after_cleanup.
   test.skip("test_cleanup_releases_the_model_thread", async () => {
     const analyzer = new _RecordingSmartTurn({ sampleRate: 16_000, params: new SmartTurnParams() });

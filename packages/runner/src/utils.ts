@@ -13,8 +13,7 @@
  * pipedog addition) reports the same parse as a typed outcome, including a
  * call that hung up before its handshake completed. `createTransport` builds
  * the transport the runner arguments ask for, and `smallwebrtcSdpMunging`
- * adapts SDP for ESP32 peers. Not ported: the Daily dial-in helper and the
- * Daily, LiveKit, Vonage and MOQ transports (not ported), and the deprecated
+ * adapts SDP for ESP32 peers. Not ported: the deprecated
  * `get_transport_client_id` and `maybe_capture_participant_*`.
  *
  * Nothing here depends on a runtime or a web framework: the socket is
@@ -32,15 +31,22 @@
  */
 
 import { rethrowIfCancelled } from "@pipedog/asyncio";
-import type { BaseTransport } from "@pipedog/core/transports/base_transport";
+import type {
+  BaseTransport,
+  TransportParamsOptions,
+} from "@pipedog/core/transports/base_transport";
+import { TransportParams } from "@pipedog/core/transports/base_transport";
 import { getEnv } from "@pipedog/core/utils/env";
 import { logger } from "@pipedog/core/utils/logger";
-import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
+import { pyJsonLoads, pyNumberRepr } from "@pipedog/core/utils/py_json";
 
+import { isInitSession } from "@pipedog/serializer-amazon-connect/amazon_connect";
 import type { FastAPIWebsocketParams } from "@pipedog/transport-websocket/fastapi";
 
 import {
+  AmazonConnectCallData,
   CallData,
+  DailyDialinRequest,
   DailyRunnerArguments,
   ExotelCallData,
   type JsonDict,
@@ -48,6 +54,7 @@ import {
   MOQRunnerArguments,
   type RunnerArguments,
   type RunnerWebSocket,
+  SIPRunnerArguments,
   SmallWebRTCRunnerArguments,
   TelnyxCallData,
   VonageRunnerArguments,
@@ -55,7 +62,14 @@ import {
 } from "./types.ts";
 
 /** A telephony provider `parseTelephonyWebsocket` can detect, or `"unknown"`. */
-export type TelephonyTransportType = "twilio" | "telnyx" | "plivo" | "exotel" | "eval" | "unknown";
+export type TelephonyTransportType =
+  | "twilio"
+  | "telnyx"
+  | "plivo"
+  | "exotel"
+  | "amazon_connect"
+  | "eval"
+  | "unknown";
 
 /** A message from `receive()`, shaped like Starlette's (ASGI) WebSocket messages. */
 export interface TelephonyWebsocketMessage {
@@ -71,10 +85,24 @@ export interface TelephonyWebsocketMessage {
  */
 export interface TelephonyWebsocket {
   receive(): Promise<TelephonyWebsocketMessage>;
+  /**
+   * Starlette's per-connection `state`; the runner sets `pipecatGenericTelephony`
+   * on it. Typed `unknown` because a `WebsocketConnection`'s own `state` is its
+   * connection state, which the runner shadows with this object.
+   */
+  readonly state?: unknown;
 }
 
 function isRecord(value: unknown): value is JsonDict {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Python truthiness: `None`, `False`, `0`, `""`, and empty lists and dicts are falsy. */
+function pyTruthy(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (isRecord(value)) return Object.keys(value).length > 0;
+  return Boolean(value);
 }
 
 function pyTypeName(value: unknown): string {
@@ -84,6 +112,36 @@ function pyTypeName(value: unknown): string {
   if (typeof value === "number") return Number.isInteger(value) ? "int" : "float";
   if (typeof value === "boolean") return "bool";
   return typeof value;
+}
+
+/** Python's `repr()` of a parsed JSON value (for log lines that print a dict). */
+function pyRepr(value: unknown): string {
+  if (value === null || value === undefined) return "None";
+  if (value === true) return "True";
+  if (value === false) return "False";
+  if (typeof value === "number") return pyNumberRepr(value);
+  if (typeof value === "string") {
+    const quote = value.includes("'") && !value.includes('"') ? '"' : "'";
+    let out = "";
+    for (const ch of value) {
+      if (ch === "\\") out += "\\\\";
+      else if (ch === quote) out += `\\${quote}`;
+      else if (ch === "\n") out += "\\n";
+      else if (ch === "\r") out += "\\r";
+      else if (ch === "\t") out += "\\t";
+      else if (ch < " " || ch === "\x7f") {
+        out += `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`;
+      } else out += ch;
+    }
+    return `${quote}${out}${quote}`;
+  }
+  if (Array.isArray(value)) return `[${value.map(pyRepr).join(", ")}]`;
+  if (isRecord(value)) {
+    return `{${Object.entries(value)
+      .map(([k, v]) => `${pyRepr(k)}: ${pyRepr(v)}`)
+      .join(", ")}}`;
+  }
+  return String(value);
 }
 
 /**
@@ -150,6 +208,12 @@ export function _detectTransportTypeFromMessage(messageData: JsonDict): Telephon
   ) {
     logger.trace("Auto-detected: EXOTEL");
     return "exotel";
+  }
+
+  // Amazon Connect detection (a JSON-RPC INIT_SESSION request)
+  if (isInitSession(messageData)) {
+    logger.trace("Auto-detected: AMAZON_CONNECT");
+    return "amazon_connect";
   }
 
   logger.trace("Auto-detection failed - unknown format");
@@ -222,10 +286,15 @@ const closedAfterOneMessage = new WeakSet<object>();
  * - Plivo: `stream_id`, `call_id`.
  * - Exotel (`ExotelCallData`): `stream_id`, `call_id`, `account_sid`, `from`,
  *   `to`, `custom_parameters`.
+ * - Amazon Connect (the `INIT_SESSION` request, sent first; no second message
+ *   is read) (`AmazonConnectCallData`): `stream_id` (the A2A session ID),
+ *   `call_id` (the contact ARN), `context_id`, `instance_arn`, `contact_arn`,
+ *   `is_audio` (voice rather than chat), `interaction_mode`,
+ *   `supported_finish_types`, `history`, `contact_context`, `init_message`.
  * - Eval (the harness's `eval-connect` message, sent first): `body` (the
  *   connection's eval flags).
  *
- * An eval is recognized from the first message alone; no second message is
+ * An eval or Amazon Connect session is recognized from the first message alone; no second message is
  * read, so the harness's next message reaches the eval transport.
  *
  * The parsed result is cached per socket, so this is idempotent: the
@@ -272,6 +341,41 @@ export async function parseTelephonyWebsocket(
     const result: [TelephonyTransportType, CallData] = [
       "eval",
       new CallData({ body: evalFlags.modelDump() }),
+    ];
+    parsedTelephony.set(websocket, result);
+    return result;
+  }
+
+  if (_detectTransportTypeFromMessage(firstMessage as JsonDict) === "amazon_connect") {
+    // INIT_SESSION is recognized from the first message alone. The next message
+    // (CHANNEL_STATE) is left for the transport's serializer.
+    const state = websocket.state;
+    if (isRecord(state) && state.pipecatGenericTelephony === true) {
+      throw new TransportParamsError(
+        "Amazon Connect sessions must connect with the Connect bearer token, " +
+          "which this socket was not admitted with",
+      );
+    }
+    const message = (firstMessage as any).params.message;
+    const init = message.parts[0].data.initSession;
+    logger.debug("Detected transport: amazon_connect (from first message)");
+    const result: [TelephonyTransportType, CallData] = [
+      "amazon_connect",
+      AmazonConnectCallData.modelValidate({
+        stream_id: dictGet(message, "contextId"),
+        call_id: dictGet(init, "contactArn"),
+        context_id: dictGet(message, "contextId"),
+        instance_arn: dictGet(init, "instanceArn"),
+        contact_arn: dictGet(init, "contactArn"),
+        is_audio:
+          pyTruthy(dictGet(init, "audioInputConfiguration")) ||
+          pyTruthy(dictGet(init, "audioOutputConfiguration")),
+        interaction_mode: dictGet(init, "interactionMode", "HANDOFF"),
+        supported_finish_types: dictGet(init, "supportedFinishTypes", []),
+        history: dictGet(init, "history", []),
+        contact_context: dictGet(init, "contactContext"),
+        init_message: firstMessageRaw,
+      }),
     ];
     parsedTelephony.set(websocket, result);
     return result;
@@ -357,9 +461,7 @@ export async function parseTelephonyWebsocket(
       callData = {};
     }
 
-    logger.debug(
-      `Parsed - Type: ${transportType}, Data: ${pyJsonDumps(callData, { ensureAscii: false })}`,
-    );
+    logger.debug(`Parsed - Type: ${transportType}, Data: ${pyRepr(callData)}`);
     // Return a typed, dict-compatible CallData model. modelValidate maps the
     // wire keys (e.g. "from"/"to") onto the aliased fields. Providers with
     // extra fields get a specific subclass so those fields are typed, not
@@ -473,50 +575,171 @@ export class TelephonyCallEndedError extends TelephonyHandshakeError {
 }
 
 /**
- * Raised when the runner arguments select a transport pipedog has not ported
- * (Daily, Vonage Video Connector, MOQ). Plays the part of the
- * `ImportError` upstream raises when the transport's extra isn't installed.
- */
-export class TransportNotPortedError extends Error {
-  override name = "TransportNotPortedError";
-  /** The transport key (`"daily"`, `"livekit"`, `"vonage"`, `"moq"`...). */
-  readonly transport: string;
-
-  constructor(transport: string, upstreamModule: string) {
-    super(
-      `The ${transport} transport (${upstreamModule}) is not ported to pipedog yet. ` +
-        "Use webrtc, websocket or a telephony transport (twilio, telnyx, plivo, exotel). " +
-        "See https://pipedog.polv.dev/docs/roadmap.",
-    );
-    this.transport = transport;
-  }
-}
-
-/**
  * A function returning the transport params for one transport. Returns `any` because upstream's
  * `transport_params` is `Dict[str, Callable]`: each factory returns a different params class.
  */
 export type TransportParamsFactory = () => any;
 
 /**
- * Transport params factories by transport name: `"webrtc"`, `"websocket"`,
- * `"twilio"`, `"telnyx"`, `"plivo"`, `"exotel"`, `"eval"` (and, for API parity,
- * `"daily"`, `"livekit"`, `"vonage"`, `"moq"`).
+ * Transport params factories by transport name: `"daily"`, `"webrtc"`,
+ * `"websocket"`, `"twilio"`, `"telnyx"`, `"plivo"`, `"exotel"`,
+ * `"amazon_connect"`, `"livekit"`, `"eval"`, `"sip"`, `"vonage"`, `"moq"`.
  */
 export type TransportParamsMap = Record<string, TransportParamsFactory>;
+
+/**
+ * Settings that every transport's parameters share, which `createTransport`
+ * applies on top of whichever transport a session uses: the `TransportParams`
+ * options.
+ */
+export type TransportOverrides = TransportParamsOptions;
+
+/**
+ * Build parameters with audio in and out enabled for a transport.
+ *
+ * @param transportKey The transport key, as used in a `transportParams` map.
+ * @returns The transport's parameter class, with audio input and output enabled.
+ */
+export async function _defaultTransportParams(transportKey: string): Promise<any> {
+  const audio = { audioInEnabled: true, audioOutEnabled: true };
+  // Optional transports are loaded by name, so bundles don't pull them in.
+  if (transportKey === "daily") {
+    const moduleName = "@pipedog/transport-daily/transport";
+    const { DailyParams } = (await import(
+      moduleName
+    )) as typeof import("@pipedog/transport-daily/transport");
+    return new DailyParams(audio);
+  }
+  if (transportKey === "livekit") {
+    const moduleName = "@pipedog/transport-livekit/transport";
+    const { LiveKitParams } = (await import(
+      moduleName
+    )) as typeof import("@pipedog/transport-livekit/transport");
+    return new LiveKitParams(audio);
+  }
+  if (transportKey === "eval") {
+    const { EvalTransportParams } = await import("@pipedog/evals/transport");
+    return new EvalTransportParams(audio);
+  }
+  if (transportKey === "sip") {
+    const moduleName = "@pipedog/transport-sip/transport";
+    const { SIPParams } = (await import(
+      moduleName
+    )) as typeof import("@pipedog/transport-sip/transport");
+    return new SIPParams(audio);
+  }
+  if (transportKey === "vonage") {
+    const moduleName = "@pipedog/transport-vonage/video_connector";
+    const { VonageVideoConnectorTransportParams } = (await import(
+      moduleName
+    )) as typeof import("@pipedog/transport-vonage/video_connector");
+    return new VonageVideoConnectorTransportParams(audio);
+  }
+  if (transportKey === "websocket") {
+    const { ProtobufFrameSerializer } = await import("@pipedog/serializer-protobuf/protobuf");
+    const { FastAPIWebsocketParams } = await import("@pipedog/transport-websocket/fastapi");
+    // A plain websocket client speaks Pipecat's protobuf frames; telephony
+    // transports get their provider's serializer when they're created.
+    return new FastAPIWebsocketParams({
+      ...audio,
+      addWavHeader: false,
+      serializer: new ProtobufFrameSerializer(),
+    });
+  }
+  if (["twilio", "telnyx", "plivo", "exotel", "amazon_connect"].includes(transportKey)) {
+    const { FastAPIWebsocketParams } = await import("@pipedog/transport-websocket/fastapi");
+    return new FastAPIWebsocketParams(audio);
+  }
+  if (transportKey === "moq") {
+    const moduleName = "@pipedog/transport-moq/transport";
+    const { MOQParams } = (await import(
+      moduleName
+    )) as typeof import("@pipedog/transport-moq/transport");
+    return new MOQParams(audio);
+  }
+  return new TransportParams(audio);
+}
+
+/**
+ * The settings every transport's parameters share. `videoOutBitrate` is
+ * deprecated in favor of provider-specific settings, so it isn't one of them.
+ */
+const _TRANSPORT_OVERRIDE_FIELDS: ReadonlySet<string> = new Set(
+  Object.keys(new TransportParams()).filter((name) => name !== "videoOutBitrate"),
+);
+
+/**
+ * Raise when an override names a field outside the shared transport settings.
+ *
+ * @throws TransportParamsError (upstream's `ValueError`) If any override isn't a shared
+ *   `TransportParams` field.
+ */
+export function _checkTransportOverrides(overrides: Record<string, unknown>): void {
+  const unknown = Object.keys(overrides)
+    .filter((name) => !_TRANSPORT_OVERRIDE_FIELDS.has(name))
+    .sort();
+  if (unknown.length > 0) {
+    throw new TransportParamsError(
+      `Unknown transport setting(s) for createTransport(): ${unknown.join(", ")}. ` +
+        "It takes TransportParams fields; set transport-specific ones in transportParams.",
+    );
+  }
+}
+
+/**
+ * Apply `overrides` to transport parameters.
+ *
+ * DIVERGENCE: upstream rebuilds the pydantic model from its explicitly set
+ * fields so the class's validators check the result. TypeScript has no such
+ * field tracking: the overrides are assigned onto `params` and its class
+ * constructor is not re-run.
+ *
+ * @param params The transport parameters to start from.
+ * @param overrides Shared `TransportParams` fields and their values.
+ * @returns `params` with the overrides applied.
+ */
+export function _applyTransportOverrides(params: any, overrides?: TransportOverrides | null): any {
+  if (!overrides || Object.keys(overrides).length === 0) {
+    return params;
+  }
+  const defaults = new TransportParams() as unknown as Record<string, unknown>;
+  for (const [name, value] of Object.entries(overrides)) {
+    if (value === undefined) continue;
+    // Upstream's pydantic model rejects a value of the wrong type.
+    const expected = defaults[name];
+    if (expected != null && typeof expected !== "object" && typeof value !== typeof expected) {
+      throw new TransportParamsError(
+        `Invalid transport setting ${name}: expected ${typeof expected}, got ${JSON.stringify(value)}.`,
+      );
+    }
+    params[name] = value;
+  }
+  // The class's own validator, as upstream re-runs it on the rebuilt model.
+  if (Object.keys(params.videoInSources ?? {}).length > 0 && !params.videoInEnabled) {
+    throw new TransportParamsError("video_in_sources requires video_in_enabled=True");
+  }
+  return params;
+}
 
 /**
  * Get transport parameters from factory function.
  *
  * @param transportKey The transport key to look up.
- * @param transportParams Transport names mapped to parameter factory functions.
+ * @param transportParams Transport names mapped to parameter factory
+ *   functions, or `null` for audio in and out on every transport.
+ * @param overrides Shared `TransportParams` fields applied on top of the parameters.
  * @returns Transport parameters from the factory function.
  * @throws Error (upstream's `ValueError`) If the key is missing from `transportParams`.
  */
-export function _getTransportParams(
+export async function _getTransportParams(
   transportKey: string,
-  transportParams: TransportParamsMap,
-): any {
+  transportParams: TransportParamsMap | null | undefined,
+  overrides?: TransportOverrides | null,
+): Promise<any> {
+  if (transportParams == null) {
+    logger.debug(`Using default audio transport params for ${transportKey}`);
+    return _applyTransportOverrides(await _defaultTransportParams(transportKey), overrides);
+  }
   if (!Object.hasOwn(transportParams, transportKey)) {
     throw new TransportParamsError(
       `Missing transport params for '${transportKey}'. ` +
@@ -525,7 +748,7 @@ export function _getTransportParams(
   }
   const params = transportParams[transportKey]!();
   logger.debug(`Using transport params for ${transportKey}`);
-  return params;
+  return _applyTransportOverrides(params, overrides);
 }
 
 /**
@@ -538,12 +761,13 @@ export function _getTransportParams(
  *   is missing or doesn't build an `EvalTransportParams`.
  */
 export async function _getEvalTransportParams(
-  transportParams: TransportParamsMap,
+  transportParams: TransportParamsMap | null | undefined,
+  overrides?: TransportOverrides | null,
 ): Promise<import("@pipedog/evals/transport").EvalTransportParams> {
   const { EvalSerializer } = await import("@pipedog/evals/serializer");
   const { EvalTransportParams } = await import("@pipedog/evals/transport");
 
-  const params = _getTransportParams("eval", transportParams);
+  const params = await _getTransportParams("eval", transportParams, overrides);
   if (!(params instanceof EvalTransportParams)) {
     throw new TransportParamsError(
       "Eval transport params must be an EvalTransportParams instance. " +
@@ -567,7 +791,7 @@ export class TransportParamsError extends Error {
  *
  * @param websocket The WebSocket connection from the telephony provider.
  * @param params `FastAPIWebsocketParams` (required).
- * @param transportType Pre-detected provider type ("twilio", "telnyx", "plivo", "exotel").
+ * @param transportType Pre-detected provider type ("twilio", "telnyx", "plivo", "exotel", "amazon_connect").
  * @param callData Pre-parsed `CallData` with provider-specific fields.
  * @returns A `FastAPIWebsocketTransport` ready for telephony use.
  */
@@ -623,10 +847,39 @@ export async function _createTelephonyTransport(
       streamSid: wire("stream_id"),
       callSid: wire("call_id"),
     });
+  } else if (transportType === "amazon_connect") {
+    const { ConnectA2ASerializer } = await import(
+      "@pipedog/serializer-amazon-connect/amazon_connect"
+    );
+    const serializer = new ConnectA2ASerializer();
+    serializer.setTraceContext(websocket.headers.get("traceparent") ?? null);
+    // INIT_SESSION decides voice or chat; the serializer answers it before the transport
+    // starts reading, and the pipeline then starts on the next message.
+    const reply = ConnectA2ASerializer.takeRawReply(
+      await serializer.deserialize((callData as AmazonConnectCallData).initMessage),
+    );
+    if (reply === null || reply === undefined) {
+      throw new TransportParamsError(
+        "The Amazon Connect serializer produced no INIT_SESSION reply",
+      );
+    }
+    await websocket.sendText(reply);
+    if ("error" in (pyJsonLoads(reply) as JsonDict)) {
+      throw new TransportParamsError(
+        "Amazon Connect rejected the INIT_SESSION request as malformed",
+      );
+    }
+    params.serializer = serializer;
+    params.audioInEnabled = params.audioOutEnabled = serializer.isAudioSession;
+    // Silence filler would open response tasks that never close, and Connect needs audio
+    // delivered at or ahead of realtime.
+    params.audioOutAutoSilence = false;
+    params.audioOutEndSilenceSecs = 0;
+    params.audioOutSkipPacing = true;
   } else {
     throw new TransportParamsError(
       `Unsupported telephony provider: ${transportType}. ` +
-        "Supported providers: twilio, telnyx, plivo, exotel",
+        "Supported providers: twilio, telnyx, plivo, exotel, amazon_connect",
     );
   }
 
@@ -634,10 +887,170 @@ export async function _createTelephonyTransport(
 }
 
 /**
+ * Wire Daily PSTN dial-in settings from `runnerArgs.body` into `DailyParams`.
+ *
+ * The dev runner places a `DailyDialinRequest` in `runnerArgs.body` for
+ * inbound PSTN calls. When present, merge its dial-in settings (and the Daily
+ * API key/url it carries, which are load-bearing for the pinless handshake)
+ * into the `DailyParams` the bot's factory produced. No-op when `body` doesn't
+ * carry dial-in, so non-dial-in Daily bots are unaffected.
+ *
+ * @param params The `DailyParams` instance from the bot's transport factory.
+ * @param body `runnerArgs.body`: a `DailyDialinRequest`, its wire dict, or
+ *   unrelated content.
+ */
+const isOptionalString = (v: unknown): boolean => v == null || typeof v === "string";
+
+export async function _maybeApplyDailyDialin(params: any, body: unknown): Promise<void> {
+  if (!pyTruthy(body)) {
+    return;
+  }
+
+  let request: DailyDialinRequest;
+  if (body instanceof DailyDialinRequest) {
+    request = body;
+  } else if (isRecord(body) && "dialin_settings" in body) {
+    // DailyDialinRequest.model_validate(body): the required fields must be there.
+    const settings = body.dialin_settings;
+    const invalid =
+      !isRecord(settings) ||
+      typeof settings.call_id !== "string" ||
+      typeof settings.call_domain !== "string" ||
+      typeof body.daily_api_key !== "string" ||
+      typeof body.daily_api_url !== "string" ||
+      !isOptionalString(settings.To) ||
+      !isOptionalString(settings.From) ||
+      !(
+        settings.sip_headers == null ||
+        (isRecord(settings.sip_headers) &&
+          Object.values(settings.sip_headers).every((v) => typeof v === "string"))
+      );
+    if (invalid) {
+      logger.debug(
+        "runner_args.body present but not a Daily dial-in request, skipping: " +
+          "invalid DailyDialinRequest",
+      );
+      return;
+    }
+    request = DailyDialinRequest.fromDict(body);
+  } else {
+    return;
+  }
+
+  const moduleName = "@pipedog/transport-daily/transport";
+  const { DailyDialinSettings } = (await import(
+    moduleName
+  )) as typeof import("@pipedog/transport-daily/transport");
+
+  params.dialinSettings = new DailyDialinSettings({
+    callId: request.dialinSettings.callId,
+    callDomain: request.dialinSettings.callDomain,
+  });
+  // The dial-in request is authoritative for these (matches the inbound flow).
+  params.apiKey = request.dailyApiKey;
+  params.apiUrl = request.dailyApiUrl;
+}
+
+/**
+ * Whether plain runner arguments can be served by the SIP transport.
+ *
+ * True when the body carries a `sip_client` block (a Daily SIP-trunk
+ * notification) or the environment holds an account. Never true for the
+ * provisioning case alone: a bot that passes plain arguments by mistake must
+ * not silently create a Daily SIP client.
+ */
+export function _sipAccountAvailable(runnerArgs: unknown): boolean {
+  const body = (runnerArgs as { body?: unknown } | null | undefined)?.body;
+  if (isRecord(body) && isRecord(body.sip_client)) {
+    return true;
+  }
+  return Boolean(getEnv("SIP_USER") && getEnv("SIP_DOMAIN"));
+}
+
+/** Create the SIP transport for `SIPRunnerArguments`. */
+export async function _createSipTransport(
+  runnerArgs: SIPRunnerArguments,
+  transportParams: TransportParamsMap | null | undefined,
+  overrides?: TransportOverrides | null,
+): Promise<BaseTransport> {
+  const params = await _getTransportParams("sip", transportParams, overrides);
+
+  const connectionModule = "@pipedog/transport-sip/connection";
+  const transportModule = "@pipedog/transport-sip/transport";
+  const { SIPConnection } = (await import(
+    connectionModule
+  )) as typeof import("@pipedog/transport-sip/connection");
+  const { SIPTransport } = (await import(
+    transportModule
+  )) as typeof import("@pipedog/transport-sip/transport");
+
+  const copy = <T>(items: readonly T[] | null): T[] | null => (items === null ? null : [...items]);
+  const connection = new SIPConnection({
+    user: runnerArgs.user,
+    domain: runnerArgs.domain,
+    password: runnerArgs.password,
+    transport: runnerArgs.transport,
+    audioCodecs: copy(runnerArgs.audioCodecs),
+    authUser: runnerArgs.authUser,
+    extraParams: copy(runnerArgs.extraParams),
+    regInterval: runnerArgs.regInterval,
+    rtpTimeout: runnerArgs.rtpTimeout,
+    instanceId: runnerArgs.instanceId,
+    nativeLogLevel: runnerArgs.nativeLogLevel,
+    sipTrace: runnerArgs.sipTrace,
+    netInterface: runnerArgs.netInterface,
+    sipPort: runnerArgs.sipPort,
+    jitterBufferMode: runnerArgs.jitterBufferMode,
+    jitterBufferMs:
+      runnerArgs.jitterBufferMs === null
+        ? null
+        : [runnerArgs.jitterBufferMs[0], runnerArgs.jitterBufferMs[1]],
+    mediaEncryption: runnerArgs.mediaEncryption,
+    extraConfig: copy(runnerArgs.extraConfig),
+  });
+  return new SIPTransport(connection, params);
+}
+
+/**
+ * The fields of `params` that differ from the `TransportParams` defaults: an
+ * approximation of pydantic's `model_dump(exclude_unset=True)`, which
+ * TypeScript can't track.
+ */
+function _explicitFields(params: object): Record<string, unknown> {
+  const defaults = new TransportParams() as unknown as Record<string, unknown>;
+  const isEmpty = (v: unknown) =>
+    (Array.isArray(v) && v.length === 0) || (isRecord(v) && Object.keys(v).length === 0);
+  const fields: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(params)) {
+    if (name in defaults) {
+      const fallback = defaults[name];
+      if (value === fallback || (isEmpty(value) && isEmpty(fallback))) continue;
+    }
+    fields[name] = value;
+  }
+  return fields;
+}
+
+/**
  * Create a transport from runner arguments using factory functions.
  *
- * This function uses the clean `transportParams` factory pattern where users
- * define an object mapping transport names to parameter factory functions.
+ * The runner arguments decide the transport, so one bot serves every
+ * transport the runner or Pipecat Cloud starts it with. Without
+ * `transportParams`, each transport gets its own parameter class with audio in
+ * and out enabled. `overrides` sets any `TransportParams` field on top of that,
+ * on whichever transport the session uses: a noise filter, video input or
+ * output. `transportParams` maps transport names to functions that build each
+ * transport's parameters, for transport-specific settings; it must then name
+ * every transport the bot runs on, and `overrides` still apply on top.
+ *
+ * SIP needs no transport-specific arguments from the bot. Plain
+ * `RunnerArguments` whose body carries a `sip_client` block (a Daily
+ * SIP-trunk notification, what Pipecat Cloud passes through) or whose
+ * environment holds `SIP_USER`/`SIP_PASS`/`SIP_DOMAIN` build the SIP
+ * transport too: the account is resolved with `configure()` from
+ * `@pipedog/runner/sip` and converted with `sipRunnerArguments()`, the same
+ * path the development runner takes. A temporary Daily SIP client is never
+ * provisioned here; call `configure()` yourself for that.
  *
  * For a telephony connection (`WebSocketRunnerArguments` without
  * `transportType: "websocket"`) it reads the provider's handshake, exposes it
@@ -646,12 +1059,17 @@ export async function _createTelephonyTransport(
  * completes is reported as `TelephonyCallEndedError`.
  *
  * @param runnerArgs Arguments from the runner.
- * @param transportParams Transport names mapped to parameter factory functions.
+ * @param transportParams Transport names mapped to parameter factory functions
+ *   ("daily", "webrtc", "twilio", "telnyx", "plivo", "exotel", "amazon_connect").
+ *   When `null`, every transport gets audio in and out enabled.
+ * @param overrides `TransportParams` fields to set on the transport's
+ *   parameters, such as `audioInFilter` or `videoInEnabled`. Filters and mixers
+ *   are objects a session owns, so create them in `bot()` for each call rather
+ *   than once at module level.
  * @returns Configured transport instance.
- * @throws TransportParamsError If the transport key is missing from `transportParams`
- *   or the runner arguments type is unsupported.
+ * @throws TransportParamsError If the transport key is missing from `transportParams`,
+ *   the runner arguments type is unsupported, or an override names an unknown field.
  * @throws TelephonyCallEndedError If the caller hung up before the telephony handshake.
- * @throws TransportNotPortedError For Daily, Vonage and MOQ arguments.
  *
  * @example
  * const transportParams = {
@@ -665,18 +1083,38 @@ export async function _createTelephonyTransport(
  * };
  *
  * const transport = await createTransport(runnerArgs, transportParams);
+ *
+ * // Audio in and out on every transport, with video input:
+ * const transport = await createTransport(runnerArgs, null, { videoInEnabled: true });
  */
 export async function createTransport(
   runnerArgs: RunnerArguments,
-  transportParams: TransportParamsMap,
+  transportParams: TransportParamsMap | null = null,
+  overrides: TransportOverrides = {},
 ): Promise<BaseTransport> {
+  _checkTransportOverrides(overrides as Record<string, unknown>);
+
   // Create transport based on runner args type
   if (runnerArgs instanceof DailyRunnerArguments) {
-    _getTransportParams("daily", transportParams);
-    throw new TransportNotPortedError("daily", "pipecat.transports.daily");
+    const params = await _getTransportParams("daily", transportParams, overrides);
+
+    // Transparently wire PSTN dial-in (no-op when body has none).
+    await _maybeApplyDailyDialin(params, runnerArgs.body);
+
+    const moduleName = "@pipedog/transport-daily/transport";
+    const { DailyTransport } = (await import(
+      moduleName
+    )) as typeof import("@pipedog/transport-daily/transport");
+
+    return new DailyTransport({
+      roomUrl: runnerArgs.roomUrl,
+      token: runnerArgs.token,
+      botName: "Pipecat Bot",
+      params,
+    });
   }
   if (runnerArgs instanceof SmallWebRTCRunnerArguments) {
-    const params = _getTransportParams("webrtc", transportParams);
+    const params = await _getTransportParams("webrtc", transportParams, overrides);
     // Loaded by name, so bundles for Cloudflare Workers (where WebRTC can't run)
     // don't pull in the WebRTC stack.
     const moduleName = "@pipedog/transport-smallwebrtc/transport";
@@ -687,7 +1125,7 @@ export async function createTransport(
   }
   if (runnerArgs instanceof WebSocketRunnerArguments) {
     if (runnerArgs.transportType === "websocket") {
-      const params = _getTransportParams("websocket", transportParams);
+      const params = await _getTransportParams("websocket", transportParams, overrides);
       const { FastAPIWebsocketTransport } = await import("@pipedog/transport-websocket/fastapi");
       return new FastAPIWebsocketTransport(runnerArgs.websocket, params);
     }
@@ -716,18 +1154,18 @@ export async function createTransport(
 
       return new EvalFastAPIWebsocketTransport(
         runnerArgs.websocket,
-        await _getEvalTransportParams(transportParams),
+        await _getEvalTransportParams(transportParams, overrides),
         EvalConnectionFlags.modelValidate(callData.body),
       );
     }
 
-    const params = _getTransportParams(transportType, transportParams);
+    const params = await _getTransportParams(transportType, transportParams, overrides);
 
     // Create telephony transport with pre-parsed data
     return await _createTelephonyTransport(runnerArgs.websocket, params, transportType, callData);
   }
   if (runnerArgs instanceof LiveKitRunnerArguments) {
-    const params = _getTransportParams("livekit", transportParams);
+    const params = await _getTransportParams("livekit", transportParams, overrides);
     // Loaded by name: @pipedog/transport-livekit is an optional peer, and its
     // media SDK is a native addon that doesn't run everywhere.
     const moduleName = "@pipedog/transport-livekit/transport";
@@ -741,12 +1179,101 @@ export async function createTransport(
       params,
     });
   }
+  if (runnerArgs instanceof SIPRunnerArguments) {
+    return _createSipTransport(runnerArgs, transportParams, overrides);
+  }
   if (runnerArgs instanceof VonageRunnerArguments) {
-    throw new TransportNotPortedError("vonage", "pipecat.transports.vonage.video_connector");
+    const moduleName = "@pipedog/transport-vonage/video_connector";
+    const { VonageVideoConnectorTransport, VonageVideoConnectorTransportParams } = (await import(
+      moduleName
+    )) as typeof import("@pipedog/transport-vonage/video_connector");
+
+    let params: InstanceType<typeof VonageVideoConnectorTransportParams>;
+    try {
+      params = await _getTransportParams("vonage", transportParams);
+    } catch (e) {
+      rethrowIfCancelled(e);
+      if (!(e instanceof TransportParamsError)) throw e;
+      const webrtcParams: TransportParams = await _getTransportParams("webrtc", transportParams);
+      params = new VonageVideoConnectorTransportParams({
+        ...webrtcParams,
+        videoInAutoSubscribe: true,
+      });
+    }
+    params = _applyTransportOverrides(params, overrides);
+
+    return new VonageVideoConnectorTransport(
+      runnerArgs.applicationId,
+      runnerArgs.vonageSessionId,
+      runnerArgs.token,
+      params,
+    );
   }
   if (runnerArgs instanceof MOQRunnerArguments) {
-    _getTransportParams("moq", transportParams);
-    throw new TransportNotPortedError("moq", "pipecat.transports.moq");
+    let params = await _getTransportParams("moq", transportParams, overrides);
+
+    const moduleName = "@pipedog/transport-moq/transport";
+    const { MOQParams, MOQTransport } = (await import(
+      moduleName
+    )) as typeof import("@pipedog/transport-moq/transport");
+
+    // Convert TransportParams to MOQParams if needed, applying runner args.
+    // Only the fields that were set carry over, so MOQParams keeps its own
+    // defaults, such as its sample rates, for the rest.
+    if (!(params instanceof MOQParams)) {
+      params = new MOQParams(_explicitFields(params));
+    }
+    if (runnerArgs.relayUrl !== null) {
+      params.relayUrl = runnerArgs.relayUrl;
+    }
+    params.verifySsl = runnerArgs.verifySsl;
+    params.namespace = runnerArgs.namespace;
+    params.participantId = runnerArgs.participantId;
+    params.peerId = runnerArgs.peerId;
+    params.serve = runnerArgs.serve;
+    params.bind = runnerArgs.bind;
+    params.serveTlsHost = runnerArgs.serveTlsHost;
+    params.serveTlsCert = runnerArgs.serveTlsCert;
+    params.serveTlsKey = runnerArgs.serveTlsKey;
+
+    // Host and port only matter when the URL is composed from them (and,
+    // in serve mode, for the default bind); when the runner arguments
+    // carry a URL instead, the transport's defaults stay in place.
+    const transportOptions: { path: string; host?: string; port?: number } = {
+      path: runnerArgs.path,
+    };
+    if (runnerArgs.host !== null) {
+      transportOptions.host = runnerArgs.host;
+    }
+    if (runnerArgs.port !== null) {
+      transportOptions.port = runnerArgs.port;
+    }
+    const transport = new MOQTransport(params, transportOptions);
+
+    // Auto-wire the runner back-channel: when the transport finishes
+    // MOQ bring-up, copy out the cert fingerprints (serve mode) and
+    // signal the runner's readyEvent so /start can return. This used
+    // to require boilerplate in every bot example.
+    if (runnerArgs.readyEvent !== null) {
+      transport.addEventHandler("on_connected", async (t) => {
+        runnerArgs.certFingerprints = [...t.certFingerprints];
+        if (runnerArgs.readyEvent !== null) {
+          runnerArgs.readyEvent.set();
+        }
+      });
+    }
+
+    return transport;
+  }
+  if (_sipAccountAvailable(runnerArgs)) {
+    // Plain arguments with a SIP account in the body or the environment: resolve and
+    // convert them here so the bot writes the same line it would under the runner.
+    const moduleName = "./sip.ts";
+    const { configure, sipRunnerArguments } = (await import(
+      moduleName
+    )) as typeof import("./sip.ts");
+    const config = await configure({ body: (runnerArgs as { body?: unknown }).body });
+    return _createSipTransport(sipRunnerArguments(config, runnerArgs), transportParams, overrides);
   }
   throw new TransportParamsError(
     `Unsupported runner arguments type: ${(runnerArgs as object)?.constructor?.name ?? typeof runnerArgs}`,

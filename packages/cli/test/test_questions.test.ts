@@ -57,7 +57,7 @@ describe("TestProjectConfig", () => {
     expect(config.recording).toBe(false);
     expect(config.transcription).toBe(false);
     expect(config.enableObservability).toBe(false);
-    expect(config.enableEval).toBe(false);
+    expect(config.enableEval).toBe(true);
     // Client-related defaults
     expect(config.generateClient).toBe(false);
     expect(config.clientFramework).toBeNull();
@@ -148,7 +148,6 @@ describe("NEW: the question flow", () => {
       "web", // Bot type
       "none", // Client
       "smallwebrtc", // Transport
-      false, // another transport?
       "cascade",
       "deepgram_stt",
       "openai_llm",
@@ -156,7 +155,6 @@ describe("NEW: the question flow", () => {
       "bun", // Runtime
       false, // customize features?
       false, // Dockerfile
-      false, // evals
     ]);
     const config = await askProjectQuestions({ prompter });
     expect(prompter.remaining).toEqual(0);
@@ -172,17 +170,15 @@ describe("NEW: the question flow", () => {
       generateClient: false,
       runtime: "bun",
       recording: false,
-      enableEval: false,
+      enableEval: true, // on by default, not asked
     });
   });
 
-  test("a web bot with the Vite client, a second transport and every feature", async () => {
+  test("a web bot with the Vite client and every feature", async () => {
     const prompter = new ScriptedPrompter([
       "default", // the directory's name
       "web",
       "vanilla",
-      "websocket",
-      true, // another transport?
       "smallwebrtc",
       "realtime",
       "openai_realtime",
@@ -193,15 +189,13 @@ describe("NEW: the question flow", () => {
       true, // video avatar service?
       "heygen_video",
       true, // video input
-      true, // observability
       true, // Dockerfile
-      true, // evals
     ]);
     const config = await askProjectQuestions({ defaultName: "dir-name", prompter });
     expect(prompter.remaining).toEqual(0);
     expect(config).toMatchObject({
       projectName: "dir-name",
-      transports: ["websocket", "smallwebrtc"],
+      transports: ["smallwebrtc"],
       mode: "realtime",
       realtimeService: "openai_realtime",
       generateClient: true,
@@ -213,18 +207,17 @@ describe("NEW: the question flow", () => {
       videoService: "heygen_video",
       videoInput: true,
       videoOutput: true, // forced on by the video service
-      enableObservability: true,
+      enableObservability: false, // no longer asked
       dockerfile: true,
       enableEval: true,
     });
   });
 
-  test("a telephony bot is offered WebRTC for local testing", async () => {
+  test("a telephony bot is asked about no second transport", async () => {
     const prompter = new ScriptedPrompter([
       "call-bot",
       "telephony",
       "twilio",
-      true, // WebRTC for local testing?
       "cascade",
       "deepgram_stt",
       "openai_llm",
@@ -232,11 +225,11 @@ describe("NEW: the question flow", () => {
       "bun",
       false,
       false,
-      false,
     ]);
     const config = await askProjectQuestions({ prompter });
     expect(config.botType).toEqual("telephony");
-    expect(config.transports).toEqual(["twilio", "smallwebrtc"]);
+    expect(config.transports).toEqual(["twilio"]);
+    expect(prompter.asked).not.toContain("Add a WebRTC transport for local testing?");
     // No client or video questions for a phone bot.
     expect(prompter.asked).not.toContain("Client:");
     expect(prompter.asked).not.toContain("Use video avatar service?");
@@ -253,7 +246,7 @@ describe("NEW: the question flow", () => {
 
   test("the choices are the registry's, with no unported service", async () => {
     const seen: Record<string, string[]> = {};
-    const prompter = new ScriptedPrompter(["bot", "web", "none", "smallwebrtc", false, "cascade"]);
+    const prompter = new ScriptedPrompter(["bot", "web", "none", "smallwebrtc", "cascade"]);
     const select = prompter.select.bind(prompter);
     prompter.select = async (message, choices) => {
       seen[message] = choices.map((c) => c.value);

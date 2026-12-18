@@ -8,79 +8,66 @@
  * Unit tests for SambaNova LLM service.
  *
  * Porting notes:
- * - `patch.object(SambaNovaLLMService, "create_client")` → `spyOn` on the prototype's
- *   `createClient`, restored after the test.
- * - The JS SDK's stream is closed through `stream.controller.abort()` (Python:
- *   `stream.close()` or the stream's async context manager).
+ * - The JS SDK's stream is closed through `stream.controller.abort()` and the
+ *   async iterator's `return()` (Python: the stream's async context manager).
  */
 
-import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
-import { CancelledError } from "@pipedog/asyncio";
+import { expect, mock, test } from "bun:test";
+import { InterruptionFrame, LLMContextFrame, LLMTextFrame } from "@pipedog/core/frames/frames";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
+import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
 import { SambaNovaLLMService } from "../src/llm.ts";
 
-let createClientSpy: ReturnType<typeof spyOn> | null = null;
+/** A chunk stream that sends one chunk and then waits forever, recording whether it's closed. */
+class HangingStream {
+  closed = false;
+  controller = {
+    abort: () => {
+      this.closed = true;
+    },
+  };
 
-beforeEach(() => {
-  createClientSpy = spyOn(SambaNovaLLMService.prototype, "createClient").mockImplementation(
-    () => ({}) as any,
-  );
-});
-
-afterEach(() => {
-  createClientSpy?.mockRestore();
-  createClientSpy = null;
-});
-
-function asyncMock(impl?: (...args: any[]) => any) {
-  return mock(async (...args: any[]) => (impl ? impl(...args) : undefined));
+  [Symbol.asyncIterator]() {
+    let sent = false;
+    return {
+      next: async (): Promise<IteratorResult<unknown>> => {
+        if (!sent) {
+          sent = true;
+          const delta = { content: "Hi", tool_calls: null, audio: null };
+          return { done: false, value: { usage: null, choices: [{ delta }] } };
+        }
+        return new Promise<IteratorResult<unknown>>(() => {});
+      },
+      return: async (): Promise<IteratorResult<unknown>> => {
+        this.closed = true;
+        return { done: true, value: undefined };
+      },
+    };
+  }
 }
 
-test("test_sambanova_llm_stream_closed_on_cancellation", async () => {
-  // Test that the stream is closed when CancelledError occurs during iteration.
+test("test_sambanova_llm_stream_closed_on_interruption", async () => {
+  // An interruption closes the stream, so the pipeline doesn't leak its socket.
   //
-  // This prevents socket leaks when the pipeline is interrupted (e.g., user
-  // interruption). See issue #3639.
+  // See issue #3639.
   const service: any = new SambaNovaLLMService({
     apiKey: "test-key",
     settings: new SambaNovaLLMService.Settings({ model: "test-model" }),
   });
-  service._client = {};
-
-  let streamClosed = false;
-
-  // Mock stream that tracks close calls and raises CancelledError.
-  class MockAsyncStream {
-    iterationCount = 0;
-    controller = {
-      abort: () => {
-        streamClosed = true;
-      },
-    };
-
-    [Symbol.asyncIterator]() {
-      return this;
-    }
-
-    async next(): Promise<IteratorResult<unknown>> {
-      this.iterationCount += 1;
-      if (this.iterationCount > 1) {
-        throw new CancelledError();
-      }
-      return { done: false, value: { usage: null, choices: [] } };
-    }
-  }
-
-  const mockStream = new MockAsyncStream();
-
-  service.getChatCompletions = asyncMock(() => mockStream);
-  service.startTtfbMetrics = asyncMock();
-  service.stopTtfbMetrics = asyncMock();
-  service.startLlmUsageMetrics = asyncMock();
-
+  const stream = new HangingStream();
+  service.getChatCompletions = mock(async () => stream);
   const context = new LLMContext({ messages: [{ role: "user", content: "Hello" }] });
 
-  await expect(service._processContext(context)).rejects.toThrow(CancelledError);
+  const [down] = await runTest(service, {
+    framesToSend: [
+      new LLMContextFrame({ context }),
+      new SleepFrame({ sleep: 0.2 }),
+      new InterruptionFrame(),
+    ],
+  });
 
-  expect(streamClosed).toBe(true);
+  expect(
+    down.filter((f) => f instanceof LLMTextFrame).map((f) => (f as LLMTextFrame).text),
+  ).toEqual(["Hi"]);
+  expect(stream.closed).toBe(true);
 });

@@ -77,14 +77,24 @@ export function _getProviderNameFromServiceName(serviceName: string): string {
   const SPECIAL_CASE_MAPPINGS: Record<string, string> = {
     // AWS
     AWSBedrockLLMService: "aws.bedrock",
+    AWSNovaSonicLLMService: "aws.bedrock",
     // Azure
     AzureLLMService: "azure.ai.openai",
+    AzureRealtimeLLMService: "azure.ai.openai",
+    AzureVoiceLiveLLMService: "azure.ai.openai",
     // Google
     GoogleLLMService: "gcp.gemini",
     GoogleVertexLLMService: "gcp.vertex_ai",
+    GeminiLiveLLMService: "gcp.gemini",
+    GeminiLiveVertexLLMService: "gcp.vertex_ai",
+    // OpenAI
+    OpenAIRealtimeLLMService: "openai",
     // Others
     GrokLLMService: "x_ai",
+    GrokRealtimeLLMService: "x_ai",
+    InworldRealtimeLLMService: "inworld",
     MistralLLMService: "mistral_ai",
+    UltravoxRealtimeLLMService: "ultravox",
   };
 
   if (Object.hasOwn(SPECIAL_CASE_MAPPINGS, serviceName)) {
@@ -448,7 +458,7 @@ export function addGeminiLiveSpanAttributes(
   options: GeminiLiveSpanAttributesOptions,
 ): void {
   // Add standard attributes
-  span.setAttribute("gen_ai.provider.name", "gcp.gemini");
+  span.setAttribute("gen_ai.provider.name", _getProviderNameFromServiceName(options.serviceName));
   span.setAttribute("gen_ai.request.model", options.model);
   span.setAttribute("gen_ai.operation.name", options.operationName);
   span.setAttribute("service.operation", options.operationName);
@@ -551,10 +561,6 @@ export interface OpenaiRealtimeSpanAttributesOptions {
   transcript?: string | null;
   /** Whether transcript is input (true) or output (false). */
   isInput?: boolean | null;
-  /** JSON-serialized context messages. */
-  contextMessages?: string | null;
-  /** Function calls being made. */
-  functionCalls?: unknown[] | null;
   /** Available tools/functions list. */
   tools?: unknown[] | null;
   /** JSON-serialized tools for detailed inspection. */
@@ -572,8 +578,6 @@ const OPENAI_REALTIME_KNOWN = new Set([
   "sessionProperties",
   "transcript",
   "isInput",
-  "contextMessages",
-  "functionCalls",
   "tools",
   "toolsSerialized",
   "audioDataSize",
@@ -590,7 +594,7 @@ export function addOpenaiRealtimeSpanAttributes(
   options: OpenaiRealtimeSpanAttributesOptions,
 ): void {
   // Add standard attributes
-  span.setAttribute("gen_ai.provider.name", "openai");
+  span.setAttribute("gen_ai.provider.name", _getProviderNameFromServiceName(options.serviceName));
   span.setAttribute("gen_ai.request.model", options.model);
   span.setAttribute("gen_ai.operation.name", options.operationName);
   span.setAttribute("service.operation", options.operationName);
@@ -601,10 +605,6 @@ export function addOpenaiRealtimeSpanAttributes(
     if (options.isInput !== null && options.isInput !== undefined) {
       span.setAttribute("transcript.is_input", options.isInput);
     }
-  }
-
-  if (options.contextMessages) {
-    span.setAttribute("input", options.contextMessages);
   }
 
   if (options.audioDataSize !== null && options.audioDataSize !== undefined) {
@@ -633,15 +633,6 @@ export function addOpenaiRealtimeSpanAttributes(
 
   if (options.toolsSerialized) {
     span.setAttribute("tools.definitions", options.toolsSerialized);
-  }
-
-  const functionCalls = options.functionCalls;
-  if (functionCalls && functionCalls.length > 0) {
-    span.setAttribute("function_calls.count", functionCalls.length);
-    const call = functionCalls[0];
-    if (isObject(call) && "name" in call) {
-      span.setAttribute("function_calls.first_name", String(call.name));
-    }
   }
 
   // Add session properties if provided

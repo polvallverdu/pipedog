@@ -68,14 +68,16 @@ describe("TestExotelSerializeWireFormat", () => {
       sampleRate: SAMPLE_RATE,
       numChannels: 1,
     });
-    const message = JSON.parse((await serializer.serialize(frame)) as string);
+    const [payload] = (await serializer.serialize(frame)) as string[];
+    const message = JSON.parse(payload as string);
     expect(message.event).toEqual("media");
     expect(message.stream_sid).toEqual(STREAM_SID);
     expect(message.media).toHaveProperty("payload");
   });
 
   test("test_clear_event", async () => {
-    const message = JSON.parse((await serializer.serialize(new InterruptionFrame())) as string);
+    const [payload] = (await serializer.serialize(new InterruptionFrame())) as string[];
+    const message = JSON.parse(payload as string);
     expect(message).toEqual({ event: "clear", stream_sid: STREAM_SID });
   });
 });
@@ -95,21 +97,20 @@ describe("TestExotelDeserialize", () => {
 
   test("test_media_round_trip", async () => {
     const audio = repeat([1, 2], 160);
-    const outbound = await serializer.serialize(
+    const [outbound] = (await serializer.serialize(
       new OutputAudioRawFrame({ audio, sampleRate: SAMPLE_RATE, numChannels: 1 }),
-    );
-    const frame = (await serializer.deserialize(outbound as string)) as InputAudioRawFrame;
+    )) as string[];
+    const [frame] = (await serializer.deserialize(outbound as string)) as InputAudioRawFrame[];
+    if (frame === undefined) throw new Error("expected a frame");
     expect(frame.audio).toEqual(audio);
     expect(frame.sampleRate).toEqual(SAMPLE_RATE);
   });
 
   test("test_malformed_json_is_ignored_not_raised", async () => {
-    const frame = await serializer.deserialize("not json");
-    expect(frame).toBeNull();
+    expect(await serializer.deserialize("not json")).toEqual([]);
   });
 
   test("test_media_event_missing_payload_is_ignored_not_raised", async () => {
-    const frame = await serializer.deserialize(JSON.stringify({ event: "media", media: {} }));
-    expect(frame).toBeNull();
+    expect(await serializer.deserialize(JSON.stringify({ event: "media", media: {} }))).toEqual([]);
   });
 });

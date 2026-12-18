@@ -4,7 +4,7 @@
 //
 // Ported from pipecat: tests/test_speculation_gate.py
 
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import {
   EagerTranscriptionFrame,
   EndFrame,
@@ -17,6 +17,7 @@ import {
   LLMTextFrame,
   ProposedUserStartedSpeakingFrame,
   ProposedUserStoppedSpeakingFrame,
+  type StartFrame,
   TranscriptionFrame,
   TTSAudioRawFrame,
   UserStoppedSpeakingFrame,
@@ -437,6 +438,25 @@ class GatedLLM extends LLMService {
   }
 }
 
+/** Records every frame the transport writes. */
+class RecordingTransport extends BaseOutputTransport {
+  written: Frame[] = [];
+
+  constructor() {
+    super(new TransportParams());
+  }
+
+  override async start(frame: StartFrame): Promise<void> {
+    await super.start(frame);
+    await this.setTransportReady(frame);
+  }
+
+  override async writeFrame(frame: Frame): Promise<boolean> {
+    this.written.push(frame);
+    return true;
+  }
+}
+
 describe("TestGatedPipeline", () => {
   test("test_the_transport_sees_a_response_only_once_it_is_confirmed", async () => {
     // The whole path: aggregator, gating LLM, output transport. Nothing the
@@ -448,10 +468,7 @@ describe("TestGatedPipeline", () => {
         userTurnStrategies: new EagerUserTurnStrategies(),
       }),
     });
-    const transport = new BaseOutputTransport(new TransportParams());
-    const handleFrame = mock(async (_frame: Frame) => {});
-    // Python replaces the protected `_handle_frame` with an AsyncMock.
-    (transport as unknown as { _handleFrame: typeof handleFrame })._handleFrame = handleFrame;
+    const transport = new RecordingTransport();
 
     await runTest(new Pipeline([aggregator, new GatedLLM(), transport]), {
       framesToSend: [
@@ -466,8 +483,11 @@ describe("TestGatedPipeline", () => {
       ],
     });
 
-    const spoken = handleFrame.mock.calls.map((call) => call[0]);
-    expect(texts(spoken)).toEqual(["Booking your flight."]);
+    const written = transport.written.map((f) => f.constructor);
+    expect(written.indexOf(UserStoppedSpeakingFrame)).toBeGreaterThanOrEqual(0);
+    expect(written.indexOf(LLMTextFrame)).toBeGreaterThanOrEqual(0);
+    expect(written.indexOf(UserStoppedSpeakingFrame)).toBeLessThan(written.indexOf(LLMTextFrame));
+    expect(texts(transport.written)).toEqual(["Booking your flight."]);
     expect(context.messages).toEqual([{ role: "user", content: "Book a flight." }]);
   });
 });

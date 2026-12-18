@@ -85,7 +85,8 @@ export class FishAudioS2ExpressionAdapter extends BaseExpressionAdapter {
     return new ExpressionCapabilities({
       sounds: [..._S2_SOUNDS],
       delivery: [..._S2_DELIVERY, ...SPEED_DELIVERY],
-      allowsFreeText: true,
+      allowsFreeTextSounds: true,
+      allowsFreeTextDelivery: true,
       pauseRangeMs: [100, 1500],
       emphasis: true,
       serviceVocabulary: {

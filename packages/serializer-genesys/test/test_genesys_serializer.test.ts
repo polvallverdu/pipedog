@@ -13,7 +13,11 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { InputDTMFFrame, OutputTransportMessageUrgentFrame } from "@pipedog/core/frames/frames";
+import {
+  type Frame,
+  InputDTMFFrame,
+  OutputTransportMessageUrgentFrame,
+} from "@pipedog/core/frames/frames";
 
 import { AudioHookChannel, GenesysAudioHookSerializer } from "../src/genesys.ts";
 
@@ -79,7 +83,7 @@ function sampleCloseMessage(): Any {
 function samplePauseMessage(): Any {
   return {
     version: "2",
-    type: "pause",
+    type: "paused",
     seq: 7,
     id: "test-session-123",
     position: "PT15.0S",
@@ -128,6 +132,14 @@ function sampleDtmfMessage(digit = "5"): Any {
   };
 }
 
+/** The one frame `deserialize` returns, or null for none. */
+async function deserializeOne(
+  serializer: GenesysAudioHookSerializer,
+  data: string | Uint8Array,
+): Promise<Frame | null> {
+  return (await serializer.deserialize(data))[0] ?? null;
+}
+
 /** Protected state the upstream tests set directly (`serializer._is_open = True`). */
 function internals(serializer: GenesysAudioHookSerializer): {
   _isOpen: boolean;
@@ -154,7 +166,8 @@ describe("TestGenesysAudioHookSerializer", () => {
     // Test creating serializer with custom parameters.
     const params = new GenesysAudioHookSerializer.InputParams({
       channel: AudioHookChannel.BOTH,
-      sampleRate: 16000,
+      audioInSampleRate: 16000,
+      audioOutSampleRate: 16000,
       supportedLanguages: ["es-ES", "en-US"],
       selectedLanguage: "es-ES",
       startPaused: true,
@@ -232,15 +245,16 @@ describe("TestGenesysAudioHookSerializer", () => {
     expect(msg.parameters.outputVariables.summary).toEqual("Customer asked about their bill");
   });
 
-  test("test_create_resumed_response", () => {
+  test("test_create_resume_request", () => {
     // Test creating a resumed response message.
     const serializer = new GenesysAudioHookSerializer();
     internals(serializer)._isPaused = true;
 
-    const msg = serializer.createResumedResponse();
+    const msg = serializer.createResumeRequest();
 
-    expect(msg.type).toEqual("resumed");
-    expect(serializer.isPaused).toBe(false);
+    expect(msg.type).toEqual("resume");
+    // The session resumes when Genesys answers with 'resumed'.
+    expect(serializer.isPaused).toBe(true);
   });
 
   test("test_create_disconnect_message", () => {
@@ -286,7 +300,7 @@ describe("TestGenesysAudioHookSerializer", () => {
     // Test handling an open message returns opened frame.
     const serializer = new GenesysAudioHookSerializer();
 
-    const result = await serializer.deserialize(JSON.stringify(sampleOpenMessage()));
+    const result = await deserializeOne(serializer, JSON.stringify(sampleOpenMessage()));
 
     // Now returns OutputTransportMessageUrgentFrame with opened response
     expect(result).toBeInstanceOf(OutputTransportMessageUrgentFrame);
@@ -299,7 +313,7 @@ describe("TestGenesysAudioHookSerializer", () => {
     // Test that open message extracts participant info.
     const serializer = new GenesysAudioHookSerializer();
 
-    await serializer.deserialize(JSON.stringify(sampleOpenMessage()));
+    await deserializeOne(serializer, JSON.stringify(sampleOpenMessage()));
 
     expect(serializer.participant).not.toBeNull();
     expect(serializer.participant?.ani).toEqual("+1234567890");
@@ -315,7 +329,7 @@ describe("TestGenesysAudioHookSerializer", () => {
     });
     const serializer = new GenesysAudioHookSerializer({ params });
 
-    const result = await serializer.deserialize(JSON.stringify(sampleOpenMessage()));
+    const result = await deserializeOne(serializer, JSON.stringify(sampleOpenMessage()));
 
     expect(result).toBeInstanceOf(OutputTransportMessageUrgentFrame);
     const message = (result as OutputTransportMessageUrgentFrame).message;
@@ -328,7 +342,7 @@ describe("TestGenesysAudioHookSerializer", () => {
     // Test that open message extracts inputVariables from Genesys.
     const serializer = new GenesysAudioHookSerializer();
 
-    await serializer.deserialize(JSON.stringify(sampleOpenMessageWithInputVariables()));
+    await deserializeOne(serializer, JSON.stringify(sampleOpenMessageWithInputVariables()));
 
     expect(serializer.inputVariables).not.toBeNull();
     expect(serializer.inputVariables?.customer_id).toEqual("cust-789");
@@ -341,7 +355,7 @@ describe("TestGenesysAudioHookSerializer", () => {
     // Test handling a ping message returns pong frame.
     const serializer = new GenesysAudioHookSerializer();
 
-    const result = await serializer.deserialize(JSON.stringify(samplePingMessage()));
+    const result = await deserializeOne(serializer, JSON.stringify(samplePingMessage()));
 
     expect(result).toBeInstanceOf(OutputTransportMessageUrgentFrame);
     expect((result as OutputTransportMessageUrgentFrame).message.type).toEqual("pong");
@@ -352,7 +366,7 @@ describe("TestGenesysAudioHookSerializer", () => {
     const serializer = new GenesysAudioHookSerializer();
     internals(serializer)._isOpen = true;
 
-    const result = await serializer.deserialize(JSON.stringify(sampleCloseMessage()));
+    const result = await deserializeOne(serializer, JSON.stringify(sampleCloseMessage()));
 
     expect(result).toBeInstanceOf(OutputTransportMessageUrgentFrame);
     expect((result as OutputTransportMessageUrgentFrame).message.type).toEqual("closed");
@@ -371,7 +385,7 @@ describe("TestGenesysAudioHookSerializer", () => {
       transfer_to: "agent_queue",
     });
 
-    const result = await serializer.deserialize(JSON.stringify(sampleCloseMessage()));
+    const result = await deserializeOne(serializer, JSON.stringify(sampleCloseMessage()));
 
     expect(result).toBeInstanceOf(OutputTransportMessageUrgentFrame);
     const message = (result as OutputTransportMessageUrgentFrame).message;
@@ -412,9 +426,42 @@ describe("TestGenesysAudioHookSerializer", () => {
     const serializer = new GenesysAudioHookSerializer();
     internals(serializer)._isOpen = true;
 
-    const result = await serializer.deserialize(JSON.stringify(samplePauseMessage()));
+    const result = await deserializeOne(serializer, JSON.stringify(samplePauseMessage()));
 
     expect(result).toBeNull(); // Pause is handled internally
+    expect(serializer.isPaused).toBe(true);
+  });
+
+  test("test_create_pause_request", () => {
+    const serializer = new GenesysAudioHookSerializer();
+    expect(serializer.createPauseRequest().type).toEqual("pause");
+    expect(serializer.isPaused).toBe(false);
+  });
+
+  test("test_handle_resumed_message", async () => {
+    // A 'resumed' message resumes a paused session.
+    const serializer = new GenesysAudioHookSerializer();
+    internals(serializer)._isOpen = true;
+    internals(serializer)._isPaused = true;
+
+    const result = await deserializeOne(
+      serializer,
+      JSON.stringify({
+        version: "2",
+        type: "resumed",
+        seq: 8,
+        id: "test-session-123",
+        parameters: { start: "PT1S", discarded: "PT0S" },
+      }),
+    );
+
+    expect(result).toBeNull();
+    expect(serializer.isPaused).toBe(false);
+  });
+
+  test("test_start_paused_opens_paused", () => {
+    const serializer = new GenesysAudioHookSerializer();
+    serializer.createOpenedResponse({ startPaused: true });
     expect(serializer.isPaused).toBe(true);
   });
 
@@ -422,7 +469,7 @@ describe("TestGenesysAudioHookSerializer", () => {
     // Test handling an update message.
     const serializer = new GenesysAudioHookSerializer();
 
-    const result = await serializer.deserialize(JSON.stringify(sampleUpdateMessage()));
+    const result = await deserializeOne(serializer, JSON.stringify(sampleUpdateMessage()));
 
     expect(result).toBeNull(); // Update is handled internally
     expect(serializer.participant).not.toBeNull();
@@ -433,7 +480,7 @@ describe("TestGenesysAudioHookSerializer", () => {
     // Test handling an error message.
     const serializer = new GenesysAudioHookSerializer();
 
-    const result = await serializer.deserialize(JSON.stringify(sampleErrorMessage()));
+    const result = await deserializeOne(serializer, JSON.stringify(sampleErrorMessage()));
 
     expect(result).toBeNull(); // Error is logged but returns None
   });
@@ -444,7 +491,7 @@ describe("TestGenesysAudioHookSerializer", () => {
     // Test handling a DTMF digit message.
     const serializer = new GenesysAudioHookSerializer();
 
-    const result = await serializer.deserialize(JSON.stringify(sampleDtmfMessage("5")));
+    const result = await deserializeOne(serializer, JSON.stringify(sampleDtmfMessage("5")));
 
     expect(result).toBeInstanceOf(InputDTMFFrame);
     expect((result as InputDTMFFrame).button).toEqual("5");
@@ -454,7 +501,7 @@ describe("TestGenesysAudioHookSerializer", () => {
     // Test handling a DTMF star (*) message.
     const serializer = new GenesysAudioHookSerializer();
 
-    const result = await serializer.deserialize(JSON.stringify(sampleDtmfMessage("*")));
+    const result = await deserializeOne(serializer, JSON.stringify(sampleDtmfMessage("*")));
 
     expect(result).toBeInstanceOf(InputDTMFFrame);
     expect((result as InputDTMFFrame).button).toEqual("*");
@@ -464,7 +511,7 @@ describe("TestGenesysAudioHookSerializer", () => {
     // Test handling a DTMF hash (#) message.
     const serializer = new GenesysAudioHookSerializer();
 
-    const result = await serializer.deserialize(JSON.stringify(sampleDtmfMessage("#")));
+    const result = await deserializeOne(serializer, JSON.stringify(sampleDtmfMessage("#")));
 
     expect(result).toBeInstanceOf(InputDTMFFrame);
     expect((result as InputDTMFFrame).button).toEqual("#");
@@ -482,7 +529,7 @@ describe("TestGenesysAudioHookSerializer", () => {
       parameters: {},
     };
 
-    const result = await serializer.deserialize(JSON.stringify(dtmfMsg));
+    const result = await deserializeOne(serializer, JSON.stringify(dtmfMsg));
 
     expect(result).toBeNull(); // No digit provided
   });

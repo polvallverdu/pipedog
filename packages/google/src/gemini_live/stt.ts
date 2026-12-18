@@ -8,7 +8,7 @@
  * Gemini Live speech-to-text service for Pipecat.
  *
  * `GeminiSTTService` streams audio to a Gemini Live transcription model (e.g.
- * `gemini-3.5-transcribe-live`) over the Gemini Live API, with automatic
+ * `gemini-transcribe-live-1`) over the Gemini Live API, with automatic
  * language detection, language hints, adaptation phrases, and a choice of
  * verbatim or smart transcription.
  *
@@ -94,7 +94,11 @@ import { timeNowIso8601 } from "@pipedog/core/utils/time";
 import { installTracedStt } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import { languageToGoogleSttLanguage } from "../stt.ts";
-import { type GoogleClientHttpOptions, updateGoogleClientHttpOptions } from "../utils.ts";
+import {
+  type GoogleClientHttpOptions,
+  geminiApiHttpOptions,
+  updateGoogleClientHttpOptions,
+} from "../utils.ts";
 
 // Connection management constants
 const MAX_CONSECUTIVE_FAILURES = 3;
@@ -160,6 +164,12 @@ export interface GeminiSTTSettingsOptions extends STTSettingsOptions {
    * formatting.
    */
   mode?: "SMART" | "VERBATIM" | string | null | NotGiven;
+  /**
+   * Phrases to bias recognition toward, improving accuracy for
+   * domain-specific terms (e.g. `["oatmilk"]`). Up to 1000 terms, with best
+   * results under about 100.
+   */
+  customVocabulary?: string[] | null | NotGiven;
 }
 
 /**
@@ -181,12 +191,16 @@ export interface GeminiSTTSettingsOptions extends STTSettingsOptions {
  * - `mode`: transcription mode, `"VERBATIM"` (the model's default) or
  *   `"SMART"`, which removes disfluencies and applies light grammatical
  *   cleanup and formatting.
+ * - `customVocabulary`: phrases to bias recognition toward, improving
+ *   accuracy for domain-specific terms (e.g. `["oatmilk"]`). Up to 1000
+ *   terms, with best results under about 100.
  */
 export class GeminiSTTSettings extends STTSettings {
   languages: (Language | string)[] | NotGiven = NOT_GIVEN;
   languageAuto: boolean | null | NotGiven = NOT_GIVEN;
   adaptationPhrases: string[] | null | NotGiven = NOT_GIVEN;
   mode: "SMART" | "VERBATIM" | string | null | NotGiven = NOT_GIVEN;
+  customVocabulary: string[] | null | NotGiven = NOT_GIVEN;
 
   constructor(options: GeminiSTTSettingsOptions = {}) {
     super(options);
@@ -224,7 +238,7 @@ export interface GeminiSTTServiceOptions extends STTServiceOptions {
   /** Optional HTTP options passed to the google-genai client. */
   httpOptions?: GoogleClientHttpOptions | null;
   /**
-   * Runtime-updatable settings. Defaults to the `gemini-3.5-transcribe-live`
+   * Runtime-updatable settings. Defaults to the `gemini-transcribe-live-1`
    * model with automatic language detection.
    */
   settings?: GeminiSTTSettings | null;
@@ -246,7 +260,7 @@ export interface GeminiSTTServiceOptions extends STTServiceOptions {
  * Streaming speech-to-text service using Gemini Live transcription models.
  *
  * Streams raw PCM audio to a Gemini Live transcription model (e.g.
- * `gemini-3.5-transcribe-live`) over the Gemini Live API and pushes interim
+ * `gemini-transcribe-live-1`) over the Gemini Live API and pushes interim
  * and final transcription frames as results arrive. Supports automatic
  * language detection, language hints, adaptation phrases, and a choice of
  * verbatim or smart transcription.
@@ -323,7 +337,7 @@ export class GeminiSTTService extends STTService {
    * @param options.sampleRate The sample rate for audio input. If null, will
    *   be determined from the start frame.
    * @param options.settings Runtime-updatable settings. Defaults to the
-   *   `gemini-3.5-transcribe-live` model with automatic language detection.
+   *   `gemini-transcribe-live-1` model with automatic language detection.
    * @param options.ttfsP99Latency P99 latency from speech end to final
    *   transcript in seconds. Override for your deployment. See
    *   https://github.com/pipecat-ai/stt-benchmark
@@ -346,12 +360,13 @@ export class GeminiSTTService extends STTService {
     }
 
     const defaultSettings = new GeminiSTTSettings({
-      model: "gemini-3.5-transcribe-live",
+      model: "gemini-transcribe-live-1",
       language: null,
       languages: [],
       languageAuto: null,
       adaptationPhrases: null,
       mode: null,
+      customVocabulary: null,
     });
 
     if (options.settings !== undefined && options.settings !== null) {
@@ -406,7 +421,7 @@ export class GeminiSTTService extends STTService {
     }
     this._client = new GoogleGenAI({
       apiKey: this._apiKey ?? undefined,
-      httpOptions: this._httpOptions as HttpOptions,
+      httpOptions: geminiApiHttpOptions(this._httpOptions) as HttpOptions,
     });
   }
 
@@ -747,6 +762,11 @@ export class GeminiSTTService extends STTService {
     const mode = this._settings.mode;
     if (isGiven(mode) && mode) {
       transcriptionKwargs.mode = mode;
+    }
+
+    const customVocabulary = this._settings.customVocabulary;
+    if (isGiven(customVocabulary) && customVocabulary && customVocabulary.length > 0) {
+      transcriptionKwargs.customVocabulary = [...customVocabulary];
     }
 
     return {

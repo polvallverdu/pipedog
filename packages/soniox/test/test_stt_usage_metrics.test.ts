@@ -162,7 +162,7 @@ test("test_stop_flushes_trailing_audio_usage", async () => {
   const [receivedDown] = await runTest(service, {
     framesToSend: [audioFrame(1.0), audioFrame(0.5)],
     expectedDownFrames: [STTMetadataFrame, InputAudioRawFrame, InputAudioRawFrame, MetricsFrame],
-    pipelineParams: new PipelineParams({ enableUsageMetrics: true }),
+    pipelineParams: new PipelineParams({ enableMetrics: false, enableUsageMetrics: true }),
   });
 
   const metricsFrame = receivedDown.at(-1) as MetricsFrame;

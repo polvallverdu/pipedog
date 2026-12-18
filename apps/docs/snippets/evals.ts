@@ -54,13 +54,19 @@ export function transcriber(_config: Config) {
 import {
   EvalScenarioFile,
   EvalScriptResult,
+  EvalScriptScenario,
   EvalSession,
   EvalSessionParams,
   type EvalSimulationResult,
+  EvalSimulationScenario,
 } from "@pipedog/evals";
 
 const file = await EvalScenarioFile.load("scenarios/capital.yaml");
 for (const scenario of file) {
+  // A rubric grades a recorded call; only script and simulation scenarios drive a bot.
+  if (!(scenario instanceof EvalScriptScenario || scenario instanceof EvalSimulationScenario)) {
+    continue;
+  }
   const session: EvalSession<EvalScriptResult | EvalSimulationResult> =
     await EvalSession.fromScenario(scenario, "ws://localhost:7860/ws", {
       params: new EvalSessionParams({ defaultTimeoutMs: 30_000 }),

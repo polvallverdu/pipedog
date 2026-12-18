@@ -28,6 +28,11 @@ export interface PyJsonDumpsOptions {
   ensureAscii?: boolean;
   /** Called for values that are not JSON; its result is encoded instead. */
   default?: (value: unknown) => unknown;
+  /**
+   * Pretty-print with this many spaces per level (`json.dumps(indent=n)`): items
+   * go on lines of their own, separated by `","` (no trailing space).
+   */
+  indent?: number | null;
 }
 
 /** A number as Python writes it: `str(int)` for integral values, else `float.__repr__`. */
@@ -67,9 +72,19 @@ function typeName(value: unknown): string {
 export function pyJsonDumps(value: unknown, options: PyJsonDumpsOptions = {}): string {
   const ensureAscii = options.ensureAscii ?? true;
   const fallback = options.default;
+  const indent = options.indent ?? null;
   const seen = new Set<object>();
 
-  const encode = (v: unknown): string => {
+  // `items` joined as Python joins them: inline, or one per line when indenting.
+  const join = (open: string, items: string[], close: string, depth: number): string => {
+    if (indent === null) return `${open}${items.join(", ")}${close}`;
+    if (items.length === 0) return `${open}${close}`;
+    const inner = `\n${" ".repeat(indent * (depth + 1))}`;
+    const outer = `\n${" ".repeat(indent * depth)}`;
+    return `${open}${inner}${items.join(`,${inner}`)}${outer}${close}`;
+  };
+
+  const encode = (v: unknown, depth = 0): string => {
     if (v === null || v === undefined) return "null";
     switch (typeof v) {
       case "boolean":
@@ -83,22 +98,29 @@ export function pyJsonDumps(value: unknown, options: PyJsonDumpsOptions = {}): s
     }
     if (typeof v === "object") {
       const withToJson = v as { toJSON?: () => unknown };
-      if (typeof withToJson.toJSON === "function") return encode(withToJson.toJSON());
+      if (typeof withToJson.toJSON === "function") return encode(withToJson.toJSON(), depth);
       if (Array.isArray(v) || isDict(v)) {
         if (seen.has(v)) throw new Error("Circular reference detected");
         seen.add(v);
         try {
-          if (Array.isArray(v)) return `[${v.map(encode).join(", ")}]`;
+          if (Array.isArray(v)) {
+            return join(
+              "[",
+              v.map((x) => encode(x, depth + 1)),
+              "]",
+              depth,
+            );
+          }
           const entries = Object.entries(v)
             .filter(([, x]) => x !== undefined)
-            .map(([k, x]) => `${encodeString(k, ensureAscii)}: ${encode(x)}`);
-          return `{${entries.join(", ")}}`;
+            .map(([k, x]) => `${encodeString(k, ensureAscii)}: ${encode(x, depth + 1)}`);
+          return join("{", entries, "}", depth);
         } finally {
           seen.delete(v);
         }
       }
     }
-    if (fallback) return encode(fallback(v));
+    if (fallback) return encode(fallback(v), depth);
     throw new TypeError(`Object of type ${typeName(v)} is not JSON serializable`);
   };
 

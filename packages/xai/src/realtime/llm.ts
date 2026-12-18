@@ -76,6 +76,7 @@ import { base64ToBytes, bytesToBase64 } from "@pipedog/core/utils/base64";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
+import { tracedRealtimeLlm } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import { GrokRealtimeLLMAdapter } from "../grok_realtime_adapter.ts";
 import * as events from "./events.ts";
@@ -786,9 +787,10 @@ export class GrokRealtimeLLMService extends LLMService<RealtimeAdapter> {
    * answer, in which case it goes in as a message too.
    */
   protected async _handleFunctionCallResult(frame: FunctionCallResultFrame): Promise<void> {
-    const result = pyTruthy(frame.result)
-      ? pyJsonDumps(frame.result, { ensureAscii: false })
-      : "COMPLETED";
+    const result =
+      frame.result !== null && frame.result !== undefined
+        ? pyJsonDumps(frame.result, { ensureAscii: false })
+        : "COMPLETED";
     const isFinal = frame.properties ? frame.properties.isFinal : true;
 
     if (!isFinal) {
@@ -820,11 +822,17 @@ export class GrokRealtimeLLMService extends LLMService<RealtimeAdapter> {
 
   /** Put text into the conversation for the model to take in, without answering it. */
   protected async _sendMessageItem(text: string, role = "user"): Promise<void> {
+    // An assistant message's text is output_text. Any other message's is
+    // input_text.
+    const contentType = role === "assistant" ? "output_text" : "input_text";
     const item = new events.ConversationItem({
       type: "message",
       role: role as "user" | "assistant",
-      content: [new events.ItemContent({ type: "input_text", text })],
+      content: [new events.ItemContent({ type: contentType, text })],
     });
+    // The API will report the item back as added. Make sure we don't treat
+    // that as the model starting a response.
+    this._messagesAddedManually.set(item.id, true);
     await this.sendClientEvent(new events.ConversationItemCreateEvent({ item }));
   }
 
@@ -856,6 +864,9 @@ export class GrokRealtimeLLMService extends LLMService<RealtimeAdapter> {
    * `_handleContext`). Before the session's conversation is set up, nothing
    * is sent: the setup sends the context, which the aggregator records the
    * messages in.
+   *
+   * The messages are taken from this frame, not read from the context.
+   * `LLMUserAggregator._realtimeHandleMessagesAppend` explains why.
    */
   protected async _handleMessagesAppend(frame: LLMMessagesAppendFrame): Promise<void> {
     if (!this._apiSessionReady || this._llmNeedsConversationSetup) {
@@ -902,7 +913,12 @@ export class GrokRealtimeLLMService extends LLMService<RealtimeAdapter> {
       if (model === null) {
         throw new Error("AssertionError: model is None");
       }
-      const uri = `${this.baseUrl}?model=${encodeURIComponent(model)}`;
+      // `quote(model, safe="")`: encodeURIComponent plus the characters it leaves alone.
+      const quoted = encodeURIComponent(model).replace(
+        /[!'()*]/g,
+        (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+      );
+      const uri = `${this.baseUrl}?model=${quoted}`;
 
       this._websocket = await websocketConnect(uri, {
         additionalHeaders: {
@@ -1637,5 +1653,10 @@ export class GrokRealtimeLLMService extends LLMService<RealtimeAdapter> {
       output: result,
     });
     await this.sendClientEvent(new events.ConversationItemCreateEvent({ item }));
+  }
+
+  // Tracing, as upstream's @traced_realtime_llm decorator.
+  static {
+    tracedRealtimeLlm(GrokRealtimeLLMService);
   }
 }

@@ -34,7 +34,6 @@ import {
   LLMContextFrame,
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
-  LLMMessagesAppendFrame,
   LLMServiceMetadataFrame,
   LLMSetToolsFrame,
   LLMTextFrame,
@@ -78,6 +77,7 @@ import { base64ToBytes, bytesToBase64 } from "@pipedog/core/utils/base64";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
+import { tracedRealtimeLlm } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 import { AzureVoiceLiveLLMAdapter } from "../azure_voice_live_adapter.ts";
 import type { AzureTokenProvider } from "../common.ts";
@@ -797,8 +797,6 @@ export class AzureVoiceLiveLLMService extends LLMService<VoiceLiveAdapter> {
       await this._handleBotStoppedSpeaking();
     } else if (frame instanceof SpeechControlParamsFrame) {
       this._handleSpeechControlParams(frame);
-    } else if (frame instanceof LLMMessagesAppendFrame) {
-      await this._handleMessagesAppend(frame);
     } else if (frame instanceof LLMSetToolsFrame) {
       // Continuous session: no fresh context frame per turn, so sync the
       // registered tool handlers to the new tool set here (the base service
@@ -879,11 +877,6 @@ export class AzureVoiceLiveLLMService extends LLMService<VoiceLiveAdapter> {
         }
       }
     }
-  }
-
-  /** Handle a request to append messages to the conversation. */
-  protected async _handleMessagesAppend(_frame: LLMMessagesAppendFrame): Promise<void> {
-    logger.warning(`${this}: LLMMessagesAppendFrame is not yet supported by Voice Live`);
   }
 
   //
@@ -1347,10 +1340,15 @@ export class AzureVoiceLiveLLMService extends LLMService<VoiceLiveAdapter> {
   protected async _handleEvtResponseDone(evt: events.ResponseDone): Promise<void> {
     const usage = evt.usage;
     if (usage?.totalTokens) {
+      const inputDetails = usage.inputTokenDetails;
+      const outputDetails = usage.outputTokenDetails;
       const tokens = new LLMTokenUsage({
         promptTokens: usage.inputTokens || 0,
         completionTokens: usage.outputTokens || 0,
         totalTokens: usage.totalTokens || 0,
+        cacheReadInputTokens: inputDetails ? inputDetails.cachedTokens : null,
+        inputAudioTokens: inputDetails ? inputDetails.audioTokens : null,
+        outputAudioTokens: outputDetails ? outputDetails.audioTokens : null,
       });
       await this.startLlmUsageMetrics(tokens);
     }
@@ -1744,5 +1742,10 @@ export class AzureVoiceLiveLLMService extends LLMService<VoiceLiveAdapter> {
       output: result,
     });
     await this.sendClientEvent(new events.ConversationItemCreateEvent({ item }));
+  }
+
+  // Tracing, as upstream's @traced_realtime_llm decorator.
+  static {
+    tracedRealtimeLlm(AzureVoiceLiveLLMService);
   }
 }

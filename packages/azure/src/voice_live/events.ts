@@ -485,6 +485,7 @@ export type InputAudioTranscriptionModel =
   | "mai-transcribe-1.5"
   | "mai-transcribe-2"
   | "mai-transcribe-2-streaming"
+  | "mai-transcribe-2.5"
   | "mai-transcribe-medical";
 
 export interface InputAudioTranscriptionOptions {
@@ -1498,7 +1499,10 @@ export class ResponseDone extends ServerEvent {
   /** Token usage reported for the response, when present. */
   get usage(): TokenUsage | null {
     const usage = this.response.usage;
-    return usage ? TokenUsage.modelValidate(usage) : null;
+    // Python truthiness: an empty dict counts as absent.
+    return usage && !(isPlainObject(usage) && Object.keys(usage).length === 0)
+      ? TokenUsage.modelValidate(usage)
+      : null;
   }
 }
 

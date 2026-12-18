@@ -148,7 +148,7 @@ export async function runEchoServer(
   );
   const worker = new PipelineWorker(
     new Pipeline([transport.input(), new EchoProcessor(), transport.output()]),
-    { params: pipelineParams(), cancelOnIdleTimeout: false },
+    { params: pipelineParams(), cancelOnIdleTimeout: false, enableRtvi: false },
   );
   transport.eventHandler("on_websocket_ready", async () => onReady());
   transport.eventHandler("on_client_disconnected", async () => {
@@ -172,7 +172,7 @@ export async function runEchoBotOnSocket(websocket: FastAPIWebSocket): Promise<v
   );
   const worker = new PipelineWorker(
     new Pipeline([transport.input(), new EchoProcessor(), transport.output()]),
-    { params: pipelineParams(), cancelOnIdleTimeout: false },
+    { params: pipelineParams(), cancelOnIdleTimeout: false, enableRtvi: false },
   );
   transport.eventHandler("on_client_disconnected", async () => {
     await worker.queueFrame(new EndFrame());
@@ -268,6 +268,7 @@ export async function runEchoClient(
   worker = new PipelineWorker(new Pipeline([transport.input(), collector, transport.output()]), {
     params: pipelineParams(),
     cancelOnIdleTimeout: false,
+    enableRtvi: false,
   });
   const w = worker;
   transport.eventHandler("on_connected", async () => {

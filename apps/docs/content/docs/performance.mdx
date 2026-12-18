@@ -111,24 +111,29 @@ what the caller hears, so they are measured directly against Pipecat's.
 
 ### Resampling and μ-law
 
-Pipecat resamples with libsoxr at its highest quality (VHQ). pipedog can't load native code on
-every runtime, so it uses a windowed-sinc resampler compiled to WebAssembly
-(`@pipedog/resampler-wasm`), with a pure-TypeScript fallback. Both get the same test signal: three
-tones they must keep (300 Hz, 1 kHz, 2.5 kHz) and three above 4 kHz that a resampler going down to
-8 kHz must remove. μ-law is checked bit for bit against Pipecat's (Python's `audioop`).
+Pipecat and pipedog both resample with a windowed-sinc filter (Pipecat's Sinc resampler, which
+replaced libsoxr; pipedog's is a pure-TypeScript port that runs the same on Bun, Node, Deno and
+Workers, with no WebAssembly). The two are not bit-identical: samples differ by about one least
+significant bit, and chunk boundaries can shift by a sample. μ-law is checked bit for bit against
+Pipecat's (Python's `audioop`).
+
+The pipedog resampler's cost, streaming 20 ms chunks under Bun, in milliseconds of CPU per second
+of audio. The previous WebAssembly engine (HQ preset) is included for comparison; core no longer
+uses it. These were measured once by hand; `bun run bench:audio` does not produce them.
+
+| Resampling | pipedog (Sinc) | previous WebAssembly engine (HQ) |
+|---|---:|---:|
+| 16 kHz → 24 kHz | 5.95 | 7.16 |
+| 24 kHz → 16 kHz | 5.47 | 6.82 |
+| 48 kHz → 16 kHz | 10.76 | 12.84 |
+| 24 kHz → 8 kHz | 4.89 | 6.51 |
+| 8 kHz → 16 kHz | 3.49 | 4.91 |
+
+The earlier table here compared the residual noise of libsoxr, the WebAssembly engine and the
+TypeScript fallback. It no longer describes either side, so it was removed. The quality benchmark
+has not been rerun against Pipecat's Sinc resampler.
 
 {/* audio:start */}
-
-| Resampling | Pipecat (libsoxr, VHQ) | pipedog (WebAssembly) | pipedog (TypeScript fallback) | 20 ms chunks vs one go: Pipecat / pipedog |
-|---|---:|---:|---:|---:|
-| 24 kHz → 8 kHz | -83 / -104 dB | -88 / -98 dB | -88 / -95 dB | -80 dB / identical |
-| 24 kHz → 16 kHz | -83 / -105 dB | -87 / -100 dB | -88 / -100 dB | -81 dB / identical |
-| 16 kHz → 8 kHz | -83 / -102 dB | -87 / -100 dB | -87 / -97 dB | -80 dB / identical |
-| 8 kHz → 16 kHz | -82 / -97 dB | -86 / -98 dB | -86 / -96 dB | -80 dB / identical |
-| 24 kHz → 48 kHz | -82 / -100 dB | -85 / -99 dB | -86 / -101 dB | -81 dB / identical |
-| 48 kHz → 16 kHz | -83 / -107 dB | -87 / -100 dB | -88 / -100 dB | -81 dB / identical |
-
-Each cell: everything besides the tones (noise, aliasing, distortion) / the largest single artefact, relative to the tones. Lower is cleaner; both are far below what can be heard.
 
 **μ-law:** all 65,536 16-bit values encoded: identical to Pipecat's; all 256 codes decoded: identical.
 
@@ -141,9 +146,10 @@ serializer, and a separate process standing in for Telnyx records when each audi
 The *dropouts* are what a playback buffer of that size would run out of: silences a caller would
 hear. Each case runs with the bot's event loop idle and kept busy by other work, standing in for
 VAD, other calls and LLM streaming. Both frameworks use the same pacing code; the message sizes
-differ because libsoxr's stream resampler returns audio in blocks, while pipedog's returns it
-sample by sample, so pipedog sends a small message about every 40 ms and Pipecat a larger one
-every 120–160 ms. Telephony providers buffer more than 40 ms, so neither drops audio in practice.
+differ because the libsoxr stream resampler Pipecat used for this run returns audio in blocks,
+while pipedog's returns it sample by sample, so pipedog sends a small message about every 40 ms and Pipecat a larger one
+every 120–160 ms. Telephony providers buffer more than 40 ms, so neither drops audio in practice. This table predates
+both frameworks' switch to Sinc resamplers and has not been rerun.
 
 {/* pacing:start */}
 

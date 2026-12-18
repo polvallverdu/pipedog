@@ -27,6 +27,7 @@ import { DeepgramHttpTTSService, DeepgramTTSService } from "../../deepgram/src/t
 import { ElevenLabsDialogueTTSService } from "../../elevenlabs/src/dialogue/tts.ts";
 import { ElevenLabsHttpTTSService, ElevenLabsTTSService } from "../../elevenlabs/src/tts.ts";
 import { InworldHttpTTSService, InworldTTSService } from "../../inworld/src/tts.ts";
+import { PlivoHttpTTSService, PlivoTTSService } from "../../plivo/src/tts.ts";
 import { CartesiaHttpTTSService, CartesiaTTSService } from "../src/tts.ts";
 
 setDefaultTimeout(15_000);
@@ -92,6 +93,36 @@ describe("TestIpaPhones", () => {
     const phones = stressBeforeVowels(ipaPhones("ˌsɪpɹoʊˈflɑksəsɪn"));
     expect(phones.join("")).toEqual("sˌɪpɹoʊflˈɑksəsɪn");
   });
+
+  test("test_stress_before_composed_and_decomposed_nasal_vowels", () => {
+    const vowels: [string, string][] = [
+      ["ã", "a"],
+      ["ẽ", "e"],
+      ["ĩ", "i"],
+      ["õ", "o"],
+      ["ũ", "u"],
+      ["ỹ", "y"],
+    ];
+    for (const [vowel, base] of vowels) {
+      for (const notation of [vowel, `${base}\u0303`]) {
+        for (const stress of ["ˈ", "ˌ"]) {
+          expect(stressBeforeVowels(ipaPhones(`${stress}k${notation}`))).toEqual([
+            "k",
+            stress,
+            vowel,
+          ]);
+        }
+      }
+    }
+  });
+
+  test("test_stress_does_not_skip_a_nasal_vowel", () => {
+    expect(stressBeforeVowels(ipaPhones("ˈkãtu")).join("")).toEqual("kˈãtu");
+  });
+
+  test("test_stress_skips_nasal_consonants_and_keeps_uncomposed_vowels", () => {
+    expect(stressBeforeVowels(ipaPhones("ˈɲɑ̃"))).toEqual(["ɲ", "ˈ", "ɑ̃"]);
+  });
 });
 
 describe("TestCartesiaPronunciation", () => {
@@ -105,6 +136,10 @@ describe("TestCartesiaPronunciation", () => {
     const a = CartesiaTTSService.formatPronunciation("Achoo", "/əˈʧu/");
     const b = CartesiaTTSService.formatPronunciation("Achoo", "ə'tʃu");
     expect(a).toEqual(b);
+  });
+
+  test("test_stress_stays_on_a_nasal_vowel", () => {
+    expect(CartesiaTTSService.formatPronunciation("Canto", "ˈkãtu")).toEqual("<<k|ˈ|ã|t|u>>");
   });
 
   test("test_phrase", () => {
@@ -221,6 +256,34 @@ describe("TestDeepgramPronunciation", () => {
 
   test("test_flux_unsupported", () => {
     expect(DeepgramFluxTTSBase.formatPronunciation("Crete", "kriːt")).toBeNull();
+  });
+});
+
+describe("TestPlivoPronunciation", () => {
+  test("test_ipa", () => {
+    expect(PlivoTTSService.formatPronunciation("Plivo", "ˈpliːvoʊ")).toEqual("{ˈpliːvoʊ}");
+  });
+
+  test("test_notation_variants_format_the_same", () => {
+    const a = PlivoTTSService.formatPronunciation("Achoo", "/əˈʧu/");
+    const b = PlivoTTSService.formatPronunciation("Achoo", "ə'tʃu");
+    expect(a).toEqual(b);
+  });
+
+  test("test_phrase_gets_a_span_per_word", () => {
+    expect(PlivoTTSService.formatPronunciation("New Delhi", "njuː ˈdɛli")).toEqual(
+      "{njuː} {ˈdɛli}",
+    );
+  });
+
+  test("test_unusable", () => {
+    expect(PlivoTTSService.formatPronunciation("Plivo", "")).toBeNull();
+  });
+
+  test("test_http_service_matches", () => {
+    expect(PlivoHttpTTSService.formatPronunciation("Plivo", "ˈpliːvoʊ")).toEqual(
+      PlivoTTSService.formatPronunciation("Plivo", "ˈpliːvoʊ"),
+    );
   });
 });
 

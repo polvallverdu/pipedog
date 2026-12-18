@@ -7,8 +7,11 @@
 /**
  * Zoom Scribe speech-to-text service.
  *
- * `ZoomAISTTService` streams audio to Scribe Live over a WebSocket. Scribe's
- * own voice activity detection ends each turn and returns its final transcript.
+ * `ZoomAISTTService` streams audio to Scribe Live over a WebSocket. By default
+ * Scribe's own voice activity detection ends each turn and returns its final transcript.
+ * With `vadForceTurnEndpoint: true`, Pipecat's VAD and turn strategies decide when
+ * the user stops speaking instead, and the service asks Scribe for the final transcript
+ * at each VAD stop.
  *
  * Settings map to the Scribe API fields of the same name. For what each feature
  * does, and its availability, pricing and enablement, see
@@ -22,9 +25,11 @@
  *   `message` only when the error thrown by the connect (e.g. from a custom
  *   `webSocketFactory`) carries a `response` with a JSON `body` (a string or
  *   bytes). The status is read from `status_code`, `statusCode` or `status`.
- * - `pipecat.version()` is `version()` from `@pipedog/core` (the pipedog
- *   version); the `User-Agent` keeps upstream's `pipecat/<version>` shape.
- * - `uuid.uuid4()` is the global `crypto.randomUUID()`.
+ * - The tracking ID, request headers and URL check are shared with the other Zoom AI
+ *   services in `./utils.ts`.
+ * - Audio reaches `runStt` already resampled to 16 kHz (`sendSampleRate`), so the
+ *   service keeps no resampler of its own.
+ * - `ZoomAISTTSettings.LOCAL_FIELDS` is a static `ReadonlySet`, as in the other STT services.
  * - DIVERGENCE: an ES module export is read-only, so `SESSION_CLOSE_TIMEOUT_SECS`
  *   and `INPUT_GAP_SECS` are read through the `_sessionCloseTimeoutSecs` and
  *   `_inputGapSecs` instance fields (defaulting to them), which tests override
@@ -40,18 +45,18 @@ import {
   TimeoutError,
   waitFor,
 } from "@pipedog/asyncio";
-import { version as pipecatVersion } from "@pipedog/core";
-import { createStreamResampler } from "@pipedog/core/audio/utils";
 import {
   type EndFrame,
   type Frame,
   ProposedUserStartedSpeakingFrame,
   ProposedUserStoppedSpeakingFrame,
   type STTMetadataFrame,
-  TranscriptionFrame,
+  type TranscriptionSpeaker,
+  VADUserStoppedSpeakingFrame,
 } from "@pipedog/core/frames/frames";
-import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
+import type { FrameDirection, FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import { STTSettings, type STTSettingsOptions } from "@pipedog/core/services/settings";
+import { ZOOM_AI_TTFS_P99 } from "@pipedog/core/services/stt_latency";
 import {
   WebsocketSTTService,
   type WebsocketSTTServiceOptions,
@@ -62,9 +67,9 @@ import { ExternalUserTurnStrategies } from "@pipedog/core/turns/user_turn_strate
 import { ErrorCategory } from "@pipedog/core/utils/errors";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
-import { timeNowIso8601 } from "@pipedog/core/utils/time";
 import { installTracedStt } from "@pipedog/core/utils/tracing/service_decorators";
 import { NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
+import { checkUrl, newTrackingId, requestHeaders } from "./utils.ts";
 
 // Zoom AI websocket payloads are untyped JSON dicts in the Python source (genuinely dynamic).
 type Dict = Record<string, any>;
@@ -80,7 +85,6 @@ export const SESSION_CLOSE_TIMEOUT_SECS = 2.0;
  * the turn stays open. After this long (seconds) without input, send enough silence to end it.
  */
 export const INPUT_GAP_SECS = 1.0;
-const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "::1"];
 
 // Scribe adds speaker or channel tags to transcripts when diarization is on.
 const SPEAKER_TAG = /\[(?:speaker[ _]?\d+|spk_\d+|channel\d+)\]\s*/gi;
@@ -115,19 +119,6 @@ function pyStrip(text: string): string {
 
 function clean(text: string | null | undefined): string {
   return pyStrip((text || "").replace(SPEAKER_TAG, ""));
-}
-
-/** A new `x-zm-trackingid`, which Zoom support uses to find a session. */
-function trackingId(): string {
-  return `zoom_ai_community_pipecat_${crypto.randomUUID()}`;
-}
-
-function headers(apiKey: string, trackingIdValue: string): Record<string, string> {
-  return {
-    Authorization: `Bearer ${apiKey}`,
-    "User-Agent": `pipecat/${pipecatVersion()}`,
-    "x-zm-trackingid": trackingIdValue,
-  };
 }
 
 /**
@@ -165,27 +156,6 @@ function describeRefusal(exception: unknown): string | null {
     return `Zoom refused the connection (HTTP ${pyStr(status)}): ${pyStr(reason)}`;
   }
   return null;
-}
-
-/** Return `url`, warning if it sends the API key and audio unencrypted to a remote host. */
-function checkUrl(url: string): string {
-  let scheme = "";
-  let hostname: string | null = null;
-  try {
-    const parsed = new URL(url);
-    scheme = parsed.protocol.replace(/:$/, "");
-    hostname = parsed.hostname.replace(/^\[(.*)\]$/, "$1");
-  } catch (e) {
-    rethrowIfCancelled(e);
-    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(url);
-    scheme = match?.[1] ?? "";
-  }
-  if (scheme.toLowerCase() === "ws" && !LOOPBACK_HOSTS.includes(hostname ?? "")) {
-    logger.warning(
-      "Zoom Scribe url is not encrypted (ws://); the API key and audio are sent in plaintext",
-    );
-  }
-  return url;
 }
 
 /** `base` with `extra` merged in, nested objects merged key by key; `extra` wins. */
@@ -375,23 +345,28 @@ export interface ZoomAISTTSettingsOptions extends STTSettingsOptions {
   languageDetection?: string | null | NotGiven;
   vocabulary?: string[] | null | NotGiven;
   textPolishing?: boolean | null | NotGiven;
+  speakerFormat?: string | null | NotGiven;
 }
 
 /**
  * Settings for `ZoomAISTTService`.
  *
- * Changing a setting reconnects with a new Scribe session.
+ * Changing a setting reconnects with a new Scribe session, except
+ * `speakerFormat`, which is applied locally.
  *
  * - `silenceDurationMs`: Milliseconds of silence that end a turn in Scribe's
  *   voice activity detection. Defaults to 350, tuned for voice agents;
  *   lower is faster, higher keeps sentences with longer pauses together.
  *   For transcription without an agent, a longer value such as 600 can
  *   improve accuracy. `null` uses Scribe's default (see the Scribe docs).
+ *   Not used with `vadForceTurnEndpoint: true`, where Scribe's voice
+ *   activity detection is off.
  * - `diarization`: Whether Scribe labels each completed transcript with a
- *   speaker. Off by default. The labels are in the Scribe event attached
- *   as `TranscriptionFrame.result`: `speaker`, plus `speaker_segments`
- *   with each one's span when several speakers spoke. Scribe's speaker
- *   tags are removed from the transcript text.
+ *   speaker. Off by default. Each transcript carries Scribe's label (e.g.
+ *   `"Speaker 1"`) in `speaker`, and one in which the speaker changed
+ *   is split into one frame per speaker. A transcript text polishing
+ *   reworded too much to split has no speaker. Scribe's speaker tags are
+ *   removed from the transcript text.
  * - `languageDetection`: Scribe language detection mode
  *   (`config.language_detection.mode`). `null` turns it off. A
  *   detected language Scribe reports is in `TranscriptionFrame.language`;
@@ -403,6 +378,10 @@ export interface ZoomAISTTSettingsOptions extends STTSettingsOptions {
  *   the Scribe event attached as `TranscriptionFrame.result`
  *   (`transcript`); if polishing fails, the recognized text is used.
  *   Off by default.
+ * - `speakerFormat`: Optional format string for diarized transcripts. Use `{speaker}` for the
+ *   speaker label, `{text}` for the transcript text, and `{speaker_number}` for the
+ *   speaker's order of first appearance in the session (`1`, `2`, ...), e.g.
+ *   `"{speaker}: {text}"`. If `null`, transcript text is not modified.
  *
  * `extra` holds Scribe request fields this class has no setting for, shaped
  * like the request (e.g. `{ config: { profanity_filter: true } }`). It is
@@ -415,6 +394,10 @@ export class ZoomAISTTSettings extends STTSettings {
   languageDetection: string | null | NotGiven = NOT_GIVEN;
   vocabulary: string[] | null | NotGiven = NOT_GIVEN;
   textPolishing: boolean | null | NotGiven = NOT_GIVEN;
+  speakerFormat: string | null | NotGiven = NOT_GIVEN;
+
+  /** Fields applied locally to transcripts: changing them needs no reconnect. */
+  static readonly LOCAL_FIELDS: ReadonlySet<string> = new Set(["speakerFormat"]);
 
   constructor(options: ZoomAISTTSettingsOptions = {}) {
     super(options);
@@ -435,18 +418,41 @@ export interface ZoomAISTTServiceOptions extends WebsocketSTTServiceOptions {
   url?: string;
   /** Input audio sample rate. Audio is resampled to 16 kHz. */
   sampleRate?: number | null;
-  /** Whether a user turn started by Scribe interrupts the bot. Defaults to true. */
+  /**
+   * Whether a user turn started by Scribe interrupts the bot. Defaults to true.
+   * Only applies with Scribe turn detection (`vadForceTurnEndpoint: false`).
+   * Passed along to the user turn strategies this service recommends; a
+   * user-supplied `userTurnStrategies` overrides it.
+   */
   shouldInterrupt?: boolean;
+  /**
+   * Controls turn detection mode. When false (the default), Scribe's voice
+   * activity detection ends each turn (`silenceDurationMs`) and the service
+   * proposes turn boundaries. When true (Pipecat mode), Scribe's voice activity
+   * detection is off and each `VADUserStoppedSpeakingFrame` commits the turn, so
+   * Pipecat's VAD and turn strategies decide when the user is done. Requires a
+   * local VAD analyzer.
+   */
+  vadForceTurnEndpoint?: boolean;
   /** Runtime-updatable settings. */
   settings?: ZoomAISTTSettings | null;
+  /**
+   * P99 latency from speech end to final transcript in seconds, used with
+   * `vadForceTurnEndpoint: true`. Override for your deployment. See
+   * https://github.com/pipecat-ai/stt-benchmark
+   */
+  ttfsP99Latency?: number | null;
 }
 
 /**
  * Zoom Scribe Live streaming speech-to-text service.
  *
- * Streams 16 kHz PCM16 audio to Scribe Live over a WebSocket. Scribe's own
- * voice activity detection decides when the user starts and stops speaking:
- * its `speech_started` event broadcasts a `ProposedUserStartedSpeakingFrame`,
+ * Streams 16 kHz PCM16 audio to Scribe Live over a WebSocket. It has two turn
+ * detection modes, chosen with `vadForceTurnEndpoint`.
+ *
+ * **Scribe turn detection** (`vadForceTurnEndpoint: false`, the default).
+ * Scribe's own voice activity detection decides when the user starts and stops
+ * speaking: its `speech_started` event broadcasts a `ProposedUserStartedSpeakingFrame`,
  * and each completed transcript is pushed as a `TranscriptionFrame` followed
  * by a `ProposedUserStoppedSpeakingFrame`. `serviceMetadataFrame()`
  * recommends `ExternalUserTurnStrategies` so the user aggregator resolves
@@ -455,6 +461,14 @@ export interface ZoomAISTTServiceOptions extends WebsocketSTTServiceOptions {
  * `speech_started` (for example right after a reconnect) opens its own turn,
  * so it is never dropped; a turn whose transcript comes back empty ends with
  * no transcription.
+ *
+ * **Pipecat turn detection** (`vadForceTurnEndpoint: true`). Scribe's voice
+ * activity detection is turned off (`turn_detection: {"type": "none"}`), and
+ * Pipecat's VAD and user turn strategies (e.g. Smart Turn) decide when the user
+ * is done. On each `VADUserStoppedSpeakingFrame` the service sends
+ * `input_audio_buffer.commit`, and Scribe returns that turn's final transcript.
+ * The service proposes no turns, so the default user turn strategies apply, and
+ * it reports a TTFS P99 latency. A local VAD analyzer is required in this mode.
  *
  * @example
  * const stt = new ZoomAISTTService({
@@ -473,7 +487,7 @@ export class ZoomAISTTService extends WebsocketSTTService {
   protected _apiKey: string;
   protected _url: string;
   protected _shouldInterrupt: boolean;
-  protected _resampler = createStreamResampler();
+  protected _vadForceTurnEndpoint: boolean;
   protected _userTurnOpen = false;
   protected _receiveTask: Task<unknown> | null = null;
   protected _sessionClosed = new Event();
@@ -501,8 +515,13 @@ export class ZoomAISTTService extends WebsocketSTTService {
    *   host other than localhost logs a warning.
    * @param options.sampleRate Input audio sample rate. Audio is resampled to 16 kHz.
    * @param options.shouldInterrupt Whether a user turn started by Scribe
-   *   interrupts the bot.
+   *   interrupts the bot. Only applies with Scribe turn detection
+   *   (`vadForceTurnEndpoint: false`).
+   * @param options.vadForceTurnEndpoint Controls turn detection mode (see the
+   *   options interface).
    * @param options.settings Runtime-updatable settings.
+   * @param options.ttfsP99Latency P99 latency from speech end to final
+   *   transcript in seconds, used with `vadForceTurnEndpoint: true`.
    *   Other options are passed to the parent WebsocketSTTService.
    */
   constructor(options: ZoomAISTTServiceOptions) {
@@ -515,6 +534,7 @@ export class ZoomAISTTService extends WebsocketSTTService {
       languageDetection: null,
       vocabulary: null,
       textPolishing: false,
+      speakerFormat: null,
     });
     if (options.settings !== undefined && options.settings !== null) {
       defaultSettings.applyUpdate(options.settings);
@@ -527,9 +547,15 @@ export class ZoomAISTTService extends WebsocketSTTService {
       keepaliveTimeout: 10,
       keepaliveInterval: 5,
       settings: defaultSettings,
+      ttfsP99Latency:
+        options.ttfsP99Latency === undefined ? ZOOM_AI_TTFS_P99 : options.ttfsP99Latency,
     });
     this._apiKey = options.apiKey;
-    this._url = checkUrl(options.url ?? "wss://api.zoom.us/v2/aiservices/scribe/live");
+    this._vadForceTurnEndpoint = options.vadForceTurnEndpoint ?? false;
+    this._url = checkUrl(options.url ?? "wss://api.zoom.us/v2/aiservices/scribe/live", {
+      service: "Zoom Scribe",
+      data: "audio",
+    });
     this._shouldInterrupt = options.shouldInterrupt ?? true;
     this._view = RequestView.of(this._sessionUpdate());
   }
@@ -554,28 +580,73 @@ export class ZoomAISTTService extends WebsocketSTTService {
     return languageToZoomAiLanguage(language);
   }
 
-  /** Scribe defines the turn boundary, so there is no TTFS to report. */
-  override get supportsTtfs(): boolean {
-    return false;
+  /**
+   * Get the rate audio is sent at, the 16 kHz Scribe takes.
+   *
+   * @returns The sample rate in Hz.
+   */
+  override get sendSampleRate(): number {
+    return SCRIBE_SAMPLE_RATE;
   }
 
   /**
-   * Recommend external turn strategies, since Scribe detects the turns.
+   * Whether there is a TTFS to report.
+   *
+   * With Scribe turn detection, Scribe defines the turn boundary, so there is
+   * none. With `vadForceTurnEndpoint: true`, the final transcript follows
+   * the local VAD stop, so there is.
+   */
+  override get supportsTtfs(): boolean {
+    return this._vadForceTurnEndpoint;
+  }
+
+  /**
+   * Let Scribe's turn detection drive user turns in Scribe turn detection mode.
+   *
+   * With `vadForceTurnEndpoint: false`, Scribe decides when the user starts
+   * and stops speaking, and this service proposes those turns. It recommends
+   * `ExternalUserTurnStrategies` so the user aggregator follows the proposals
+   * instead of running its own VAD and Smart Turn ("external" means turn
+   * detection outside the aggregator, here Scribe's). With
+   * `vadForceTurnEndpoint: true` the service proposes no turns, so the default
+   * turn strategies (local VAD and Smart Turn) are left in place.
    *
    * @returns The STT metadata frame.
    */
   override serviceMetadataFrame(): STTMetadataFrame {
     const frame = super.serviceMetadataFrame();
-    frame.userTurnStrategies = new ExternalUserTurnStrategies({
-      enableInterruptions: this._shouldInterrupt,
-    });
+    if (!this._vadForceTurnEndpoint) {
+      frame.userTurnStrategies = new ExternalUserTurnStrategies({
+        enableInterruptions: this._shouldInterrupt,
+      });
+    }
     return frame;
+  }
+
+  /**
+   * Commit the Scribe turn on a local VAD stop, in Pipecat turn detection mode.
+   *
+   * @param frame The frame to process.
+   * @param direction The direction of frame processing.
+   */
+  override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+    await super.processFrame(frame, direction);
+    if (
+      frame instanceof VADUserStoppedSpeakingFrame &&
+      this._vadForceTurnEndpoint &&
+      this._websocket &&
+      this._websocket.state === State.OPEN
+    ) {
+      this.requestFinalize();
+      await this._sendJson({ type: "input_audio_buffer.commit" });
+    }
   }
 
   /** Apply a settings delta and reconnect so the new session config takes effect. */
   protected override async _updateSettings(delta: STTSettings): Promise<Record<string, unknown>> {
     const changed = await super._updateSettings(delta);
-    if (Object.keys(changed).length > 0) {
+    const local = (this.constructor as typeof ZoomAISTTService).Settings.LOCAL_FIELDS;
+    if (Object.keys(changed).some((key) => !local.has(key))) {
       await this._requestReconnect();
     }
     return changed;
@@ -619,7 +690,7 @@ export class ZoomAISTTService extends WebsocketSTTService {
    *
    * Transcriptions are pushed from the receive task, not yielded here.
    *
-   * @param audio Raw PCM16 mono audio at the pipeline sample rate.
+   * @param audio Raw PCM16 mono audio at 16 kHz.
    * @returns An async generator yielding null.
    */
   override async *runStt(audio: Uint8Array): AsyncGenerator<Frame | null, void, unknown> {
@@ -656,22 +727,20 @@ export class ZoomAISTTService extends WebsocketSTTService {
       }
       this._gapFilled = true;
       const windowMs = this._view.silenceDurationMs || 1000;
-      const silence = new Uint8Array(Math.floor((this.sampleRate * (windowMs + 100)) / 1000) * 2);
+      const silence = new Uint8Array(
+        Math.floor((this.sendSampleRate * (windowMs + 100)) / 1000) * 2,
+      );
       await this._sendAudio(silence);
       // Gap silence is real audio submitted to the service, so it counts toward usage.
       this._recordSttAudioUsage(silence);
     }
   }
 
-  /** Send pipeline-rate audio to Scribe, resampled to 16 kHz. */
+  /** Send 16 kHz audio to Scribe. */
   protected async _sendAudio(audio: Uint8Array): Promise<void> {
-    let data = audio;
-    if (this.sampleRate !== SCRIBE_SAMPLE_RATE) {
-      data = await this._resampler.resample(data, this.sampleRate, SCRIBE_SAMPLE_RATE);
-    }
-    if (data.length > 0 && this._websocket && this._websocket.state === State.OPEN) {
+    if (audio.length > 0 && this._websocket && this._websocket.state === State.OPEN) {
       try {
-        await this._websocket.send(data);
+        await this._websocket.send(audio);
       } catch (e) {
         rethrowIfCancelled(e);
         logger.warning(`${this} failed to send audio: ${errorText(e)}`);
@@ -713,7 +782,7 @@ export class ZoomAISTTService extends WebsocketSTTService {
     if (Object.keys(config).length > 0) {
       update.config = config;
     }
-    if (settings.silenceDurationMs !== null) {
+    if (!this._vadForceTurnEndpoint && settings.silenceDurationMs !== null) {
       update.turn_detection = { silence_duration_ms: settings.silenceDurationMs };
     }
     if (settings.textPolishing) {
@@ -723,6 +792,10 @@ export class ZoomAISTTService extends WebsocketSTTService {
     // Fields the service depends on, whatever `extra` says.
     update.type = "session.update";
     update.audio = { ...(isDict(update.audio) ? update.audio : {}), format: "pcm16" };
+    if (this._vadForceTurnEndpoint) {
+      // Scribe's VAD is off; each local VAD stop commits the turn.
+      update.turn_detection = { type: "none" };
+    }
     const polishing: unknown = isDict(update.outputs) ? update.outputs.text_polishing : undefined;
     if (isDict(polishing) && pyTruthy(polishing.enabled)) {
       // Live returns only the polished text unless the transcript is asked for too,
@@ -743,7 +816,8 @@ export class ZoomAISTTService extends WebsocketSTTService {
         "receive",
       );
     }
-    if (!this._inputGapTask) {
+    // Only Scribe's VAD needs silence to end a turn; in Pipecat mode the commit does.
+    if (!this._inputGapTask && !this._vadForceTurnEndpoint) {
       this._inputGapTask = this.createTask(() => this._inputGapHandler(), "input_gap");
     }
   }
@@ -766,11 +840,11 @@ export class ZoomAISTTService extends WebsocketSTTService {
       if (this._websocket && this._websocket.state === State.OPEN) {
         return;
       }
-      this._trackingId = trackingId();
+      this._trackingId = newTrackingId();
       logger.debug(`Connecting to Zoom Scribe Live (tracking_id=${this._trackingId})`);
       const websocket = await this._websocketConnect(this._url, {
         subprotocols: ["live-asr"],
-        additionalHeaders: headers(this._apiKey, this._trackingId),
+        additionalHeaders: requestHeaders(this._apiKey, this._trackingId),
       });
       this._websocket = websocket;
       this._sessionClosed.clear();
@@ -840,6 +914,11 @@ export class ZoomAISTTService extends WebsocketSTTService {
 
   protected async _handleEvent(event: Dict): Promise<void> {
     const kind = event.type;
+    if (this._vadForceTurnEndpoint && kind === "input_audio_buffer.speech_started") {
+      // Scribe opens its next turn right after each commit; Pipecat's VAD owns
+      // the user turn in this mode.
+      return;
+    }
     if (kind === "input_audio_buffer.speech_started") {
       // Hold settings-change reconnects until the turn ends, even without a local VAD.
       this._canReconnect = false;
@@ -878,13 +957,11 @@ export class ZoomAISTTService extends WebsocketSTTService {
   }
 
   protected async _pushFinalTranscript(event: Dict): Promise<void> {
-    let text = clean(event.transcript);
-    if (this._view.textPolishing) {
-      const polished = polishedText(event);
-      if (polished !== null) {
-        text = polished;
-      }
+    if (this._vadForceTurnEndpoint) {
+      await this._pushCommittedTranscript(event);
+      return;
     }
+    const text = this._finalText(event);
     if (text) {
       if (!this._userTurnOpen) {
         // No speech_started for this transcript (e.g. it was lost in a
@@ -898,16 +975,11 @@ export class ZoomAISTTService extends WebsocketSTTService {
         this._settings.language,
       );
       await this.emitSttUsageMetrics();
-      await this.pushFrame(
-        new TranscriptionFrame({
-          text,
-          userId: this._userId,
-          timestamp: timeNowIso8601(),
-          language,
-          result: event,
-          finalized: true,
-        }),
-      );
+      await this._pushTranscriptionRuns(this._runs(event, text), {
+        language,
+        result: event,
+        finalized: true,
+      });
       await this._handleTranscription(text, true, language);
     }
     await this._endOpenTurn();
@@ -917,6 +989,65 @@ export class ZoomAISTTService extends WebsocketSTTService {
     if (this._needReconnect) {
       this.createTask(() => this._reconnect(), "settings_reconnect");
     }
+  }
+
+  protected _finalText(event: Dict): string {
+    let text = clean(event.transcript);
+    if (this._view.textPolishing) {
+      const polished = polishedText(event);
+      if (polished !== null) {
+        text = polished;
+      }
+    }
+    return text;
+  }
+
+  /**
+   * Push a final transcript in Pipecat turn detection mode.
+   *
+   * The final answers the commit sent at the VAD stop, so it confirms the
+   * finalize request. Pipecat's VAD and turn strategies own the user turn.
+   */
+  protected async _pushCommittedTranscript(event: Dict): Promise<void> {
+    this.confirmFinalize();
+    const text = this._finalText(event);
+    if (!text) {
+      // The committed audio held no words, so no transcript carries the
+      // confirmation. Push it on its own: the user turn then ends on the
+      // transcripts already pushed instead of waiting out the STT timeout.
+      await this._pushTranscriptionFinalized();
+      return;
+    }
+    const language = reportedLanguage(
+      event.language,
+      this._view.languageDetection,
+      this._settings.language,
+    );
+    await this.emitSttUsageMetrics();
+    await this._pushTranscriptionRuns(this._runs(event, text), { language, result: event });
+    await this._handleTranscription(text, true, language);
+  }
+
+  /**
+   * Split a completed transcript into runs by speaker.
+   *
+   * Scribe labels each transcript with a `speaker` and, only when the
+   * speaker changed partway through, adds `speaker_segments` with each
+   * speaker's part of the text.
+   */
+  protected _runs(event: Dict, text: string): [TranscriptionSpeaker | null, string][] {
+    if (!this._view.diarization) {
+      return [[null, text]];
+    }
+    const segments = event.speaker_segments;
+    if (Array.isArray(segments) && segments.length > 0) {
+      const words: [string, unknown][] = segments
+        .filter((segment): segment is Dict => isDict(segment))
+        .map((segment) => [clean(segment.transcript), segment.speaker] as [string, unknown]);
+      return this._diarizedRuns(text, words);
+    }
+    const speaker = this._speaker(event.speaker);
+    return [[speaker, this._applySpeakerFormat(text, speaker)]];
   }
 
   protected async _endOpenTurn(): Promise<void> {

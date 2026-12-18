@@ -23,8 +23,6 @@
  */
 
 import { abortable, rethrowIfCancelled } from "@pipedog/asyncio";
-import type { BaseAudioResampler } from "@pipedog/core/audio/resamplers/base_audio_resampler";
-import { createStreamResampler } from "@pipedog/core/audio/utils";
 import {
   ErrorFrame,
   type Frame,
@@ -191,7 +189,6 @@ export class KokoroTTSService extends TTSService {
 
   protected _kokoro: Kokoro | null = null;
   protected _kokoroLoading: Promise<Kokoro> | null = null;
-  protected override _resampler: BaseAudioResampler;
   readonly #options: KokoroTTSServiceOptions;
 
   /**
@@ -231,8 +228,6 @@ export class KokoroTTSService extends TTSService {
 
     // DIVERGENCE: checked before the files are downloaded and loaded (later).
     requireGiven(this._settings.voice, "Kokoro TTS voice");
-
-    this._resampler = createStreamResampler();
   }
 
   /**
@@ -344,11 +339,10 @@ export class KokoroTTSService extends TTSService {
           for (let i = 0; i < samples.length; i++)
             pcm[i] = Math.fround((samples[i] as number) * 32767);
           const audioInt16 = new Uint8Array(pcm.buffer);
-          const audioData = await this._resampler.resample(audioInt16, sampleRate, this.sampleRate);
 
           yield new TTSAudioRawFrame({
-            audio: audioData,
-            sampleRate: this.sampleRate,
+            audio: audioInt16,
+            sampleRate,
             numChannels: 1,
             contextId,
           });

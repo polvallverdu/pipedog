@@ -26,7 +26,7 @@ import {
   startFakeSfu,
   wavTo48kStereo,
 } from "../../workers-realtime-voice-agent/test/fake_sfu.ts";
-import { type Fakes, fakeVars, startFakes } from "./fakes.ts";
+import { type Fakes, fakeVars, startFakes, wavWithShortPauses, withShortPauses } from "./fakes.ts";
 import { connectBrowser, type RtviMessage, type ScriptedBrowser } from "./rtvi_client.ts";
 import {
   EXAMPLE,
@@ -39,11 +39,12 @@ import {
 const ORIGIN = "http://localhost:3000";
 
 // Real speech, so Silero VAD in the Worker hears the user (the fake Nova-3 transcribes each stretch
-// of it as the next scripted turn). About two seconds, then silence.
+// of it as the next scripted turn). About two seconds, then silence; its pauses are shortened so
+// VAD never hears the user stop mid-question (see withShortPauses).
 const QUESTION_WAV = readFileSync(
   join(EXAMPLE, "..", "test-mocks", "assets", "capital_question.wav"),
 );
-const SPEECH_16K = wavToPcm16k(QUESTION_WAV);
+const SPEECH_16K = withShortPauses(wavToPcm16k(QUESTION_WAV));
 
 let fakes: Fakes;
 let sfu: FakeSfu;
@@ -396,7 +397,7 @@ test("a Flux session over WebRTC, through a fake Cloudflare Realtime SFU", async
   await until(() => messages.some((m) => m.type === "bot-ready"), 15_000, "bot-ready");
   await until(() => sfu.botSpeechBytes() > 0, 20_000, "the greeting on the bot's track");
   // The microphone: the question, which Silero hears and the fake Nova-3 transcribes.
-  const speaking = sfu.speak(wavTo48kStereo(QUESTION_WAV));
+  const speaking = sfu.speak(wavTo48kStereo(wavWithShortPauses(QUESTION_WAV)));
   await until(
     () => messages.some((m) => m.type === "llm-function-call-stopped"),
     30_000,

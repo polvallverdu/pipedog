@@ -21,7 +21,8 @@ import {
   ChoiceQuestion,
   ChoiceResult,
   ClassifierError,
-  type ClassifierImage,
+  ClassifierImage,
+  type ClassifierInput,
   type ClassifierQuestion,
   type ClassifierResult,
   type ClassifierValue,
@@ -137,8 +138,11 @@ export class ClefClassifier extends BaseClassifier {
   protected async _ask(
     state: ClassifierValue,
     questions: Readonly<Record<string, ClassifierQuestion>>,
-    images: readonly ClassifierImage[] = [],
+    inputs: readonly ClassifierInput[] = [],
   ): Promise<[Record<string, ClassifierResult>, LLMTokenUsage]> {
+    const images = inputs.filter(
+      (item): item is ClassifierImage => item instanceof ClassifierImage,
+    );
     if (images.length > CLEF_MAX_IMAGES) {
       throw new ClassifierError(
         `Clef takes at most ${CLEF_MAX_IMAGES} images, got ${images.length}`,

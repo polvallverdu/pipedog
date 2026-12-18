@@ -52,12 +52,18 @@ export interface VoiceFormatterOptions {
   expandNumbers?: boolean;
   /**
    * Numbers above this value are read digit-by-digit instead of as a
-   * quantity. Defaults to null (expand all numbers as words). Only used when
-   * `expandNumbers` is true.
+   * quantity, unless written with thousand separators (`"5,000"`). Defaults to
+   * null (expand all numbers as words). Only used when `expandNumbers` is true.
    */
   numberDigitCutoff?: number | bigint | null;
   /** Expand percentage expressions (e.g. `"50%"` → `"fifty percent"`). Requires `num2words`. */
   expandPercentages?: boolean;
+  /**
+   * Read every written fraction digit of a percentage, including trailing zeros
+   * (`"1.0%"` → `"one point zero percent"` instead of `"one percent"`). Defaults
+   * to false. Only used when `expandPercentages` is true.
+   */
+  percentageTrailingZeros?: boolean;
   /** Expand unit abbreviations (e.g. `"5km"` → `"5 kilometers"`). Enabled by default. */
   expandUnits?: boolean;
   /** Transform email addresses to spoken form. Enabled by default. */
@@ -132,7 +138,9 @@ export class VoiceFormatter {
     }
 
     if (options.expandPercentages ?? true) {
-      self._transforms.push(expandPercentages);
+      self._transforms.push(
+        expandPercentages({ readTrailingZeros: options.percentageTrailingZeros ?? false }),
+      );
     }
 
     // expandUnits must run before normalizeAcronyms: uppercase unit abbreviations

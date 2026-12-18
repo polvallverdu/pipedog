@@ -4,14 +4,19 @@
 //
 // Ported from pipecat: tests/test_context_aggregators_universal.py
 
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+
+import { Event, sleep, TimeoutError, waitFor } from "@pipedog/asyncio";
 
 import { FunctionSchema } from "../src/adapters/llm/schemas/function_schema.ts";
 import { AdapterType, ToolsSchema } from "../src/adapters/llm/schemas/tools_schema.ts";
+import { SystemClock } from "../src/clocks/system_clock.ts";
 import {
   AggregatedTextFrame,
   BotStartedSpeakingFrame,
   BotStoppedSpeakingFrame,
+  EndFrame,
+  ErrorFrame,
   type Frame,
   FunctionCallCancelFrame,
   FunctionCallFromLLM,
@@ -28,6 +33,8 @@ import {
   LLMContextUserTurnFrame,
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
+  LLMMarkerFrame,
+  LLMMarkerResponseFrame,
   LLMMessagesAppendFrame,
   LLMMessagesTransformFrame,
   LLMMessagesUpdateFrame,
@@ -80,8 +87,15 @@ import {
   type UserTurnMessageAddedMessage,
   type UserTurnStoppedMessage,
 } from "../src/processors/aggregators/llm_response_universal.ts";
-import { FrameDirection, FrameProcessor } from "../src/processors/frame_processor.ts";
+import {
+  type FrameCallback,
+  FrameDirection,
+  FrameProcessor,
+  FrameProcessorSetup,
+  type FrameProcessorSetupOptions,
+} from "../src/processors/frame_processor.ts";
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
+import { DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT } from "../src/turns/empty_user_turn.ts";
 import {
   FirstSpeechUserMuteStrategy,
   FunctionCallUserMuteStrategy,
@@ -97,12 +111,11 @@ import {
   ExternalUserTurnStopStrategy,
   LLMTurnCompletionUserTurnStopStrategy,
   SpeechTimeoutUserTurnStopStrategy,
-  TurnAnalyzerUserTurnStopStrategy,
 } from "../src/turns/user_stop/index.ts";
 import {
   USER_TURN_COMPLETE_MARKER,
   USER_TURN_INCOMPLETE_SHORT_MARKER,
-} from "../src/turns/user_turn_completion_mixin.ts";
+} from "../src/turns/user_turn_completion.ts";
 import {
   ExternalUserTurnStrategies,
   FilterIncompleteUserTurnStrategies,
@@ -110,6 +123,7 @@ import {
   UserTurnStrategies,
   UserTurnStrategiesParams,
 } from "../src/turns/user_turn_strategies.ts";
+import { type BaseTaskManager, TaskManager } from "../src/utils/asyncio/task_manager.ts";
 import { type LogRecord, logger } from "../src/utils/logger.ts";
 import { TextType } from "../src/utils/text/base_text_aggregator.ts";
 
@@ -129,8 +143,110 @@ class CompletionStopStrategy extends BaseUserTurnStopStrategy {
   }
 }
 
-/** Reach into protected state, as the upstream tests do with `_attr`. */
-const internals = (x: unknown): any => x;
+/** Holds `EndFrame` until the turn stops, so ending the session can't stop it first. */
+class EndAfterTurnStop extends FrameProcessor {
+  #turnStopped: Event;
+
+  constructor(turnStopped: Event) {
+    super();
+    this.#turnStopped = turnStopped;
+  }
+
+  override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+    await super.processFrame(frame, direction);
+    if (frame instanceof EndFrame) {
+      try {
+        await waitFor(() => this.#turnStopped.wait(), 5.0);
+      } catch (e) {
+        if (!(e instanceof TimeoutError)) throw e;
+      }
+    }
+    await this.pushFrame(frame, direction);
+  }
+}
+
+type StrategyLog = [unknown, Frame][];
+
+/** Adds itself and each frame it processes to a shared log. */
+class LoggedSpeechTimeoutStop extends SpeechTimeoutUserTurnStopStrategy {
+  log: StrategyLog;
+
+  constructor(
+    log: StrategyLog,
+    options: ConstructorParameters<typeof SpeechTimeoutUserTurnStopStrategy>[0] = {},
+  ) {
+    super(options);
+    this.log = log;
+  }
+
+  override async processFrame(frame: Frame): Promise<void> {
+    this.log.push([this, frame]);
+    return await super.processFrame(frame);
+  }
+}
+
+/** Adds itself and each frame it processes to a shared log. */
+class LoggedExternalStop extends ExternalUserTurnStopStrategy {
+  log: StrategyLog;
+
+  constructor(
+    log: StrategyLog,
+    options: ConstructorParameters<typeof ExternalUserTurnStopStrategy>[0] = {},
+  ) {
+    super(options);
+    this.log = log;
+  }
+
+  override async processFrame(frame: Frame): Promise<void> {
+    this.log.push([this, frame]);
+    return await super.processFrame(frame);
+  }
+}
+
+/**
+ * Run frames through the user aggregator.
+ *
+ * Returns the strategies that started and stopped user turns, in order. A
+ * turn the session end closes is stopped by no strategy (null).
+ */
+async function runUserTurns(
+  userAggregator: LLMUserAggregator,
+  frames: Frame[],
+  { pipeline = null }: { pipeline?: Pipeline | null } = {},
+): Promise<[unknown[], unknown[]]> {
+  const started: unknown[] = [];
+  const stopped: unknown[] = [];
+
+  userAggregator.eventHandler("on_user_turn_started", async (_aggregator, strategy) => {
+    started.push(strategy);
+  });
+
+  userAggregator.eventHandler("on_user_turn_stopped", async (_aggregator, strategy, _message) => {
+    stopped.push(strategy);
+  });
+
+  await runTest(pipeline ?? new Pipeline([userAggregator]), {
+    framesToSend: [...frames, new SleepFrame({ sleep: 0.1 })],
+  });
+  return [started, stopped];
+}
+
+/**
+ * Build a setup configuration for a processor used outside a pipeline.
+ *
+ * Local port of upstream tests/frame_processor_helpers.py `frame_processor_setup`.
+ */
+function frameProcessorSetup(
+  taskManager: BaseTaskManager | null = null,
+  options: Partial<FrameProcessorSetupOptions> = {},
+): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    ...options,
+    taskManager: taskManager as BaseTaskManager,
+  });
+}
 
 type Msg = any;
 
@@ -142,7 +258,7 @@ function countOf(names: string[], name: string): number {
   return names.filter((n) => n === name).length;
 }
 
-function transcription(text: string): TranscriptionFrame {
+function transcription(text = "Hello"): TranscriptionFrame {
   return new TranscriptionFrame({ text, userId: "", timestamp: "now" });
 }
 
@@ -157,7 +273,11 @@ describe("TestLLMUserAggregator", () => {
     const pipeline = new Pipeline([new LLMUserAggregator(context)]);
 
     const framesToSend = [new LLMRunFrame()];
-    const expectedDownFrames = [SpeechControlParamsFrame, LLMContextFrame];
+    const expectedDownFrames = [
+      SpeechControlParamsFrame,
+      SpeechControlParamsFrame,
+      LLMContextFrame,
+    ];
     await runTest(pipeline, { framesToSend, expectedDownFrames });
   });
 
@@ -170,6 +290,7 @@ describe("TestLLMUserAggregator", () => {
       new LLMMessagesAppendFrame({ messages: [{ role: "user", content: "Hi there!" }] }),
     ];
     const expectedDownFrames = [
+      SpeechControlParamsFrame,
       SpeechControlParamsFrame, // no LLMContextFrame expected, run_llm defaults to False
     ];
     await runTest(pipeline, { framesToSend, expectedDownFrames });
@@ -186,7 +307,11 @@ describe("TestLLMUserAggregator", () => {
         runLlm: true,
       }),
     ];
-    const expectedDownFrames = [SpeechControlParamsFrame, LLMContextFrame];
+    const expectedDownFrames = [
+      SpeechControlParamsFrame,
+      SpeechControlParamsFrame,
+      LLMContextFrame,
+    ];
     await runTest(pipeline, { framesToSend, expectedDownFrames });
     expect((context.messages[0] as Msg).content).toEqual("Hi there!");
   });
@@ -199,6 +324,7 @@ describe("TestLLMUserAggregator", () => {
       new LLMMessagesUpdateFrame({ messages: [{ role: "user", content: "Hi there!" }] }),
     ];
     const expectedDownFrames = [
+      SpeechControlParamsFrame,
       SpeechControlParamsFrame, // no LLMContextFrame expected, run_llm defaults to False
     ];
     await runTest(pipeline, { framesToSend, expectedDownFrames });
@@ -256,6 +382,7 @@ describe("TestLLMUserAggregator", () => {
 
     const framesToSend = [new LLMMessagesTransformFrame({ transform: keepUserMessages })];
     const expectedDownFrames = [
+      SpeechControlParamsFrame,
       SpeechControlParamsFrame, // no LLMContextFrame expected, run_llm defaults to False
     ];
     await runTest(pipeline, { framesToSend, expectedDownFrames });
@@ -278,7 +405,11 @@ describe("TestLLMUserAggregator", () => {
     const framesToSend = [
       new LLMMessagesTransformFrame({ transform: uppercaseContent, runLlm: true }),
     ];
-    const expectedDownFrames = [SpeechControlParamsFrame, LLMContextFrame];
+    const expectedDownFrames = [
+      SpeechControlParamsFrame,
+      SpeechControlParamsFrame,
+      LLMContextFrame,
+    ];
     await runTest(pipeline, { framesToSend, expectedDownFrames });
     expect((context.messages[0] as Msg).content).toEqual("HELLO");
   });
@@ -322,6 +453,7 @@ describe("TestLLMUserAggregator", () => {
       new SleepFrame({ sleep: TRANSCRIPTION_TIMEOUT + 0.1 }),
     ];
     const expectedDownFrames = [
+      SpeechControlParamsFrame,
       VADUserStartedSpeakingFrame,
       UserStartedSpeakingFrame,
       InterruptionFrame,
@@ -331,6 +463,7 @@ describe("TestLLMUserAggregator", () => {
       UserStoppedSpeakingFrame,
     ];
     const expectedUpFrames = [
+      SpeechControlParamsFrame,
       UserStartedSpeakingFrame,
       InterruptionFrame,
       LLMContextUserTurnFrame,
@@ -344,32 +477,40 @@ describe("TestLLMUserAggregator", () => {
 
   test("test_service_requested_turn_strategies_applied", async () => {
     // An STTMetadataFrame swaps the defaults when the user set none.
-    const context = new LLMContext();
-    const userAggregator = new LLMUserAggregator(context); // no user_turn_strategies
+    const log: StrategyLog = [];
+    const recommendedStart = new ExternalUserTurnStartStrategy();
+    const recommendedStop = new LoggedExternalStop(log);
+    const userAggregator = new LLMUserAggregator(new LLMContext()); // no user_turn_strategies
 
     const frame = new STTMetadataFrame({
       serviceName: "some-stt",
       ttfsP99Latency: 0.0,
-      userTurnStrategies: new ExternalUserTurnStrategies(),
+      userTurnStrategies: new UserTurnStrategies({
+        start: [recommendedStart],
+        stop: [recommendedStop],
+      }),
     });
-    await runTest(new Pipeline([userAggregator]), { framesToSend: [frame] });
+    const probe = transcription();
+    const [started] = await runUserTurns(userAggregator, [
+      frame,
+      probe,
+      new SleepFrame(),
+      new UserStartedSpeakingFrame(),
+    ]);
 
-    const strategies = internals(userAggregator._userTurnController)._userTurnStrategies;
-    expect(strategies.start.some((s: unknown) => s instanceof ExternalUserTurnStartStrategy)).toBe(
-      true,
-    );
-    expect(strategies.stop.some((s: unknown) => s instanceof ExternalUserTurnStopStrategy)).toBe(
-      true,
-    );
+    // The service's start strategy starts the turn, not the transcription.
+    expect(started).toEqual([recommendedStart]);
+    expect(log.some(([s, f]) => s === recommendedStop && f === probe)).toBe(true);
   });
 
   test("test_user_strategies_override_service_request", async () => {
     // A user-provided strategy wins; the service's request is ignored.
+    const log: StrategyLog = [];
     const existingStop = new SpeechTimeoutUserTurnStopStrategy({
       userSpeechTimeout: TRANSCRIPTION_TIMEOUT,
     });
-    const context = new LLMContext();
-    const userAggregator = new LLMUserAggregator(context, {
+    const recommendedStop = new LoggedExternalStop(log);
+    const userAggregator = new LLMUserAggregator(new LLMContext(), {
       params: new LLMUserAggregatorParams({
         userTurnStrategies: new UserTurnStrategies({ stop: [existingStop] }),
       }),
@@ -378,22 +519,32 @@ describe("TestLLMUserAggregator", () => {
     const frame = new STTMetadataFrame({
       serviceName: "some-stt",
       ttfsP99Latency: 0.0,
-      userTurnStrategies: new ExternalUserTurnStrategies(),
+      userTurnStrategies: new UserTurnStrategies({
+        start: [new ExternalUserTurnStartStrategy()],
+        stop: [recommendedStop],
+      }),
     });
-    await runTest(new Pipeline([userAggregator]), { framesToSend: [frame] });
+    const [started, stopped] = await runUserTurns(userAggregator, [
+      frame,
+      new VADUserStartedSpeakingFrame(),
+      transcription(),
+      new SleepFrame(),
+      new VADUserStoppedSpeakingFrame(),
+      new SleepFrame({ sleep: TRANSCRIPTION_TIMEOUT + 0.1 }),
+    ]);
 
-    const strategies = internals(userAggregator._userTurnController)._userTurnStrategies;
-    expect(strategies.stop).toEqual([existingStop]);
-    expect(strategies.stop.some((s: unknown) => s instanceof ExternalUserTurnStopStrategy)).toBe(
-      false,
-    );
+    expect(started.map((s) => (s as object).constructor)).toEqual([VADUserTurnStartStrategy]);
+    expect(stopped).toEqual([existingStop]);
+    expect(log).toEqual([]);
   });
 
   test("test_an_extending_list_joins_the_service_request", async () => {
     // An extending stop list is added to the service's.
-    const existingStop = new SpeechTimeoutUserTurnStopStrategy({
+    const log: StrategyLog = [];
+    const existingStop = new LoggedSpeechTimeoutStop(log, {
       userSpeechTimeout: TRANSCRIPTION_TIMEOUT,
     });
+    const recommendedStop = new LoggedExternalStop(log);
     const userAggregator = new LLMUserAggregator(new LLMContext(), {
       params: new LLMUserAggregatorParams({
         userTurnStrategies: new UserTurnStrategies({ stop: [existingStop] }),
@@ -406,21 +557,25 @@ describe("TestLLMUserAggregator", () => {
     const frame = new STTMetadataFrame({
       serviceName: "some-stt",
       ttfsP99Latency: 0.0,
-      userTurnStrategies: new ExternalUserTurnStrategies(),
+      userTurnStrategies: new UserTurnStrategies({
+        start: [new ExternalUserTurnStartStrategy()],
+        stop: [recommendedStop],
+      }),
     });
-    await runTest(new Pipeline([userAggregator]), { framesToSend: [frame] });
+    const probe = transcription();
+    await runUserTurns(userAggregator, [frame, probe]);
 
-    const strategies = internals(userAggregator._userTurnController)._userTurnStrategies;
-    expect((strategies.stop ?? []).map((s: object) => s.constructor)).toEqual([
-      ExternalUserTurnStopStrategy,
-      SpeechTimeoutUserTurnStopStrategy,
-    ]);
-    expect((strategies.stop ?? []).at(-1)).toBe(existingStop);
+    // Both stop strategies see the frame, the service's first.
+    const seen = log.filter(([, f]) => f === probe).map(([strategy]) => strategy);
+    expect(seen.length).toEqual(2);
+    expect(seen[0]).toBe(recommendedStop);
+    expect(seen[1]).toBe(existingStop);
   });
 
   test("test_an_extending_list_joins_the_defaults_without_a_service", async () => {
     // With no service recommending strategies, an extending stop list joins the defaults.
-    const existingStop = new SpeechTimeoutUserTurnStopStrategy({
+    const log: StrategyLog = [];
+    const existingStop = new LoggedSpeechTimeoutStop(log, {
       userSpeechTimeout: TRANSCRIPTION_TIMEOUT,
     });
     const userAggregator = new LLMUserAggregator(new LLMContext(), {
@@ -432,17 +587,26 @@ describe("TestLLMUserAggregator", () => {
       }),
     });
 
-    const strategies = internals(userAggregator._userTurnController)._userTurnStrategies;
-    expect((strategies.stop ?? []).map((s: object) => s.constructor)).toEqual([
-      TurnAnalyzerUserTurnStopStrategy,
-      SpeechTimeoutUserTurnStopStrategy,
-    ]);
+    const probe = transcription();
+    const [downFrames] = await runTest(new Pipeline([userAggregator]), {
+      framesToSend: [probe],
+    });
+
+    // The default turn analyzer stop strategy announces its parameters.
+    expect(downFrames.some((f) => f instanceof SpeechControlParamsFrame && !!f.turnParams)).toBe(
+      true,
+    );
+    expect(log.some(([s, f]) => s === existingStop && f === probe)).toBe(true);
   });
 
-  /** Run a turn whose inference starts, then have the user speak again. */
-  async function resumeAfterTheAnswerStarted(start: UserTurnStrategies): Promise<Frame[]> {
+  /** Run a turn whose inference starts, then have the user speak again, then send `after`. */
+  async function resumeAfterTheAnswerStarted(
+    start: UserTurnStrategies,
+    after: Frame[] = [],
+    params: Partial<ConstructorParameters<typeof LLMUserAggregatorParams>[0]> = {},
+  ): Promise<Frame[]> {
     const userAggregator = new LLMUserAggregator(new LLMContext(), {
-      params: new LLMUserAggregatorParams({ userTurnStrategies: start }),
+      params: new LLMUserAggregatorParams({ userTurnStrategies: start, ...params }),
     });
     const [down] = await runTest(userAggregator, {
       framesToSend: [
@@ -453,6 +617,7 @@ describe("TestLLMUserAggregator", () => {
         new SleepFrame({ sleep: TRANSCRIPTION_TIMEOUT + 0.1 }),
         new VADUserStartedSpeakingFrame(),
         new SleepFrame(),
+        ...after,
       ],
       expectedDownFrames: null,
     });
@@ -484,6 +649,62 @@ describe("TestLLMUserAggregator", () => {
     expect(answer).toBeGreaterThanOrEqual(0);
     expect(down.some((f) => f instanceof InterruptionFrame)).toBe(false);
     expect(down.slice(answer).some((f) => f instanceof UserTurnResponseCancelFrame)).toBe(true);
+  });
+
+  test("test_speech_without_words_recovers_the_voided_answer", async () => {
+    // The voided answer is recovered like an empty user turn that interrupted the bot.
+    const down = await resumeAfterTheAnswerStarted(
+      new FilterIncompleteUserTurnStrategies({
+        stop: [new SpeechTimeoutUserTurnStopStrategy({ userSpeechTimeout: TRANSCRIPTION_TIMEOUT })],
+      }),
+      [new VADUserStoppedSpeakingFrame(), new SleepFrame({ sleep: TRANSCRIPTION_TIMEOUT + 0.1 })],
+    );
+
+    const answers = down.filter((f): f is LLMContextFrame => f instanceof LLMContextFrame);
+    expect(answers.length).toEqual(2);
+    expect(answers.at(-1)!.context.messages.at(-1)).toEqual({
+      role: "developer",
+      content: DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT,
+    });
+  });
+
+  test("test_speech_without_words_leaves_the_voided_answer_without_recovery", async () => {
+    const down = await resumeAfterTheAnswerStarted(
+      new FilterIncompleteUserTurnStrategies({
+        stop: [new SpeechTimeoutUserTurnStopStrategy({ userSpeechTimeout: TRANSCRIPTION_TIMEOUT })],
+      }),
+      [new VADUserStoppedSpeakingFrame(), new SleepFrame({ sleep: TRANSCRIPTION_TIMEOUT + 0.1 })],
+      { emptyUserTurn: null },
+    );
+
+    expect(down.filter((f) => f instanceof LLMContextFrame).length).toEqual(1);
+  });
+
+  test("test_session_end_does_not_recover_the_voided_answer", async () => {
+    // The session ending in the turn that voided the answer doesn't recover it.
+    const down = await resumeAfterTheAnswerStarted(
+      new FilterIncompleteUserTurnStrategies({
+        stop: [new SpeechTimeoutUserTurnStopStrategy({ userSpeechTimeout: TRANSCRIPTION_TIMEOUT })],
+      }),
+    );
+
+    const context = (down.find((f) => f instanceof LLMContextFrame) as LLMContextFrame).context;
+    expect(context.messages).not.toContainEqual({
+      role: "developer",
+      content: DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT,
+    });
+  });
+
+  test("test_speech_without_words_does_not_run_an_answer_it_did_not_interrupt", async () => {
+    const down = await resumeAfterTheAnswerStarted(
+      new FilterIncompleteUserTurnStrategies({
+        start: [new VADUserTurnStartStrategy({ enableInterruptions: false })],
+        stop: [new SpeechTimeoutUserTurnStopStrategy({ userSpeechTimeout: TRANSCRIPTION_TIMEOUT })],
+      }),
+      [new VADUserStoppedSpeakingFrame(), new SleepFrame({ sleep: TRANSCRIPTION_TIMEOUT + 0.1 })],
+    );
+
+    expect(down.filter((f) => f instanceof LLMContextFrame).length).toEqual(1);
   });
 
   test("test_speaking_again_before_the_answer_started_interrupts_nothing", async () => {
@@ -824,6 +1045,7 @@ describe("TestLLMUserAggregator", () => {
     let shouldStop: boolean | null = null;
     let stopMessage: UserTurnStoppedMessage | null = null;
     let timeout: boolean | null = null;
+    const turnStopped = new Event();
 
     userAggregator.eventHandler("on_user_turn_started", async (_aggregator, _strategy) => {
       shouldStart = true;
@@ -834,6 +1056,7 @@ describe("TestLLMUserAggregator", () => {
       async (_aggregator, _strategy, message: UserTurnStoppedMessage) => {
         shouldStop = true;
         stopMessage = message;
+        turnStopped.set();
       },
     );
 
@@ -841,15 +1064,13 @@ describe("TestLLMUserAggregator", () => {
       timeout = true;
     });
 
-    const pipeline = new Pipeline([userAggregator]);
+    const pipeline = new Pipeline([new EndAfterTurnStop(turnStopped), userAggregator]);
 
-    // Transcript arrives before VAD stop, then we wait for user_speech_timeout
+    // Transcript arrives before VAD stop, then user_speech_timeout ends the turn.
     const framesToSend = [
       new VADUserStartedSpeakingFrame(),
       transcription("Hello!"),
       new VADUserStoppedSpeakingFrame(),
-      // Wait for user_speech_timeout (TRANSCRIPTION_TIMEOUT=0.1s) to elapse
-      new SleepFrame({ sleep: TRANSCRIPTION_TIMEOUT + 0.05 }),
     ];
     await runTest(pipeline, { framesToSend });
 
@@ -975,7 +1196,12 @@ describe("TestLLMUserAggregator", () => {
     // UserMuteStartedFrame.
     await runTest(pipeline, {
       framesToSend: [],
-      expectedDownFrames: [StartFrame, UserMuteStartedFrame, SpeechControlParamsFrame],
+      expectedDownFrames: [
+        StartFrame,
+        UserMuteStartedFrame,
+        SpeechControlParamsFrame,
+        SpeechControlParamsFrame,
+      ],
       ignoreStart: false,
     });
   });
@@ -990,6 +1216,7 @@ describe("TestLLMUserAggregator", () => {
     // TranscriptionUserTurnStartStrategy, so we expect turn-related frames but
     // NOT the InterimTranscriptionFrame itself.
     const expectedDownFrames = [
+      SpeechControlParamsFrame,
       SpeechControlParamsFrame,
       UserStartedSpeakingFrame,
       InterruptionFrame,
@@ -1006,9 +1233,12 @@ describe("TestLLMUserAggregator", () => {
     const framesToSend = [
       new TranslationFrame({ text: "Hola!", userId: "", timestamp: "now", language: "es" }),
     ];
-    // Only the SpeechControlParamsFrame from the default turn strategy on start
-    // is expected — the translation itself is consumed.
-    await runTest(pipeline, { framesToSend, expectedDownFrames: [SpeechControlParamsFrame] });
+    // Only the SpeechControlParamsFrames from the default VAD and turn
+    // strategy on start are expected — the translation itself is consumed.
+    await runTest(pipeline, {
+      framesToSend,
+      expectedDownFrames: [SpeechControlParamsFrame, SpeechControlParamsFrame],
+    });
   });
 
   test("test_inference_triggered_event_fires_on_default_strategies", async () => {
@@ -1167,7 +1397,11 @@ describe("TestLLMUserAggregator", () => {
 
     await runTest(aggregator, {
       framesToSend: [new UserBackchannelFrame({ text: "mhm", userId: "user", timestamp: "now" })],
-      expectedDownFrames: [SpeechControlParamsFrame, UserBackchannelFrame],
+      expectedDownFrames: [
+        SpeechControlParamsFrame,
+        SpeechControlParamsFrame,
+        UserBackchannelFrame,
+      ],
     });
 
     expect(messages).toEqual([
@@ -1474,16 +1708,18 @@ describe("TestLLMAssistantAggregator", () => {
       new LLMTextFrame({ text: "Hello " }),
       new SleepFrame(),
       new InterruptionFrame(),
+      // The next reply follows the user's turn, well behind the interruption.
+      new SleepFrame(),
       new LLMFullResponseStartFrame(),
       new LLMTextFrame({ text: "Hello " }),
       new LLMTextFrame({ text: "there!" }),
       new LLMFullResponseEndFrame(),
     ];
     const expectedDownFrames = [
+      InterruptionFrame,
       LLMContextFrame,
       LLMContextAssistantTimestampFrame,
       LLMContextAssistantTurnFrame,
-      InterruptionFrame,
       LLMContextFrame,
       LLMContextAssistantTimestampFrame,
       LLMContextAssistantTurnFrame,
@@ -1495,6 +1731,239 @@ describe("TestLLMAssistantAggregator", () => {
     expect(stopMessages[0]!.content).toEqual("Hello");
     expect(stopMessages[1]!.interrupted).toBe(false);
     expect(stopMessages[1]!.content).toEqual("Hello there!");
+  });
+
+  test("test_interruption_keeps_overtaken_text_in_the_interrupted_turn", async () => {
+    // Text the interruption overtook in the queue lands in the interrupted turn.
+    //
+    // The output transport releases each word downstream as it is played, and
+    // the InterruptionFrame is a system frame, so it is dequeued ahead of words
+    // that arrived before it. The user heard those words: they are written to
+    // the interrupted turn, reported in its turn-stopped message, and kept off
+    // the front of the next turn.
+    const context = new LLMContext();
+    const aggregator = new LLMAssistantAggregator(context);
+
+    const stopMessages: AssistantTurnStoppedMessage[] = [];
+
+    aggregator.eventHandler(
+      "on_assistant_turn_stopped",
+      async (_aggregator, message: AssistantTurnStoppedMessage) => {
+        stopMessages.push(message);
+      },
+    );
+
+    const word = (text: string): TTSTextFrame =>
+      new TTSTextFrame({ text, textType: TextType.WORD });
+
+    const framesToSend = [
+      new LLMFullResponseStartFrame(),
+      word("The"),
+      word("pool"),
+      word("opens"),
+      new SleepFrame(),
+      // Sent back-to-back with the interruption, so both words sit in the
+      // aggregator's queue when the interruption is dequeued past them.
+      word("at"),
+      word("six"),
+      new InterruptionFrame(),
+      new SleepFrame(),
+      new LLMFullResponseStartFrame(),
+      word("We"),
+      word("close"),
+      word("at"),
+      word("nine."),
+      new LLMFullResponseEndFrame(),
+    ];
+    const expectedDownFrames = [
+      InterruptionFrame,
+      LLMContextFrame,
+      LLMContextAssistantTimestampFrame,
+      LLMContextAssistantTurnFrame,
+      LLMContextFrame,
+      LLMContextAssistantTimestampFrame,
+      LLMContextAssistantTurnFrame,
+    ];
+    await runTest(aggregator, { framesToSend, expectedDownFrames });
+    expect((context.messages[0] as Msg).content).toEqual("The pool opens at six");
+    expect((context.messages[1] as Msg).content).toEqual("We close at nine.");
+    expect(stopMessages.length).toEqual(2);
+    expect(stopMessages[0]!.interrupted).toBe(true);
+    expect(stopMessages[0]!.content).toEqual("The pool opens at six");
+    expect(stopMessages[1]!.interrupted).toBe(false);
+    expect(stopMessages[1]!.content).toEqual("We close at nine.");
+  });
+
+  test("test_interruption_drops_the_push_waiting_for_the_bot_to_stop", async () => {
+    // The BotStoppedSpeakingFrame that follows an interruption runs no LLM.
+    const aggregator = new LLMAssistantAggregator(new LLMContext());
+    const [, upFrames] = await runTest(aggregator, {
+      framesToSend: [
+        new BotStartedSpeakingFrame(),
+        new LLMFullResponseStartFrame(),
+        new TTSTextFrame({ text: "Checking", textType: TextType.WORD }),
+        // Asks to run while the bot speaks, so the push waits for it to stop.
+        new LLMMessagesAppendFrame({
+          messages: [{ role: "developer", content: "Backend: Done." }],
+          runLlm: true,
+        }),
+        new SleepFrame(),
+        new InterruptionFrame(),
+        new BotStoppedSpeakingFrame(),
+        new SleepFrame(),
+      ],
+    });
+    expect(upFrames.filter((f) => f instanceof LLMContextFrame)).toEqual([]);
+  });
+
+  test("test_a_result_held_for_the_bot_survives_the_reply_closing_first", async () => {
+    // A TTS holds the reply's end frame behind its audio, so the turn can close
+    // before the bot stops.
+    const aggregator = new LLMAssistantAggregator(new LLMContext());
+    const [, upFrames] = await runTest(aggregator, {
+      framesToSend: [
+        new BotStartedSpeakingFrame(),
+        new LLMFullResponseStartFrame(),
+        new TTSTextFrame({ text: "Let me check on that.", textType: TextType.SENTENCE }),
+        new FunctionCallInProgressFrame({
+          functionName: "lookup",
+          toolCallId: "1",
+          arguments: {},
+          cancelOnInterruption: true,
+        }),
+        new SleepFrame(),
+        // Arrives while the bot speaks, so the push waits for it to stop.
+        new FunctionCallResultFrame({
+          functionName: "lookup",
+          toolCallId: "1",
+          arguments: {},
+          result: { answer: 42 },
+        }),
+        new SleepFrame(),
+        new LLMFullResponseEndFrame(),
+        new SleepFrame(),
+        new BotStoppedSpeakingFrame(),
+        new SleepFrame(),
+      ],
+    });
+    expect(upFrames.filter((f) => f instanceof LLMContextFrame).length).toEqual(1);
+  });
+
+  test("test_an_append_held_for_the_bot_survives_a_spoken_turn_closing_first", async () => {
+    // Committing a TTSSpeakFrame-driven turn leaves the held run in place.
+    const aggregator = new LLMAssistantAggregator(new LLMContext());
+    const [, upFrames] = await runTest(aggregator, {
+      framesToSend: [
+        new BotStartedSpeakingFrame(),
+        new TTSStartedFrame({ appendToContext: true }),
+        new TTSTextFrame({ text: "One moment.", textType: TextType.SENTENCE }),
+        new LLMMessagesAppendFrame({
+          messages: [{ role: "developer", content: "Backend: Done." }],
+          runLlm: true,
+        }),
+        new SleepFrame(),
+        new LLMAssistantPushAggregationFrame(),
+        new SleepFrame(),
+        new BotStoppedSpeakingFrame(),
+        new SleepFrame(),
+      ],
+    });
+    expect(upFrames.filter((f) => f instanceof LLMContextFrame).length).toEqual(1);
+  });
+
+  test("test_a_response_started_elsewhere_settles_a_held_result", async () => {
+    // A user turn that doesn't interrupt runs the LLM, and that response answers
+    // the result.
+    const aggregator = new LLMAssistantAggregator(new LLMContext());
+    const [, upFrames] = await runTest(aggregator, {
+      framesToSend: [
+        new BotStartedSpeakingFrame(),
+        new LLMFullResponseStartFrame(),
+        new TTSTextFrame({ text: "Let me check.", textType: TextType.SENTENCE }),
+        new FunctionCallInProgressFrame({
+          functionName: "lookup",
+          toolCallId: "1",
+          arguments: {},
+          cancelOnInterruption: false,
+        }),
+        new SleepFrame(),
+        new FunctionCallResultFrame({
+          functionName: "lookup",
+          toolCallId: "1",
+          arguments: {},
+          result: { answer: 42 },
+        }),
+        new SleepFrame(),
+        new UserStartedSpeakingFrame(),
+        new LLMFullResponseEndFrame(),
+        new SleepFrame(),
+        // The user is speaking, so the held push waits.
+        new BotStoppedSpeakingFrame(),
+        new SleepFrame(),
+        // The user's turn runs the LLM from the user aggregator.
+        new UserStoppedSpeakingFrame(),
+        new BotStartedSpeakingFrame(),
+        new LLMFullResponseStartFrame(),
+        new TTSTextFrame({ text: "The answer is 42.", textType: TextType.SENTENCE }),
+        new LLMFullResponseEndFrame(),
+        new SleepFrame(),
+        new BotStoppedSpeakingFrame(),
+        new SleepFrame(),
+      ],
+    });
+    expect(upFrames.filter((f) => f instanceof LLMContextFrame)).toEqual([]);
+  });
+
+  test("test_a_turn_closing_with_nothing_held_runs_no_llm", async () => {
+    // Closing a turn only keeps a run that was already waiting; it never starts
+    // one.
+    const aggregator = new LLMAssistantAggregator(new LLMContext());
+    const [, upFrames] = await runTest(aggregator, {
+      framesToSend: [
+        new BotStartedSpeakingFrame(),
+        new LLMFullResponseStartFrame(),
+        new TTSTextFrame({ text: "Have a great day.", textType: TextType.SENTENCE }),
+        new LLMFullResponseEndFrame(),
+        new SleepFrame(),
+        new BotStoppedSpeakingFrame(),
+        new SleepFrame(),
+      ],
+    });
+    expect(upFrames.filter((f) => f instanceof LLMContextFrame)).toEqual([]);
+  });
+
+  test("test_interruption_with_no_open_turn_writes_nothing", async () => {
+    // An interruption between turns leaves the context alone.
+    const context = new LLMContext();
+    const aggregator = new LLMAssistantAggregator(context);
+
+    const stopMessages: AssistantTurnStoppedMessage[] = [];
+
+    aggregator.eventHandler(
+      "on_assistant_turn_stopped",
+      async (_aggregator, message: AssistantTurnStoppedMessage) => {
+        stopMessages.push(message);
+      },
+    );
+
+    const framesToSend = [
+      new LLMFullResponseStartFrame(),
+      new LLMTextFrame({ text: "Hello there!" }),
+      new LLMFullResponseEndFrame(),
+      new SleepFrame(),
+      new InterruptionFrame(),
+      new SleepFrame(),
+    ];
+    const expectedDownFrames = [
+      LLMContextFrame,
+      LLMContextAssistantTimestampFrame,
+      LLMContextAssistantTurnFrame,
+      InterruptionFrame,
+    ];
+    await runTest(aggregator, { framesToSend, expectedDownFrames });
+    expect(context.messages.map((m) => (m as Msg).content)).toEqual(["Hello there!"]);
+    expect(stopMessages.length).toEqual(1);
+    expect(stopMessages[0]!.interrupted).toBe(false);
   });
 
   test("test_function_call", async () => {
@@ -1517,6 +1986,62 @@ describe("TestLLMAssistantAggregator", () => {
     ];
     await runTest(aggregator, { framesToSend, expectedDownFrames: [] });
     expect(JSON.parse((context.messages.at(-1) as Msg).content)).toEqual({ conditions: "Sunny" });
+  });
+
+  test("test_function_call_falsy_result_runs_llm", async () => {
+    // A falsy final result is a real result: it runs the LLM and is kept as is.
+    for (const result of [{}, [], 0, false, ""]) {
+      const context = new LLMContext();
+      const aggregator = new LLMAssistantAggregator(context);
+      const framesToSend = [
+        new FunctionCallInProgressFrame({
+          functionName: "lookup",
+          toolCallId: "1",
+          arguments: {},
+          cancelOnInterruption: true,
+        }),
+        new SleepFrame(),
+        new FunctionCallResultFrame({
+          functionName: "lookup",
+          toolCallId: "1",
+          arguments: {},
+          result,
+        }),
+      ];
+      await runTest(aggregator, {
+        framesToSend,
+        expectedDownFrames: [],
+        expectedUpFrames: [LLMContextFrame],
+      });
+      expect(JSON.parse((context.messages.at(-1) as Msg).content)).toEqual(result);
+    }
+  });
+
+  test("test_function_call_none_result_completes_without_llm", async () => {
+    // A None result completes the call without running the LLM.
+    const context = new LLMContext();
+    const aggregator = new LLMAssistantAggregator(context);
+    const framesToSend = [
+      new FunctionCallInProgressFrame({
+        functionName: "lookup",
+        toolCallId: "1",
+        arguments: {},
+        cancelOnInterruption: true,
+      }),
+      new SleepFrame(),
+      new FunctionCallResultFrame({
+        functionName: "lookup",
+        toolCallId: "1",
+        arguments: {},
+        result: null,
+      }),
+    ];
+    await runTest(aggregator, {
+      framesToSend,
+      expectedDownFrames: [],
+      expectedUpFrames: [],
+    });
+    expect((context.messages.at(-1) as Msg).content).toEqual("COMPLETED");
   });
 
   test("test_function_call_cancel", async () => {
@@ -1984,6 +2509,364 @@ describe("TestLLMAssistantAggregator", () => {
     expect(aggregator.hasFunctionCallsInProgress).toBe(false);
   });
 
+  test("test_function_call_result_waits_for_announced_sibling", async () => {
+    // Issue #4908: a sibling announced but not yet in progress holds inference.
+    //
+    // A handler that answers without yielding delivers its result before its
+    // sibling's in-progress frame. The sibling is already known from
+    // FunctionCallsStartedFrame, so inference runs once, after both results.
+    const context = new LLMContext();
+    const aggregator = new LLMAssistantAggregator(context);
+    const framesToSend = [
+      new FunctionCallsStartedFrame({
+        functionCalls: [
+          new FunctionCallFromLLM({
+            functionName: "get_weather",
+            toolCallId: "1",
+            arguments: {},
+            context: null,
+          }),
+          new FunctionCallFromLLM({
+            functionName: "get_restaurant",
+            toolCallId: "2",
+            arguments: {},
+            context: null,
+          }),
+        ],
+        groupId: "group-1",
+      }),
+      new FunctionCallInProgressFrame({
+        functionName: "get_weather",
+        toolCallId: "1",
+        arguments: {},
+        cancelOnInterruption: true,
+        groupId: "group-1",
+      }),
+      new FunctionCallResultFrame({
+        functionName: "get_weather",
+        toolCallId: "1",
+        arguments: {},
+        result: { conditions: "Sunny" },
+      }),
+      new SleepFrame(),
+      new FunctionCallInProgressFrame({
+        functionName: "get_restaurant",
+        toolCallId: "2",
+        arguments: {},
+        cancelOnInterruption: true,
+        groupId: "group-1",
+      }),
+      new FunctionCallResultFrame({
+        functionName: "get_restaurant",
+        toolCallId: "2",
+        arguments: {},
+        result: { name: "Pasta Place" },
+      }),
+    ];
+    const [, upFrames] = await runTest(aggregator, {
+      framesToSend,
+      expectedDownFrames: [],
+      expectedUpFrames: [LLMContextFrame],
+    });
+    const toolResults = (upFrames[0] as LLMContextFrame).context.messages
+      .filter((m) => (m as Msg).role === "tool")
+      .map((m) => (m as Msg).content);
+    expect(toolResults).not.toContain("IN_PROGRESS");
+    expect(aggregator.hasFunctionCallsInProgress).toBe(false);
+  });
+
+  test("test_function_call_cancel_waits_for_announced_sibling", async () => {
+    // A cancelled call doesn't run inference while a sibling is only announced.
+    const context = new LLMContext();
+    const aggregator = new LLMAssistantAggregator(context);
+    const framesToSend = [
+      new FunctionCallsStartedFrame({
+        functionCalls: [
+          new FunctionCallFromLLM({
+            functionName: "get_weather",
+            toolCallId: "1",
+            arguments: {},
+            context: null,
+          }),
+          new FunctionCallFromLLM({
+            functionName: "get_restaurant",
+            toolCallId: "2",
+            arguments: {},
+            context: null,
+          }),
+        ],
+        groupId: "group-1",
+      }),
+      new FunctionCallInProgressFrame({
+        functionName: "get_weather",
+        toolCallId: "1",
+        arguments: {},
+        cancelOnInterruption: true,
+        groupId: "group-1",
+      }),
+      // FunctionCallCancelFrame is a SystemFrame: let the in-progress frame land first.
+      new SleepFrame(),
+      new FunctionCallCancelFrame({ functionName: "get_weather", toolCallId: "1", runLlm: true }),
+      new SleepFrame(),
+      new FunctionCallInProgressFrame({
+        functionName: "get_restaurant",
+        toolCallId: "2",
+        arguments: {},
+        cancelOnInterruption: true,
+        groupId: "group-1",
+      }),
+      new FunctionCallResultFrame({
+        functionName: "get_restaurant",
+        toolCallId: "2",
+        arguments: {},
+        result: { name: "Pasta Place" },
+      }),
+    ];
+    await runTest(aggregator, {
+      framesToSend,
+      expectedDownFrames: [],
+      expectedUpFrames: [LLMContextFrame],
+    });
+    expect(aggregator.hasFunctionCallsInProgress).toBe(false);
+  });
+
+  test("test_function_call_cancel_overtaking_in_progress_settles_when_it_lands", async () => {
+    // A cancel that overtakes its in-progress frame settles the call when it lands.
+    const context = new LLMContext();
+    const aggregator = new LLMAssistantAggregator(context);
+    const framesToSend = [
+      new FunctionCallsStartedFrame({
+        functionCalls: [
+          new FunctionCallFromLLM({
+            functionName: "get_weather",
+            toolCallId: "1",
+            arguments: {},
+            context: null,
+          }),
+          new FunctionCallFromLLM({
+            functionName: "get_restaurant",
+            toolCallId: "2",
+            arguments: {},
+            context: null,
+          }),
+        ],
+        groupId: "group-1",
+      }),
+      // Call 1 is interrupted, and its cancel overtakes its in-progress frame.
+      new FunctionCallCancelFrame({ functionName: "get_weather", toolCallId: "1" }),
+      new SleepFrame(),
+      new FunctionCallInProgressFrame({
+        functionName: "get_weather",
+        toolCallId: "1",
+        arguments: {},
+        cancelOnInterruption: true,
+        groupId: "group-1",
+      }),
+      new FunctionCallInProgressFrame({
+        functionName: "get_restaurant",
+        toolCallId: "2",
+        arguments: {},
+        cancelOnInterruption: true,
+        groupId: "group-1",
+      }),
+      new FunctionCallResultFrame({
+        functionName: "get_restaurant",
+        toolCallId: "2",
+        arguments: {},
+        result: { name: "Pasta Place" },
+      }),
+    ];
+    await runTest(aggregator, {
+      framesToSend,
+      expectedDownFrames: [],
+      expectedUpFrames: [LLMContextFrame],
+    });
+    expect(aggregator.hasFunctionCallsInProgress).toBe(false);
+    const toolResults = Object.fromEntries(
+      context.messages
+        .filter((m) => (m as Msg).role === "tool")
+        .map((m) => [(m as Msg).tool_call_id, (m as Msg).content]),
+    );
+    expect(toolResults).toEqual({ "1": "CANCELLED", "2": '{"name": "Pasta Place"}' });
+  });
+
+  test("test_cancel_overtaking_in_progress_holds_the_group_until_it_lands", async () => {
+    // A cancelled call whose in-progress frame hasn't landed still holds its group.
+    const context = new LLMContext();
+    const aggregator = new LLMAssistantAggregator(context);
+    const framesToSend = [
+      new FunctionCallsStartedFrame({
+        functionCalls: [
+          new FunctionCallFromLLM({
+            functionName: "get_weather",
+            toolCallId: "1",
+            arguments: {},
+            context: null,
+          }),
+          new FunctionCallFromLLM({
+            functionName: "get_restaurant",
+            toolCallId: "2",
+            arguments: {},
+            context: null,
+          }),
+        ],
+        groupId: "group-1",
+      }),
+      new FunctionCallInProgressFrame({
+        functionName: "get_weather",
+        toolCallId: "1",
+        arguments: {},
+        cancelOnInterruption: true,
+        groupId: "group-1",
+      }),
+      new FunctionCallResultFrame({
+        functionName: "get_weather",
+        toolCallId: "1",
+        arguments: {},
+        result: { conditions: "sunny" },
+      }),
+      // FunctionCallCancelFrame is a SystemFrame: let the result land first.
+      new SleepFrame(),
+      // Call 2 times out, and its in-progress frame is still on its way.
+      new FunctionCallCancelFrame({
+        functionName: "get_restaurant",
+        toolCallId: "2",
+        runLlm: true,
+      }),
+      new SleepFrame(),
+    ];
+    await runTest(aggregator, {
+      framesToSend,
+      expectedDownFrames: [],
+      expectedUpFrames: [],
+    });
+    expect(aggregator.hasFunctionCallsInProgress).toBe(true);
+  });
+
+  test("test_last_sibling_cancelled_before_in_progress_runs_inference", async () => {
+    // A timeout cancel that overtakes its in-progress frame settles the call.
+    //
+    // Once that frame lands the call is recorded as cancelled and, being the
+    // group's last word, runs inference.
+    const context = new LLMContext();
+    const aggregator = new LLMAssistantAggregator(context);
+    const framesToSend = [
+      new FunctionCallsStartedFrame({
+        functionCalls: [
+          new FunctionCallFromLLM({
+            functionName: "get_weather",
+            toolCallId: "1",
+            arguments: {},
+            context: null,
+          }),
+          new FunctionCallFromLLM({
+            functionName: "get_restaurant",
+            toolCallId: "2",
+            arguments: {},
+            context: null,
+          }),
+        ],
+        groupId: "group-1",
+      }),
+      new FunctionCallInProgressFrame({
+        functionName: "get_weather",
+        toolCallId: "1",
+        arguments: {},
+        cancelOnInterruption: true,
+        groupId: "group-1",
+      }),
+      new FunctionCallResultFrame({
+        functionName: "get_weather",
+        toolCallId: "1",
+        arguments: {},
+        result: { conditions: "sunny" },
+      }),
+      // FunctionCallCancelFrame is a SystemFrame: let the result land first.
+      new SleepFrame(),
+      // Call 2 times out, and its cancel overtakes its in-progress frame.
+      new FunctionCallCancelFrame({
+        functionName: "get_restaurant",
+        toolCallId: "2",
+        runLlm: true,
+      }),
+      new SleepFrame(),
+      new FunctionCallInProgressFrame({
+        functionName: "get_restaurant",
+        toolCallId: "2",
+        arguments: {},
+        cancelOnInterruption: true,
+        groupId: "group-1",
+      }),
+      new SleepFrame(),
+    ];
+    await runTest(aggregator, {
+      framesToSend,
+      expectedDownFrames: [],
+      expectedUpFrames: [LLMContextFrame],
+    });
+    expect(aggregator.hasFunctionCallsInProgress).toBe(false);
+    const toolResults = Object.fromEntries(
+      context.messages
+        .filter((m) => (m as Msg).role === "tool")
+        .map((m) => [(m as Msg).tool_call_id, (m as Msg).content]),
+    );
+    expect(toolResults).toEqual({ "1": '{"conditions": "sunny"}', "2": "CANCELLED" });
+  });
+
+  test("test_ungrouped_function_call_results_run_inference_each", async () => {
+    // Without a group, each result runs inference even if others are announced.
+    const context = new LLMContext();
+    const aggregator = new LLMAssistantAggregator(context);
+    const framesToSend = [
+      new FunctionCallsStartedFrame({
+        functionCalls: [
+          new FunctionCallFromLLM({
+            functionName: "get_weather",
+            toolCallId: "1",
+            arguments: {},
+            context: null,
+          }),
+          new FunctionCallFromLLM({
+            functionName: "get_restaurant",
+            toolCallId: "2",
+            arguments: {},
+            context: null,
+          }),
+        ],
+      }),
+      new FunctionCallInProgressFrame({
+        functionName: "get_weather",
+        toolCallId: "1",
+        arguments: {},
+        cancelOnInterruption: true,
+      }),
+      new FunctionCallResultFrame({
+        functionName: "get_weather",
+        toolCallId: "1",
+        arguments: {},
+        result: { conditions: "Sunny" },
+      }),
+      new SleepFrame(),
+      new FunctionCallInProgressFrame({
+        functionName: "get_restaurant",
+        toolCallId: "2",
+        arguments: {},
+        cancelOnInterruption: true,
+      }),
+      new FunctionCallResultFrame({
+        functionName: "get_restaurant",
+        toolCallId: "2",
+        arguments: {},
+        result: { name: "Pasta Place" },
+      }),
+    ];
+    await runTest(aggregator, {
+      framesToSend,
+      expectedDownFrames: [],
+      expectedUpFrames: [LLMContextFrame, LLMContextFrame],
+    });
+  });
+
   test("test_function_call_on_context_updated", async () => {
     let contextUpdated = false;
 
@@ -2157,10 +3040,10 @@ describe("TestLLMAssistantAggregator", () => {
     ];
     const expectedDownFrames = [
       TTSStartedFrame,
+      InterruptionFrame,
       LLMContextFrame,
       LLMContextAssistantTimestampFrame,
       LLMContextAssistantTurnFrame,
-      InterruptionFrame,
     ];
     await runTest(aggregator, { framesToSend, expectedDownFrames });
     expect(startCount()).toEqual(1);
@@ -2245,6 +3128,28 @@ describe("TestLLMAssistantAggregator", () => {
     expect(stopMessages[0]!.content).toEqual("Hello!");
   });
 
+  test("test_a_silent_reply_records_nothing", async () => {
+    // The service's silent report discards the turn marker it pushed before
+    // reading the mark.
+    const context = new LLMContext();
+    const aggregator = new LLMAssistantAggregator(context);
+
+    const framesToSend = [
+      new LLMFullResponseStartFrame(),
+      new LLMMarkerFrame({ marker: USER_TURN_COMPLETE_MARKER, appendToContextImmediately: false }),
+      new LLMMarkerResponseFrame({
+        raw: `${USER_TURN_COMPLETE_MARKER} ∅`,
+        marker: "∅",
+        kind: "silent",
+        markers: ["∅"],
+      }),
+      new LLMFullResponseEndFrame(),
+    ];
+    await runTest(aggregator, { framesToSend });
+
+    expect(context.messages).toEqual([]);
+  });
+
   test("test_turn_completion_markers_stripped_from_transcript", async () => {
     // Turn completion markers should be stripped from assistant transcript.
     const context = new LLMContext();
@@ -2259,10 +3164,11 @@ describe("TestLLMAssistantAggregator", () => {
       },
     );
 
-    // Send text with a turn completion marker
+    // The turn completion mixin delivers markers as LLMMarkerFrames
     let framesToSend: Frame[] = [
       new LLMFullResponseStartFrame(),
-      new LLMTextFrame({ text: `${USER_TURN_COMPLETE_MARKER} Hello from Pipecat!` }),
+      new LLMMarkerFrame({ marker: USER_TURN_COMPLETE_MARKER, appendToContextImmediately: false }),
+      new LLMTextFrame({ text: "Hello from Pipecat!" }),
       new LLMFullResponseEndFrame(),
     ];
     await runTest(aggregator, { framesToSend });
@@ -2271,7 +3177,7 @@ describe("TestLLMAssistantAggregator", () => {
     expect(stopMessages.length).toEqual(1);
     expect(stopMessages[0]!.content).toEqual("Hello from Pipecat!");
 
-    // Test incomplete markers are also stripped
+    // Test incomplete markers stay out of the transcript
     stopMessages.length = 0;
     const context2 = new LLMContext();
     const aggregator2 = new LLMAssistantAggregator(context2);
@@ -2285,14 +3191,44 @@ describe("TestLLMAssistantAggregator", () => {
 
     framesToSend = [
       new LLMFullResponseStartFrame(),
-      new LLMTextFrame({ text: USER_TURN_INCOMPLETE_SHORT_MARKER }),
+      new LLMMarkerFrame({
+        marker: USER_TURN_INCOMPLETE_SHORT_MARKER,
+        appendToContextImmediately: true,
+      }),
       new LLMFullResponseEndFrame(),
     ];
     await runTest(aggregator2, { framesToSend });
 
-    // The incomplete marker should be stripped (resulting in empty content)
+    // The incomplete marker is its own context message, not part of the transcript
     expect(stopMessages.length).toEqual(1);
     expect(stopMessages[0]!.content).toEqual("");
+    expect((context2.messages.at(-1) as Msg).content).toEqual(USER_TURN_INCOMPLETE_SHORT_MARKER);
+  });
+
+  test("test_marker_characters_kept_without_marker_frames", async () => {
+    // Marker characters in plain LLM text are content, not turn markers.
+    const context = new LLMContext();
+    const aggregator = new LLMAssistantAggregator(context);
+
+    const stopMessages: AssistantTurnStoppedMessage[] = [];
+
+    aggregator.eventHandler(
+      "on_assistant_turn_stopped",
+      async (_aggregator, message: AssistantTurnStoppedMessage) => {
+        stopMessages.push(message);
+      },
+    );
+
+    const framesToSend = [
+      new LLMFullResponseStartFrame(),
+      new LLMTextFrame({ text: "○ Option A ● Option B" }),
+      new LLMFullResponseEndFrame(),
+    ];
+    await runTest(aggregator, { framesToSend });
+
+    expect(stopMessages.length).toEqual(1);
+    expect(stopMessages[0]!.content).toEqual("○ Option A ● Option B");
+    expect((context.messages.at(-1) as Msg).content).toEqual(stopMessages[0]!.content);
   });
 
   test("test_llm_run", async () => {
@@ -2636,7 +3572,7 @@ describe("TestToolChangeMessages", () => {
     // LLMSetToolsFrame.
     await runTest(aggregator, {
       framesToSend: [new LLMSetToolsFrame({ tools })],
-      expectedDownFrames: [SpeechControlParamsFrame, LLMSetToolsFrame],
+      expectedDownFrames: [SpeechControlParamsFrame, SpeechControlParamsFrame, LLMSetToolsFrame],
     });
   }
 
@@ -2778,7 +3714,7 @@ describe("TestToolChangeMessages", () => {
     // aggregator consumes it (does not forward).
     await runTest(pipeline, {
       framesToSend: [new LLMSetToolsFrame({ tools: _tools("a", "b") })],
-      expectedDownFrames: [SpeechControlParamsFrame],
+      expectedDownFrames: [SpeechControlParamsFrame, SpeechControlParamsFrame],
     });
     const msgs = _developerMessages(context);
     expect(msgs.length, `expected exactly one announcement, got ${msgs}`).toEqual(1);
@@ -2804,11 +3740,31 @@ describe("TestToolChangeMessages", () => {
     expect(msgs[0]).toContain("`b`");
   });
 
+  /** Whether the aggregator adds a tool change message for an LLMSetToolsFrame. */
+  async function announces(
+    aggregator: LLMUserAggregator | LLMAssistantAggregator,
+    tools: ToolsSchema,
+    direction: FrameDirection = FrameDirection.DOWNSTREAM,
+  ): Promise<boolean> {
+    const before = _developerMessages(aggregator.context).length;
+    await runTest(aggregator, {
+      framesToSend: [new LLMSetToolsFrame({ tools })],
+      framesToSendDirection: direction,
+    });
+    return _developerMessages(aggregator.context).length > before;
+  }
+
+  /** Whether each half of the pair announces a tool change. */
+  async function pairAnnounces(pair: LLMContextAggregatorPair): Promise<[boolean, boolean]> {
+    const user = await announces(pair.user(), _tools("a"));
+    const assistant = await announces(pair.assistant(), _tools("a", "b"), FrameDirection.UPSTREAM);
+    return [user, assistant];
+  }
+
   test("test_pair_propagates_flag_to_both", async () => {
     const context = new LLMContext();
     const pair = new LLMContextAggregatorPair(context, { addToolChangeMessages: true });
-    expect(internals(pair.user())._addToolChangeMessages).toBe(true);
-    expect(internals(pair.assistant())._addToolChangeMessages).toBe(true);
+    expect(await pairAnnounces(pair)).toEqual([true, true]);
   });
 
   test("test_pair_arg_overrides_per_params_settings", async () => {
@@ -2818,8 +3774,7 @@ describe("TestToolChangeMessages", () => {
       assistantParams: new LLMAssistantAggregatorParams({ addToolChangeMessages: false }),
       addToolChangeMessages: true,
     });
-    expect(internals(pair.user())._addToolChangeMessages).toBe(true);
-    expect(internals(pair.assistant())._addToolChangeMessages).toBe(true);
+    expect(await pairAnnounces(pair)).toEqual([true, true]);
   });
 
   test("test_pair_default_respects_per_params", async () => {
@@ -2828,8 +3783,7 @@ describe("TestToolChangeMessages", () => {
       userParams: new LLMUserAggregatorParams({ addToolChangeMessages: true }),
       assistantParams: new LLMAssistantAggregatorParams({ addToolChangeMessages: false }),
     });
-    expect(internals(pair.user())._addToolChangeMessages).toBe(true);
-    expect(internals(pair.assistant())._addToolChangeMessages).toBe(false);
+    expect(await pairAnnounces(pair)).toEqual([true, false]);
   });
 });
 
@@ -2849,55 +3803,61 @@ describe("TestRealtimeServiceModeAggregator", () => {
     return [context, pair];
   }
 
-  function hasWaitForTranscript(s: unknown): s is { waitForTranscript: boolean } {
-    return typeof s === "object" && s !== null && "waitForTranscript" in s;
+  /** A transcript, then an assistant response, with no user turn frames. */
+  function trailingWriteFrames(): Frame[] {
+    return [
+      transcription("Hello!"),
+      new SleepFrame(),
+      new LLMFullResponseStartFrame(),
+      new LLMTextFrame({ text: "Hi!" }),
+      new LLMFullResponseEndFrame(),
+    ];
   }
 
   test("test_pair_propagates_realtime_mode_to_halves", async () => {
-    const [, pair] = buildPair({ realtimeServiceMode: true });
-    // Realtime mode is one-way: the assistant holds the back-ref so it can flush
-    // the user on LLMFullResponseStartFrame. The user has no back-ref — the
-    // assistant writes its own message on LLMFullResponseEndFrame, so it doesn't
-    // need to call back.
-    expect(internals(pair.assistant())._pairedUserAggregator).toBe(pair.user());
-    expect(internals(pair.user())._realtimeServiceMode).toBe(true);
-    expect(internals(pair.assistant())._realtimeServiceMode).toBe(true);
+    const [context, pair] = buildPair({ realtimeServiceMode: true });
+    const [started] = await runUserTurns(pair.user(), trailingWriteFrames(), {
+      pipeline: new Pipeline([pair.user(), pair.assistant()]),
+    });
+    // In realtime mode the user half doesn't start a turn on a transcript, and the
+    // assistant half writes the user message when its response starts.
+    expect(started).toEqual([]);
+    const rolesContents = (context.getMessages() as Msg[]).map((m) => [m.role, m.content]);
+    expect(rolesContents).toEqual([
+      ["user", "Hello!"],
+      ["assistant", "Hi!"],
+    ]);
   });
 
   test("test_pair_defaults_to_auto_mode", async () => {
-    // Default: realtime_service_mode is auto-configured (None), and the
-    // assistant→user back-reference is always wired so it's ready if a realtime
-    // service later auto-enables the mode.
+    // Default: realtime_service_mode is auto-configured, so until a realtime
+    // service announces itself the pair behaves as in cascade mode.
     const [, pair] = buildPair();
-    expect(internals(pair.assistant())._pairedUserAggregator).toBe(pair.user());
-    expect(internals(pair.user())._realtimeServiceMode).toBeNull();
-    expect(internals(pair.assistant())._realtimeServiceMode).toBeNull();
+    const [started] = await runUserTurns(pair.user(), [transcription()], {
+      pipeline: new Pipeline([pair.user(), pair.assistant()]),
+    });
+    expect(started.map((s) => (s as object).constructor)).toEqual([
+      TranscriptionUserTurnStartStrategy,
+    ]);
   });
 
   test("test_realtime_strategy_mutations_with_defaults", async () => {
     // With realtime_service_mode explicitly enabled, the init-time mutations
-    // apply (drop the transcription start strategy, flip wait_for_transcript on
-    // default stops). No metadata frame has arrived, so no service-recommended
-    // external strategies are installed.
+    // drop the transcription start strategy. No metadata frame has arrived, so
+    // no service-recommended external strategies are installed.
     const [, pair] = buildPair({ realtimeServiceMode: true });
-    const strategies = internals(pair.user()._userTurnController)._userTurnStrategies;
-    for (const s of strategies.start) {
-      expect(s).not.toBeInstanceOf(TranscriptionUserTurnStartStrategy);
-    }
-    // Default VAD start strategy is preserved; no External strategies installed
-    // yet.
-    expect(strategies.start.some((s: unknown) => s instanceof VADUserTurnStartStrategy)).toBe(true);
-    expect(strategies.start.some((s: unknown) => s instanceof ExternalUserTurnStartStrategy)).toBe(
-      false,
+    const [started] = await runUserTurns(
+      pair.user(),
+      [
+        transcription(),
+        new UserStartedSpeakingFrame(),
+        new SleepFrame(),
+        new VADUserStartedSpeakingFrame(),
+      ],
+      { pipeline: new Pipeline([pair.user(), pair.assistant()]) },
     );
-    expect(strategies.stop.some((s: unknown) => s instanceof ExternalUserTurnStopStrategy)).toBe(
-      false,
-    );
-    for (const s of strategies.stop) {
-      if (hasWaitForTranscript(s)) {
-        expect(s.waitForTranscript).toBe(false);
-      }
-    }
+    // Only the default VAD start strategy starts the turn.
+    expect(started.map((s) => (s as object).constructor)).toEqual([VADUserTurnStartStrategy]);
   });
 
   test("test_realtime_metadata_applies_recommended_external_strategies", async () => {
@@ -2905,21 +3865,26 @@ describe("TestRealtimeServiceModeAggregator", () => {
     // user strategies) installs them, then realtime mode mutates them
     // (wait_for_transcript=False).
     const [, pair] = buildPair({ realtimeServiceMode: true });
-    const framesToSend = [
-      new LLMServiceMetadataFrame({
-        serviceName: "FakeRealtimeLLM",
-        isRealtimeService: true,
-        userTurnStrategies: new ExternalUserTurnStrategies(),
-      }),
-    ];
-    await runTest(new Pipeline([pair.user(), pair.assistant()]), { framesToSend });
-    const strategies = internals(pair.user()._userTurnController)._userTurnStrategies;
-    expect(strategies.start.length).toEqual(1);
-    expect(strategies.start[0]).toBeInstanceOf(ExternalUserTurnStartStrategy);
-    expect(strategies.stop.length).toEqual(1);
-    expect(strategies.stop[0]).toBeInstanceOf(ExternalUserTurnStopStrategy);
+    const recommended = new ExternalUserTurnStrategies();
+    const [started] = await runUserTurns(
+      pair.user(),
+      [
+        new LLMServiceMetadataFrame({
+          serviceName: "FakeRealtimeLLM",
+          isRealtimeService: true,
+          userTurnStrategies: recommended,
+        }),
+        transcription(),
+        new VADUserStartedSpeakingFrame(),
+        new SleepFrame(),
+        new UserStartedSpeakingFrame(),
+      ],
+      { pipeline: new Pipeline([pair.user(), pair.assistant()]) },
+    );
+    // Only the recommended start strategy starts the turn.
+    expect(started).toEqual(recommended.start);
     // Realtime-mode mutation is applied to the recommended stop strategy.
-    expect(strategies.stop[0].waitForTranscript).toBe(false);
+    expect((recommended.stop[0] as ExternalUserTurnStopStrategy).waitForTranscript).toBe(false);
   });
 
   test("test_realtime_metadata_keeps_defaults_when_service_recommends_nothing", async () => {
@@ -2927,18 +3892,17 @@ describe("TestRealtimeServiceModeAggregator", () => {
     // emit its own turn frames) keeps the default strategies so locally-driven
     // turns (e.g. local VAD) can fire on_user_turn_* events.
     const [, pair] = buildPair({ realtimeServiceMode: true });
-    const framesToSend = [
-      new LLMServiceMetadataFrame({ serviceName: "FakeRealtimeLLM", isRealtimeService: true }),
-    ];
-    await runTest(new Pipeline([pair.user(), pair.assistant()]), { framesToSend });
-    const strategies = internals(pair.user()._userTurnController)._userTurnStrategies;
-    expect(strategies.start.some((s: unknown) => s instanceof ExternalUserTurnStartStrategy)).toBe(
-      false,
+    const [started] = await runUserTurns(
+      pair.user(),
+      [
+        new LLMServiceMetadataFrame({ serviceName: "FakeRealtimeLLM", isRealtimeService: true }),
+        new UserStartedSpeakingFrame(),
+        new SleepFrame(),
+        new VADUserStartedSpeakingFrame(),
+      ],
+      { pipeline: new Pipeline([pair.user(), pair.assistant()]) },
     );
-    expect(strategies.stop.some((s: unknown) => s instanceof ExternalUserTurnStopStrategy)).toBe(
-      false,
-    );
-    expect(strategies.start.some((s: unknown) => s instanceof VADUserTurnStartStrategy)).toBe(true);
+    expect(started.map((s) => (s as object).constructor)).toEqual([VADUserTurnStartStrategy]);
   });
 
   test("test_realtime_metadata_keeps_custom_strategies", async () => {
@@ -2952,22 +3916,21 @@ describe("TestRealtimeServiceModeAggregator", () => {
       realtimeServiceMode: true,
       userParams: new LLMUserAggregatorParams({ userTurnStrategies: custom }),
     });
-    const framesToSend = [
-      new LLMServiceMetadataFrame({
-        serviceName: "FakeRealtimeLLM",
-        isRealtimeService: true,
-        userTurnStrategies: new ExternalUserTurnStrategies(),
-      }),
-    ];
-    await runTest(new Pipeline([pair.user(), pair.assistant()]), { framesToSend });
-    const strategies = internals(pair.user()._userTurnController)._userTurnStrategies;
-    expect(strategies.start.some((s: unknown) => s instanceof ExternalUserTurnStartStrategy)).toBe(
-      false,
+    const [started] = await runUserTurns(
+      pair.user(),
+      [
+        new LLMServiceMetadataFrame({
+          serviceName: "FakeRealtimeLLM",
+          isRealtimeService: true,
+          userTurnStrategies: new ExternalUserTurnStrategies(),
+        }),
+        new UserStartedSpeakingFrame(),
+        new SleepFrame(),
+        new VADUserStartedSpeakingFrame(),
+      ],
+      { pipeline: new Pipeline([pair.user(), pair.assistant()]) },
     );
-    expect(strategies.stop.some((s: unknown) => s instanceof ExternalUserTurnStopStrategy)).toBe(
-      false,
-    );
-    expect(strategies.start.some((s: unknown) => s instanceof VADUserTurnStartStrategy)).toBe(true);
+    expect(started).toEqual(custom.start!);
   });
 
   test("test_trailing_write_user_then_assistant_then_user", async () => {
@@ -3025,6 +3988,34 @@ describe("TestRealtimeServiceModeAggregator", () => {
     }
   });
 
+  test("test_an_appended_message_goes_on_to_the_service", async () => {
+    const [context, pair] = buildPair({ realtimeServiceMode: true });
+    const message = { role: "user", content: "What's the capital of France?" } as LLMContextMessage;
+
+    const [downFrames] = await runTest(new Pipeline([pair.user()]), {
+      framesToSend: [new LLMMessagesAppendFrame({ messages: [message], runLlm: true })],
+    });
+
+    const appends = downFrames.filter(
+      (f): f is LLMMessagesAppendFrame => f instanceof LLMMessagesAppendFrame,
+    );
+    expect(appends.map((f) => f.messages)).toEqual([[message]]);
+    expect(downFrames.some((f) => f instanceof LLMContextFrame)).toBe(false);
+    expect(context.getMessages()).toEqual([]);
+  });
+
+  test("test_an_appended_message_is_added_once_and_the_assistant_asks_to_run", async () => {
+    const [context, pair] = buildPair({ realtimeServiceMode: true });
+    const message = { role: "user", content: "What's the capital of France?" } as LLMContextMessage;
+
+    const [, upFrames] = await runTest(new Pipeline([pair.user(), pair.assistant()]), {
+      framesToSend: [new LLMMessagesAppendFrame({ messages: [message], runLlm: true })],
+    });
+
+    expect(context.getMessages()).toEqual([message]);
+    expect(upFrames.some((f) => f instanceof LLMContextFrame)).toBe(true);
+  });
+
   test("test_interruption_writes_assistant_immediately", async () => {
     const [, pair] = buildPair({ realtimeServiceMode: true });
     const [user, assistant] = [pair.user(), pair.assistant()];
@@ -3077,18 +4068,21 @@ describe("TestRealtimeServiceModeAggregator", () => {
     const [user, assistant] = [pair.user(), pair.assistant()];
 
     const stopMessages: UserTurnStoppedMessage[] = [];
+    const turnStopped = new Event();
 
     user.eventHandler("on_user_turn_stopped", async (_a, _s, msg: UserTurnStoppedMessage) => {
       stopMessages.push(msg);
+      turnStopped.set();
     });
 
     const framesToSend = [
       new VADUserStartedSpeakingFrame(),
       transcription("hey"),
       new VADUserStoppedSpeakingFrame(),
-      new SleepFrame({ sleep: TRANSCRIPTION_TIMEOUT + 0.05 }),
     ];
-    await runTest(new Pipeline([user, assistant]), { framesToSend });
+    await runTest(new Pipeline([new EndAfterTurnStop(turnStopped), user, assistant]), {
+      framesToSend,
+    });
     expect(stopMessages.length).toEqual(1);
     expect(stopMessages[0]!.content).toBeNull();
   });
@@ -3097,38 +4091,23 @@ describe("TestRealtimeServiceModeAggregator", () => {
     // Default (auto) pair: a realtime service announcing itself flips both
     // halves into realtime mode with no manual opt-in, and mutates the default
     // strategies for realtime use.
-    const [, pair] = buildPair();
-    const user = pair.user();
-
-    const framesToSend = [
-      new LLMServiceMetadataFrame({ serviceName: "FakeRealtimeLLM", isRealtimeService: true }),
-    ];
-    await runTest(new Pipeline([pair.user(), pair.assistant()]), { framesToSend });
-    expect(internals(user)._realtimeServiceMode).toBe(true);
-    expect(internals(pair.assistant())._realtimeServiceMode).toBe(true);
-    expect(internals(user)._realtimeMetadataHandled).toBe(true);
-    const strategies = internals(user._userTurnController)._userTurnStrategies;
-    for (const s of strategies.start) {
-      expect(s).not.toBeInstanceOf(TranscriptionUserTurnStartStrategy);
-    }
-    for (const s of strategies.stop) {
-      if (hasWaitForTranscript(s)) {
-        expect(s.waitForTranscript).toBe(false);
-      }
-    }
-  });
-
-  test("test_realtime_metadata_handled_when_explicitly_enabled", async () => {
-    // With realtime mode explicitly enabled, the metadata frame is processed and
-    // the one-shot guard is set.
-    const [, pair] = buildPair({ realtimeServiceMode: true });
-    const user = pair.user();
-
-    const framesToSend = [
-      new LLMServiceMetadataFrame({ serviceName: "FakeRealtimeLLM", isRealtimeService: true }),
-    ];
-    await runTest(new Pipeline([pair.user(), pair.assistant()]), { framesToSend });
-    expect(internals(user)._realtimeMetadataHandled).toBe(true);
+    const [context, pair] = buildPair();
+    const [started] = await runUserTurns(
+      pair.user(),
+      [
+        new LLMServiceMetadataFrame({ serviceName: "FakeRealtimeLLM", isRealtimeService: true }),
+        ...trailingWriteFrames(),
+      ],
+      { pipeline: new Pipeline([pair.user(), pair.assistant()]) },
+    );
+    // In realtime mode the transcript doesn't start a user turn, and the assistant half
+    // writes the user message when its response starts.
+    expect(started).toEqual([]);
+    const rolesContents = (context.getMessages() as Msg[]).map((m) => [m.role, m.content]);
+    expect(rolesContents).toEqual([
+      ["user", "Hello!"],
+      ["assistant", "Hi!"],
+    ]);
   });
 
   test("test_external_recommendation_applies_with_realtime_mode_disabled", async () => {
@@ -3138,20 +4117,22 @@ describe("TestRealtimeServiceModeAggregator", () => {
     // NOT realtime-mutated (wait_for_transcript keeps its default), since
     // realtime mode is off.
     const [, pair] = buildPair({ realtimeServiceMode: false });
-    const framesToSend = [
-      new LLMServiceMetadataFrame({
-        serviceName: "FakeRealtimeLLM",
-        isRealtimeService: true,
-        userTurnStrategies: new ExternalUserTurnStrategies(),
-      }),
-    ];
-    await runTest(new Pipeline([pair.user(), pair.assistant()]), { framesToSend });
-    expect(internals(pair.user())._realtimeServiceMode).toBe(false);
-    const strategies = internals(pair.user()._userTurnController)._userTurnStrategies;
-    expect(strategies.start[0]).toBeInstanceOf(ExternalUserTurnStartStrategy);
-    expect(strategies.stop[0]).toBeInstanceOf(ExternalUserTurnStopStrategy);
+    const recommended = new ExternalUserTurnStrategies();
+    const [started] = await runUserTurns(
+      pair.user(),
+      [
+        new LLMServiceMetadataFrame({
+          serviceName: "FakeRealtimeLLM",
+          isRealtimeService: true,
+          userTurnStrategies: recommended,
+        }),
+        new UserStartedSpeakingFrame(),
+      ],
+      { pipeline: new Pipeline([pair.user(), pair.assistant()]) },
+    );
+    expect(started).toEqual(recommended.start);
     // Not realtime-mutated: wait_for_transcript keeps its default (True).
-    expect(strategies.stop[0].waitForTranscript).toBe(true);
+    expect((recommended.stop[0] as ExternalUserTurnStopStrategy).waitForTranscript).toBe(true);
   });
 
   test("test_realtime_metadata_reapplies_mutation_on_rebroadcast", async () => {
@@ -3161,33 +4142,212 @@ describe("TestRealtimeServiceModeAggregator", () => {
     // (No-double-registration is covered at the controller level in
     // test_user_turn_controller, since handlers are torn down at session end.)
     const [, pair] = buildPair({ realtimeServiceMode: true });
-    const framesToSend = [
-      new LLMServiceMetadataFrame({
-        serviceName: "FakeRealtimeLLM",
-        isRealtimeService: true,
-        userTurnStrategies: new ExternalUserTurnStrategies(),
-      }),
-      new LLMServiceMetadataFrame({
-        serviceName: "FakeRealtimeLLM",
-        isRealtimeService: true,
-        userTurnStrategies: new ExternalUserTurnStrategies(),
-      }),
-    ];
-    await runTest(new Pipeline([pair.user(), pair.assistant()]), { framesToSend });
-    const strategies = pair.user()._userTurnController.userTurnStrategies;
-    expect(strategies.stop[0]).toBeInstanceOf(ExternalUserTurnStopStrategy);
+    const first = new ExternalUserTurnStrategies();
+    const second = new ExternalUserTurnStrategies();
+    const [started] = await runUserTurns(
+      pair.user(),
+      [
+        new LLMServiceMetadataFrame({
+          serviceName: "FakeRealtimeLLM",
+          isRealtimeService: true,
+          userTurnStrategies: first,
+        }),
+        new LLMServiceMetadataFrame({
+          serviceName: "FakeRealtimeLLM",
+          isRealtimeService: true,
+          userTurnStrategies: second,
+        }),
+        new UserStartedSpeakingFrame(),
+      ],
+      { pipeline: new Pipeline([pair.user(), pair.assistant()]) },
+    );
+    expect(started).toEqual(second.start);
     // Mutation re-applied after the second broadcast (not skipped by the guard).
-    expect((strategies.stop[0] as ExternalUserTurnStopStrategy).waitForTranscript).toBe(false);
+    expect((second.stop[0] as ExternalUserTurnStopStrategy).waitForTranscript).toBe(false);
   });
 
   test("test_realtime_mode_requires_paired_user_aggregator", async () => {
     // Realtime mode needs the assistant's back-reference to the user half to
     // flush user messages. Constructing the assistant directly (bypassing the
-    // pair) leaves it unpaired; the same check runs at StartFrame for an
-    // explicit mode and at the auto-enable flip. (Called directly so the error
-    // isn't swallowed by the pipeline's exception handler.)
-    const context = new LLMContext();
-    const assistant = new LLMAssistantAggregator(context, { _realtimeServiceMode: true });
-    expect(() => internals(assistant)._requirePairedUserAggregator()).toThrow(Error);
+    // pair) leaves it unpaired, so a realtime service announcing itself is an
+    // error.
+    const assistant = new LLMAssistantAggregator(new LLMContext());
+    const [, upFrames] = await runTest(assistant, {
+      framesToSend: [
+        new LLMServiceMetadataFrame({ serviceName: "FakeRealtimeLLM", isRealtimeService: true }),
+      ],
+    });
+    const errors = upFrames.filter((f): f is ErrorFrame => f instanceof ErrorFrame);
+    expect(errors.length).toEqual(1);
+    expect(errors[0]!.error).toContain("no paired user aggregator");
+  });
+});
+
+/** Keeps the frames it queues to itself, so a test decides when they arrive. */
+class QueueCapturingAssistantAggregator extends LLMAssistantAggregator {
+  queued: Frame[] = [];
+
+  override async queueFrame(
+    frame: Frame,
+    _direction: FrameDirection = FrameDirection.DOWNSTREAM,
+    _callback: FrameCallback | null = null,
+  ): Promise<void> {
+    this.queued.push(frame);
+  }
+}
+
+/**
+ * Every way an interrupted turn can close, one frame at a time.
+ *
+ * The frame-driven tests leave it to scheduling which frame reaches the
+ * aggregator first after an interruption; these pin each path by handing the
+ * aggregator its frames directly, including the closing frame it queues to
+ * itself on an interruption.
+ */
+describe("TestLLMAssistantAggregatorDeferredClose", () => {
+  let context: LLMContext;
+  let aggregator: QueueCapturingAssistantAggregator;
+  let stopMessages: AssistantTurnStoppedMessage[];
+
+  beforeEach(async () => {
+    context = new LLMContext();
+    aggregator = new QueueCapturingAssistantAggregator(context);
+    await aggregator.setup(frameProcessorSetup(new TaskManager()));
+    stopMessages = [];
+
+    aggregator.eventHandler(
+      "on_assistant_turn_stopped",
+      async (_aggregator, message: AssistantTurnStoppedMessage) => {
+        stopMessages.push(message);
+      },
+    );
+  });
+
+  afterEach(async () => {
+    await aggregator.cleanup();
+  });
+
+  async function process(...frames: Frame[]): Promise<void> {
+    for (const frame of frames) {
+      await aggregator.processFrame(frame, FrameDirection.DOWNSTREAM);
+    }
+  }
+
+  /**
+   * Run the event handlers the frames so far have started.
+   *
+   * Each handler runs in a task started while its frame was processed, and the
+   * test's handler waits on nothing, so one pass of the event loop finishes
+   * them all.
+   */
+  async function settle(): Promise<void> {
+    await sleep(0);
+  }
+
+  /** The frame the aggregator queued to itself on the last interruption. */
+  function closingFrame(): Frame {
+    return aggregator.queued.at(-1)!;
+  }
+
+  function contents(): string[] {
+    return context.messages.map((m) => (m as Msg).content);
+  }
+
+  /**
+   * Open a turn, speak, get interrupted, then receive the word the interruption
+   * overtook.
+   */
+  async function speakAndGetInterrupted(): Promise<void> {
+    await process(
+      new LLMFullResponseStartFrame(),
+      new TTSTextFrame({ text: "Hello", textType: TextType.WORD }),
+      new InterruptionFrame(),
+      new TTSTextFrame({ text: "there", textType: TextType.WORD }),
+    );
+  }
+
+  test("test_closing_frame_closes_the_interrupted_turn", async () => {
+    await speakAndGetInterrupted();
+    const closing = closingFrame();
+
+    await process(closing);
+    await settle();
+
+    expect(contents()).toEqual(["Hello there"]);
+    expect(stopMessages.map((m) => m.interrupted)).toEqual([true]);
+    expect(stopMessages[0]!.content).toEqual("Hello there");
+
+    // The turn is closed, so the response's end has nothing left to close.
+    await process(new LLMFullResponseEndFrame());
+    await settle();
+    expect(stopMessages.length).toEqual(1);
+  });
+
+  test("test_closing_frame_after_the_turn_ended_leaves_the_next_one_open", async () => {
+    await speakAndGetInterrupted();
+    const stale = closingFrame();
+    // The interruption overtook the turn's own end, which closes it first.
+    await process(
+      new LLMFullResponseEndFrame(),
+      new LLMFullResponseStartFrame(),
+      new TTSTextFrame({ text: "Next", textType: TextType.WORD }),
+    );
+
+    await process(stale);
+    await settle();
+
+    expect(contents()).toEqual(["Hello there"]);
+    expect(stopMessages.length).toEqual(1);
+
+    // The next turn is still open, and its end closes it.
+    await process(new LLMFullResponseEndFrame());
+    await settle();
+    expect(stopMessages.map((m) => m.content)).toEqual(["Hello there", "Next"]);
+  });
+
+  test("test_end_frame_closes_the_interrupted_turn_as_interrupted", async () => {
+    await speakAndGetInterrupted();
+    const closing = closingFrame();
+
+    await process(new EndFrame());
+    await settle();
+
+    expect(contents()).toEqual(["Hello there"]);
+    expect(stopMessages.map((m) => m.interrupted)).toEqual([true]);
+
+    // The closing frame, arriving later, finds nothing left to close.
+    await process(closing);
+    await settle();
+    expect(stopMessages.length).toEqual(1);
+  });
+
+  test("test_two_interruptions_close_the_turn_once", async () => {
+    await speakAndGetInterrupted();
+    const first = closingFrame();
+    await process(new InterruptionFrame());
+    const second = closingFrame();
+
+    await process(first, second);
+    await settle();
+
+    expect(contents()).toEqual(["Hello there"]);
+    expect(stopMessages.map((m) => m.interrupted)).toEqual([true]);
+  });
+
+  test("test_interruption_with_no_open_turn_arms_no_close", async () => {
+    await process(new InterruptionFrame());
+
+    expect(aggregator.queued).toEqual([]);
+
+    // The next turn is an ordinary one.
+    await process(
+      new LLMFullResponseStartFrame(),
+      new TTSTextFrame({ text: "Hello", textType: TextType.WORD }),
+      new LLMFullResponseEndFrame(),
+    );
+    await settle();
+
+    expect(contents()).toEqual(["Hello"]);
+    expect(stopMessages.map((m) => m.interrupted)).toEqual([false]);
   });
 });

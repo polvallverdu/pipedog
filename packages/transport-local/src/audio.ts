@@ -31,10 +31,11 @@
 import { abortable, monotonic, rethrowIfCancelled, sleep, type Task } from "@pipedog/asyncio";
 import {
   type CancelFrame,
+  ClientConnectedFrame,
   type Frame,
   InputAudioRawFrame,
   InterruptionFrame,
-  type OutputAudioRawFrame,
+  OutputAudioRawFrame,
   type StartFrame,
 } from "@pipedog/core/frames/frames";
 import type {
@@ -170,6 +171,11 @@ export class LocalAudioBackend {
   }
 }
 
+export interface LocalAudioInputTransportOptions {
+  /** Called when the input starts, the moment the local user counts as connected. */
+  onClientConnected?: (() => Promise<void>) | null;
+}
+
 /**
  * Local audio input transport using sox or ffmpeg.
  *
@@ -182,17 +188,25 @@ export class LocalAudioInputTransport extends BaseInputTransport {
   protected _tool: AudioTool | null = null;
   protected _proc: SpawnedProcess | null = null;
   protected _readTask: Task<unknown> | null = null;
+  protected _onClientConnected: (() => Promise<void>) | null;
 
   /**
    * Initialize the local audio input transport.
    *
    * @param backend The audio backend for device management.
    * @param params Transport configuration parameters.
+   * @param options.onClientConnected Called when the input starts, the moment the
+   *   local user counts as connected.
    */
-  constructor(backend: LocalAudioBackend, params: LocalAudioTransportParams) {
+  constructor(
+    backend: LocalAudioBackend,
+    params: LocalAudioTransportParams,
+    options: LocalAudioInputTransportOptions = {},
+  ) {
     super(params);
     this._backend = backend;
     this._params = params;
+    this._onClientConnected = options.onClientConnected ?? null;
   }
 
   /**
@@ -220,17 +234,22 @@ export class LocalAudioInputTransport extends BaseInputTransport {
   override async start(frame: StartFrame): Promise<void> {
     await super.start(frame);
 
-    if (!this._tool) return;
-    this._proc = await this._backend.startRecorder(
-      this._tool,
-      this.sampleRate,
-      this._params.audioInChannels,
-    );
-    this._readTask = this.createTask(
-      () => this._readLoop(this._proc as SpawnedProcess),
-      "audio_in",
-    );
-    await this.setTransportReady(frame);
+    if (this._tool) {
+      this._proc = await this._backend.startRecorder(
+        this._tool,
+        this.sampleRate,
+        this._params.audioInChannels,
+      );
+      this._readTask = this.createTask(
+        () => this._readLoop(this._proc as SpawnedProcess),
+        "audio_in",
+      );
+      await this.setTransportReady(frame);
+    }
+
+    // The local user is present from the start.
+    if (this._onClientConnected) await this._onClientConnected();
+    await this.pushFrame(new ClientConnectedFrame());
   }
 
   /** Cancel the input transport and stop recording. */
@@ -380,12 +399,26 @@ export class LocalAudioOutputTransport extends BaseOutputTransport {
   }
 
   /**
+   * Write audio frames to the output device.
+   *
+   * @param frame The frame to write.
+   * @returns Whether the transport took the frame.
+   */
+  override async writeFrame(frame: Frame): Promise<boolean> {
+    let written = false;
+    if (frame instanceof OutputAudioRawFrame) {
+      written = await this._writeAudioFrame(frame);
+    }
+    return written;
+  }
+
+  /**
    * Write an audio frame to the output stream.
    *
    * @param frame The audio frame to write to the output device.
    * @returns True if the audio frame was written successfully, False otherwise.
    */
-  override async writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
+  protected async _writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
     const proc = this._proc;
     if (!proc) return false;
     try {
@@ -417,6 +450,11 @@ export class LocalAudioOutputTransport extends BaseOutputTransport {
  *
  * Provides a unified interface for local audio I/O using sox or ffmpeg, supporting
  * both audio capture and playback through the system's audio devices.
+ *
+ * Event handlers available:
+ *
+ * - on_client_connected(transport, client): The input started. The local
+ *   user is present from the start, so `client` is `null`.
  */
 export class LocalAudioTransport extends BaseTransport {
   protected _params: LocalAudioTransportParams;
@@ -433,6 +471,8 @@ export class LocalAudioTransport extends BaseTransport {
     super();
     this._params = params;
     this._backend = new LocalAudioBackend(params);
+
+    this._registerEventHandler("on_client_connected");
   }
 
   //
@@ -446,7 +486,9 @@ export class LocalAudioTransport extends BaseTransport {
    */
   input(): FrameProcessor {
     if (!this._input) {
-      this._input = new LocalAudioInputTransport(this._backend, this._params);
+      this._input = new LocalAudioInputTransport(this._backend, this._params, {
+        onClientConnected: () => this._onClientConnected(),
+      });
     }
     return this._input;
   }
@@ -461,5 +503,10 @@ export class LocalAudioTransport extends BaseTransport {
       this._output = new LocalAudioOutputTransport(this._backend, this._params);
     }
     return this._output;
+  }
+
+  /** Handle the local user connecting. */
+  protected async _onClientConnected(): Promise<void> {
+    await this._callEventHandler("on_client_connected", null);
   }
 }

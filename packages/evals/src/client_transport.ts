@@ -21,7 +21,7 @@
  */
 
 import { monotonic, sleep, type Task } from "@pipedog/asyncio";
-import { createStreamResampler, mixAudio, pcmToWav } from "@pipedog/core/audio/utils";
+import { createFileResampler, mixAudio, pcmToWav } from "@pipedog/core/audio/utils";
 import {
   type CancelFrame,
   type EndFrame,
@@ -35,12 +35,14 @@ import {
 import { FrameDirection } from "@pipedog/core/processors/frame_processor";
 import type { BaseTransport } from "@pipedog/core/transports/base_transport";
 import {
-  WebsocketClientInputTransport,
   WebsocketClientOutputTransport,
   type WebsocketClientParams,
   type WebsocketClientSession,
 } from "@pipedog/transport-websocket/client";
-import { RTVIClientTransport } from "@pipedog/transport-websocket/rtvi_client";
+import {
+  RTVIClientInputTransport,
+  RTVIClientTransport,
+} from "@pipedog/transport-websocket/rtvi_client";
 import type { WebsocketConnection } from "@pipedog/transport-websocket/socket";
 import { EvalConnectionFlags, evalConnectMessage } from "./serializer.ts";
 
@@ -229,7 +231,7 @@ export class _RecorderTrack {
     }
     let audio = this._layout();
     if (this._rate !== outRate) {
-      audio = await createStreamResampler().resample(audio, this._rate, outRate);
+      audio = await createFileResampler().resample(audio, this._rate, outRate);
     }
     const lead = Math.trunc((first - start) * outRate * 2) & ~1;
     return concat(new Uint8Array(Math.max(0, lead)), audio);
@@ -329,7 +331,7 @@ export class EvalClientOutputTransport extends WebsocketClientOutputTransport {
    * Returns false so the media sender does not push this un-paced frame
    * downstream; the send task pushes the paced frames instead.
    */
-  override async writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
+  protected override async _writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
     if (this._session.isClosing || !this._session.isConnected) {
       return false;
     }
@@ -354,7 +356,7 @@ export class EvalClientOutputTransport extends WebsocketClientOutputTransport {
         sampleRate: this.sampleRate,
         numChannels: this._params.audioOutChannels,
       });
-      await this._sendFrame(frame);
+      await this._sendAudioFrame(frame);
       // Push every frame (audio and silence) downstream at this paced cadence:
       // the harness recorder aligns tracks by wall-clock, so a continuous
       // stream keeps the user turn at the right time (pushing only audio would
@@ -365,11 +367,11 @@ export class EvalClientOutputTransport extends WebsocketClientOutputTransport {
   }
 
   /** Serialize and send one frame (raw PCM, via the RTVI serializer). */
-  async _sendFrame(frame: OutputAudioRawFrame): Promise<void> {
+  async _sendAudioFrame(frame: OutputAudioRawFrame): Promise<void> {
     if (this._session.isClosing || !this._session.isConnected) {
       return;
     }
-    await this._writeFrame(frame);
+    await this._sendFrame(frame);
   }
 
   protected async _cancelSendTask(): Promise<void> {
@@ -388,7 +390,7 @@ export class EvalClientOutputTransport extends WebsocketClientOutputTransport {
  * mid-sentence, so the audio is buffered and re-emitted one 40 ms frame per
  * tick, silence filling the gaps.
  */
-export class EvalClientInputTransport extends WebsocketClientInputTransport {
+export class EvalClientInputTransport extends RTVIClientInputTransport {
   _botPcm: Uint8Array = new Uint8Array(0);
   protected _fillTask: Task<unknown> | null = null;
   protected _recorder: EvalClientRecorder | null;

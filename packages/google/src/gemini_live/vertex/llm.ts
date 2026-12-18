@@ -64,7 +64,12 @@ export interface GeminiLiveVertexLLMServiceOptions
   credentials?: string | null;
   /** Path to the service account JSON file. */
   credentialsPath?: string | null;
-  /** GCP region for Vertex AI endpoint (e.g., "us-east4"). */
+  /**
+   * GCP region for the Vertex AI endpoint (e.g., "us-central1"). The Live
+   * models are served from a subset of regions, narrower than the one the
+   * other Gemini models reach; a region that doesn't serve the model rejects
+   * the session when it connects.
+   */
   location: string;
   /** Google Cloud project ID. */
   projectId: string;
@@ -92,7 +97,10 @@ export class GeminiLiveVertexLLMService extends GeminiLiveLLMService {
    *
    * @param options.credentials JSON string of service account credentials.
    * @param options.credentialsPath Path to the service account JSON file.
-   * @param options.location GCP region for Vertex AI endpoint (e.g., "us-east4").
+   * @param options.location GCP region for the Vertex AI endpoint (e.g.,
+   *   "us-central1"). The Live models are served from a subset of regions,
+   *   narrower than the one the other Gemini models reach; a region that
+   *   doesn't serve the model rejects the session when it connects.
    * @param options.projectId Google Cloud project ID.
    * @param options.startAudioPaused Whether to start with audio input paused.
    *   Defaults to false.
@@ -172,11 +180,6 @@ export class GeminiLiveVertexLLMService extends GeminiLiveLLMService {
     this._projectId = projectId;
     this._location = location;
     this.createClient();
-  }
-
-  /** Vertex AI does not support historyConfig. */
-  protected override _getHistoryConfig(): null {
-    return null;
   }
 
   /** Create the Gemini client instance. */

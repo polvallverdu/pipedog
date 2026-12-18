@@ -19,6 +19,8 @@
  * - `OpenAIResponsesReasoningConfig` is sent as its set fields (`effort`,
  *   `summary`, `mode`), which is what upstream's `model_dump(exclude_none=True)`
  *   produces.
+ * - The deprecated `Settings.store` is not ported; pass `store` to the
+ *   service constructor.
  */
 
 import {
@@ -104,7 +106,7 @@ import {
 } from "../responses/llm.ts";
 import * as events from "./events.ts";
 
-export const DEFAULT_MODEL = "gpt-live-1";
+export const DEFAULT_MODEL = "gpt-live-1.1";
 
 // Quiet time that ends a speaker's turn. The API emits transcript fragments on
 // 200 ms frame boundaries, so this has to clear ordinary gaps within speech.
@@ -197,14 +199,6 @@ export interface OpenAILiveLLMSettingsOptions extends LLMSettingsOptions {
    * choice to the API. Cannot be changed once the session has started.
    */
   voice?: string | null | NotGiven;
-  /**
-   * Whether the API keeps the session, making it available for 30 days as a
-   * stereo recording from `GET /v1/live/sessions/{id}/content` and as a
-   * source a later session can fork from. `false` by default at the API, and
-   * requires a project whose data policy permits persistence. Cannot be
-   * changed once the session has started.
-   */
-  store?: boolean | null | NotGiven;
 }
 
 /**
@@ -213,15 +207,9 @@ export interface OpenAILiveLLMSettingsOptions extends LLMSettingsOptions {
  * - `voice`: output voice name (for example `marin` or `cedar`). `null`
  *   leaves the choice to the API. Cannot be changed once the session has
  *   started.
- * - `store`: whether the API keeps the session, making it available for 30
- *   days as a stereo recording from `GET /v1/live/sessions/{id}/content` and
- *   as a source a later session can fork from. `false` by default at the API,
- *   and requires a project whose data policy permits persistence. Cannot be
- *   changed once the session has started.
  */
 export class OpenAILiveLLMSettings extends LLMSettings {
   voice: string | null | NotGiven = NOT_GIVEN;
-  store: boolean | null | NotGiven = NOT_GIVEN;
 
   constructor(options: OpenAILiveLLMSettingsOptions = {}) {
     super(options);
@@ -375,8 +363,8 @@ export interface OpenAILiveLLMServiceOptions extends LLMServiceOptions {
   /** WebSocket base URL of the Live API. */
   baseUrl?: string;
   /**
-   * Runtime-updatable settings. `model`, `voice`, `store` and
-   * `systemInstruction` are fixed once the session has started.
+   * Runtime-updatable settings. `model`, `voice` and `systemInstruction` are
+   * fixed once the session has started.
    */
   settings?: OpenAILiveLLMSettings | null;
   /**
@@ -384,6 +372,19 @@ export interface OpenAILiveLLMServiceOptions extends LLMServiceOptions {
    * with no backend configured.
    */
   delegation?: ResponsesDelegation | ClientDelegation | null;
+  /**
+   * Whether the API keeps the session, making it available for 30 days as a
+   * stereo recording from `GET /v1/live/sessions/{id}/content` and as a
+   * source a later session can fork from. `null` leaves it to the API, which
+   * defaults to `false`; `true` requires a project whose data policy permits
+   * persistence.
+   */
+  store?: boolean | null;
+  /**
+   * Stable identifier for the end user the session serves, which OpenAI uses
+   * for safety monitoring and abuse detection. `null` sends none.
+   */
+  safetyIdentifier?: string | null;
   /**
    * Creates the underlying `WebSocket` (see `WebsocketConnectOptions`), for
    * runtimes other than Bun, Node, Deno and Cloudflare Workers, whose
@@ -395,7 +396,7 @@ export interface OpenAILiveLLMServiceOptions extends LLMServiceOptions {
 /**
  * OpenAI Live LLM service: full-duplex speech-to-speech over WebSocket.
  *
- * The live model (`gpt-live-1`) listens and speaks at the same time. It
+ * The live model (`gpt-live-1.1`) listens and speaks at the same time. It
  * decides on its own when to answer, when to stop talking when the user
  * speaks over it, and when to *delegate* work — search, reasoning, tool use —
  * to a backend text model while the conversation continues. In the
@@ -468,6 +469,8 @@ export class OpenAILiveLLMService extends LLMService<OpenAILiveLLMAdapter & Base
   baseUrl: string;
   protected _sessionModel: string;
   protected _delegation: ResponsesDelegation | ClientDelegation | null;
+  protected _store: boolean | null;
+  protected _safetyIdentifier: string | null;
   protected _webSocketFactory: WebsocketConnectOptions["webSocketFactory"];
 
   protected _websocket: WebsocketClientConnection | null = null;
@@ -520,10 +523,18 @@ export class OpenAILiveLLMService extends LLMService<OpenAILiveLLMAdapter & Base
    *
    * @param options.apiKey OpenAI project API key.
    * @param options.baseUrl WebSocket base URL of the Live API.
-   * @param options.settings Runtime-updatable settings. `model`, `voice`,
-   *   `store` and `systemInstruction` are fixed once the session has started.
+   * @param options.settings Runtime-updatable settings. `model`, `voice` and
+   *   `systemInstruction` are fixed once the session has started.
    * @param options.delegation Where the model's delegated work runs. `null`
    *   selects client delegation with no backend configured.
+   * @param options.store Whether the API keeps the session, making it
+   *   available for 30 days as a stereo recording from
+   *   `GET /v1/live/sessions/{id}/content` and as a source a later session can
+   *   fork from. `null` leaves it to the API, which defaults to `false`;
+   *   `true` requires a project whose data policy permits persistence.
+   * @param options.safetyIdentifier Stable identifier for the end user the
+   *   session serves, which OpenAI uses for safety monitoring and abuse
+   *   detection. `null` sends none.
    *   Other options are passed to the parent LLMService.
    */
   constructor(options: OpenAILiveLLMServiceOptions) {
@@ -541,7 +552,6 @@ export class OpenAILiveLLMService extends LLMService<OpenAILiveLLMAdapter & Base
       filterIncompleteUserTurns: false,
       userTurnCompletionConfig: null,
       voice: null,
-      store: null,
     });
     if (options.settings !== undefined && options.settings !== null) {
       defaultSettings.applyUpdate(options.settings);
@@ -568,6 +578,8 @@ export class OpenAILiveLLMService extends LLMService<OpenAILiveLLMAdapter & Base
     this.baseUrl = options.baseUrl ?? "wss://api.openai.com/v1/live/sessions";
     this._sessionModel = sessionModel;
     this._delegation = delegation;
+    this._store = options.store ?? null;
+    this._safetyIdentifier = options.safetyIdentifier ?? null;
     this._webSocketFactory = options.webSocketFactory ?? null;
 
     this._registerEventHandler("on_session_started");
@@ -814,7 +826,8 @@ export class OpenAILiveLLMService extends LLMService<OpenAILiveLLMAdapter & Base
         : null,
       delegation: this._delegationConfig(params.tools, params.tool_choice),
       input: history.length > 0 ? history : null,
-      store: assertGiven(this._settings.store),
+      store: this._store,
+      safetyIdentifier: this._safetyIdentifier,
     });
     this._sentToolsSnapshot = OpenAILiveLLMService._toolsSnapshot(params);
     this._needsSessionConfig = false;
@@ -1681,9 +1694,10 @@ export class OpenAILiveLLMService extends LLMService<OpenAILiveLLMAdapter & Base
       return;
     }
     // Same encoding the assistant aggregator records in the context.
-    const output = pyTruthy(frame.result)
-      ? pyJsonDumps(frame.result, { ensureAscii: false })
-      : "COMPLETED";
+    const output =
+      frame.result !== null && frame.result !== undefined
+        ? pyJsonDumps(frame.result, { ensureAscii: false })
+        : "COMPLETED";
     await this._sendFunctionCallOutput(frame.toolCallId, output);
   }
 
@@ -1851,7 +1865,10 @@ export function _responsesDelegationConfig(
   return config;
 }
 
-const _SENTENCE_BOUNDARY = /(?<=[.!?])\s+|\n+/;
+// Chinese and Japanese end sentences with full-width marks and write no space
+// after them, so those are boundaries on their own.
+const _CJK_SENTENCE_ENDINGS = "。！？";
+const _SENTENCE_BOUNDARY = new RegExp(`(?<=[.!?])\\s+|(?<=[${_CJK_SENTENCE_ENDINGS}])\\s*|\\n+`);
 
 /**
  * Estimate how many tokens a piece of text costs.
@@ -1940,10 +1957,13 @@ export function _chunkText(text: string, tokenLimit: number): string[] {
     if (!piece) {
       continue;
     }
-    if (current && _estimatedTokens(`${current} ${piece}`) > tokenLimit) {
+    // Rejoin with the space a Latin sentence break consumed; CJK sentences
+    // were never separated by one.
+    const separator = [..._CJK_SENTENCE_ENDINGS].some((c) => current.endsWith(c)) ? "" : " ";
+    if (current && _estimatedTokens(`${current}${separator}${piece}`) > tokenLimit) {
       flush();
     }
-    current = `${current} ${piece}`.trim();
+    current = `${current}${separator}${piece}`.trim();
   }
   flush();
   return chunks;

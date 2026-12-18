@@ -73,7 +73,7 @@ export class ProjectConfig {
   ttsService: string | null;
   // Realtime service
   realtimeService: string | null;
-  /** Video avatar service (web bots). */
+  /** Video avatar service (transports that carry video). */
   videoService: string | null;
   // Client (web bots)
   generateClient: boolean;
@@ -88,7 +88,10 @@ export class ProjectConfig {
   transcription: boolean;
   /** OpenTelemetry tracing (`@pipedog/tracing`), upstream's Whisker observer. */
   enableObservability: boolean;
-  /** Adds an "eval" entry to the transport params so `pipedog eval` can drive the bot. */
+  /**
+   * Scaffold starter scenarios and the eval tooling, so `pipedog eval` can drive the bot. On by
+   * default (not asked).
+   */
   enableEval: boolean;
   /** The runtime the project's scripts use. */
   runtime: Runtime;
@@ -113,7 +116,7 @@ export class ProjectConfig {
     this.recording = options.recording ?? false;
     this.transcription = options.transcription ?? false;
     this.enableObservability = options.enableObservability ?? false;
-    this.enableEval = options.enableEval ?? false;
+    this.enableEval = options.enableEval ?? true;
     this.runtime = options.runtime ?? "bun";
     this.dockerfile = options.dockerfile ?? false;
   }
@@ -266,22 +269,6 @@ export async function askProjectQuestions(
   const primaryTransport = ensure(await p.select("Transport:", transportChoices));
   const transports = [primaryTransport];
 
-  // Question 3b: Additional transport (for local testing)
-  if (botType === "web") {
-    const addBackup = await p.confirm("Add another transport for local testing?", false);
-    if (addBackup) {
-      const backupChoices = transportChoices.filter((c) => c.value !== primaryTransport);
-      if (backupChoices.length > 0) {
-        const backup = await p.select("Additional transport:", backupChoices);
-        if (backup) transports.push(backup);
-      }
-    }
-  } else if (primaryTransport !== "smallwebrtc") {
-    // Telephony bots: offer WebRTC, so the bot can be tried from a browser without a phone.
-    const addWebrtc = await p.confirm("Add a WebRTC transport for local testing?", false);
-    if (addWebrtc) transports.push("smallwebrtc");
-  }
-
   // Question 4: Pipeline mode
   const mode = ensure(
     await p.select("Pipeline architecture:", [
@@ -327,17 +314,18 @@ export async function askProjectQuestions(
     ]),
   );
 
+  // Video options apply only when the main transport carries video.
+  const offersVideo = transports.some((t) => ServiceRegistry.VIDEO_TRANSPORTS.has(t));
+
   // Question 6: Feature customization gate
   p.info(
     [
       "Default feature settings:",
       "  • Audio recording: No",
       "  • Transcription logging: No",
-      ...(mode === "cascade" ? ["  • Smart turn-taking: Yes (recommended)"] : []),
-      ...(botType === "web"
+      ...(offersVideo
         ? ["  • Video avatar service: No", "  • Video input: No", "  • Video output: No"]
         : []),
-      "  • Observability (OpenTelemetry tracing): No",
     ].join("\n"),
   );
   const customize = await p.confirm("Customize feature settings?", false);
@@ -345,7 +333,7 @@ export async function askProjectQuestions(
     config.recording = Boolean(await p.confirm("Audio recording?", false));
     config.transcription = Boolean(await p.confirm("Transcription logging?", false));
 
-    if (botType === "web") {
+    if (offersVideo) {
       const useVideoService = await p.confirm("Use video avatar service?", false);
       if (useVideoService) {
         config.videoService = await p.select(
@@ -359,15 +347,10 @@ export async function askProjectQuestions(
         ? true
         : Boolean(await p.confirm("Video output?", false));
     }
-    config.enableObservability = Boolean(await p.confirm("Enable observability?", false));
   }
 
   // Question 7: Dockerfile
   config.dockerfile = Boolean(await p.confirm("Generate a Dockerfile?", false));
-
-  // Question 8: Eval transport (behavioral evals). Off by default: it adds an inert "eval" entry
-  // to the transport params that is only used when the eval harness connects.
-  config.enableEval = Boolean(await p.confirm("Enable evals?", false));
 
   return config;
 }

@@ -12,7 +12,7 @@
  * settings, or never confirm one with `connected`.
  */
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, mock, test } from "bun:test";
 import { monotonic, sleep, waitFor } from "@pipedog/asyncio";
 import {
   ErrorFrame,
@@ -26,6 +26,7 @@ import { STTUsageMetricsData } from "@pipedog/core/metrics/metrics";
 import { PipelineParams } from "@pipedog/core/pipeline/worker";
 import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
 import { ErrorCategory } from "@pipedog/core/utils/errors";
+import * as networkModule from "@pipedog/core/utils/network";
 import type { ServerWebSocket } from "bun";
 
 import { CartesiaTurnsSTTService } from "../src/turns/stt.ts";
@@ -35,12 +36,13 @@ const FRAME_SECONDS = 0.02;
 // Python's CloseCode.POLICY_VIOLATION.
 const POLICY_VIOLATION = 1008;
 
-// Test access to protected members, as the Python test does.
-type Internals = {
-  _reconnectBackoffMinWait: number;
-  _reconnectBackoffMaxWait: number;
-  _quickFailureTracker: { minStableDuration: number };
-};
+// Snapshot taken before any test mocks the module: mock.module also changes the namespace object.
+const originalNetworkModule = { ...networkModule };
+
+/** Waits 0.1 s for the server to confirm a connection. */
+class _QuickConfirmationService extends CartesiaTurnsSTTService {
+  static override _CONNECTION_TIMEOUT = 0.1;
+}
 
 type _Socket = ServerWebSocket<{ index: number; closed: boolean; turnOpen: boolean }>;
 
@@ -184,13 +186,16 @@ function _audioFrames(seconds: number): Frame[] {
   return frames;
 }
 
-type _Service = CartesiaTurnsSTTService & Internals;
+type _ServiceOptions = Omit<ConstructorParameters<typeof CartesiaTurnsSTTService>[0], "apiKey">;
 
 async function _run(
   server: _FakeInk2,
   seconds: number,
-  configure?: (service: _Service) => void,
-): Promise<[_Service, Frame[], Frame[]]> {
+  options: {
+    serviceClass?: typeof CartesiaTurnsSTTService;
+  } & _ServiceOptions = {},
+): Promise<[CartesiaTurnsSTTService, Frame[], Frame[]]> {
+  const { serviceClass = CartesiaTurnsSTTService, ...kwargs } = options;
   const s = Bun.serve<{ index: number; closed: boolean; turnOpen: boolean }>({
     hostname: "127.0.0.1",
     port: 0,
@@ -210,13 +215,11 @@ async function _run(
     },
   });
   try {
-    const service = new CartesiaTurnsSTTService({
+    const service = new serviceClass({
       apiKey: "test-key",
       url: `ws://127.0.0.1:${s.port}`,
-    }) as unknown as _Service;
-    if (configure) {
-      configure(service);
-    }
+      ...kwargs,
+    });
     const [down, up] = await runTest(service, {
       framesToSend: _audioFrames(seconds),
       pipelineParams: new PipelineParams({ enableUsageMetrics: true }),
@@ -243,10 +246,8 @@ function _turnEnds(down: Frame[]): [[string, boolean][], number[]] {
   return [transcripts, stops];
 }
 
-// Python's monkeypatch.setattr(CartesiaTurnsSTTService, "_CONNECTION_TIMEOUT", ...).
-const ORIGINAL_CONNECTION_TIMEOUT = CartesiaTurnsSTTService._CONNECTION_TIMEOUT;
 afterEach(() => {
-  CartesiaTurnsSTTService._CONNECTION_TIMEOUT = ORIGINAL_CONNECTION_TIMEOUT;
+  mock.module("@pipedog/core/utils/network", () => originalNetworkModule);
 });
 
 test("test_a_failed_first_connect_is_retried_in_the_background", async () => {
@@ -304,14 +305,12 @@ test("test_speech_continuing_after_a_drop_becomes_a_new_turn", async () => {
 });
 
 test("test_a_turn_ends_when_reconnecting_gives_up", async () => {
-  const fastBackoff = (service: _Service) => {
-    service._reconnectBackoffMinWait = 0.01;
-    service._reconnectBackoffMaxWait = 0.01;
-  };
-
   const server = new _FakeInk2({ dropFirstAfter: 10, dropMidTurn: true, rejectAfter: 1 });
 
-  const [service, down] = await _run(server, 1.0, fastBackoff);
+  const [service, down] = await _run(server, 1.0, {
+    reconnectBackoffMinWait: 0.01,
+    reconnectBackoffMaxWait: 0.01,
+  });
 
   const [transcripts, stops] = _turnEnds(down);
   expect(transcripts).toEqual([["hello there", false]]);
@@ -330,10 +329,9 @@ test("test_stopping_mid_turn_lets_the_server_end_the_turn", async () => {
 });
 
 test("test_an_unconfirmed_connection_is_retried", async () => {
-  CartesiaTurnsSTTService._CONNECTION_TIMEOUT = 0.1;
   const server = new _FakeInk2({ unconfirmed: 1 });
 
-  const [service] = await _run(server, 0.5);
+  const [service] = await _run(server, 0.5, { serviceClass: _QuickConfirmationService });
 
   expect(server.handshakes).toBe(2);
   expect(server.audioPerConnection[1]).toBeGreaterThan(0);
@@ -341,16 +339,19 @@ test("test_an_unconfirmed_connection_is_retried", async () => {
 });
 
 test("test_connections_that_never_confirm_are_given_up_after_three", async () => {
-  CartesiaTurnsSTTService._CONNECTION_TIMEOUT = 0.1;
+  // As in production, the wait for connected outlasts the time after which a
+  // connection counts as stable rather than a quick failure.
+  mock.module("@pipedog/core/utils/network", () => ({
+    ...originalNetworkModule,
+    QuickFailureTracker: class extends originalNetworkModule.QuickFailureTracker {
+      constructor(options: networkModule.QuickFailureTrackerOptions = {}) {
+        super({ minStableDuration: 0.05, ...options });
+      }
+    },
+  }));
   const server = new _FakeInk2({ unconfirmed: null });
 
-  const stableBeforeTimeout = (service: _Service) => {
-    // As in production, the wait for connected outlasts the time after
-    // which a connection counts as stable rather than a quick failure.
-    service._quickFailureTracker.minStableDuration = 0.05;
-  };
-
-  const [service] = await _run(server, 1.0, stableBeforeTimeout);
+  const [service] = await _run(server, 1.0, { serviceClass: _QuickConfirmationService });
 
   expect(server.handshakes).toBe(3);
   expect(service.isUsable).toBe(false);
@@ -372,15 +373,13 @@ test("test_audio_keeps_flowing_while_the_provider_is_down", async () => {
   // The connection drops and every reconnect is rejected. Reconnecting
   // happens in the background, so frames pass through the service on time
   // while each attempt fails and backs off.
-  const longBackoff = (service: _Service) => {
-    service._reconnectBackoffMinWait = 30;
-    service._reconnectBackoffMaxWait = 30;
-  };
-
   const server = new _FakeInk2({ dropFirstAfter: 5, rejectAfter: 1 });
 
   const start = monotonic();
-  const [, down] = await waitFor(() => _run(server, 0.5, longBackoff), 10);
+  const [, down] = await waitFor(
+    () => _run(server, 0.5, { reconnectBackoffMinWait: 30, reconnectBackoffMaxWait: 30 }),
+    10,
+  );
 
   expect(monotonic() - start).toBeLessThan(3);
   expect(down.filter((f) => f instanceof InputAudioRawFrame).length).toBe(25);

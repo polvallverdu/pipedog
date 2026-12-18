@@ -20,7 +20,7 @@
  */
 
 import { rethrowIfCancelled } from "@pipedog/asyncio";
-import { pcmToWav, readWav } from "@pipedog/core/audio/utils";
+import { createFileResampler, pcmToWav, readWav } from "@pipedog/core/audio/utils";
 import type { CancelFrame } from "@pipedog/core/frames/frames";
 import {
   type EndFrame,
@@ -55,18 +55,30 @@ export const DEFAULT_CACHE_DIR = _defaultCacheDir();
 // Default sample rate for generated audio (matches pipecat input default).
 export const DEFAULT_SAMPLE_RATE = 16000;
 
+// The rate the cache stores audio at, and the inner service synthesizes at, so
+// one cached utterance serves every pipeline rate.
+export const CACHE_SAMPLE_RATE = 24000;
+
 /** The sample rate a `user_audio` block asks for (default 16 kHz). */
 export function ttsSampleRate(voiceCfg: VoiceConfig): number {
-  const value = voiceCfg.sample_rate;
-  return Math.trunc(value === undefined ? DEFAULT_SAMPLE_RATE : pyFloat(value));
+  if (!("sample_rate" in voiceCfg)) return DEFAULT_SAMPLE_RATE;
+  return Math.trunc(pyFloat(voiceCfg.sample_rate));
 }
 
 /** A stable identity for a `user_audio` config: service, voice, model, language, and speed, not the sample rate. */
 export function ttsCacheKey(voiceCfg: VoiceConfig): string {
-  const service = pyStr(voiceCfg.service ?? "").toLowerCase();
-  const voice = pyStr(voiceCfg.voice ?? "");
-  const model = pyStr(voiceCfg.model ?? "");
-  const language = pyStr(voiceCfg.language || "");
+  // `dict.get(key, "")`: only an absent key takes the default (`None` stays `"None"`).
+  const get = (key: string): unknown => (key in voiceCfg ? voiceCfg[key] : "");
+  const service = pyStr(get("service")).toLowerCase();
+  const voice = pyStr(get("voice"));
+  const model = pyStr(get("model"));
+  const rawLanguage = voiceCfg.language;
+  // `voice_cfg.get("language") or ""`: Python truthiness (empty list/dict are falsy too).
+  const languageFalsy =
+    !rawLanguage ||
+    (Array.isArray(rawLanguage) && rawLanguage.length === 0) ||
+    (typeof rawLanguage === "object" && Object.keys(rawLanguage as object).length === 0);
+  const language = languageFalsy ? "" : pyStr(rawLanguage);
   const speed = voiceCfg.speed;
   // An absent speed and the service's default rate render the same audio.
   const speedKey =
@@ -150,15 +162,18 @@ export interface CachingTTSServiceOptions extends TTSServiceOptions {
  * A pipeline TTS that wraps a real service and caches its audio on disk.
  *
  * On a `TTSSpeakFrame` it emits the cached audio when present, otherwise it
- * runs the wrapped service, caches the audio, and forwards it. The inner
- * service's lifecycle is forwarded so it works inside the pipeline. Only
- * local and HTTP inner services are supported.
+ * runs the wrapped service, caches the audio, and forwards it. The cache
+ * stores audio at `CACHE_SAMPLE_RATE`, and the audio is resampled to the
+ * pipeline's rate as it plays. The inner service's lifecycle is forwarded so
+ * it works inside the pipeline. Only local and HTTP inner services are
+ * supported.
  */
 export class CachingTTSService extends TTSService {
   protected _inner: TTSService;
   protected _cacheKey: string;
   protected _cacheDirOverride: string | null;
   protected _useCache: boolean;
+  protected _utteranceResampler = createFileResampler();
 
   /**
    * Initialize the caching TTS.
@@ -198,13 +213,13 @@ export class CachingTTSService extends TTSService {
     await this._inner.setup(
       new FrameProcessorSetup({
         ...setup,
-        audioOutSampleRate: this.sampleRate,
+        audioOutSampleRate: CACHE_SAMPLE_RATE,
         enableMetrics: false,
       }),
     );
   }
 
-  /** Start this service and the inner one, the inner with metrics off since it has no downstream. */
+  /** Start this service and the inner one, the inner at the cache's rate and with metrics off since it has no downstream. */
   override async start(frame: StartFrame): Promise<void> {
     await super.start(frame);
     await this._inner.start(new StartFrame());
@@ -236,12 +251,14 @@ export class CachingTTSService extends TTSService {
    */
   async synthesize(text: string): Promise<Uint8Array> {
     const audio: Uint8Array[] = [];
+    let sampleRate = this.sampleRate;
     for await (const frame of this.runTts(text, this.createContextId())) {
       if (frame instanceof TTSAudioRawFrame) {
         audio.push(frame.audio);
+        sampleRate = frame.sampleRate;
       }
     }
-    return _concat(audio);
+    return this._resample(_concat(audio), sampleRate, this.sampleRate);
   }
 
   /**
@@ -259,12 +276,12 @@ export class CachingTTSService extends TTSService {
       let hit: Uint8Array | null = null;
       try {
         const [pcm, cachedSr] = await _readWav(cacheFile);
-        if (cachedSr === this.sampleRate) {
+        if (cachedSr === CACHE_SAMPLE_RATE) {
           hit = pcm;
         } else {
           logger.info(
-            `Cache SR ${cachedSr} != requested ${this.sampleRate} ` +
-              `for ${pyStrRepr(text)} — regenerating`,
+            `Cached audio for ${pyStrRepr(text)} is at ${cachedSr} Hz, not ` +
+              `${CACHE_SAMPLE_RATE} Hz: regenerating`,
           );
         }
       } catch (e) {
@@ -275,7 +292,7 @@ export class CachingTTSService extends TTSService {
       }
       if (hit !== null) {
         yield new TTSStartedFrame();
-        yield new TTSAudioRawFrame({ audio: hit, sampleRate: this.sampleRate, numChannels: 1 });
+        yield new TTSAudioRawFrame({ audio: hit, sampleRate: CACHE_SAMPLE_RATE, numChannels: 1 });
         yield new TTSStoppedFrame();
         return;
       }
@@ -283,9 +300,11 @@ export class CachingTTSService extends TTSService {
 
     // Cache miss: drive the inner service, capturing its audio as we forward it.
     const captured: Uint8Array[] = [];
+    let capturedRate = CACHE_SAMPLE_RATE;
     for await (const frame of this._inner.runTts(text, contextId)) {
       if (frame instanceof TTSAudioRawFrame) {
         captured.push(frame.audio);
+        capturedRate = frame.sampleRate;
       } else if (frame instanceof ErrorFrame) {
         logger.warning(`TTS error during synthesis of ${pyStrRepr(text)}: ${frame.error}`);
       }
@@ -294,8 +313,19 @@ export class CachingTTSService extends TTSService {
 
     const audio = _concat(captured);
     if (cacheFile !== null && audio.length > 0) {
-      await _writeWav(cacheFile, audio, this.sampleRate);
+      const pcm = await this._resample(audio, capturedRate, CACHE_SAMPLE_RATE);
+      await _writeWav(cacheFile, pcm, CACHE_SAMPLE_RATE);
     }
+  }
+
+  /** Resample a whole utterance. */
+  protected async _resample(
+    audio: Uint8Array,
+    inRate: number,
+    outRate: number,
+  ): Promise<Uint8Array> {
+    const even = audio.subarray(0, audio.length - (audio.length % 2));
+    return this._utteranceResampler.resample(even, inRate, outRate);
   }
 
   /** Resolve the WAV cache path for `text` (keyed by config identity + text). */

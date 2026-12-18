@@ -25,6 +25,7 @@ import type {
   LocalAudioTrack as RtcLocalAudioTrack,
   LocalVideoTrack as RtcLocalVideoTrack,
   Room as RtcRoom,
+  RoomOptions as RtcRoomOptions,
   Track as RtcTrack,
   TrackPublication as RtcTrackPublication,
   TrackPublishOptions as RtcTrackPublishOptions,
@@ -55,10 +56,10 @@ import {
   InputTransportMessageFrame,
   type InputTransportMessageFrameOptions,
   InterruptionFrame,
-  type OutputAudioRawFrame,
-  type OutputDTMFFrame,
-  type OutputDTMFUrgentFrame,
-  type OutputImageRawFrame,
+  OutputAudioRawFrame,
+  OutputDTMFFrame,
+  OutputDTMFUrgentFrame,
+  OutputImageRawFrame,
   OutputTransportMessageFrame,
   type OutputTransportMessageFrameOptions,
   OutputTransportMessageUrgentFrame,
@@ -293,6 +294,15 @@ export interface LiveKitParamsOptions extends TransportParamsOptions {
    * resolution when unset.
    */
   videoOutMaxBitrate?: number | null;
+  /**
+   * Options for connecting to the room, such as `rtcConfig` for the ICE
+   * transport type and ICE servers. `iceServers` replace the LiveKit server's
+   * own. The transport receives only subscribed tracks, so with
+   * `autoSubscribe: false` it hears a participant only after
+   * `unmuteParticipant()`. Uses `{ autoSubscribe: true, dynacast: false }`
+   * when unset.
+   */
+  roomOptions?: RtcRoomOptions | null;
 }
 
 /**
@@ -321,12 +331,14 @@ export class LiveKitParams extends TransportParams {
   audioInUserTracks: boolean;
   audioOutQueueSizeMs: number;
   videoOutMaxBitrate: number | null;
+  roomOptions: RtcRoomOptions | null;
 
   constructor(options: LiveKitParamsOptions = {}) {
     super(options);
     this.audioInUserTracks = options.audioInUserTracks ?? true;
     this.audioOutQueueSizeMs = options.audioOutQueueSizeMs ?? 1000;
     this.videoOutMaxBitrate = options.videoOutMaxBitrate ?? null;
+    this.roomOptions = options.roomOptions ?? null;
   }
 }
 
@@ -619,7 +631,11 @@ export class LiveKitTransportClient {
 
       try {
         await abortable(
-          this.room.connect(this._url, this._token, { autoSubscribe: true, dynacast: false }),
+          this.room.connect(
+            this._url,
+            this._token,
+            this._params.roomOptions ?? { autoSubscribe: true, dynacast: false },
+          ),
         );
         this._participantId = this.room.localParticipant!.identity;
         logger.info(`Connected to ${this._roomName} as ${this._participantId}`);
@@ -792,23 +808,20 @@ export class LiveKitTransportClient {
    * Send DTMF tone to the room.
    *
    * @param digit The DTMF digit to send (0-9, *, #).
+   * @throws Error if the client is not connected to the room, or `digit` is
+   *   not a valid DTMF digit.
    */
   async sendDtmf(digit: string): Promise<void> {
-    if (!this._connected) return;
+    if (!this._connected) {
+      throw new Error("Cannot send DTMF before connecting to LiveKit");
+    }
 
-    if (!(digit in DTMF_CODE_MAP)) {
-      logger.warning(`Invalid DTMF digit: ${digit}`);
-      return;
+    if (!Object.hasOwn(DTMF_CODE_MAP, digit)) {
+      throw new RangeError(`Invalid DTMF digit: '${digit}'`);
     }
 
     const code = DTMF_CODE_MAP[digit]!;
-
-    try {
-      await abortable(this.room.localParticipant!.publishDtmf(code, digit));
-    } catch (e) {
-      rethrowIfCancelled(e);
-      logger.error(`Error sending DTMF tone ${digit}: ${errorMessage(e)}`);
-    }
+    await abortable(this.room.localParticipant!.publishDtmf(code, digit));
   }
 
   /**
@@ -1077,12 +1090,15 @@ export class LiveKitTransportClient {
       // so two producers never feed `_audioQueue` for the same participant.
       await this._closeAudioStream(participant.identity);
       this._audioTracks.set(participant.identity, track);
-      const audioStream = new LiveKitMediaStream<RtcAudioFrame>(new rtc.AudioStream(track));
-      const task = this._taskManager!.createTask(
-        () => this._processAudioStream(audioStream, participant.identity),
-        `${this}::_process_audio_stream`,
-      );
-      this._audioStreams.set(participant.identity, [audioStream, task ?? null]);
+      // Nothing reads `_audioQueue` without audio input.
+      if (this._params.audioInEnabled) {
+        const audioStream = new LiveKitMediaStream<RtcAudioFrame>(new rtc.AudioStream(track));
+        const task = this._taskManager!.createTask(
+          () => this._processAudioStream(audioStream, participant.identity),
+          `${this}::_process_audio_stream`,
+        );
+        this._audioStreams.set(participant.identity, [audioStream, task ?? null]);
+      }
       await this._callbacks.onAudioTrackSubscribed(participant.identity);
     } else if (track.kind === rtc.TrackKind.KIND_VIDEO) {
       const videoSource = _videoSource(publication);
@@ -1117,11 +1133,24 @@ export class LiveKitTransportClient {
   ): Promise<void> {
     logger.info(`Track unsubscribed: ${publication.sid} from ${participant.identity}`);
     if (track.kind === rtc.TrackKind.KIND_AUDIO) {
+      const current = this._audioTracks.get(participant.identity);
+      if (current !== undefined && current.sid !== track.sid) {
+        // A republished track was subscribed first; its stream stays.
+        logger.debug(`Ignoring unsubscribe of replaced audio track ${track.sid}`);
+        return;
+      }
+      this._audioTracks.delete(participant.identity);
       await this._closeAudioStream(participant.identity);
       await this._callbacks.onAudioTrackUnsubscribed(participant.identity);
     } else if (track.kind === rtc.TrackKind.KIND_VIDEO) {
       const videoSource = _videoSource(publication);
       const key = LiveKitTransportClient.videoKey(participant.identity, videoSource);
+      const current = this._videoTracks.get(key);
+      if (current !== undefined && current.sid !== track.sid) {
+        // A republished track was subscribed first; its stream stays.
+        logger.debug(`Ignoring unsubscribe of replaced video track ${track.sid}`);
+        return;
+      }
       this._videoTracks.delete(key);
       this._videoPublications.delete(key);
       await this._closeVideoStream(participant.identity, videoSource);
@@ -1830,7 +1859,7 @@ export class LiveKitOutputTransport extends BaseOutputTransport {
    *
    * @param frame The transport message frame to send.
    */
-  override async sendMessage(
+  async _sendMessage(
     frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame,
   ): Promise<void> {
     let message = frame.message;
@@ -1850,12 +1879,37 @@ export class LiveKitOutputTransport extends BaseOutputTransport {
   }
 
   /**
+   * Write audio and video frames, transport messages and DTMF to the LiveKit room.
+   *
+   * @param frame The frame to write.
+   * @returns Whether the transport took the frame.
+   */
+  override async writeFrame(frame: Frame): Promise<boolean> {
+    let written = false;
+    if (frame instanceof OutputAudioRawFrame) {
+      written = await this._writeAudioFrame(frame);
+    } else if (frame instanceof OutputImageRawFrame) {
+      written = await this._writeVideoFrame(frame);
+    } else if (
+      frame instanceof OutputTransportMessageFrame ||
+      frame instanceof OutputTransportMessageUrgentFrame
+    ) {
+      await this._sendMessage(frame);
+      written = true;
+    } else if (frame instanceof OutputDTMFFrame || frame instanceof OutputDTMFUrgentFrame) {
+      await this._writeDtmf(frame);
+      written = true;
+    }
+    return written;
+  }
+
+  /**
    * Write an audio frame to the LiveKit room.
    *
    * @param frame The audio frame to write.
    * @returns True if the audio frame was written successfully, False otherwise.
    */
-  override async writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
+  async _writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
     const livekitAudio = this._convertPipecatAudioToLivekit(frame.audio);
     return await this._client.publishAudio(livekitAudio);
   }
@@ -1871,7 +1925,7 @@ export class LiveKitOutputTransport extends BaseOutputTransport {
    * @param frame The video frame to write.
    * @returns True if the video frame was written successfully, False otherwise.
    */
-  override async writeVideoFrame(frame: OutputImageRawFrame): Promise<boolean> {
+  async _writeVideoFrame(frame: OutputImageRawFrame): Promise<boolean> {
     const livekitVideo = this._convertPipecatVideoToLivekit(frame);
     if (livekitVideo === null) return false;
     return await this._client.publishVideo(livekitVideo);
@@ -1885,14 +1939,18 @@ export class LiveKitOutputTransport extends BaseOutputTransport {
   /**
    * Use LiveKit's native publishDtmf method for telephone events.
    *
-   * LiveKit's DTMF API sends a single tone per call, so when `frame.buttons`
-   * contains multiple entries only the first one is sent.
+   * LiveKit's DTMF API sends a single tone per call, so each button is
+   * published in order.
    */
-  protected override async _writeDtmfNative(
-    frame: OutputDTMFFrame | OutputDTMFUrgentFrame,
-  ): Promise<void> {
-    if (!frame.buttons || frame.buttons.length === 0) return;
-    await this._client.sendDtmf(frame.buttons[0]!);
+  async _writeDtmf(frame: OutputDTMFFrame | OutputDTMFUrgentFrame): Promise<void> {
+    try {
+      for (const button of frame.buttons ?? []) {
+        await this._client.sendDtmf(button);
+      }
+    } catch (error) {
+      rethrowIfCancelled(error);
+      await this.pushError(`Error sending DTMF: ${errorMessage(error)}`, { exception: error });
+    }
   }
 
   /** Convert Pipecat audio data to LiveKit audio frame. */
@@ -2326,7 +2384,7 @@ export class LiveKitTransport extends BaseTransport {
   async sendMessage(message: string, participantId: string | null = null): Promise<void> {
     if (this._output) {
       const frame = new LiveKitOutputTransportMessageFrame({ message, participantId });
-      await this._output.sendMessage(frame);
+      await this._output.writeFrame(frame);
     }
   }
 
@@ -2339,7 +2397,7 @@ export class LiveKitTransport extends BaseTransport {
   async sendMessageUrgent(message: string, participantId: string | null = null): Promise<void> {
     if (this._output) {
       const frame = new LiveKitOutputTransportMessageUrgentFrame({ message, participantId });
-      await this._output.sendMessage(frame);
+      await this._output.writeFrame(frame);
     }
   }
 

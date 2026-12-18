@@ -18,6 +18,7 @@ import {
 } from "../../frames/frames.ts";
 import type { Language } from "../../transcriptions/language.ts";
 import { logger } from "../../utils/logger.ts";
+import { countSpokenWords } from "../../utils/text/word_count.ts";
 import type { BackchannelMatcher } from "./backchannel.ts";
 import {
   BaseUserTurnStartStrategy,
@@ -85,6 +86,10 @@ export interface MinWordsUserTurnStartStrategyOptions extends BaseUserTurnStartS
  * This strategy signals the start of a user turn once the user has spoken at
  * least a specified number of words, as determined from transcription frames.
  * Optionally, interim transcriptions can be used for earlier detection.
+ *
+ * A word is a whitespace-separated token. Chinese and Japanese text has no
+ * spaces between words, so each of those characters counts as a word. See
+ * `countSpokenWords` in `utils/text/word_count`.
  */
 export class MinWordsUserTurnStartStrategy extends BaseUserTurnStartStrategy {
   protected _minWords: number;
@@ -106,6 +111,17 @@ export class MinWordsUserTurnStartStrategy extends BaseUserTurnStartStrategy {
     this._keepBotSpeakingOnTurnStart = options.keepBotSpeakingOnTurnStart ?? false;
     this._isBackchannel = options.isBackchannel ?? null;
     this._requireVadWithinSeconds = options.requireVadWithinSeconds ?? null;
+  }
+
+  /**
+   * Whether this strategy needs voice activity detection to work.
+   *
+   * DIVERGENCE: pipedog-only. Upstream's strategy decides from transcripts
+   * alone; `startOnVadWhenBotQuiet` and `requireVadWithinSeconds` decide from
+   * VAD frames, so the strategy needs VAD when either is set.
+   */
+  override get requiresVad(): boolean {
+    return this._startOnVadWhenBotQuiet || this._requireVadWithinSeconds !== null;
   }
 
   /**
@@ -182,9 +198,8 @@ export class MinWordsUserTurnStartStrategy extends BaseUserTurnStartStrategy {
   ): Promise<void> {
     const minWords = this._botSpeaking ? this._minWords : 1;
 
-    // Python's str.split(): split on whitespace runs, ignoring leading/trailing.
     const trimmed = frame.text.trim();
-    const wordCount = trimmed ? trimmed.split(/\s+/).length : 0;
+    const wordCount = countSpokenWords(frame.text);
     const isInterim = frame instanceof InterimTranscriptionFrame;
     const ignored = this._botSpeaking ? this._ignoredOverBot(trimmed, frame.language) : null;
     const shouldTrigger = wordCount >= minWords && ignored === null;

@@ -122,7 +122,7 @@ time), first 80 ms chunk after ~45 ms; loading 0.25 s from the cache.
   budget would overflow it is cut short with a warning (pocket-tts' 50-token chunks with the
   predefined voices stay far below the limit).
 - Audio prompts are read from WAV only (upstream reads any format through soundfile/av) and
-  resampled to 24 kHz with soxr at 16-bit precision (upstream: julius, float).
+  resampled to 24 kHz with core's Sinc resampler at 16-bit precision (upstream: julius, float).
 - `TTSModel.loadModel` has no `config` argument (custom YAML model configs).
 - Generation and Mimi decoding overlap in one async loop (the next flow-LM step runs while the
   current frame decodes) instead of two threads.

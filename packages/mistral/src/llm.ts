@@ -15,12 +15,39 @@ import type { OpenAILLMInvocationParams } from "@pipedog/core/adapters/llm/servi
 import type { FunctionCallFromLLM } from "@pipedog/core/frames/frames";
 import type { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
 import { logger } from "@pipedog/core/utils/logger";
-import { type OpenAIClientOptions, OpenAILLMSettings } from "@pipedog/openai/base_llm";
+import { NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
+import {
+  type OpenAIClientOptions,
+  OpenAILLMSettings,
+  type OpenAILLMSettingsOptions,
+} from "@pipedog/openai/base_llm";
 import { OpenAILLMService, type OpenAILLMServiceOptions } from "@pipedog/openai/llm";
 import { MistralLLMAdapter } from "./mistral_adapter.ts";
 
-/** Settings for MistralLLMService. */
-export class MistralLLMSettings extends OpenAILLMSettings {}
+export interface MistralLLMSettingsOptions extends OpenAILLMSettingsOptions {
+  /**
+   * Key grouping the requests of one conversation, so each turn reuses the
+   * prompt cache the earlier turns filled.
+   */
+  promptCacheKey?: string | null | NotGiven;
+}
+
+/**
+ * Settings for MistralLLMService.
+ *
+ * - `promptCacheKey`: key grouping the requests of one conversation, so each
+ *   turn reuses the prompt cache the earlier turns filled. Mistral bills
+ *   cached prompt tokens at a reduced rate. Use a fresh value per conversation
+ *   and never share one between conversations.
+ */
+export class MistralLLMSettings extends OpenAILLMSettings {
+  promptCacheKey: string | null | NotGiven = NOT_GIVEN;
+
+  constructor(options: MistralLLMSettingsOptions = {}) {
+    super(options);
+    this._assignOptions(options);
+  }
+}
 
 export interface MistralLLMServiceOptions extends OpenAILLMServiceOptions {
   /** The API key for accessing Mistral's API. */
@@ -64,7 +91,10 @@ export class MistralLLMService extends OpenAILLMService {
     const cls = new.target as typeof MistralLLMService;
 
     // 1. Initialize default_settings with hardcoded defaults
-    const defaultSettings = new cls.Settings({ model: "mistral-small-latest" });
+    const defaultSettings = new cls.Settings({
+      model: "mistral-small-latest",
+      promptCacheKey: null,
+    });
 
     // 2. Apply settings delta (canonical API, always wins)
     if (options.settings !== undefined && options.settings !== null) {
@@ -167,9 +197,9 @@ export class MistralLLMService extends OpenAILLMService {
   /**
    * Build parameters for Mistral chat completion request.
    *
-   * Handles Mistral-specific parameter mapping (`random_seed` in place of
-   * `seed`). Message-shape fixups required by Mistral are applied by
-   * `MistralLLMAdapter` upstream.
+   * Handles Mistral's own parameters: `random_seed` in place of `seed`, and
+   * `prompt_cache_key`. Message-shape fixups required by Mistral are applied
+   * by `MistralLLMAdapter` upstream.
    */
   override buildChatCompletionParams(
     paramsFromContext: OpenAILLMInvocationParams,
@@ -187,12 +217,14 @@ export class MistralLLMService extends OpenAILLMService {
       max_tokens: this._settings.maxTokens,
     };
 
-    // Handle Mistral-specific parameter mapping
-    // Mistral uses "random_seed" instead of "seed"
+    // Mistral uses "random_seed" instead of "seed". The OpenAI client has no
+    // such keyword argument, so it travels in extra_body.
     const seed = this._settings.seed;
     if (typeof seed === "number" && Number.isInteger(seed)) {
-      params.random_seed = seed;
+      MistralLLMService._mergeExtraBody(params, { random_seed: seed });
     }
+
+    MistralLLMService._mergeExtraBody(params, { prompt_cache_key: this._settings.promptCacheKey });
 
     // Add any extra parameters
     Object.assign(params, this._settings.extra);

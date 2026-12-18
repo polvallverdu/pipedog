@@ -18,6 +18,7 @@ import { expect, test } from "bun:test";
 import { sleep, waitFor } from "@pipedog/asyncio";
 
 import {
+  AggregatedTextFrame,
   DataFrame,
   type DataFrameOptions,
   ErrorFrame,
@@ -25,12 +26,18 @@ import {
   InterruptionFrame,
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
+  LLMTextFrame,
   TextFrame,
   TTSAudioRawFrame,
   TTSSpeakFrame,
   TTSStoppedFrame,
+  TTSTextFrame,
 } from "../src/frames/frames.ts";
-import { TTSService, type TTSServiceOptions } from "../src/services/tts_service.ts";
+import {
+  TextAggregationMode,
+  TTSService,
+  type TTSServiceOptions,
+} from "../src/services/tts_service.ts";
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
 
 const _FAKE_AUDIO = (() => {
@@ -49,6 +56,7 @@ const _STOP_FRAME_TIMEOUT_S = 0.1;
 
 interface MockTTSServiceOptions extends TTSServiceOptions {
   speakingUtterances?: Set<number> | null;
+  pushTextFrames?: boolean;
 }
 
 /**
@@ -65,10 +73,10 @@ class MockTTSService extends TTSService {
     super({
       pushStartFrame: true,
       pushStopFrames: true,
-      pushTextFrames: false,
       sampleRate: _SAMPLE_RATE,
       stopFrameTimeoutS: _STOP_FRAME_TIMEOUT_S,
       ...options,
+      pushTextFrames: options.pushTextFrames ?? false,
     });
     this._speakingUtterances = options.speakingUtterances ?? new Set();
   }
@@ -87,6 +95,87 @@ class MockTTSService extends TTSService {
         contextId,
       });
     }
+  }
+}
+
+interface MockLateAudioTTSServiceOptions extends TTSServiceOptions {
+  speaks?: boolean;
+}
+
+/**
+ * WebSocket-style service without word timestamps whose audio arrives later.
+ *
+ * The spoken text is queued as soon as runTts returns, ahead of its audio.
+ */
+class MockLateAudioTTSService extends TTSService {
+  _speaks: boolean;
+
+  constructor(options: MockLateAudioTTSServiceOptions = {}) {
+    super({
+      pushStartFrame: true,
+      pushStopFrames: true,
+      sampleRate: _SAMPLE_RATE,
+      stopFrameTimeoutS: _STOP_FRAME_TIMEOUT_S,
+      ...options,
+    });
+    this._speaks = options.speaks ?? true;
+  }
+
+  override canGenerateMetrics(): boolean {
+    return false;
+  }
+
+  async *runTts(_text: string, contextId: string): AsyncGenerator<Frame | null, void> {
+    if (!this._speaks) {
+      return;
+    }
+
+    const _deliverAudio = async () => {
+      await sleep(_STOP_FRAME_TIMEOUT_S / 2);
+      await this.appendToAudioContext(
+        contextId,
+        new TTSAudioRawFrame({
+          audio: _FAKE_AUDIO,
+          sampleRate: _SAMPLE_RATE,
+          numChannels: 1,
+          contextId,
+        }),
+      );
+    };
+
+    this.createTask(_deliverAudio, `late_audio_${contextId}`);
+  }
+}
+
+/**
+ * HTTP-style service whose first audio takes longer than the stop timeout.
+ *
+ * Like a local model synthesizing a long sentence before returning any audio.
+ */
+class MockSlowTTSService extends TTSService {
+  constructor(options: TTSServiceOptions = {}) {
+    super({
+      pushStartFrame: true,
+      pushStopFrames: true,
+      sampleRate: _SAMPLE_RATE,
+      stopFrameTimeoutS: _STOP_FRAME_TIMEOUT_S,
+      ...options,
+      pushTextFrames: options.pushTextFrames ?? false,
+    });
+  }
+
+  override canGenerateMetrics(): boolean {
+    return false;
+  }
+
+  async *runTts(_text: string, contextId: string): AsyncGenerator<Frame | null, void> {
+    await sleep(_STOP_FRAME_TIMEOUT_S * 2.5);
+    yield new TTSAudioRawFrame({
+      audio: _FAKE_AUDIO,
+      sampleRate: _SAMPLE_RATE,
+      numChannels: 1,
+      contextId,
+    });
   }
 }
 
@@ -212,7 +301,6 @@ test("test_audio_resets_the_count", async () => {
   );
 
   expect(tts.isUsable).toBe(true);
-  expect(tts["_consecutiveZeroAudioContexts"]).toBe(1);
   // One per silent context, neither of them reaching the limit.
   expect(_errors(up).length).toBe(2);
 });
@@ -258,20 +346,20 @@ test("test_an_interrupted_context_is_not_counted", async () => {
   const [, up] = await waitFor(() => runTest(tts, { framesToSend: frames }), 5.0);
 
   expect(tts.isUsable).toBe(true);
-  expect(tts["_consecutiveZeroAudioContexts"]).toBe(0);
   expect(_errors(up)).toEqual([]);
 });
 
 test("test_becoming_usable_again_clears_the_count", async () => {
   const tts = new MockTTSService({ maxConsecutiveZeroAudioContexts: 2 });
 
-  await waitFor(() => runTest(tts, { framesToSend: _speak("one") }), 5.0);
-
-  expect(tts["_consecutiveZeroAudioContexts"]).toBe(1);
+  await waitFor(() => runTest(tts, { framesToSend: _speak("one", "two") }), 5.0);
+  expect(tts.isUsable).toBe(false);
 
   await tts.setUsable(true);
 
-  expect(tts["_consecutiveZeroAudioContexts"]).toBe(0);
+  // One silent context is again not enough to reach the limit.
+  await waitFor(() => runTest(tts, { framesToSend: _speak("three") }), 5.0);
+  expect(tts.isUsable).toBe(true);
 });
 
 /**
@@ -300,3 +388,141 @@ test("test_a_silent_context_resumes_frame_processing", async () => {
   expect(_errors(up).length).toBe(1);
   expect(tts.isUsable).toBe(true);
 });
+
+function _contextText(down: readonly Frame[]): string[] {
+  return down
+    .filter((f): f is TTSTextFrame => f instanceof TTSTextFrame && f.appendToContext)
+    .map((f) => f.text);
+}
+
+for (const pushTextFrames of [true, false]) {
+  test(`test_a_silent_context_adds_no_text_to_the_context[${pushTextFrames}]`, async () => {
+    const tts = new MockTTSService({ pushTextFrames });
+
+    const [down] = await waitFor(() => runTest(tts, { framesToSend: _speak("Hello there.") }), 5.0);
+
+    expect(down.some((f) => f instanceof TTSTextFrame)).toBe(false);
+  });
+}
+
+for (const pushTextFrames of [true, false]) {
+  test(`test_a_spoken_context_adds_its_text_to_the_context[${pushTextFrames}]`, async () => {
+    const tts = new MockTTSService({ speakingUtterances: new Set([1]), pushTextFrames });
+
+    const [down] = await waitFor(() => runTest(tts, { framesToSend: _speak("Hello there.") }), 5.0);
+
+    expect(_contextText(down).join("").trim()).toBe("Hello there.");
+  });
+}
+
+test("test_text_queued_before_its_audio_is_pushed_ahead_of_it", async () => {
+  const tts = new MockLateAudioTTSService();
+
+  const [down] = await waitFor(() => runTest(tts, { framesToSend: _speak("Hello there.") }), 5.0);
+
+  expect(_contextText(down)).toEqual(["Hello there."]);
+  const kinds = down
+    .filter((f) => f instanceof TTSTextFrame || f instanceof TTSAudioRawFrame)
+    .map((f) => f.constructor);
+  expect(kinds.indexOf(TTSTextFrame)).toBeGreaterThanOrEqual(0);
+  expect(kinds.indexOf(TTSAudioRawFrame)).toBeGreaterThanOrEqual(0);
+  expect(kinds.indexOf(TTSTextFrame)).toBeLessThan(kinds.indexOf(TTSAudioRawFrame));
+});
+
+test("test_an_unusable_service_adds_no_text_to_the_context", async () => {
+  // The first silent context writes the service off, so the second, which
+  // would have produced audio, is never synthesized.
+  const tts = new MockTTSService({
+    speakingUtterances: new Set([2]),
+    pushTextFrames: true,
+    maxConsecutiveZeroAudioContexts: 1,
+  });
+
+  const [down] = await waitFor(() => runTest(tts, { framesToSend: _speak("one", "two") }), 5.0);
+
+  expect(tts.isUsable).toBe(false);
+
+  expect(down.some((f) => f instanceof TTSTextFrame)).toBe(false);
+});
+
+/** A streamed reply with a code block the TTS leaves out between two sentences. */
+function _codeReply(): Frame[] {
+  return [
+    new LLMFullResponseStartFrame(),
+    new LLMTextFrame({ text: "Here is the code." }),
+    new AggregatedTextFrame({ text: "some code", textType: "code" }),
+    new LLMTextFrame({ text: " Done." }),
+    new LLMFullResponseEndFrame(),
+    new SleepFrame({ sleep: _STOP_FRAME_TIMEOUT_S * 4 }),
+  ];
+}
+
+/** The text reaching the context, spoken and skipped, in order. */
+function _contextEntries(down: readonly Frame[]): string[] {
+  return down
+    .filter(
+      (f): f is AggregatedTextFrame =>
+        (f instanceof AggregatedTextFrame && f.appendToContext && !f.willBeSpoken) ||
+        (f instanceof TTSTextFrame && f.appendToContext),
+    )
+    .map((f) => f.text);
+}
+
+test("test_skipped_text_keeps_its_place_behind_text_awaiting_audio", async () => {
+  const tts = new MockLateAudioTTSService({
+    textAggregationMode: TextAggregationMode.TOKEN,
+    skipTextTypes: ["code"],
+  });
+
+  const [down] = await waitFor(() => runTest(tts, { framesToSend: _codeReply() }), 5.0);
+
+  expect(_contextEntries(down).map((t) => t.trim())).toEqual([
+    "Here is the code.",
+    "some code",
+    "Done.",
+  ]);
+});
+
+test("test_a_silent_streaming_context_keeps_only_its_skipped_text", async () => {
+  const tts = new MockLateAudioTTSService({
+    speaks: false,
+    textAggregationMode: TextAggregationMode.TOKEN,
+    skipTextTypes: ["code"],
+  });
+
+  const [down] = await waitFor(() => runTest(tts, { framesToSend: _codeReply() }), 5.0);
+
+  expect(down.some((f) => f instanceof TTSTextFrame)).toBe(false);
+  expect(_contextEntries(down)).toEqual(["some code"]);
+  // The skipped text still comes out ahead of the context's stop frame.
+  const kinds = down.map((f) => f.constructor);
+  const skippedIndex = down.findIndex((f) => f instanceof AggregatedTextFrame && f.skipTts);
+  expect(skippedIndex).toBeGreaterThanOrEqual(0);
+  expect(kinds.indexOf(TTSStoppedFrame)).toBeGreaterThanOrEqual(0);
+  expect(skippedIndex).toBeLessThan(kinds.indexOf(TTSStoppedFrame));
+});
+
+for (const pushTextFrames of [true, false]) {
+  /** A request still synthesizing keeps its context open past the stop timeout. */
+  test(`test_slow_first_audio_is_not_a_silent_context[${pushTextFrames}]`, async () => {
+    const tts = new MockSlowTTSService({ pushTextFrames });
+
+    const [down, up] = await waitFor(
+      () =>
+        runTest(tts, {
+          framesToSend: [
+            new TTSSpeakFrame({ text: "Hello there." }),
+            new SleepFrame({ sleep: _STOP_FRAME_TIMEOUT_S * 6 }),
+          ],
+        }),
+      5.0,
+    );
+
+    expect(_errors(up)).toEqual([]);
+    expect(_contextText(down).join("").trim()).toBe("Hello there.");
+    const kinds = down
+      .filter((f) => f instanceof TTSAudioRawFrame || f instanceof TTSStoppedFrame)
+      .map((f) => f.constructor);
+    expect(kinds).toEqual([TTSAudioRawFrame, TTSStoppedFrame]);
+  });
+}

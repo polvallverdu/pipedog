@@ -3,7 +3,9 @@
 //
 // Python's `\\d` matches any Unicode decimal digit and int()/float() parse them,
 // so upstream's text transforms speak "٥٠" as "fifty". Expected outputs below
-// were recorded by running upstream pipecat's transforms (Python) on these inputs.
+// were recorded by running upstream pipecat's transforms (Python) on these inputs
+// (re-checked against upstream 595cbf52: dates read the year aloud, thousand-separated
+// numbers expand as words).
 
 import { describe, expect, test } from "bun:test";
 import {
@@ -21,15 +23,15 @@ const UPSTREAM: Record<string, [string, string][]> = {
     ["I have ٥٠ apples", "I have fifty apples"],
     ["Room ४२ and ১২৩৪", "Room forty-two and one thousand, two hundred and thirty-four"],
     ["٣.١٤ is pi", "three point one four is pi"],
-    ["۱۲,۳۴۵ people", "۱ ۲ ۳ ۴ ۵ people"],
+    ["۱۲,۳۴۵ people", "twelve thousand, three hundred and forty-five people"],
     ["mixed 4٥ and 12", "mixed forty-five and twelve"],
     ["year ٢٠٢٦", "year ٢ ٠ ٢ ٦"],
     ["plain 42 stays", "plain forty-two stays"],
   ],
   dates: [
-    ["on ٢٠٢٦-١٠-٢٠ we ship", "on October 20th, two thousand and twenty-six we ship"],
-    ["due ١٢/٣١/٢٠٢٥", "due December 31st, two thousand and twenty-five"],
-    ["on 2026-10-20", "on October 20th, two thousand and twenty-six"],
+    ["on ٢٠٢٦-١٠-٢٠ we ship", "on October 20th, twenty twenty-six we ship"],
+    ["due ١٢/٣١/٢٠٢٥", "due December 31st, twenty twenty-five"],
+    ["on 2026-10-20", "on October 20th, twenty twenty-six"],
     ["bad ٢٠٢٦-١٣-٤٠", "bad ٢٠٢٦-١٣-٤٠"],
   ],
   currency: [
@@ -60,7 +62,7 @@ const transforms: Record<string, (text: string, textType: string) => Promise<str
   numbers: expandNumbers(),
   dates: normalizeDates,
   currency: expandCurrency,
-  percentages: expandPercentages,
+  percentages: expandPercentages(),
   units: expandUnits,
   phone: expandPhoneNumbers,
 };

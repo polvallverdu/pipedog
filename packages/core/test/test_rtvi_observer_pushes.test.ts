@@ -30,7 +30,11 @@ import {
   RTVISendTextFrame,
 } from "../src/processors/frameworks/rtvi/frames.ts";
 import * as RTVI from "../src/processors/frameworks/rtvi/models.ts";
-import { RTVIObserver, RTVIObserverParams } from "../src/processors/frameworks/rtvi/observer.ts";
+import {
+  RTVIObserver,
+  RTVIObserverParams,
+  type RTVIObserverParamsOptions,
+} from "../src/processors/frameworks/rtvi/observer.ts";
 import { BaseOutputTransport } from "../src/transports/base_output.ts";
 import { TransportParams } from "../src/transports/base_transport.ts";
 import { TextType } from "../src/utils/text/base_text_aggregator.ts";
@@ -134,7 +138,7 @@ describe("TestRTVIObserverPushes", () => {
     const frame = new VADUserStartedSpeakingFrame();
 
     await _push(frame);
-    observer._applyConfig(new RTVIConfigureObserverFrame({ vadUserSpeakingEnabled: true }));
+    await _push(new RTVIConfigureObserverFrame({ vadUserSpeakingEnabled: true }));
     await _push(frame, { firstPush: false });
 
     expect(send).not.toHaveBeenCalled();
@@ -146,10 +150,10 @@ describe("TestRTVIObserverPushes", () => {
     const transport = new BaseOutputTransport(new TransportParams());
 
     await _push(frame);
-    expect(observer._queuedAggregatedTextFrames).toEqual([]);
-
     await _push(frame, { firstPush: false, source: transport });
-    expect(observer._queuedAggregatedTextFrames).toEqual([frame]);
+    await _push(new BotStartedSpeakingFrame());
+
+    expect(_sentOutputs()).toEqual(["hello"]);
   });
 
   test("test_text_the_tts_left_out_is_sent_without_waiting_for_the_bot_to_speak", async () => {
@@ -300,7 +304,10 @@ describe("TestRTVIObserverPushes", () => {
   // Skipped: exercises only `RTVIObserverParams.user_transcription_enabled`, deprecated
   // upstream since 1.13.0 and therefore not ported (see observer.ts header).
   test.skip("test_a_transcription_is_only_sent_as_user_input_without_user_transcription", async () => {
-    observer._params.userTranscriptionEnabled = false;
+    // with self.assertWarns(DeprecationWarning): ...
+    ({ observer, send } = mockedObserver(
+      new RTVIObserverParams({ userTranscriptionEnabled: false } as any),
+    ));
     await _push(new TranscriptionFrame({ text: "Hello.", userId: "user", timestamp: "now" }));
 
     expect(_sentMessages().map(typeOf)).toEqual([RTVI.UserInputMessage]);
@@ -328,7 +335,7 @@ describe("TestRTVIObserverPushes", () => {
   });
 
   test("test_user_input_is_kept_from_the_client_when_disabled", async () => {
-    observer._params.userInputEnabled = false;
+    ({ observer, send } = mockedObserver(new RTVIObserverParams({ userInputEnabled: false })));
     await _push(new TranscriptionFrame({ text: "Hello.", userId: "user", timestamp: "now" }));
     await _push(new UserBackchannelFrame({ text: "mhm", userId: "user", timestamp: "now" }));
     await _push(new RTVISendTextFrame({ msgId: "msg-1", text: "Hello." }));
@@ -342,12 +349,55 @@ describe("TestRTVIObserverSegments", () => {
   let send: ReturnType<typeof mock>;
   let transport: BaseOutputTransport;
 
-  beforeEach(() => {
-    ({ observer, send } = mockedObserver(new RTVIObserverParams({ skipTextTypes: ["status"] })));
-    // The bot is speaking, so text is sent right away instead of queued.
-    observer._botIsSpeaking = true;
+  beforeEach(async () => {
     transport = new BaseOutputTransport(new TransportParams());
+    await _useObserver();
   });
+
+  /**
+   * Observe with a new observer, the bot speaking so text is sent right away.
+   *
+   * @param options.clientVersion The protocol version of the connected client,
+   *   or null for no client.
+   * @param options.params The observer's params, on top of skipping status text.
+   */
+  async function _useObserver({
+    clientVersion = null,
+    ...params
+  }: { clientVersion?: number[] | null } & RTVIObserverParamsOptions = {}): Promise<void> {
+    let rtvi: any = null;
+    if (clientVersion) {
+      rtvi = { clientVersion, clientReady: true };
+    }
+    params.skipTextTypes ??= ["status"];
+    observer = new RTVIObserver(rtvi, { params: new RTVIObserverParams(params) });
+    send = mock(async (_m: SentMessage, _excludeNone?: boolean) => {});
+    observer.sendRtviMessage = send;
+    await _push(new BotStartedSpeakingFrame());
+    send.mockClear();
+  }
+
+  /**
+   * Check a word of `segment` is sent: the segment isn't skipped anymore.
+   *
+   * The word skips text-to-speech, so it is sent whether or not the bot is speaking.
+   */
+  async function _assertForgotten(segment: AggregatedTextFrame): Promise<void> {
+    send.mockClear();
+    const word = _word("late", segment);
+    word.skipTts = true;
+    await _push(word);
+    expect(_sentTexts()).toContain("late");
+  }
+
+  /** Check a word of `segment` is not sent: the segment is still skipped. */
+  async function _assertRemembered(segment: AggregatedTextFrame): Promise<void> {
+    send.mockClear();
+    const word = _word("late", segment);
+    word.skipTts = true;
+    await _push(word);
+    expect(_sentTexts()).not.toContain("late");
+  }
 
   async function _push(frame: Frame): Promise<void> {
     await observer.onPushFrame(
@@ -459,6 +509,35 @@ describe("TestRTVIObserverSegments", () => {
     ).toEqual([["laugh", TextType.EXPRESSION_SOUND, "completed", laugh.id, null]]);
   });
 
+  test("test_progress_uses_the_text_a_progress_aware_transform_returns", async () => {
+    const stripLaughs = async (
+      text: string,
+      _textType: string,
+      accumulatedText: string | null = null,
+      remainingText: string | null = null,
+    ) => {
+      const strip = (t: string | null) => (t === null ? null : t.replaceAll("[laughs]", "").trim());
+      return new RTVI.BotOutputTransformResult({
+        text: strip(text)!,
+        accumulatedText: strip(accumulatedText),
+        remainingText: strip(remainingText),
+      });
+    };
+
+    observer.addBotOutputTransformer(stripLaughs);
+    const segment = _segment("[laughs] Sure.", TextType.SENTENCE);
+    await _push(segment);
+    await _push(_progress(segment, "[laughs]", " Sure."));
+    await _push(_progress(segment, "[laughs] Sure.", ""));
+
+    expect(_sentOutputs().map((d) => [d.spokenStatus, d.text])).toEqual([
+      ["new", "Sure."],
+      ["in-progress", "Sure."],
+      ["completed", "Sure."],
+    ]);
+    expect(JSON.stringify(_sentMessages().map((m) => m.modelDump()))).not.toContain("[laughs]");
+  });
+
   test("test_text_with_no_words_to_show_is_not_sent", async () => {
     // A unit that is only tags, announced and then spoken.
     const segment = _segment("", TextType.SENTENCE);
@@ -512,7 +591,7 @@ describe("TestRTVIObserverSegments", () => {
     await _push(status);
     await _push(_progress(status, "One moment, please.", ""));
 
-    expect(observer._skippedSegmentIds).toEqual(new Set());
+    await _assertForgotten(status);
   });
 
   test("test_a_skipped_segment_cut_off_is_forgotten_when_the_bot_stops", async () => {
@@ -524,18 +603,18 @@ describe("TestRTVIObserverSegments", () => {
     await _push(new BotStoppedSpeakingFrame());
 
     expect(_sentTexts()).not.toContain("One");
-    expect(observer._skippedSegmentIds).toEqual(new Set());
+    await _assertForgotten(status);
   });
 
   test("test_a_skipped_segment_cut_off_in_a_pause_is_forgotten_when_the_bot_speaks", async () => {
     const status = _segment("One moment, please.", "status");
     await _push(status);
     await _push(new BotStoppedSpeakingFrame());
-    expect(observer._skippedSegmentIds).toEqual(new Set([status.id]));
+    await _assertRemembered(status);
 
     await _push(new InterruptionFrame());
     await _push(new BotStartedSpeakingFrame());
-    expect(observer._skippedSegmentIds).toEqual(new Set());
+    await _assertForgotten(status);
   });
 
   test("test_a_skipped_segment_spoken_in_one_piece_is_forgotten", async () => {
@@ -544,12 +623,8 @@ describe("TestRTVIObserverSegments", () => {
     await _push(new TTSTextFrame({ text: status.text, textType: "status", segmentId: status.id }));
 
     expect(send).not.toHaveBeenCalled();
-    expect(observer._skippedSegmentIds).toEqual(new Set());
+    await _assertForgotten(status);
   });
-
-  function _connectClient(version: number[]): void {
-    observer._rtvi = { clientVersion: version };
-  }
 
   test("test_a_backchannel_is_sent_as_output_and_tts_text", async () => {
     const backchannel = _segment("Mm-hmm, go on.", TextType.BACKCHANNEL);
@@ -595,7 +670,7 @@ describe("TestRTVIObserverSegments", () => {
       [1, 4, 0],
     ]) {
       // subTest(version=version)
-      _connectClient(version);
+      await _useObserver({ clientVersion: version });
       const backchannel = _segment("Mm-hmm, go on.", TextType.BACKCHANNEL);
       await _push(backchannel);
       await _push(_word("Mm-hmm,", backchannel));
@@ -603,12 +678,12 @@ describe("TestRTVIObserverSegments", () => {
       await _push(_progress(backchannel, "Mm-hmm, go on.", ""));
 
       expect(send).not.toHaveBeenCalled();
-      expect(observer._skippedSegmentIds).toEqual(new Set());
+      await _assertForgotten(backchannel);
     }
   });
 
   test("test_a_backchannel_spoken_in_one_piece_is_kept_from_older_clients", async () => {
-    _connectClient([2, 1, 0]);
+    await _useObserver({ clientVersion: [2, 1, 0] });
     const backchannel = _segment("Mm-hmm.", TextType.BACKCHANNEL);
     const spoken = new TTSTextFrame({
       text: backchannel.text,
@@ -620,13 +695,12 @@ describe("TestRTVIObserverSegments", () => {
     await _push(spoken);
 
     expect(send).not.toHaveBeenCalled();
-    expect(observer._skippedSegmentIds).toEqual(new Set());
+    await _assertForgotten(backchannel);
   });
 
   test("test_an_expression_sound_is_sent_as_output_alone", async () => {
     // Not as TTS text, which a client takes for words the bot spoke.
-    _connectClient([2, 3, 0]);
-    observer._params.ttsRawTextEnabled = true;
+    await _useObserver({ clientVersion: [2, 3, 0], ttsRawTextEnabled: true });
     for (const [text, textType] of [
       ["laugh", TextType.EXPRESSION_SOUND],
       ["400", TextType.EXPRESSION_PAUSE],
@@ -648,7 +722,7 @@ describe("TestRTVIObserverSegments", () => {
       [1, 4, 0],
     ]) {
       // subTest(version=version)
-      _connectClient(version);
+      await _useObserver({ clientVersion: version });
       for (const textType of [TextType.EXPRESSION_SOUND, TextType.EXPRESSION_PAUSE]) {
         const sound = new TTSTextFrame({ text: "laugh", textType, contextId: "turn" });
         sound.willBeSpoken = true;
@@ -660,7 +734,7 @@ describe("TestRTVIObserverSegments", () => {
   });
 
   test("test_a_segment_after_a_backchannel_is_sent_to_older_clients", async () => {
-    _connectClient([2, 1, 0]);
+    await _useObserver({ clientVersion: [2, 1, 0] });
     const backchannel = _segment("Mm-hmm.", TextType.BACKCHANNEL);
     const sentence = _segment("That sounds fun.", TextType.SENTENCE);
     await _push(backchannel);
@@ -672,7 +746,7 @@ describe("TestRTVIObserverSegments", () => {
   });
 
   test("test_a_backchannel_is_kept_from_the_client_when_skipped", async () => {
-    observer._params.skipTextTypes = ["status", TextType.BACKCHANNEL];
+    await _useObserver({ skipTextTypes: ["status", TextType.BACKCHANNEL] });
     const backchannel = _segment("Mm-hmm.", TextType.BACKCHANNEL);
     await _push(backchannel);
     await _push(_word("Mm-hmm.", backchannel));

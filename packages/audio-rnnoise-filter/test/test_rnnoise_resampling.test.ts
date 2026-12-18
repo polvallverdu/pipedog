@@ -5,9 +5,23 @@
 // Ported from pipecat: tests/test_rnnoise_resampling.py
 
 import { describe, expect, test } from "bun:test";
+import { SincStreamAudioResampler } from "@pipedog/core/audio/resamplers/sinc_stream_resampler";
 import { FilterEnableFrame } from "@pipedog/core/frames/frames";
 import { RNNoiseFilter, type RNNoiseLike } from "../src/index.ts";
 import { bytesOf, concat, int16Of, linspace } from "./helpers.ts";
+
+test("test_rnnoise_resamples_with_the_stream_resampler", async () => {
+  const mockRnnoise: RNNoiseLike = { *denoiseChunk() {} };
+  const rnnoiseFilter = new RNNoiseFilter({ rnnoise: () => mockRnnoise });
+  await rnnoiseFilter.start(16000);
+
+  const f = rnnoiseFilter as any;
+  expect(f._resamplerIn).toBeInstanceOf(SincStreamAudioResampler);
+  expect(f._resamplerOut).toBeInstanceOf(SincStreamAudioResampler);
+});
+
+// Deprecated upstream API (`RNNoiseFilter(resampler_quality=...)`) is not ported.
+test.skip("test_rnnoise_resampler_quality_is_deprecated", () => {});
 
 describe("TestRNNoiseResampling", () => {
   test("test_rnnoise_resampling_16k_to_48k_and_back", async () => {

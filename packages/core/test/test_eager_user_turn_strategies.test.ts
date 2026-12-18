@@ -390,6 +390,24 @@ describe("TestUnresolvedSpeculation", () => {
     await strategy.handleUserTurnStopped();
     expect(withdrawals.length).toBe(1);
   });
+
+  test("test_cleanup_stops_the_speculation_timer", async () => {
+    const withdrawals: unknown[] = [];
+    const taskManager = new TaskManager();
+
+    const strategy = new EagerUserTurnStopStrategy({ speculationTimeout: 0.1 });
+    await strategy.setup(frameProcessorSetup(taskManager));
+    strategy.addEventHandler("on_user_turn_speculation_cancelled", (s) => {
+      withdrawals.push(s);
+    });
+
+    await strategy.processFrame(eager("book a flight"));
+    await strategy.cleanup();
+
+    expect(taskManager.currentTasks()).toEqual([]);
+    await sleep(0.2);
+    expect(withdrawals).toEqual([]);
+  });
 });
 
 describe("TestTurnCommittedWithoutATranscript", () => {
@@ -438,6 +456,42 @@ describe("TestTurnCommittedWithoutATranscript", () => {
 describe("TestDeferredEagerStrategy", () => {
   // Skipped: exercises the deprecated `deferred()` wrapper, which is not ported.
   test.skip("test_deferring_carries_the_speculation_to_the_subscriber", () => {});
+});
+
+describe("TestSpeculationAfterACommittedTranscript", () => {
+  test("test_an_unwritten_transcript_goes_ahead_of_the_prediction", async () => {
+    // A transcript committed earlier in the turn, while the user is still
+    // speaking, isn't in the context yet, so the speculated turn carries it.
+    const context = new LLMContext();
+
+    const [down] = await runTest(aggregator(context), {
+      framesToSend: [
+        new ProposedUserStartedSpeakingFrame(),
+        new SleepFrame(),
+        final("I want to go to Paris"),
+        new SleepFrame(),
+        eager("next Tuesday"),
+        new SleepFrame(),
+        final("next Tuesday"),
+        new SleepFrame(),
+        new ProposedUserStoppedSpeakingFrame(),
+        new SleepFrame({ sleep: 1.0 }),
+      ],
+    });
+
+    const contexts = ofType(down, LLMContextFrame);
+    expect(contexts.map((c) => c.speculation)).toEqual([true]);
+    expect(contexts[0]!.context.messages.at(-1)).toEqual({
+      role: "user",
+      content: "I want to go to Paris next Tuesday",
+    });
+    // The prediction is checked against what was committed after it, so the
+    // turn confirms it.
+    expect(down.some((f) => f instanceof UserTurnResponseCancelFrame)).toBe(false);
+    expect(context.messages).toEqual([
+      { role: "user", content: "I want to go to Paris next Tuesday" },
+    ]);
+  });
 });
 
 describe("TestExactMatchPolicy", () => {

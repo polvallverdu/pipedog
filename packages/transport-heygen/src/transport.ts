@@ -34,7 +34,7 @@ import {
   type Frame,
   InputAudioRawFrame,
   InterruptionFrame,
-  type OutputAudioRawFrame,
+  OutputAudioRawFrame,
   type StartFrame,
   UserStartedSpeakingFrame,
   UserStoppedSpeakingFrame,
@@ -264,6 +264,7 @@ export class HeyGenOutputTransport extends BaseOutputTransport {
         this._eventId = String(frame.id);
       } else if (frame instanceof BotStoppedSpeakingFrame) {
         if (this._eventId !== null) {
+          await this.#sendResamplerTail(this._eventId);
           await this._client.agentSpeakEnd(this._eventId);
           this._eventId = null;
         }
@@ -289,15 +290,26 @@ export class HeyGenOutputTransport extends BaseOutputTransport {
       if (this._eventId !== null) {
         await this._client.interrupt(this._eventId);
       }
-      await this.pushFrame(frame, direction);
-    }
-    if (frame instanceof UserStartedSpeakingFrame) {
+      await this._resampler.reset();
+    } else if (frame instanceof UserStartedSpeakingFrame) {
       await this._client.startAgentListening();
-      await this.pushFrame(frame, direction);
     } else if (frame instanceof UserStoppedSpeakingFrame) {
       await this._client.stopAgentListening();
-      await this.pushFrame(frame, direction);
     }
+  }
+
+  /**
+   * Write audio frames to HeyGen.
+   *
+   * @param frame The frame to write.
+   * @returns Whether the transport took the frame.
+   */
+  override async writeFrame(frame: Frame): Promise<boolean> {
+    let written = false;
+    if (frame instanceof OutputAudioRawFrame) {
+      written = await this.#writeAudioFrame(frame);
+    }
+    return written;
   }
 
   /**
@@ -307,7 +319,7 @@ export class HeyGenOutputTransport extends BaseOutputTransport {
    *
    * @param frame The audio frame to write.
    */
-  override async writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
+  async #writeAudioFrame(frame: OutputAudioRawFrame): Promise<boolean> {
     let audio = frame.audio;
     if (frame.sampleRate !== HEY_GEN_SAMPLE_RATE) {
       audio = await this._resampler.resample(audio, frame.sampleRate, HEY_GEN_SAMPLE_RATE);
@@ -320,6 +332,14 @@ export class HeyGenOutputTransport extends BaseOutputTransport {
     }
     await this._client.agentSpeak(audio, this._eventId);
     return true;
+  }
+
+  /** Send the audio the resampler still holds, so the bot's speech ends whole. */
+  async #sendResamplerTail(eventId: string): Promise<void> {
+    const tail = await this._resampler.flush();
+    if (tail.length > 0) {
+      await this._client.agentSpeak(tail, eventId);
+    }
   }
 }
 

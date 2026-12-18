@@ -69,6 +69,8 @@ describe("TestPlan", () => {
 
 describe("TestDigest", () => {
   skipped("test_render_sections", DIGEST);
+  skipped("test_render_issue_lists_only_high_priority_titles", DIGEST);
+  skipped("test_highlights_of_a_rendered_digest", DIGEST);
   skipped("test_cli_writes_file", DIGEST);
 });
 
@@ -77,7 +79,7 @@ describe("TestProbe", () => {
   skipped("test_research_only_types_exit_3", PROBE);
   skipped("test_unknown_provider_catalogue_exit_3", PROBE);
   skipped("test_merge_probe_results_medians", PROBE);
-  skipped("test_setting_values_parse_json_and_scalars", PROBE);
+  skipped("test_setting_values_parse_json_and_scalars", PROBE, INVENTORY);
   skipped("test_too_many_models_rejected", PROBE);
   skipped("test_settings_reach_services_that_forward_kwargs", PROBE, INVENTORY);
 });
@@ -90,8 +92,11 @@ describe("TestPublish", () => {
   skipped("test_renames_only_fragments_the_pr_adds", PUBLISH);
   skipped("test_sweep_leaves_correct_and_non_bot_prs_alone", PUBLISH);
   skipped("test_second_pass_is_a_no_op", PUBLISH);
+  skipped("test_push_reports_retries_until_the_push_lands", PUBLISH);
+  skipped("test_push_reports_gives_up_after_push_attempts", PUBLISH);
   skipped("test_ensure_digest_keeps_the_rendered_digest", PUBLISH);
   skipped("test_ensure_digest_renders_plain_when_missing", PUBLISH, DIGEST);
+  skipped("test_issue_body_keeps_the_digest_highlights_and_links_it", PUBLISH, DIGEST);
   skipped("test_worth_an_issue", PUBLISH);
   skipped("test_missing_branch_is_skipped", PUBLISH);
 });

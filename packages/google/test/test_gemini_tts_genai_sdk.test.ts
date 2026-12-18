@@ -93,7 +93,7 @@ describe("GeminiTTSService (Gemini API backend) over @google/genai", () => {
     expect(server.requests).toHaveLength(1);
     const req = server.requests[0]!;
     expect(req.method).toBe("POST");
-    expect(req.path).toBe("/v1beta/models/gemini-3.1-flash-tts-preview:streamGenerateContent");
+    expect(req.path).toBe("/v1beta/models/gemini-3.8-flash-lite-tts:streamGenerateContent");
     expect(req.query).toEqual({ alt: "sse" });
     expect(req.headers["x-goog-api-key"]).toBe("test-key");
     expect(req.body).toEqual({

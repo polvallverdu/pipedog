@@ -41,7 +41,7 @@ import { Language, resolveLanguage } from "@pipedog/core/transcriptions/language
 import { base64ToBytes } from "@pipedog/core/utils/base64";
 import { ErrorCategory } from "@pipedog/core/utils/errors";
 import { logger } from "@pipedog/core/utils/logger";
-import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
+import { pyJsonDumps, pyJsonLoads, pyNumberRepr } from "@pipedog/core/utils/py_json";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
 import { isGiven } from "@pipedog/core/utils/types";
 
@@ -51,8 +51,19 @@ function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-// Audrey, a voice from AssemblyAI's public voice library.
-export const _DEFAULT_VOICE_ID = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3";
+// Montgomery, a voice from AssemblyAI's public voice library. Spoken when no
+// voice is set and the language is English or not set; in another language the
+// server picks that language's default voice.
+export const _DEFAULT_VOICE_ID = "aai-montgomery";
+
+// Languages written without spaces between words. Their WordBoundaries list a
+// unit per Han or kana character, so word frames carry the text's own spacing.
+const _UNSPACED_LANGUAGES: ReadonlySet<string> = new Set(["japanese", "chinese", "cantonese"]);
+
+// Added to a 3014 voice_not_paired refusal when no model was named.
+const _NOT_PAIRED_HINT =
+  "No model was set, so the session ran the server's default model; for a " +
+  'custom voice ready only on assemblyai-tts-1, set model="assemblyai-tts-1"';
 
 // Longest text one Generate message accepts, when Begin doesn't report a limit.
 const _MAX_GENERATE_CHARS = 2000;
@@ -81,7 +92,12 @@ const _ROUTINE_ERROR_TYPES: ReadonlySet<string> = new Set([
  * Convert a Language enum to an AssemblyAI Streaming TTS language.
  *
  * The TTS API takes the full English name of the language (`"spanish"`),
- * unlike the STT APIs, which take short codes.
+ * unlike the STT APIs, which take short codes. `assemblyai-tts-1` speaks
+ * the first six languages below, and `assemblyai-tts-1-1` all 25.
+ *
+ * Hong Kong Chinese (`zh-HK`) is read as Cantonese, which the API names
+ * apart from Mandarin (`"chinese"`). The API's Norwegian is Bokmål, the
+ * closest it has to Nynorsk as well.
  *
  * @param language The Language enum value to convert.
  * @returns The corresponding AssemblyAI TTS language name.
@@ -94,6 +110,29 @@ export function languageToAssemblyaiTtsLanguage(language: Language): string | nu
     [Language.FR]: "french",
     [Language.IT]: "italian",
     [Language.PT]: "portuguese",
+    [Language.AF]: "afrikaans",
+    [Language.AR]: "arabic",
+    [Language.CA]: "catalan",
+    [Language.CMN]: "chinese",
+    [Language.DA]: "danish",
+    [Language.FI]: "finnish",
+    [Language.HE]: "hebrew",
+    [Language.HI]: "hindi",
+    [Language.JA]: "japanese",
+    [Language.KO]: "korean",
+    [Language.NB]: "norwegian",
+    [Language.NL]: "dutch",
+    [Language.NN]: "norwegian",
+    [Language.NO]: "norwegian",
+    [Language.RO]: "romanian",
+    [Language.RU]: "russian",
+    [Language.SV]: "swedish",
+    [Language.TR]: "turkish",
+    [Language.UR]: "urdu",
+    [Language.VI]: "vietnamese",
+    [Language.YUE]: "cantonese",
+    [Language.ZH]: "chinese",
+    [Language.ZH_HK]: "cantonese",
   };
 
   return resolveLanguage(language, LANGUAGE_MAP, true);
@@ -106,11 +145,20 @@ export interface AssemblyAITTSSettingsOptions extends TTSSettingsOptions {}
  *
  * `voice` is the API's `voice_id`: any voice by its ID, an AssemblyAI
  * voice by its library slug, such as `aai-jane`, or a cloned voice by the
- * slug the AssemblyAI dashboard shows. It defaults to Audrey
- * (`_DEFAULT_VOICE_ID`); `null` leaves the voice to the server.
- * `language` is the language the session speaks, and `model` names the
- * model, such as `assemblyai-tts-1`. Unset, the session speaks the voice's
- * own language and runs on that language's default model.
+ * slug the AssemblyAI dashboard shows. Unset, the voice is Montgomery
+ * (`_DEFAULT_VOICE_ID`) when `language` is English or unset, and
+ * otherwise the server's default voice for that language.
+ *
+ * `language` is the language the session speaks. Set it to the language of
+ * the text, as the server doesn't detect it; unset, the session speaks the
+ * voice's own language.
+ *
+ * `model` names the model: `assemblyai-tts-1-1`, which speaks 25
+ * languages, or `assemblyai-tts-1`, which speaks English, Spanish, German,
+ * French, Italian and Portuguese. Unset, the session runs on the server's
+ * default model, `assemblyai-tts-1-1`. A custom voice works only on a model
+ * it is ready on, so one ready only on `assemblyai-tts-1` needs that model
+ * named.
  */
 export class AssemblyAITTSSettings extends TTSSettings {
   constructor(options: AssemblyAITTSSettingsOptions = {}) {
@@ -162,7 +210,9 @@ export interface AssemblyAITTSServiceOptions extends WebsocketTTSServiceOptions 
  * `Generate` followed by a `Flush`). With `TextAggregationMode.TOKEN`
  * the turn's text streams as it is generated and is flushed when the turn
  * ends. Interruptions send `Cancel`, which keeps the session open, and
- * per-word timings drive word-level `TTSTextFrame` output.
+ * per-word timings drive word-level `TTSTextFrame` output. In Japanese,
+ * Chinese and Cantonese the timings are per character, and the word frames
+ * keep the text's own spacing.
  *
  * The session is configured at connect time, so changing the voice,
  * language or model reconnects. A session lasts at most an hour; the service
@@ -170,13 +220,19 @@ export interface AssemblyAITTSServiceOptions extends WebsocketTTSServiceOptions 
  *
  * @example
  * ```ts
- * // Speaks in Audrey, the default voice.
+ * // Speaks in Montgomery, the default voice.
  * const tts = new AssemblyAITTSService({ apiKey: process.env.ASSEMBLYAI_API_KEY! });
  *
  * // Another voice, by its ID: Keegan.
  * const tts2 = new AssemblyAITTSService({
  *   apiKey: process.env.ASSEMBLYAI_API_KEY!,
  *   settings: new AssemblyAITTSService.Settings({ voice: "987db62e-a2c2-569a-9c4d-82460cdea1bd" }),
+ * });
+ *
+ * // Japanese, in the server's default Japanese voice.
+ * const tts3 = new AssemblyAITTSService({
+ *   apiKey: process.env.ASSEMBLYAI_API_KEY!,
+ *   settings: new AssemblyAITTSService.Settings({ language: Language.JA }),
  * });
  * ```
  */
@@ -197,13 +253,15 @@ export class AssemblyAITTSService extends WebsocketTTSService {
   protected _renewAt: number | null = null;
   protected _maxGenerateChars: number = _MAX_GENERATE_CHARS;
   protected _wordBoundaries = false;
+  protected _sessionLanguage: string | null = null;
   // The wait an Error asked for before the next connection attempt.
   protected _reconnectDelay = 0.0;
 
-  // The server numbers requests from 0 per session, and each Flush and
-  // Cancel takes the next number. This is the number of the request text
-  // is being written to now.
+  // The current request ID starts at 0. IDs after Cancel are provisional
+  // until Audio or FlushDone establishes the server's next ID.
   protected _nextFlushId = 0;
+  protected _cancelsPending = 0;
+  protected _rebaseFlushId = false;
   // Flush ID -> context, for requests whose FlushDone is still due.
   protected _requests: Map<number, string> = new Map();
   protected _contexts: Map<string, _ContextState> = new Map();
@@ -228,7 +286,7 @@ export class AssemblyAITTSService extends WebsocketTTSService {
   constructor(options: AssemblyAITTSServiceOptions) {
     const defaultSettings = new (new.target as typeof AssemblyAITTSService).Settings({
       model: null,
-      voice: _DEFAULT_VOICE_ID,
+      voice: null,
       language: null,
     });
     if (options.settings !== undefined && options.settings !== null) {
@@ -307,11 +365,17 @@ export class AssemblyAITTSService extends WebsocketTTSService {
       word_boundaries: "true",
     };
     // Unset values are left to the server's defaults.
-    if (isGiven(settings.voice) && settings.voice) {
-      params.voice_id = settings.voice;
+    const language =
+      isGiven(settings.language) && settings.language !== null ? String(settings.language) : null;
+    let voice: string | null = isGiven(settings.voice) ? settings.voice : null;
+    if (!voice && (language === null || language === "english")) {
+      voice = _DEFAULT_VOICE_ID;
     }
-    if (isGiven(settings.language) && settings.language) {
-      params.language = String(settings.language);
+    if (voice) {
+      params.voice_id = voice;
+    }
+    if (language) {
+      params.language = language;
     }
     if (isGiven(settings.model) && settings.model) {
       params.model_id = settings.model;
@@ -435,12 +499,15 @@ export class AssemblyAITTSService extends WebsocketTTSService {
   /** Forget per-session state, which a new session doesn't carry over. */
   protected _resetSessionState(): void {
     this._nextFlushId = 0;
+    this._cancelsPending = 0;
+    this._rebaseFlushId = false;
     this._requests.clear();
     this._wordContexts.clear();
     this._sessionId = null;
     this._renewAt = null;
     this._maxGenerateChars = _MAX_GENERATE_CHARS;
     this._wordBoundaries = false;
+    this._sessionLanguage = null;
   }
 
   /** Forget the bookkeeping of the contexts a replaced connection closes. */
@@ -511,7 +578,10 @@ export class AssemblyAITTSService extends WebsocketTTSService {
     await sleep(this._wordBoundariesGraceS);
     const state = this._contexts.get(contextId);
     if (state) {
-      const awaiting = `{${[...state.awaitingWords].map(([k, v]) => `${k}: ${v}`).join(", ")}}`;
+      // Python's dict repr; the offsets are floats (`0.0`).
+      const awaiting = `{${[...state.awaitingWords]
+        .map(([k, v]) => `${k}: ${Number.isInteger(v) ? v.toFixed(1) : pyNumberRepr(v)}`)
+        .join(", ")}}`;
       logger.debug(`${this}: no WordBoundaries for flushes ${awaiting}`);
       state.graceTask = null;
       await this._closeContext(contextId);
@@ -579,10 +649,11 @@ export class AssemblyAITTSService extends WebsocketTTSService {
   override async onAudioContextInterrupted(contextId: string): Promise<void> {
     await this.stopAllMetrics();
     if (this._requests.size > 0) {
-      // Audio still in transit for these requests is dropped by flush_id.
+      // Audio still in transit for these requests is dropped until Cancelled.
       this._requests.clear();
       if (this._websocket && this._websocket.state === State.OPEN) {
         this._nextFlushId += 1;
+        this._cancelsPending += 1;
         try {
           await this._send({ type: "Cancel" });
         } catch (e) {
@@ -632,6 +703,9 @@ export class AssemblyAITTSService extends WebsocketTTSService {
       }
 
       const msgType = msg.type;
+      if ((msgType === "Audio" || msgType === "FlushDone") && !this._followServerFlushId(msg)) {
+        continue;
+      }
       if (msgType === "Audio") {
         await this._handleAudio(msg);
       } else if (msgType === "FlushDone") {
@@ -640,6 +714,11 @@ export class AssemblyAITTSService extends WebsocketTTSService {
         await this._handleWordBoundaries(msg);
       } else if (msgType === "Begin") {
         this._handleBegin(msg);
+      } else if (msgType === "Cancelled") {
+        if (this._cancelsPending) {
+          this._cancelsPending -= 1;
+          this._rebaseFlushId = true;
+        }
       } else if (msgType === "Error") {
         await this._handleError(msg);
       } else {
@@ -647,6 +726,29 @@ export class AssemblyAITTSService extends WebsocketTTSService {
         logger.trace(`${this}: unhandled message: ${pyJsonDumps(msg)}`);
       }
     }
+  }
+
+  /**
+   * Whether an Audio or FlushDone is for a request still due.
+   *
+   * Frames before the last Cancelled are for cancelled requests. Cancelled
+   * carries no ID, so each one is paired with its Cancel by order. Cancel
+   * may skip IDs, so the first frame after it gives the ID of the oldest
+   * request sent since, and the provisional IDs shift to match.
+   */
+  protected _followServerFlushId(msg: Dict): boolean {
+    if (this._cancelsPending) {
+      return false;
+    }
+    if (this._rebaseFlushId && this._requests.size > 0) {
+      const shift = msg.flush_id - Math.min(...this._requests.keys());
+      this._requests = new Map(
+        [...this._requests].map(([flushId, owner]) => [flushId + shift, owner]),
+      );
+      this._nextFlushId += shift;
+      this._rebaseFlushId = false;
+    }
+    return true;
   }
 
   protected _handleBegin(msg: Dict): void {
@@ -660,6 +762,7 @@ export class AssemblyAITTSService extends WebsocketTTSService {
     }
     this._maxGenerateChars = limits.max_generate_text_length || _MAX_GENERATE_CHARS;
     this._wordBoundaries = configuration.word_boundaries === true;
+    this._sessionLanguage = configuration.language ?? null;
     logger.debug(`${this}: session ${this._sessionId} started: ${pyJsonDumps(configuration)}`);
   }
 
@@ -713,9 +816,25 @@ export class AssemblyAITTSService extends WebsocketTTSService {
       (offsetMs + word.start) / 1000.0,
     ]);
     if (wordTimes.length > 0) {
-      await this.addWordTimestamps(wordTimes, contextId);
+      await this.addWordTimestamps(wordTimes, contextId, {
+        includesInterFrameSpaces: this._isUnspacedLanguage() ? true : null,
+      });
     }
     await this._maybeCloseContext(contextId);
+  }
+
+  /**
+   * Whether the session speaks a language written without spaces.
+   *
+   * The session's language is the one Begin reports, which is the voice's
+   * own when no language is set.
+   */
+  protected _isUnspacedLanguage(): boolean {
+    let language: string | null = this._sessionLanguage;
+    if (!language && isGiven(this._settings.language)) {
+      language = this._settings.language ? String(this._settings.language) : null;
+    }
+    return language !== null && _UNSPACED_LANGUAGES.has(language);
   }
 
   /**
@@ -730,8 +849,14 @@ export class AssemblyAITTSService extends WebsocketTTSService {
   protected async _handleError(msg: Dict): Promise<void> {
     const code = msg.error_code;
     const errorType = msg.error_type;
-    const label = errorType ? `${code} ${errorType}` : `${code}`;
-    const text = `AssemblyAI TTS error ${label}: ${msg.error ?? ""}`;
+    // Python formats a missing code, and a null error, as `None`.
+    const codeStr = code === undefined || code === null ? "None" : `${code}`;
+    const label = errorType ? `${codeStr} ${errorType}` : codeStr;
+    const error = msg.error === undefined ? "" : msg.error === null ? "None" : msg.error;
+    let text = `AssemblyAI TTS error ${label}: ${error}`;
+    if (code === 3014 && !(isGiven(this._settings.model) && this._settings.model)) {
+      text = `${text} (${_NOT_PAIRED_HINT})`;
+    }
 
     let category: ErrorCategory;
     if (msg.retryable) {
@@ -780,6 +905,12 @@ export class AssemblyAITTSService extends WebsocketTTSService {
         await this._connect();
       } else {
         await this._renewSessionIfExpiring();
+      }
+
+      const owner = this._requests.get(this._nextFlushId);
+      if (owner && owner !== contextId) {
+        // A separate utterance must not take over unflushed token text.
+        await this._sendFlush();
       }
 
       // Recorded before sending, so audio that arrives while the messages

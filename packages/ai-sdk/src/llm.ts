@@ -194,7 +194,10 @@ export class AISDKLLMService extends LLMService<AISDKLLMAdapter> {
       defaultSettings.applyUpdate(options.settings);
     }
 
-    super({ ...options, settings: defaultSettings });
+    // `model` is consumed here, so it doesn't reach AIService as a misplaced
+    // setting.
+    const { model: _model, ...parentOptions } = options;
+    super({ ...parentOptions, settings: defaultSettings });
     this._provider = options.provider ?? null;
     this._languageModel = this._modelFor(assertGiven(this._settings.model), options.model);
     this._tools = options.tools ?? null;

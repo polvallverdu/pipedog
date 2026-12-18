@@ -53,10 +53,15 @@ export interface FunctionActionFrameOptions {
 /**
  * Frame containing a function action to be executed.
  *
+ * This is an uninterruptible frame: the action runs, and its ongoing action
+ * ends, when the frame reaches the end of the pipeline, so an interruption
+ * must not drop it.
+ *
  * - `action`: action configuration.
  * - `function`: function handler to execute.
  */
 export class FunctionActionFrame extends ControlFrame {
+  override interruptible = false;
   action: ActionConfig;
   function: FlowActionHandler;
 
@@ -67,8 +72,15 @@ export class FunctionActionFrame extends ControlFrame {
   }
 }
 
-/** Frame indicating that an action has completed execution. */
-export class ActionFinishedFrame extends ControlFrame {}
+/**
+ * Frame indicating that an action has completed execution.
+ *
+ * This is an uninterruptible frame: the ongoing action it marks ends when the
+ * frame reaches the end of the pipeline, so an interruption must not drop it.
+ */
+export class ActionFinishedFrame extends ControlFrame {
+  override interruptible = false;
+}
 
 /** Any action handler: a `FlowActionHandler`, or a handler taking only the action. */
 type AnyActionHandler = (action: ActionConfig, flowManager: FlowManager) => unknown;
@@ -124,9 +136,9 @@ export class ActionManager {
     this._flowManager = flowManager;
 
     // Register built-in actions
-    this._registerAction("tts_say", (action) => this._handleTtsAction(action));
-    this._registerAction("end_conversation", (action) => this._handleEndAction(action));
-    this._registerAction("function", (action) => this._handleFunctionAction(action));
+    this._registerAction("tts_say", (action, fm) => this._handleTtsAction(action, fm));
+    this._registerAction("end_conversation", (action, fm) => this._handleEndAction(action, fm));
+    this._registerAction("function", (action, fm) => this._handleFunctionAction(action, fm));
 
     // Add pipeline observation
     worker.setReachedDownstreamFilter([
@@ -137,9 +149,12 @@ export class ActionManager {
 
     worker.eventHandler("on_frame_reached_downstream", async (_worker: unknown, frame: Frame) => {
       if (frame instanceof FunctionActionFrame) {
-        // Run function action
-        await frame.function(frame.action, flowManager);
-        this._decrementOngoingActionsCount();
+        // Run function action. The action ends even if the function raises.
+        try {
+          await frame.function(frame.action, flowManager);
+        } finally {
+          this._decrementOngoingActionsCount();
+        }
       } else if (frame instanceof BotStoppedSpeakingFrame) {
         // Execute deferred post-actions if the bot's turn is over.
         // A BotStoppedSpeakingFrame only indicates that the bot's turn is over if there are
@@ -201,7 +216,9 @@ export class ActionManager {
         // one
         await this._maybeWaitForOngoingActionsToFinish(previousActionType, actionType);
 
-        // Invoke the handler, awaiting it when it is async.
+        // Invoke the handler. Awaiting the result rather than testing the handler covers
+        // a handler that is an object with an async call, or a sync wrapper that returns a
+        // promise: testing the handler alone leaves its promise unawaited.
         const result = handler(action, this._flowManager);
         if (isPromiseLike(result)) {
           await result;
@@ -244,9 +261,15 @@ export class ActionManager {
     this._deferredPostActions = postActions;
   }
 
-  /** Clear any scheduled deferred post-actions. */
-  clearDeferredPostActions(): void {
+  /**
+   * Clear any scheduled deferred post-actions.
+   *
+   * @returns The post-actions that were scheduled, so they can be scheduled again.
+   */
+  clearDeferredPostActions(): ActionConfig[] {
+    const actions = this._deferredPostActions;
     this._deferredPostActions = [];
+    return actions;
   }
 
   /** Execute deferred post-actions. */
@@ -318,8 +341,9 @@ export class ActionManager {
    * @param action Action configuration. Required `text` key with the text to
    *   speak. Optional `appendTextToContext` key controlling whether the spoken
    *   text is appended to the LLM context. Defaults to true.
+   * @param _flowManager Reference to the FlowManager instance.
    */
-  protected async _handleTtsAction(action: ActionConfig): Promise<void> {
+  protected async _handleTtsAction(action: ActionConfig, _flowManager: FlowManager): Promise<void> {
     const text = action.text;
     if (!text) {
       logger.error("TTS action missing 'text' field");
@@ -355,8 +379,9 @@ export class ActionManager {
    * @param action Action configuration. Optional `text` key for a goodbye
    *   message. Optional `appendTextToContext` key controlling whether that
    *   goodbye text is appended to the LLM context. Defaults to true.
+   * @param _flowManager Reference to the FlowManager instance.
    */
-  protected async _handleEndAction(action: ActionConfig): Promise<void> {
+  protected async _handleEndAction(action: ActionConfig, _flowManager: FlowManager): Promise<void> {
     // Mark that we're starting the action
     this._incrementOngoingActionsCount();
 
@@ -386,8 +411,12 @@ export class ActionManager {
    *
    * @param action Action configuration. Required `handler` key containing the
    *   function to execute.
+   * @param _flowManager Reference to the FlowManager instance.
    */
-  protected async _handleFunctionAction(action: ActionConfig): Promise<void> {
+  protected async _handleFunctionAction(
+    action: ActionConfig,
+    _flowManager: FlowManager,
+  ): Promise<void> {
     const handler = action.handler;
     if (!handler) {
       logger.error("Function action missing 'handler' field");

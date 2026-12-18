@@ -4,7 +4,7 @@ The `pipedog` command: Pipecat's CLI (`pipecat.cli`) for pipedog.
 
 - **`pipedog init`** scaffolds a TypeScript voice bot: a `bot.ts` on `@pipedog/runner` with the
   services you pick, a `package.json` with the right packages, `.env.example`, an optional Vite
-  client, an optional Dockerfile, a README, and `AGENTS.md` / `CLAUDE.md` guides for coding
+  client, an optional Dockerfile, a README, and an `AGENTS.md` guide for coding
   agents. It registers the docs MCP server, `@pipedog/mcp`, for Claude Code, Cursor and VS Code
   (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`).
 - **`pipedog eval`** runs [`@pipedog/evals`](../evals) (`run`, `judge`, `suite`), loaded when you
@@ -14,7 +14,7 @@ The `pipedog` command: Pipecat's CLI (`pipecat.cli`) for pipedog.
 bunx @pipedog/cli init                  # or: npx @pipedog/cli init
 bunx @pipedog/cli init quickstart       # the canned bot: SmallWebRTC, Deepgram, OpenAI, Cartesia
 bunx @pipedog/cli init my-bot -t smallwebrtc -m cascade \
-  --stt deepgram_stt --llm openai_llm --tts cartesia_tts --eval
+  --stt deepgram_stt --llm openai_llm --tts cartesia_tts
 bunx @pipedog/cli init --list-options   # the values of every flag, as JSON
 ```
 
@@ -30,9 +30,9 @@ my-bot/
 │   ├── package.json     # @pipedog/* at this release, and what they need
 │   ├── tsconfig.json
 │   ├── .env.example
-│   └── evals/           # with --eval
+│   └── evals/           # unless --no-eval
 ├── client/              # with --client-framework vanilla
-├── AGENTS.md, CLAUDE.md
+├── AGENTS.md
 ├── .mcp.json, .cursor/mcp.json, .vscode/mcp.json
 └── README.md
 ```

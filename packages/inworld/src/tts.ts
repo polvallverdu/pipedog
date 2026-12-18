@@ -24,13 +24,14 @@
  *   injectable with the `fetch` option) in place of an `aiohttp` session.
  * - Deprecated APIs are not ported: the `voice_id`, `model` and `params`
  *   constructor parameters (and the `InputParams` classes), and
- *   `aggregate_sentences`. Without `params`, the websocket buffer settings
- *   (`maxBufferDelayMs`, `bufferCharThreshold`) always take their defaults.
+ *   `aggregate_sentences`. The websocket buffer settings come from the
+ *   `maxBufferDelayMs` and `bufferCharThreshold` constructor options.
  * - The user agent is `pipecat/<pipedog version>`.
  */
 
 import { abortable, currentSignal, rethrowIfCancelled, type Task } from "@pipedog/asyncio";
 import { version as pipecatVersion } from "@pipedog/core";
+import type { BaseExpressionAdapter } from "@pipedog/core/adapters/tts/base_expression_adapter";
 import {
   ErrorFrame,
   type Frame,
@@ -62,11 +63,15 @@ import { pyJsonDumps, pyJsonLoads, pyNumberRepr } from "@pipedog/core/utils/py_j
 import { normalizeIpa } from "@pipedog/core/utils/text/phonemes";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
+import { InworldExpressionAdapter, InworldFlashExpressionAdapter } from "./inworld_adapter.ts";
 
 // Upstream `dict[str, Any]`: Inworld JSON payloads are genuinely dynamic.
 type Dict = Record<string, any>;
 
 const USER_AGENT = `pipecat/${pipecatVersion()}`;
+
+// A pause tag, which Inworld reports as a word of its own.
+const _BREAK_TAG = /<break\b[^>]*>/gi;
 
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -168,6 +173,29 @@ export function formatInworldPronunciation(_word: string, ipa: string): string |
   return normalized && !normalized.includes(" ") ? `/${normalized}/` : null;
 }
 
+function _supportsSentenceBoundary(model: string | NotGiven | null): boolean {
+  // The SENTENCE_BOUNDARY auto-mode strategy is only served by inworld-tts-2 models.
+  return typeof model === "string" && model.startsWith("inworld-tts-2");
+}
+
+/** The expression adapter for an Inworld TTS-2 model, or null for an older model. */
+function _tts2ExpressionAdapter(
+  model: unknown,
+  tts2: InworldExpressionAdapter,
+  tts2Flash: InworldFlashExpressionAdapter,
+): BaseExpressionAdapter | null {
+  if (typeof model !== "string") {
+    return null;
+  }
+  if (model.startsWith("inworld-tts-2-flash")) {
+    return tts2Flash;
+  }
+  if (model.startsWith("inworld-tts-2")) {
+    return tts2;
+  }
+  return null;
+}
+
 /** Inworld's stability vs. creativity tradeoff. */
 export type InworldDeliveryMode = "STABLE" | "BALANCED" | "CREATIVE";
 
@@ -186,6 +214,19 @@ export interface InworldTTSSettingsOptions extends TTSSettingsOptions {
    * supported by `inworld-tts-2`.
    */
   deliveryMode?: InworldDeliveryMode | null | NotGiven;
+  /**
+   * Plain-English steering for the whole request, e.g. `"speak loudly and
+   * urgently"`. Honored by InworldHttpTTSService with `inworld-tts-2`; the
+   * WebSocket API takes steering as inline `[tags]` in the text instead, so
+   * InworldTTSService ignores this field.
+   */
+  instruction?: string | null | NotGiven;
+  /**
+   * Whether to denoise the synthesized audio. Honored by
+   * InworldHttpTTSService; the WebSocket API has no equivalent, so
+   * InworldTTSService ignores this field.
+   */
+  enhanceGeneration?: boolean | null | NotGiven;
 }
 
 /**
@@ -197,11 +238,20 @@ export interface InworldTTSSettingsOptions extends TTSSettingsOptions {
  *   `"STABLE"` produces reliable, predictable speech. `"BALANCED"` is the
  *   default midpoint. `"CREATIVE"` produces more expressive, emotionally
  *   varied speech. Only supported by `inworld-tts-2`.
+ * - `instruction`: plain-English steering for the whole request, e.g.
+ *   `"speak loudly and urgently"`. Honored by InworldHttpTTSService with
+ *   `inworld-tts-2`; the WebSocket API takes steering as inline `[tags]` in
+ *   the text instead, so InworldTTSService ignores this field.
+ * - `enhanceGeneration`: whether to denoise the synthesized audio. Honored by
+ *   InworldHttpTTSService; the WebSocket API has no equivalent, so
+ *   InworldTTSService ignores this field.
  */
 export class InworldTTSSettings extends TTSSettings {
   speakingRate: number | null | NotGiven = NOT_GIVEN;
   temperature: number | null | NotGiven = NOT_GIVEN;
   deliveryMode: InworldDeliveryMode | null | NotGiven = NOT_GIVEN;
+  instruction: string | null | NotGiven = NOT_GIVEN;
+  enhanceGeneration: boolean | null | NotGiven = NOT_GIVEN;
 
   static override _aliases: Record<string, string> = {
     voiceId: "voice",
@@ -245,6 +295,8 @@ function defaultInworldSettings(cls: typeof InworldTTSSettings): InworldTTSSetti
     speakingRate: null,
     temperature: null,
     deliveryMode: null,
+    instruction: null,
+    enhanceGeneration: null,
   });
 }
 
@@ -317,6 +369,8 @@ export class InworldHttpTTSService extends TTSService {
   protected _audioEncoding: string;
   protected _audioSampleRate: number;
   protected _timestampTransportStrategy: InworldTimestampTransportStrategy | null;
+  protected _tts2ExpressionAdapter: InworldExpressionAdapter;
+  protected _tts2FlashExpressionAdapter: InworldFlashExpressionAdapter;
 
   /**
    * Initialize the Inworld TTS service.
@@ -375,6 +429,23 @@ export class InworldHttpTTSService extends TTSService {
       options.timestampTransportStrategy === undefined
         ? "ASYNC"
         : options.timestampTransportStrategy;
+
+    this._tts2ExpressionAdapter = new InworldExpressionAdapter();
+    this._tts2FlashExpressionAdapter = new InworldFlashExpressionAdapter();
+  }
+
+  /**
+   * The adapter for the model: audio markup on TTS-2 models, otherwise none.
+   *
+   * @returns The expression adapter for the current model.
+   */
+  override getExpressionAdapter(): BaseExpressionAdapter {
+    const adapter = _tts2ExpressionAdapter(
+      this._settings.model,
+      this._tts2ExpressionAdapter,
+      this._tts2FlashExpressionAdapter,
+    );
+    return adapter ?? super.getExpressionAdapter();
   }
 
   /**
@@ -459,7 +530,7 @@ export class InworldHttpTTSService extends TTSService {
     if (words.length > 0 && startTimes.length > 0 && words.length === startTimes.length) {
       words.forEach((word, i) => {
         const wordStart = this._cumulativeTime + (startTimes[i] as number);
-        wordTimes.push([word, wordStart]);
+        wordTimes.push([word.replace(_BREAK_TAG, ""), wordStart]);
       });
 
       // Track the end time of the last word in this chunk
@@ -504,6 +575,14 @@ export class InworldHttpTTSService extends TTSService {
     const deliveryMode = assertGiven(this._settings.deliveryMode);
     if (deliveryMode !== null) {
       payload.deliveryMode = deliveryMode;
+    }
+    const instruction = assertGiven(this._settings.instruction);
+    if (instruction !== null) {
+      payload.instruction = instruction;
+    }
+    const enhanceGeneration = assertGiven(this._settings.enhanceGeneration);
+    if (enhanceGeneration !== null) {
+      payload.enhanceGeneration = enhanceGeneration;
     }
     const language = assertGiven(this._settings.language);
     if (language !== null) {
@@ -762,11 +841,27 @@ export interface InworldTTSServiceOptions extends WebsocketTTSServiceOptions {
   /** Strategy for timestamp transport ("ASYNC" or "SYNC"). Defaults to "ASYNC". */
   timestampTransportStrategy?: InworldTimestampTransportStrategy | null;
   /**
+   * Maximum time in milliseconds the server buffers text before synthesizing
+   * it when auto mode is off. If null (default), 3000 is used.
+   */
+  maxBufferDelayMs?: number | null;
+  /**
+   * Number of buffered characters that triggers synthesis. With the
+   * `SENTENCE_BOUNDARY` strategy it also cuts sentences longer than it. If
+   * null (default), 250 is used, or Inworld's default with
+   * `SENTENCE_BOUNDARY`.
+   */
+  bufferCharThreshold?: number | null;
+  /**
    * Runtime-updatable settings. Its given fields override the defaults
    * (model "inworld-tts-2", voice "Ashley").
    */
   settings?: InworldTTSSettings | null;
-  /** How to aggregate text before synthesis. */
+  /**
+   * How to aggregate text before synthesis. With `TextAggregationMode.TOKEN`,
+   * auto mode and an `inworld-tts-2` model, tokens are streamed as they
+   * arrive and the server splits them at sentence boundaries.
+   */
   textAggregationMode?: TextAggregationMode | null;
   /** Whether to append a trailing space to text before sending to TTS. Defaults to true. */
   appendTrailingSpace?: boolean;
@@ -799,8 +894,6 @@ export class InworldTTSService extends WebsocketTTSService {
   protected _cumulativeTime: number;
   // Track the end time of the last word in the current generation
   protected _generationEndTime: number;
-  // Context IDs already sent to the server via _sendContext.
-  protected _sentContextIds: Set<string>;
   // Fallback tracking for when timestamps are not received.
   protected _contextTexts: Map<string, string>;
   protected _contextsWithTimestamps: Set<string>;
@@ -810,6 +903,8 @@ export class InworldTTSService extends WebsocketTTSService {
   protected _autoMode: boolean | null;
   protected _applyTextNormalization: string | null;
   protected _timestampTransportStrategy: InworldTimestampTransportStrategy | null;
+  protected _tts2ExpressionAdapter: InworldExpressionAdapter;
+  protected _tts2FlashExpressionAdapter: InworldFlashExpressionAdapter;
 
   /**
    * Initialize the Inworld WebSocket TTS service.
@@ -823,8 +918,18 @@ export class InworldTTSService extends WebsocketTTSService {
    * @param options.applyTextNormalization Whether to apply text normalization.
    * @param options.timestampTransportStrategy Strategy for timestamp transport
    *   ("ASYNC" or "SYNC"). Defaults to "ASYNC".
+   * @param options.maxBufferDelayMs Maximum time in milliseconds the server
+   *   buffers text before synthesizing it when auto mode is off. If null
+   *   (default), 3000 is used.
+   * @param options.bufferCharThreshold Number of buffered characters that
+   *   triggers synthesis. With the `SENTENCE_BOUNDARY` strategy it also cuts
+   *   sentences longer than it. If null (default), 250 is used, or Inworld's
+   *   default with `SENTENCE_BOUNDARY`.
    * @param options.settings Runtime-updatable settings.
    * @param options.textAggregationMode How to aggregate text before synthesis.
+   *   With `TextAggregationMode.TOKEN`, auto mode and an `inworld-tts-2`
+   *   model, tokens are streamed as they arrive and the server splits them at
+   *   sentence boundaries.
    * @param options.appendTrailingSpace Whether to append a trailing space to
    *   text before sending to TTS.
    *   Other options are passed to the parent class.
@@ -859,10 +964,9 @@ export class InworldTTSService extends WebsocketTTSService {
     this._url = options.url ?? "wss://api.inworld.ai/tts/v1/voice:streamBidirectional";
     this._timestampType = "WORD";
 
-    // Only the deprecated `params` set these upstream.
     this._bufferSettings = {
-      maxBufferDelayMs: null,
-      bufferCharThreshold: null,
+      maxBufferDelayMs: options.maxBufferDelayMs ?? null,
+      bufferCharThreshold: options.bufferCharThreshold ?? null,
     };
 
     this._receiveTask = null;
@@ -874,11 +978,6 @@ export class InworldTTSService extends WebsocketTTSService {
     this._cumulativeTime = 0.0;
     // Track the end time of the last word in the current generation
     this._generationEndTime = 0.0;
-
-    // Context IDs already sent to the server via _sendContext, used to
-    // make _sendContext idempotent so onTurnContextCreated can eagerly
-    // open contexts without causing duplicate creates in runTts.
-    this._sentContextIds = new Set();
 
     // Fallback tracking for when timestamps are not received. Without
     // timestamps, interruptions commit the full text rather than only the
@@ -895,6 +994,23 @@ export class InworldTTSService extends WebsocketTTSService {
       options.timestampTransportStrategy === undefined
         ? "ASYNC"
         : options.timestampTransportStrategy;
+
+    this._tts2ExpressionAdapter = new InworldExpressionAdapter();
+    this._tts2FlashExpressionAdapter = new InworldFlashExpressionAdapter();
+  }
+
+  /**
+   * The adapter for the model: audio markup on TTS-2 models, otherwise none.
+   *
+   * @returns The expression adapter for the current model.
+   */
+  override getExpressionAdapter(): BaseExpressionAdapter {
+    const adapter = _tts2ExpressionAdapter(
+      this._settings.model,
+      this._tts2ExpressionAdapter,
+      this._tts2FlashExpressionAdapter,
+    );
+    return adapter ?? super.getExpressionAdapter();
   }
 
   /**
@@ -969,21 +1085,6 @@ export class InworldTTSService extends WebsocketTTSService {
   }
 
   /**
-   * Eagerly open the context on the server when a new turn starts.
-   *
-   * This overlaps server-side context creation with sentence aggregation
-   * time, so the context is ready by the time text arrives in runTts.
-   */
-  override async onTurnContextCreated(contextId: string): Promise<void> {
-    try {
-      await this._sendContext(contextId);
-    } catch (e) {
-      rethrowIfCancelled(e);
-      logger.warning(`${this}: Failed to pre-open context: ${errorMessage(e)}`);
-    }
-  }
-
-  /**
    * Calculate word timestamps from Inworld WebSocket API response.
    *
    * Adds cumulative time offset to maintain monotonically increasing
@@ -1004,7 +1105,7 @@ export class InworldTTSService extends WebsocketTTSService {
     if (words.length > 0 && startTimes.length > 0 && words.length === startTimes.length) {
       words.forEach((word, i) => {
         const wordStart = this._cumulativeTime + (startTimes[i] as number);
-        wordTimes.push([word, wordStart]);
+        wordTimes.push([word.replace(_BREAK_TAG, ""), wordStart]);
       });
 
       // Track cumulative end time for this generation
@@ -1023,20 +1124,27 @@ export class InworldTTSService extends WebsocketTTSService {
     return wordTimes;
   }
 
-  protected async _closeContext(contextId: string | null): Promise<void> {
+  protected async _closeContext(
+    contextId: string | null,
+    options: { cancel?: boolean } = {},
+  ): Promise<void> {
+    const cancel = options.cancel ?? false;
     if (!contextId) {
       return;
     }
     if (this._websocket) {
-      logger.info(`${this}: Closing context ${contextId} due to interruption or completion`);
+      logger.info(`${this}: ${cancel ? "Cancelling" : "Closing"} context ${contextId}`);
       try {
-        await this._sendCloseContext(contextId);
+        if (cancel) {
+          await this._sendCancelContext(contextId);
+        } else {
+          await this._sendCloseContext(contextId);
+        }
       } catch (e) {
         rethrowIfCancelled(e);
         await this.pushError(`Unknown error occurred: ${errorMessage(e)}`, { exception: e });
       }
     }
-    this._sentContextIds.delete(contextId);
   }
 
   /**
@@ -1047,14 +1155,17 @@ export class InworldTTSService extends WebsocketTTSService {
    */
   override async onTurnContextCompleted(): Promise<void> {
     const ctxId = this._turnContextId;
+    const opened = ctxId !== null && this.audioContextAvailable(ctxId);
     await super.onTurnContextCompleted();
-    await this._closeContext(ctxId);
+    if (opened) {
+      await this._closeContext(ctxId);
+    }
   }
 
   /** Callback invoked when an audio context has been interrupted. */
   override async onAudioContextInterrupted(contextId: string): Promise<void> {
     await this._maybePushFallbackText(contextId);
-    await this._closeContext(contextId);
+    await this._closeContext(contextId, { cancel: true });
     await super.onAudioContextInterrupted(contextId);
   }
 
@@ -1184,7 +1295,7 @@ export class InworldTTSService extends WebsocketTTSService {
         logger.debug("Disconnecting from Inworld WebSocket TTS");
         try {
           for (const ctxId of this.getAudioContexts()) {
-            await this._sendCloseContext(ctxId);
+            await this._sendCancelContext(ctxId);
           }
         } catch (e) {
           rethrowIfCancelled(e);
@@ -1201,7 +1312,6 @@ export class InworldTTSService extends WebsocketTTSService {
       await this.pushError(`Unknown error occurred: ${errorMessage(e)}`, { exception: e });
     } finally {
       this._websocket = null;
-      this._sentContextIds.clear();
       this._resetGenerationTiming();
       this._contextTexts.clear();
       this._contextsWithTimestamps.clear();
@@ -1345,16 +1455,9 @@ export class InworldTTSService extends WebsocketTTSService {
   /**
    * Send a context to the Inworld WebSocket TTS service.
    *
-   * Idempotent: skips the send if this context was already opened on the
-   * server (e.g., eagerly via onTurnContextCreated).
-   *
    * @param contextId The context ID.
    */
   protected async _sendContext(contextId: string): Promise<void> {
-    if (this._sentContextIds.has(contextId)) {
-      return;
-    }
-
     const audioConfig: Dict = {
       audioEncoding: this._audioEncoding,
       sampleRateHertz: this._audioSampleRate,
@@ -1388,6 +1491,13 @@ export class InworldTTSService extends WebsocketTTSService {
     if (this._autoMode !== null) {
       createConfig.autoMode = this._autoMode;
     }
+    const sentenceBoundary = Boolean(
+      this._autoMode && this._isStreamingTokens && _supportsSentenceBoundary(this._settings.model),
+    );
+    if (sentenceBoundary) {
+      // Let the server find sentence boundaries in the raw token stream.
+      createConfig.autoModeStrategy = "SENTENCE_BOUNDARY";
+    }
     if (this._timestampTransportStrategy !== null) {
       createConfig.timestampTransportStrategy = this._timestampTransportStrategy;
     }
@@ -1396,14 +1506,18 @@ export class InworldTTSService extends WebsocketTTSService {
     // Use provided values or defaults that work well for streaming LLM output.
     // (Upstream uses `or`, so 0 also takes the default.)
     createConfig.maxBufferDelayMs = this._bufferSettings.maxBufferDelayMs || 3000;
-    createConfig.bufferCharThreshold = this._bufferSettings.bufferCharThreshold || 250;
+    const bufferCharThreshold = this._bufferSettings.bufferCharThreshold;
+    // With SENTENCE_BOUNDARY the threshold also cuts long sentences, so only a set
+    // value is sent and the server default applies otherwise.
+    if (bufferCharThreshold || !sentenceBoundary) {
+      createConfig.bufferCharThreshold = bufferCharThreshold || 250;
+    }
 
     createConfig.timestampType = this._timestampType;
 
     const msg = { create: createConfig, contextId };
     logger.trace(`${this}: Sending context create: ${pyRepr(createConfig)}`);
     await this._getWebsocket().send(pyJsonDumps(msg));
-    this._sentContextIds.add(contextId);
   }
 
   /**
@@ -1434,6 +1548,16 @@ export class InworldTTSService extends WebsocketTTSService {
    */
   protected async _sendCloseContext(contextId: string): Promise<void> {
     const msg = { close_context: {}, contextId };
+    await this._getWebsocket().send(pyJsonDumps(msg));
+  }
+
+  /**
+   * Stop a context, discarding text the server has not synthesized yet.
+   *
+   * @param contextId The context ID.
+   */
+  protected async _sendCancelContext(contextId: string): Promise<void> {
+    const msg = { cancel_context: {}, contextId };
     await this._getWebsocket().send(pyJsonDumps(msg));
   }
 

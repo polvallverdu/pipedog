@@ -26,6 +26,7 @@
  */
 
 import { abortable, currentSignal, rethrowIfCancelled } from "@pipedog/asyncio";
+import type { BaseExpressionAdapter } from "@pipedog/core/adapters/tts/base_expression_adapter";
 import { ErrorFrame, type Frame, TTSAudioRawFrame } from "@pipedog/core/frames/frames";
 import { TTSSettings, type TTSSettingsOptions } from "@pipedog/core/services/settings";
 import { TTSService, type TTSServiceOptions } from "@pipedog/core/services/tts_service";
@@ -33,9 +34,13 @@ import { base64ToBytes } from "@pipedog/core/utils/base64";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
-import { assertGiven } from "@pipedog/core/utils/types";
+import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
+import { MistralExpressionAdapter } from "./mistral_tts_adapter.ts";
 
-export interface MistralTTSSettingsOptions extends TTSSettingsOptions {}
+export interface MistralTTSSettingsOptions extends TTSSettingsOptions {
+  /** Whether Mistral marks the generated audio with an audio watermark. */
+  watermarking?: boolean | null | NotGiven;
+}
 
 /**
  * Settings for MistralTTSService.
@@ -43,8 +48,12 @@ export interface MistralTTSSettingsOptions extends TTSSettingsOptions {}
  * - `model`: TTS model identifier.
  * - `voice`: Voice identifier.
  * - `language`: Language for speech synthesis.
+ * - `watermarking`: whether Mistral marks the generated audio with an audio
+ *   watermark.
  */
 export class MistralTTSSettings extends TTSSettings {
+  watermarking: boolean | null | NotGiven = NOT_GIVEN;
+
   constructor(options: MistralTTSSettingsOptions = {}) {
     super(options);
     this._assignOptions(options);
@@ -137,6 +146,7 @@ export class MistralTTSService extends TTSService {
 
   protected _apiKey: string | null;
   protected _baseUrl: string;
+  protected _voxtral3ExpressionAdapter: MistralExpressionAdapter;
 
   /**
    * Initialize Mistral TTS service.
@@ -144,8 +154,7 @@ export class MistralTTSService extends TTSService {
    * @param options.apiKey Mistral API key for authentication.
    * @param options.baseUrl Base URL of Mistral's API. Defaults to
    *   "https://api.mistral.ai/v1".
-   * @param options.sampleRate Output audio sample rate in Hz. Audio is
-   *   resampled from Mistral's native 24kHz when a different rate is requested.
+   * @param options.sampleRate Output audio sample rate in Hz.
    * @param options.settings Runtime-updatable settings.
    *   Other options are passed to TTSService.
    */
@@ -155,6 +164,7 @@ export class MistralTTSService extends TTSService {
       model: "voxtral-mini-tts-2603",
       voice: null,
       language: null,
+      watermarking: null,
     });
 
     // Apply settings delta (canonical API, always wins)
@@ -172,6 +182,20 @@ export class MistralTTSService extends TTSService {
 
     this._apiKey = options.apiKey ?? null;
     this._baseUrl = (options.baseUrl ?? "https://api.mistral.ai/v1").replace(/\/+$/, "");
+    this._voxtral3ExpressionAdapter = new MistralExpressionAdapter();
+  }
+
+  /**
+   * The adapter for the model: emotion tags on Voxtral 3 models, otherwise none.
+   *
+   * @returns The expression adapter for the current model.
+   */
+  override getExpressionAdapter(): BaseExpressionAdapter {
+    const model = this._settings.model;
+    if (typeof model === "string" && model.startsWith("voxtral-mini-tts-3")) {
+      return this._voxtral3ExpressionAdapter;
+    }
+    return super.getExpressionAdapter();
   }
 
   /**
@@ -191,6 +215,10 @@ export class MistralTTSService extends TTSService {
    */
   static _float32ToInt16(data: Uint8Array): Uint8Array {
     const n = Math.floor(data.length / 4);
+    // Like `struct.unpack`, reject a buffer that isn't a whole number of samples.
+    if (data.length !== n * 4) {
+      throw new Error(`unpack requires a buffer of ${n * 4} bytes`);
+    }
     const view = new DataView(data.buffer, data.byteOffset, n * 4);
     const out = new Uint8Array(n * 2);
     const outView = new DataView(out.buffer);
@@ -213,6 +241,11 @@ export class MistralTTSService extends TTSService {
     try {
       await this.startTtsUsageMetrics(text);
 
+      const extraArgs: Record<string, unknown> = {};
+      if (this._settings.watermarking !== null) {
+        extraArgs.watermarking = this._settings.watermarking;
+      }
+
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
         Accept: "text/event-stream",
@@ -228,6 +261,7 @@ export class MistralTTSService extends TTSService {
             voice_id: assertGiven(this._settings.voice),
             response_format: "pcm",
             stream: true,
+            ...extraArgs,
           }),
           signal: currentSignal(),
         }),
@@ -244,15 +278,10 @@ export class MistralTTSService extends TTSService {
         if (type === "speech.audio.delta") {
           const audioBytes = base64ToBytes(event.audio_data as string);
           const audioInt16 = MistralTTSService._float32ToInt16(audioBytes);
-          const audioData = await this._resampler.resample(
-            audioInt16,
-            MistralTTSService.MISTRAL_SAMPLE_RATE,
-            this.sampleRate,
-          );
           await this.stopTtfbMetrics();
           yield new TTSAudioRawFrame({
-            audio: audioData,
-            sampleRate: this.sampleRate,
+            audio: audioInt16,
+            sampleRate: MistralTTSService.MISTRAL_SAMPLE_RATE,
             numChannels: 1,
             contextId,
           });

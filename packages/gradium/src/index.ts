@@ -5,3 +5,4 @@
 
 export * from "./stt.ts";
 export * from "./tts.ts";
+export * from "./utils.ts";

@@ -53,7 +53,7 @@ import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
 import { installTracedStt } from "@pipedog/core/utils/tracing/service_decorators";
-import { assertGiven } from "@pipedog/core/utils/types";
+import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -66,15 +66,40 @@ function errorText(event: Record<string, any>): string {
   return typeof message === "string" ? message : pyJsonDumps(message);
 }
 
-export interface MistralSTTSettingsOptions extends STTSettingsOptions {}
+// Voxtral realtime models that do not accept a session-level language hint.
+// voxtral-mini-transcribe-realtime-3 and later document `language` support.
+const MODELS_WITHOUT_LANGUAGE_SUPPORT: ReadonlySet<string> = new Set([
+  "voxtral-mini-transcribe-realtime-2602",
+]);
+
+// Voxtral realtime models that do not accept session-level context biasing.
+// voxtral-mini-transcribe-realtime-3 and later document `context_bias` support.
+const MODELS_WITHOUT_CONTEXT_BIAS_SUPPORT: ReadonlySet<string> = new Set([
+  "voxtral-mini-transcribe-realtime-2602",
+]);
+
+export interface MistralSTTSettingsOptions extends STTSettingsOptions {
+  /**
+   * Keyphrases that steer transcription toward expected names, terms and
+   * acronyms. Requires a model that supports context biasing (e.g.
+   * voxtral-mini-transcribe-realtime-3).
+   */
+  contextBias?: string[] | null | NotGiven;
+}
 
 /**
  * Settings for MistralSTTService.
  *
  * - `model`: STT model identifier.
- * - `language`: Language hint for transcription.
+ * - `language`: Language hint for transcription. Requires a model that
+ *   supports language hints (e.g. voxtral-mini-transcribe-realtime-3).
+ * - `contextBias`: Keyphrases that steer transcription toward expected names,
+ *   terms and acronyms. Requires a model that supports context biasing (e.g.
+ *   voxtral-mini-transcribe-realtime-3).
  */
 export class MistralSTTSettings extends STTSettings {
+  contextBias: string[] | null | NotGiven = NOT_GIVEN;
+
   constructor(options: MistralSTTSettingsOptions = {}) {
     super(options);
     this._assignOptions(options);
@@ -151,6 +176,7 @@ export class MistralSTTService extends STTService {
     const defaultSettings = new (new.target as typeof MistralSTTService).Settings({
       model: "voxtral-mini-transcribe-realtime-2602",
       language: null,
+      contextBias: null,
     });
 
     if (options.settings !== undefined && options.settings !== null) {
@@ -280,6 +306,38 @@ export class MistralSTTService extends STTService {
       if (model === null) {
         throw new Error("Mistral STT model must be specified");
       }
+      const session: Record<string, unknown> = {
+        audio_format: { encoding: "pcm_s16le", sample_rate: this.sampleRate },
+      };
+      if (this._targetStreamingDelayMs !== null) {
+        session.target_streaming_delay_ms = this._targetStreamingDelayMs;
+      }
+      // Upstream also checks that the installed mistralai SDK accepts
+      // `language` and `context_bias` (>=3.6.0); the protocol is spoken
+      // directly here, so only the model checks apply.
+      const language = this._settings.language;
+      if (typeof language === "string" && language) {
+        if (MODELS_WITHOUT_LANGUAGE_SUPPORT.has(model)) {
+          logger.warning(
+            `${this}: model ${model} does not support a language hint; ` +
+              "ignoring the language setting",
+          );
+        } else {
+          // BCP-47 hints ("fr-FR") are sent as the base ISO-639-1 code.
+          session.language = language.split("-")[0]!.toLowerCase();
+        }
+      }
+      const contextBias = this._settings.contextBias;
+      if (Array.isArray(contextBias) && contextBias.length > 0) {
+        if (MODELS_WITHOUT_CONTEXT_BIAS_SUPPORT.has(model)) {
+          logger.warning(
+            `${this}: model ${model} does not support context biasing; ` +
+              "ignoring the context_bias setting",
+          );
+        } else {
+          session.context_bias = [...contextBias];
+        }
+      }
       const headers: Record<string, string> = {};
       if (this._apiKey) headers.Authorization = `Bearer ${this._apiKey}`;
       const connection = await websocketConnect(this._realtimeUrl(model), {
@@ -287,7 +345,8 @@ export class MistralSTTService extends STTService {
       });
       // Like the SDK's `connect()`: wait for `session.created`, keeping the
       // events received until then for the receive task, then send the
-      // session settings.
+      // session settings (built above, before connecting, as upstream builds
+      // its connect kwargs).
       const initialEvents: Record<string, any>[] = [];
       while (true) {
         const message = await connection.recv();
@@ -302,12 +361,6 @@ export class MistralSTTService extends STTService {
       }
       this._connection = connection;
       this._initialEvents = initialEvents;
-      const session: Record<string, unknown> = {
-        audio_format: { encoding: "pcm_s16le", sample_rate: this.sampleRate },
-      };
-      if (this._targetStreamingDelayMs !== null) {
-        session.target_streaming_delay_ms = this._targetStreamingDelayMs;
-      }
       await this._send({ type: "session.update", session });
 
       this._receiveTask = this.createTask(() => this._receiveEvents(), "mistral_stt_receive");

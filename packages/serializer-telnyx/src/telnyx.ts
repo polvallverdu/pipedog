@@ -8,26 +8,18 @@
 
 import { abortable, currentSignal, rethrowIfCancelled } from "@pipedog/asyncio";
 import { KeypadEntry } from "@pipedog/core/audio/dtmf/types";
-import type { BaseAudioResampler } from "@pipedog/core/audio/resamplers/base_audio_resampler";
+import { alawToPcm, pcmToAlaw, pcmToUlaw, ulawToPcm } from "@pipedog/core/audio/g711";
 import {
-  alawToPcm,
-  createStreamResampler,
-  pcmToAlaw,
-  pcmToUlaw,
-  ulawToPcm,
-} from "@pipedog/core/audio/utils";
-import {
-  AudioRawFrame,
   CancelFrame,
   EndFrame,
   type Frame,
   InputAudioRawFrame,
   InputDTMFFrame,
   InterruptionFrame,
+  OutputAudioRawFrame,
   OutputTransportMessageFrame,
   OutputTransportMessageUrgentFrame,
 } from "@pipedog/core/frames/frames";
-import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import {
   FrameSerializer,
   FrameSerializerInputParams,
@@ -40,10 +32,6 @@ import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps as jsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 
 export interface TelnyxFrameSerializerInputParamsOptions extends FrameSerializerInputParamsOptions {
-  /** Sample rate used by Telnyx, defaults to 8000 Hz. */
-  telnyxSampleRate?: number;
-  /** Optional override for pipeline input sample rate. */
-  sampleRate?: number | null;
   /** Audio encoding for data sent to Telnyx (e.g., "PCMU"). */
   inboundEncoding?: string;
   /** Audio encoding for data received from Telnyx (e.g., "PCMU"). */
@@ -55,23 +43,24 @@ export interface TelnyxFrameSerializerInputParamsOptions extends FrameSerializer
 /**
  * Configuration parameters for TelnyxFrameSerializer.
  *
- * - `telnyxSampleRate`: Sample rate used by Telnyx, defaults to 8000 Hz.
- * - `sampleRate`: Optional override for pipeline input sample rate.
+ * - `audioInSampleRate`: Sample rate of the audio Telnyx sends, defaults to 8000 Hz.
+ * - `audioOutSampleRate`: Sample rate of the audio sent to Telnyx, defaults to 8000 Hz.
  * - `inboundEncoding`: Audio encoding for data sent to Telnyx (e.g., "PCMU").
  * - `outboundEncoding`: Audio encoding for data received from Telnyx (e.g., "PCMU").
  * - `autoHangUp`: Whether to automatically terminate call on EndFrame.
  */
+// Upstream's deprecated `telnyx_sample_rate` and `sample_rate` are not ported.
 export class TelnyxFrameSerializerInputParams extends FrameSerializerInputParams {
-  telnyxSampleRate: number;
-  sampleRate: number | null;
   inboundEncoding: string;
   outboundEncoding: string;
   autoHangUp: boolean;
 
   constructor(options: TelnyxFrameSerializerInputParamsOptions = {}) {
-    super(options);
-    this.telnyxSampleRate = options.telnyxSampleRate ?? 8000;
-    this.sampleRate = options.sampleRate ?? null;
+    super({
+      ...options,
+      audioInSampleRate: options.audioInSampleRate ?? 8000,
+      audioOutSampleRate: options.audioOutSampleRate ?? 8000,
+    });
     this.inboundEncoding = options.inboundEncoding ?? "PCMU";
     this.outboundEncoding = options.outboundEncoding ?? "PCMU";
     this.autoHangUp = options.autoHangUp ?? true;
@@ -97,14 +86,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function pyTypeName(value: unknown): string {
+  if (value === null || value === undefined) return "NoneType";
+  if (Array.isArray(value)) return "list";
+  if (typeof value === "string") return "str";
+  if (typeof value === "number") return Number.isInteger(value) ? "int" : "float";
+  if (typeof value === "boolean") return "bool";
+  return typeof value;
+}
+
 /** Python `obj.get(key, default)`: raises when `obj` is not a dict. */
 function dictGet(obj: unknown, key: string, defaultValue: unknown = null): unknown {
   if (!isRecord(obj)) {
-    throw new TypeError(
-      `'${obj === null ? "NoneType" : typeof obj}' object has no attribute 'get'`,
-    );
+    throw new TypeError(`'${pyTypeName(obj)}' object has no attribute 'get'`);
   }
   return key in obj ? obj[key] : defaultValue;
+}
+
+/**
+ * aiohttp's `response.json()` raises unless the response's content type is
+ * JSON (`application/json` or `application/*+json`).
+ */
+function isJsonContentType(response: Response): boolean {
+  const mimetype = (response.headers.get("content-type") ?? "").split(";")[0]?.trim() ?? "";
+  return /^application\/(?:[\w.+-]+?\+)?json$/i.test(mimetype);
 }
 
 const KEYPAD_VALUES: readonly string[] = Object.values(KeypadEntry);
@@ -129,10 +134,6 @@ export class TelnyxFrameSerializer extends FrameSerializer {
   protected _streamId: string;
   protected _callControlId: string | null;
   protected _apiKey: string | null;
-  protected _telnyxSampleRate: number;
-  protected _sampleRate: number;
-  protected _inputResampler: BaseAudioResampler;
-  protected _outputResampler: BaseAudioResampler;
   protected _hangupAttempted: boolean;
 
   /**
@@ -174,26 +175,7 @@ export class TelnyxFrameSerializer extends FrameSerializer {
     this._params.outboundEncoding = options.outboundEncoding;
     this._params.inboundEncoding = options.inboundEncoding;
 
-    this._telnyxSampleRate = this._params.telnyxSampleRate;
-    this._sampleRate = 0; // Pipeline input rate
-
-    this._inputResampler = createStreamResampler({
-      clearAfterSecs: this._params.resamplerClearAfterSecs,
-    });
-    this._outputResampler = createStreamResampler({
-      clearAfterSecs: this._params.resamplerClearAfterSecs,
-    });
     this._hangupAttempted = false;
-  }
-
-  /**
-   * Sets up the serializer with pipeline configuration.
-   *
-   * @param setup Configuration object containing setup parameters.
-   */
-  override async setup(setup: FrameProcessorSetup | unknown): Promise<void> {
-    // `||` on purpose: upstream uses Python `or`, so a 0 sample rate falls through.
-    this._sampleRate = this._params.sampleRate || (setup as FrameProcessorSetup).audioInSampleRate;
   }
 
   /**
@@ -204,10 +186,10 @@ export class TelnyxFrameSerializer extends FrameSerializer {
    * `autoHangUp` is enabled.
    *
    * @param frame The Pipecat frame to serialize.
-   * @returns Serialized data as string or bytes, or null if the frame isn't handled.
+   * @returns The payloads to send, or an empty list if the frame isn't handled.
    * @throws Error If an unsupported encoding is specified.
    */
-  async serialize(frame: Frame): Promise<SerializedData | null> {
+  async serialize(frame: Frame): Promise<SerializedData[]> {
     if (
       this._params.autoHangUp &&
       !this._hangupAttempted &&
@@ -215,36 +197,24 @@ export class TelnyxFrameSerializer extends FrameSerializer {
     ) {
       this._hangupAttempted = true;
       await this._hangUpCall();
-      return null;
+      return [];
     } else if (frame instanceof InterruptionFrame) {
+      await this._resetAudioOut();
       const answer = { event: "clear" };
-      return jsonDumps(answer);
-    } else if (frame instanceof AudioRawFrame) {
-      const data = frame.audio;
-
-      // Output: Convert PCM at frame's rate to 8kHz encoded for Telnyx
-      let serializedData: Uint8Array;
-      if (this._params.inboundEncoding === "PCMU") {
-        serializedData = await pcmToUlaw(
-          data,
-          frame.sampleRate,
-          this._telnyxSampleRate,
-          this._outputResampler,
-        );
-      } else if (this._params.inboundEncoding === "PCMA") {
-        serializedData = await pcmToAlaw(
-          data,
-          frame.sampleRate,
-          this._telnyxSampleRate,
-          this._outputResampler,
-        );
-      } else {
-        throw new Error(`Unsupported encoding: ${this._params.inboundEncoding}`);
+      return [jsonDumps(answer)];
+    } else if (frame instanceof OutputAudioRawFrame) {
+      const data = await this._resampleAudioOut(frame);
+      if (data.length === 0) {
+        return [];
       }
 
-      if (serializedData == null || serializedData.length === 0) {
-        // Ignoring in case we don't have audio
-        return null;
+      let serializedData: Uint8Array;
+      if (this._params.inboundEncoding === "PCMU") {
+        serializedData = pcmToUlaw(data);
+      } else if (this._params.inboundEncoding === "PCMA") {
+        serializedData = pcmToAlaw(data);
+      } else {
+        throw new Error(`Unsupported encoding: ${this._params.inboundEncoding}`);
       }
 
       const payload = bytesToBase64(serializedData);
@@ -253,19 +223,18 @@ export class TelnyxFrameSerializer extends FrameSerializer {
         media: { payload },
       };
 
-      return jsonDumps(answer);
+      return [jsonDumps(answer)];
     } else if (
       frame instanceof OutputTransportMessageFrame ||
       frame instanceof OutputTransportMessageUrgentFrame
     ) {
       if (this.shouldIgnoreFrame(frame)) {
-        return null;
+        return [];
       }
-      return jsonDumps(frame.message);
+      return [jsonDumps(frame.message)];
     }
 
-    // Return None for unhandled frames
-    return null;
+    return [];
   }
 
   /** Hang up the Telnyx call using Telnyx's REST API. */
@@ -288,6 +257,8 @@ export class TelnyxFrameSerializer extends FrameSerializer {
       );
       if (response.status === 200) {
         logger.info(`Successfully terminated Telnyx call ${callControlId}`);
+        // Release the connection: aiohttp does when its context exits.
+        await abortable(response.body?.cancel() ?? Promise.resolve());
       } else if (response.status === 422) {
         // A fetch body can only be read once (aiohttp caches it), so read the
         // text first and parse the JSON from it.
@@ -297,7 +268,11 @@ export class TelnyxFrameSerializer extends FrameSerializer {
         // Error code 90018: "Call has already ended"
         // Source: https://developers.telnyx.com/api/errors/90018
         try {
-          const errorData: unknown = pyJsonLoads(errorText);
+          if (!isJsonContentType(response)) {
+            throw new TypeError("Attempt to decode JSON with unexpected mimetype");
+          }
+          // aiohttp strips the body before parsing it.
+          const errorData: unknown = pyJsonLoads(errorText.trim());
           // `dictGet` raises like upstream's `.get()` on a non-dict, which
           // falls through below (and stops `any()` at that element).
           const errors = dictGet(errorData, "errors", []);
@@ -336,10 +311,10 @@ export class TelnyxFrameSerializer extends FrameSerializer {
    * including audio data and DTMF keypresses.
    *
    * @param data The raw WebSocket data from Telnyx.
-   * @returns A Pipecat frame corresponding to the Telnyx event, or null if unhandled.
+   * @returns The Pipecat frame for the Telnyx event, or an empty list if unhandled.
    * @throws Error If an unsupported encoding is specified.
    */
-  async deserialize(data: SerializedData): Promise<Frame | null> {
+  async deserialize(data: SerializedData): Promise<Frame[]> {
     let message: unknown;
     try {
       const text = typeof data === "string" ? data : new TextDecoder().decode(data);
@@ -347,7 +322,7 @@ export class TelnyxFrameSerializer extends FrameSerializer {
     } catch (e) {
       rethrowIfCancelled(e);
       logger.warning(`Failed to parse JSON message: ${String(data)}`);
-      return null;
+      return [];
     }
 
     // `dictGet` raises on a non-dict, as upstream's `.get()` does.
@@ -356,51 +331,35 @@ export class TelnyxFrameSerializer extends FrameSerializer {
     if (event === "media") {
       const payloadBase64 = dictGet(dictGet(message, "media", {}), "payload") as string | null;
       if (!payloadBase64) {
-        return null;
+        return [];
       }
       const payload = base64ToBytes(payloadBase64);
 
-      // Input: Convert Telnyx's 8kHz encoded audio to PCM at pipeline input rate
       let deserializedData: Uint8Array;
       if (this._params.outboundEncoding === "PCMU") {
-        deserializedData = await ulawToPcm(
-          payload,
-          this._telnyxSampleRate,
-          this._sampleRate,
-          this._inputResampler,
-        );
+        deserializedData = ulawToPcm(payload);
       } else if (this._params.outboundEncoding === "PCMA") {
-        deserializedData = await alawToPcm(
-          payload,
-          this._telnyxSampleRate,
-          this._sampleRate,
-          this._inputResampler,
-        );
+        deserializedData = alawToPcm(payload);
       } else {
         throw new Error(`Unsupported encoding: ${this._params.outboundEncoding}`);
       }
 
-      if (deserializedData == null || deserializedData.length === 0) {
-        // Ignoring in case we don't have audio
-        return null;
+      const audio = await this._resampleAudioIn(deserializedData);
+      if (audio.length === 0) {
+        return [];
       }
 
-      const audioFrame = new InputAudioRawFrame({
-        audio: deserializedData,
-        numChannels: 1,
-        sampleRate: this._sampleRate,
-      });
-      return audioFrame;
+      return [new InputAudioRawFrame({ audio, numChannels: 1, sampleRate: this._sampleRate })];
     } else if (event === "dtmf") {
       const digit = dictGet(dictGet(message, "dtmf", {}), "digit");
 
       if (typeof digit !== "string" || !KEYPAD_VALUES.includes(digit)) {
         // Handle case where string doesn't match any enum value
-        return null;
+        return [];
       }
-      return new InputDTMFFrame({ button: digit as KeypadEntry });
+      return [new InputDTMFFrame({ button: digit as KeypadEntry })];
     } else {
-      return null;
+      return [];
     }
   }
 }

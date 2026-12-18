@@ -40,13 +40,14 @@ import {
   type WebsocketSTTServiceOptions,
 } from "@pipedog/core/services/stt_service";
 import { State, type WebsocketClientConnection } from "@pipedog/core/services/websocket_service";
-import { Language } from "@pipedog/core/transcriptions/language";
+import { isLanguage, type Language } from "@pipedog/core/transcriptions/language";
 import {
   EagerEndOfTurnSTTServiceMixin,
   type EagerEndOfTurnSTTServiceMixinOptions,
 } from "@pipedog/core/turns/eager_end_of_turn_mixin";
+import { ExternalUserTurnStrategies } from "@pipedog/core/turns/user_turn_strategies";
 import { logger } from "@pipedog/core/utils/logger";
-import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
+import { pyJsonDumps, pyJsonLoads, pyNumberRepr } from "@pipedog/core/utils/py_json";
 import { timeNowIso8601 } from "@pipedog/core/utils/time";
 import { installTracedStt } from "@pipedog/core/utils/tracing/service_decorators";
 import { isGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
@@ -64,6 +65,8 @@ function dictGet(data: Dict, key: string, dflt: unknown = null): any {
   return Object.hasOwn(data, key) ? data[key] : dflt;
 }
 
+const _MAX_LANGUAGE_HINTS = 6;
+
 // Connection-bound turn detection query parameters, named as Cartesia
 // documents them, with the settings field that holds each. A change to any of
 // them is applied by reconnecting.
@@ -73,6 +76,34 @@ const _TURN_DETECTION_FIELDS = [
   ["turn_end_threshold", "turnEndThreshold"],
   ["turn_end_timeout_ms", "turnEndTimeoutMs"],
 ] as const;
+
+/** Normalize language hints to distinct base codes and enforce Cartesia's limit. */
+function _prepareLanguageHints(hints: Language[] | null | NotGiven | undefined): string[] {
+  if (hints === undefined || !isGiven(hints) || !hints || hints.length === 0) {
+    return [];
+  }
+  const codes: string[] = [];
+  for (const hint of hints) {
+    // Python's `Language(hint)` raises ValueError for an unknown code.
+    if (!isLanguage(hint)) {
+      throw new Error(`${pyReprStr(hint)} is not a valid Language`);
+    }
+    const code = hint.split("-")[0] as string;
+    if (!codes.includes(code)) {
+      codes.push(code);
+    }
+  }
+  if (codes.length > _MAX_LANGUAGE_HINTS) {
+    throw new Error(`language_hints accepts at most ${_MAX_LANGUAGE_HINTS} distinct base codes`);
+  }
+  return codes;
+}
+
+/** Python's `repr()` of a string, as `f"{x!r}"` prints it. */
+function pyReprStr(value: unknown): string {
+  if (value === null || value === undefined) return "None";
+  return `'${String(value)}'`;
+}
 
 /**
  * Cartesia Ink-2 ASR rejected a connection's settings.
@@ -105,6 +136,15 @@ export interface CartesiaTurnsSTTSettingsOptions extends STTSettingsOptions {
    * reconnect. See https://docs.cartesia.ai/use-the-api/stt/keyterms.
    */
   keyterm?: string[] | null | NotGiven;
+  /**
+   * Languages to steer transcription toward, sent as repeated
+   * `language_hint` query parameters on the connection URL. Accepts up to six
+   * distinct base codes (`pt` for `Language.PT_BR`). Hints don't stop the
+   * model transcribing other languages. Updating this setting at runtime
+   * replaces the hints on the open connection. Not every model accepts hints;
+   * see https://docs.cartesia.ai/use-the-api/stt/languages.
+   */
+  languageHints?: Language[] | null | NotGiven;
   /** Likelihood above which the server emits `turn.start`. 0.5–0.9; Cartesia defaults to 0.8. */
   turnStartThreshold?: number | null | NotGiven;
   /** Likelihood below which the server emits `turn.eager_end`. 0.3–0.8; Cartesia defaults to 0.6. */
@@ -121,8 +161,7 @@ export interface CartesiaTurnsSTTSettingsOptions extends STTSettingsOptions {
 /**
  * Settings for CartesiaTurnsSTTService.
  *
- * The ink-2 model family is English-only and does not support runtime model
- * or language switching.
+ * Language hints can be updated at runtime. The model is set at construction.
  *
  * The four `turn*` fields tune server-side turn detection. Cartesia binds
  * them to a connection, so updating any of them at runtime triggers a
@@ -136,6 +175,12 @@ export interface CartesiaTurnsSTTSettingsOptions extends STTSettingsOptions {
  *   binds keyterms to a connection, so updating this setting at runtime
  *   triggers a reconnect. See
  *   https://docs.cartesia.ai/use-the-api/stt/keyterms.
+ * - `languageHints`: languages to steer transcription toward, sent as
+ *   repeated `language_hint` query parameters on the connection URL. Accepts
+ *   up to six distinct base codes (`pt` for `Language.PT_BR`). Hints don't
+ *   stop the model transcribing other languages. Updating this setting at
+ *   runtime replaces the hints on the open connection. Not every model
+ *   accepts hints; see https://docs.cartesia.ai/use-the-api/stt/languages.
  * - `turnStartThreshold`: likelihood above which the server emits
  *   `turn.start`. 0.5–0.9; Cartesia defaults to 0.8.
  * - `turnEagerEndThreshold`: likelihood below which the server emits
@@ -147,6 +192,7 @@ export interface CartesiaTurnsSTTSettingsOptions extends STTSettingsOptions {
  */
 export class CartesiaTurnsSTTSettings extends STTSettings {
   keyterm: string[] | null | NotGiven = NOT_GIVEN;
+  languageHints: Language[] | null | NotGiven = NOT_GIVEN;
   turnStartThreshold: number | null | NotGiven = NOT_GIVEN;
   turnEagerEndThreshold: number | null | NotGiven = NOT_GIVEN;
   turnEndThreshold: number | null | NotGiven = NOT_GIVEN;
@@ -181,9 +227,8 @@ export interface CartesiaTurnsSTTServiceOptions
   /** Optional additional HTTP headers to send with the WebSocket handshake. */
   extraHeaders?: Record<string, string> | null;
   /**
-   * Runtime-updatable settings. The ink-2 family does not support runtime
-   * model or language switching; attempts to update either field will be
-   * reported as unhandled.
+   * Service settings, including language hints that can be updated at
+   * runtime. The model is set at construction.
    */
   settings?: CartesiaTurnsSTTSettings | null;
 }
@@ -206,6 +251,9 @@ export interface CartesiaTurnsSTTServiceOptions
  * `turn.eager_end` pushes an `EagerTranscriptionFrame` and `turn.resume` a
  * `UserTurnResponseCancelFrame`, which `EagerUserTurnStrategies` uses to answer
  * a predicted end of turn ahead of the committed one.
+ *
+ * Final and eager transcription frames carry the strongest language detection
+ * from their event, when available. Interim transcriptions leave it unset.
  *
  * Event handlers available (in addition to the base `on_connected` /
  * `on_disconnected` / `on_connection_error`):
@@ -240,8 +288,6 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
   protected _shouldInterrupt: boolean;
   protected _watchdogMinTimeout: number;
   protected _extraHeaders: Record<string, string>;
-  // ink-2 is English-only at launch; language on emitted frames is fixed.
-  protected _language: Language;
 
   protected _requestId: string | null = null;
   protected _receiveTask: Task<unknown> | null = null;
@@ -281,17 +327,16 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
    *   withdraws.
    * @param options.extraHeaders Optional additional HTTP headers to send with
    *   the WebSocket handshake.
-   * @param options.settings Runtime-updatable settings. The ink-2 family does
-   *   not support runtime model or language switching; attempts to update
-   *   either field will be reported as unhandled.
+   * @param options.settings Service settings, including language hints that
+   *   can be updated at runtime. The model is set at construction.
    *   Other options are passed to the parent WebsocketSTTService.
    */
   constructor(options: CartesiaTurnsSTTServiceOptions) {
-    // ink-2 is English-only at launch.
     const defaultSettings = new (new.target as typeof CartesiaTurnsSTTService).Settings({
       model: "ink-2",
       language: null,
       keyterm: null,
+      languageHints: null,
       // Left unset so the server applies its own turn detection defaults.
       turnStartThreshold: null,
       turnEagerEndThreshold: null,
@@ -300,6 +345,7 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
     });
 
     if (options.settings !== undefined && options.settings !== null) {
+      _prepareLanguageHints(options.settings.languageHints);
       defaultSettings.applyUpdate(options.settings);
     }
 
@@ -317,8 +363,6 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
     this._shouldInterrupt = options.shouldInterrupt ?? true;
     this._watchdogMinTimeout = options.watchdogMinTimeout ?? 0.5;
     this._extraHeaders = options.extraHeaders ? { ...options.extraHeaders } : {};
-    // ink-2 is English-only at launch; language on emitted frames is fixed.
-    this._language = Language.EN;
 
     this._registerEventHandler("on_turn_start");
     this._registerEventHandler("on_turn_update");
@@ -353,9 +397,9 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
    */
   override serviceMetadataFrame(): STTMetadataFrame {
     const frame = super.serviceMetadataFrame();
-    frame.userTurnStrategies = this.recommendedUserTurnStrategies({
-      enableInterruptions: this._shouldInterrupt,
-    });
+    frame.userTurnStrategies =
+      this.eagerUserTurnStrategies({ enableInterruptions: this._shouldInterrupt }) ??
+      new ExternalUserTurnStrategies({ enableInterruptions: this._shouldInterrupt });
     return frame;
   }
 
@@ -397,14 +441,17 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
    * Apply a settings delta.
    *
    * Keyterms and the turn detection thresholds are bound to a connection, so
-   * a change to any of them is applied by reconnecting. Ink-2 does not
-   * support runtime model or language switching, so those changes are
-   * reported as unhandled.
+   * a change to any of them is applied by reconnecting. Language hints are
+   * replaced on the open connection. Model updates are reported as
+   * unhandled.
    *
    * @param delta An STTSettings (or CartesiaTurnsSTTSettings) delta.
    * @returns Record mapping changed field names to their previous values.
    */
   protected override async _updateSettings(delta: STTSettings): Promise<Record<string, unknown>> {
+    if (delta instanceof CartesiaTurnsSTTSettings) {
+      _prepareLanguageHints(delta.languageHints);
+    }
     const changed = await super._updateSettings(delta);
 
     const connectionBound = new Set<string>([
@@ -412,13 +459,37 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
       ..._TURN_DETECTION_FIELDS.map(([, field]) => field),
     ]);
     const changedKeys = Object.keys(changed);
-    this._warnUnhandledUpdatedSettings(changedKeys.filter((key) => !connectionBound.has(key)));
+    this._warnUnhandledUpdatedSettings(
+      changedKeys.filter((key) => !connectionBound.has(key) && key !== "languageHints"),
+    );
 
+    // A new connection takes the current hints from its URL.
     if (changedKeys.some((key) => connectionBound.has(key))) {
       await this._requestReconnect();
+    } else if (Object.hasOwn(changed, "languageHints")) {
+      await this._sendLanguageHints();
     }
 
     return changed;
+  }
+
+  /**
+   * Replace the open connection's language hints with a `config` message.
+   *
+   * The server sends no reply on success, and an `error` event for hints it
+   * rejects, which leaves the connection open.
+   */
+  protected async _sendLanguageHints(): Promise<void> {
+    if (!(this._websocket && this._websocket.state === State.OPEN)) {
+      return;
+    }
+    const hints = _prepareLanguageHints(this._settings.languageHints);
+    try {
+      await this._websocket.send(pyJsonDumps({ type: "config", language_hints: hints }));
+    } catch (e) {
+      rethrowIfCancelled(e);
+      await this.pushError(`Failed to send language hints: ${errorMessage(e)}`, { exception: e });
+    }
   }
 
   // ------------------------------------------------------------------
@@ -506,11 +577,14 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
     for (const [name, field] of _TURN_DETECTION_FIELDS) {
       const value = this._settings[field];
       if (isGiven(value) && value !== null) {
-        params.push([name, String(value)]);
+        params.push([name, pyNumberRepr(value)]);
       }
     }
     for (const term of _prepareKeyterms(this._settings.keyterm)) {
       params.push(["keyterm", term]);
+    }
+    for (const code of _prepareLanguageHints(this._settings.languageHints)) {
+      params.push(["language_hint", code]);
     }
     // Cartesia expects spaces inside a keyterm as %20, which urlencode only
     // emits with quote_via=quote.
@@ -756,7 +830,6 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
           text: transcript,
           userId: this._userId,
           timestamp: timeNowIso8601(),
-          language: this._language,
         }),
       );
     }
@@ -831,7 +904,6 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
           text: transcript,
           userId: this._userId,
           timestamp: timeNowIso8601(),
-          language: this._language,
           result: data,
         }),
       );
@@ -851,7 +923,7 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
     const transcript: string = dictGet(data, "transcript", "");
     await this._pushEagerEndOfTurn(transcript, {
       userId: this._userId,
-      language: this._language,
+      language: this._detectedLanguage(data),
       result: data,
     });
     await this._callEventHandler("on_turn_eager_end", transcript);
@@ -877,6 +949,7 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
     // empty user message downstream; the lifecycle frames below still fire
     // so the turn closes cleanly.
     if (transcript) {
+      const language = this._detectedLanguage(data);
       // Report usage before the transcription frame so tracing can attach it
       // to the STT span the frame closes.
       await this.emitSttUsageMetrics();
@@ -885,15 +958,29 @@ export class CartesiaTurnsSTTService extends EagerEndOfTurnSTTServiceMixin(Webso
           text: transcript,
           userId: this._userId,
           timestamp: timeNowIso8601(),
-          language: this._language,
+          language,
           result: data,
           finalized: true,
         }),
       );
-      await this._handleTranscription(transcript, true, this._language);
+      await this._handleTranscription(transcript, true, language);
     }
     await this.broadcastFrame(ProposedUserStoppedSpeakingFrame);
     await this._callEventHandler("on_turn_end", transcript);
+  }
+
+  /** Read the first language in the event's strongest-first detection list. */
+  protected _detectedLanguage(data: Dict): Language | null {
+    const languages = dictGet(data, "languages");
+    if (!languages || (Array.isArray(languages) && languages.length === 0)) {
+      return null;
+    }
+    const code = dictGet(languages[0] as Dict, "language");
+    if (typeof code === "string" && isLanguage(code)) {
+      return code;
+    }
+    logger.debug(`${this}: no Language for detected language ${pyReprStr(code)}`);
+    return null;
   }
 
   protected async _handleServerError(data: Dict): Promise<void> {

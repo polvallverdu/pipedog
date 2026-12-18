@@ -17,7 +17,6 @@ import { sleep } from "@pipedog/asyncio";
 import { detectSpeechOnset } from "../src/audio/utils.ts";
 import {
   type Frame,
-  InterruptionFrame,
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
   TextFrame,
@@ -26,7 +25,11 @@ import {
   TTSStoppedFrame,
 } from "../src/frames/frames.ts";
 import { PipelineParams } from "../src/pipeline/worker.ts";
-import { TTSService, type TTSServiceOptions } from "../src/services/tts_service.ts";
+import {
+  TextAggregationMode,
+  TTSService,
+  type TTSServiceOptions,
+} from "../src/services/tts_service.ts";
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
 
 const _SAMPLE_RATE = 16000;
@@ -96,10 +99,6 @@ class MockTTSService extends TTSService {
       }
     }
   }
-
-  get remainders(): Map<string, unknown> {
-    return this._audioContextManager["_remainders"] as Map<string, unknown>;
-  }
 }
 
 async function _run(service: TTSService, ...frames: Frame[]): Promise<Frame[]> {
@@ -166,39 +165,29 @@ test("test_trailing_partial_sample_is_padded_at_end_of_context", async () => {
   const stopped = downFrames.findIndex((f) => f instanceof TTSStoppedFrame);
   expect(stopped).toBeGreaterThanOrEqual(0);
   expect(lastAudio).toBeLessThan(stopped);
-  expect(service.remainders.size).toBe(0);
 });
 
 test("test_context_timeout_drops_partial_sample", async () => {
-  // The response stalls mid-sample until its audio context times out.
+  // A request ends mid-sample and the turn stalls until its audio context times out.
   const service = new MockTTSService([_PCM.slice(0, 1023)], {
-    delayS: 0.3,
     stopFrameTimeoutS: 0.1,
+    textAggregationMode: TextAggregationMode.TOKEN,
   });
 
-  await runTest(service, {
+  const [downFrames] = await runTest(service, {
     framesToSend: [
       new LLMFullResponseStartFrame(),
       new TextFrame({ text: "Hello." }),
+      new SleepFrame({ sleep: 0.3 }),
       new LLMFullResponseEndFrame(),
-      new SleepFrame({ sleep: 0.5 }),
+      new SleepFrame({ sleep: 0.2 }),
     ],
   });
 
-  expect(service.remainders.size).toBe(0);
-});
-
-test("test_interruption_discards_partial_sample", async () => {
-  const service = new MockTTSService(_split(_PCM, [1023, 1024, 2049]), { delayS: 0.05 });
-
-  await _speak(
-    service,
-    new SleepFrame({ sleep: 0.02 }),
-    new InterruptionFrame(),
-    new SleepFrame({ sleep: 0.2 }),
+  const audioFrames = downFrames.filter(
+    (f): f is TTSAudioRawFrame => f instanceof TTSAudioRawFrame,
   );
-
-  expect(service.remainders.size).toBe(0);
+  expect(_concat(audioFrames.map((f) => f.audio))).toEqual(_PCM.slice(0, 1022));
 });
 
 test("test_speech_onset_tolerates_partial_trailing_sample", () => {

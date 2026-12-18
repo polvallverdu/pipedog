@@ -60,10 +60,15 @@ export class AIService extends FrameProcessor {
    * Initialize the AI service.
    *
    * @param options.settings The runtime-updatable settings for the AI service.
-   *   Other options are passed to the parent FrameProcessor.
+   *   Other options are passed to the parent FrameProcessor. A `Settings`
+   *   field or alias passed here is ignored with a warning; set it through
+   *   `settings` instead.
    */
   constructor(options: AIServiceOptions = {}) {
     super(options);
+    // Upstream warns before initializing the parent; `this` is only usable
+    // after `super()` here, and nothing in between reads these names.
+    this._warnSettingsPassedAsKwargs(options.settings ?? null, options);
     this._settings =
       options.settings ||
       // Here in case subclass doesn't implement more specific settings
@@ -197,6 +202,57 @@ export class AIService extends FrameProcessor {
   }
 
   /**
+   * Warn about `Settings` names passed as constructor options.
+   *
+   * Nothing from `AIService` up to `BaseObject` takes an option named like a
+   * `Settings` field or alias, so one that gets this far would be dropped
+   * without a word and the default used instead. A service that still accepts
+   * such a name as a parameter of its own consumes it before it gets here.
+   *
+   * DIVERGENCE: a Python subclass consumes its own parameters, so only the
+   * rest reach `AIService` as `**kwargs`; a TypeScript options object reaches
+   * `AIService` whole. A subclass that takes an option named like a field of
+   * its `Settings` leaves it out of what it passes up
+   * (`const { model: _model, ...rest } = options; super({ ...rest })`).
+   * Options set to `undefined` are not counted as passed.
+   *
+   * @param settings The settings the subclass passed up, used for its
+   *   `Settings` class when the service declares none.
+   * @param kwargs The constructor options.
+   */
+  protected _warnSettingsPassedAsKwargs(settings: ServiceSettings | null, kwargs: object): void {
+    const declared = (this.constructor as { Settings?: typeof ServiceSettings }).Settings;
+    const fallback = settings || new ServiceSettings();
+    const settingsCls = declared || (fallback.constructor as typeof ServiceSettings);
+    // `dataclasses.fields()`: the declared fields of a fresh instance.
+    const sample = settings instanceof settingsCls ? settings : new settingsCls();
+    const fieldNames = new Set(Object.keys(sample));
+    const aliases: Record<string, string> = settingsCls._aliases;
+
+    const options = kwargs as Record<string, unknown>;
+    const misplaced = Object.keys(options)
+      .filter(
+        (name) =>
+          options[name] !== undefined && (fieldNames.has(name) || Object.hasOwn(aliases, name)),
+      )
+      // Python's sorted() on strings compares code points, like the default sort.
+      .sort();
+    if (misplaced.length === 0) {
+      return;
+    }
+
+    const service = this.constructor.name;
+    const canonical = misplaced.map((name) => `${aliases[name] ?? name}=...`).join(", ");
+    const names = misplaced.map((name) => `\`${name}\``).join(", ");
+    logger.warning(
+      `${service}: ${names} passed to the constructor will be ignored. ` +
+        `Use \`settings=${service}.Settings(${canonical})\` instead.`,
+    );
+    // Upstream also pops them from `kwargs`, so no parent sees them; nothing
+    // here reads them, and the caller's options object is left untouched.
+  }
+
+  /**
    * Log a warning for settings changes that won't take effect at runtime.
    *
    * Convenience helper for `_updateSettings` overrides. Accepts any iterable
@@ -207,10 +263,13 @@ export class AIService extends FrameProcessor {
   protected _warnUnhandledUpdatedSettings(
     unhandled: Iterable<string> | Record<string, unknown>,
   ): void {
+    // A Map iterates its entries; Python's dict iterates its keys.
     const names =
-      typeof (unhandled as Iterable<string>)[Symbol.iterator] === "function"
-        ? [...(unhandled as Iterable<string>)]
-        : Object.keys(unhandled);
+      unhandled instanceof Map
+        ? [...(unhandled.keys() as Iterable<string>)]
+        : typeof (unhandled as Iterable<string>)[Symbol.iterator] === "function"
+          ? [...(unhandled as Iterable<string>)]
+          : Object.keys(unhandled);
     if (names.length > 0) {
       // Python's sorted() on strings compares code points, like the default sort.
       const fields = names.sort().join(", ");

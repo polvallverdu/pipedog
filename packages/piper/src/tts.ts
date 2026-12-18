@@ -36,7 +36,7 @@ import { TTSService, type TTSServiceOptions } from "@pipedog/core/services/tts_s
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps } from "@pipedog/core/utils/py_json";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
-import { requireGiven } from "@pipedog/core/utils/types";
+import { assertGiven, NOT_GIVEN, type NotGiven, requireGiven } from "@pipedog/core/utils/types";
 import type { OnnxBackend } from "@pipedog/onnx";
 import type { AudioChunk, PiperVoice } from "./piper_voice.ts";
 
@@ -62,9 +62,52 @@ function joinPath(dir: string, file: string): string {
   return dir.endsWith("/") || dir.endsWith("\\") ? `${dir}${file}` : `${dir}/${file}`;
 }
 
+/**
+ * Settings Piper takes with each utterance it synthesizes, so a runtime update
+ * of any of them applies to the next one.
+ */
+const SYNTHESIS_FIELDS = ["speakerId", "lengthScale", "noiseScale", "noiseWScale"] as const;
+
+/** The Piper HTTP server's request names for `SYNTHESIS_FIELDS` (upstream's field names). */
+const SYNTHESIS_WIRE_NAMES: Record<(typeof SYNTHESIS_FIELDS)[number], string> = {
+  speakerId: "speaker_id",
+  lengthScale: "length_scale",
+  noiseScale: "noise_scale",
+  noiseWScale: "noise_w_scale",
+};
+
+export interface PiperBaseTTSSettingsOptions extends TTSSettingsOptions {
+  /**
+   * Which speaker to use, for voices trained on several speakers (such as
+   * `en_US-libritts_r-medium`). It's an index from 0 to the voice's speaker
+   * count minus one, listed in the voice's `.onnx.json` file. Voices with a
+   * single speaker ignore it.
+   */
+  speakerId?: number | null | NotGiven;
+  /** Phoneme length scale; below 1 is faster, above 1 is slower. */
+  lengthScale?: number | null | NotGiven;
+  /** Amount of generator noise, which varies the audio. */
+  noiseScale?: number | null | NotGiven;
+  /** Amount of phoneme width noise, which varies the speaking style. */
+  noiseWScale?: number | null | NotGiven;
+}
+
+/** Shared settings for Piper TTS services. */
+export class PiperBaseTTSSettings extends TTSSettings {
+  speakerId: number | null | NotGiven = NOT_GIVEN;
+  lengthScale: number | null | NotGiven = NOT_GIVEN;
+  noiseScale: number | null | NotGiven = NOT_GIVEN;
+  noiseWScale: number | null | NotGiven = NOT_GIVEN;
+
+  constructor(options: PiperBaseTTSSettingsOptions = {}) {
+    super(options);
+    this._assignOptions(options);
+  }
+}
+
 /** Settings for PiperTTSService. */
-export class PiperTTSSettings extends TTSSettings {
-  constructor(options: TTSSettingsOptions = {}) {
+export class PiperTTSSettings extends PiperBaseTTSSettings {
+  constructor(options: PiperBaseTTSSettingsOptions = {}) {
     super(options);
     this._assignOptions(options);
   }
@@ -150,6 +193,10 @@ export class PiperTTSService extends TTSService {
       model: null,
       voice: null,
       language: null,
+      speakerId: null,
+      lengthScale: null,
+      noiseScale: null,
+      noiseWScale: null,
     });
 
     // 2. The deprecated voice_id argument is not ported.
@@ -189,7 +236,7 @@ export class PiperTTSService extends TTSService {
         const voice = requireGiven(this._settings.voice, "Piper TTS voice");
         const modelPathResolved = joinPath(downloadDir, `${voice}.onnx`);
 
-        if (options.forceRedownload || !(await fileExists(modelPathResolved))) {
+        if (!(await fileExists(modelPathResolved))) {
           logger.debug(`Downloading Piper '${voice}' model`);
           await downloadVoice(voice, downloadDir, {
             forceRedownload: options.forceRedownload ?? false,
@@ -243,7 +290,8 @@ export class PiperTTSService extends TTSService {
   /**
    * Apply a settings delta.
    *
-   * Settings are stored but not applied to the active connection.
+   * Synthesis controls take effect on the next utterance; the rest are
+   * stored but not applied to the loaded voice.
    */
   protected override async _updateSettings(
     delta: PiperTTSSettings,
@@ -253,7 +301,9 @@ export class PiperTTSService extends TTSService {
       return changed;
     }
     // TODO: voice changes would require re-downloading and loading the model.
-    this._warnUnhandledUpdatedSettings(changed);
+    this._warnUnhandledUpdatedSettings(
+      Object.keys(changed).filter((k) => !(SYNTHESIS_FIELDS as readonly string[]).includes(k)),
+    );
     return changed;
   }
 
@@ -265,11 +315,19 @@ export class PiperTTSService extends TTSService {
    */
   override async *runTts(text: string, contextId: string): AsyncGenerator<Frame | null, void> {
     try {
+      // Imported lazily so the HTTP service never loads the local engine.
+      const { SynthesisConfig } = await import("./piper_voice.ts");
+      const synConfig = new SynthesisConfig(
+        Object.fromEntries(
+          SYNTHESIS_FIELDS.map((name) => [name, assertGiven(this._settings[name])]),
+        ),
+      );
+
       await this.startTtsUsageMetrics(text);
 
       const voice = await abortable(this._loadVoice());
       for await (const frame of this._streamAudioFramesFromIterator(
-        audioBytes(voice.synthesize(text)),
+        audioBytes(voice.synthesize(text, synConfig)),
         {
           inSampleRate: voice.config.sampleRate,
           contextId,
@@ -295,19 +353,25 @@ export class PiperTTSService extends TTSService {
 // Usage:
 //
 //  $ uv pip install "piper-tts[http]"
-//  $ uv run python -m piper.http_server -m en_US-ryan-high
+//  $ uv run python -m piper_tts.http_server -m en_US-ryan-high
+//
+// The server listens on port 5000 and synthesizes on POST /synthesize, so
+// `baseUrl` is "http://localhost:5000/synthesize".
 //
 
 /** Settings for PiperHttpTTSService. */
-export class PiperHttpTTSSettings extends TTSSettings {
-  constructor(options: TTSSettingsOptions = {}) {
+export class PiperHttpTTSSettings extends PiperBaseTTSSettings {
+  constructor(options: PiperBaseTTSSettingsOptions = {}) {
     super(options);
     this._assignOptions(options);
   }
 }
 
 export interface PiperHttpTTSServiceOptions extends TTSServiceOptions {
-  /** Base URL for the Piper TTS HTTP server. */
+  /**
+   * URL of the Piper HTTP server's synthesis endpoint, which requests are
+   * posted to as-is (e.g. `http://localhost:5000/synthesize`).
+   */
   baseUrl: string;
   /**
    * `fetch` used for HTTP requests. Defaults to the global `fetch`.
@@ -353,6 +417,14 @@ async function* iterChunked(
  * Provides integration with Piper's HTTP TTS server for text-to-speech
  * synthesis. Supports streaming audio generation with configurable sample
  * rates and automatic WAV header removal.
+ *
+ * @example
+ * ```ts
+ * const tts = new PiperHttpTTSService({
+ *   baseUrl: "http://localhost:5000/synthesize",
+ *   settings: new PiperHttpTTSService.Settings({ voice: "en_US-ryan-high" }),
+ * });
+ * ```
  */
 export class PiperHttpTTSService extends TTSService {
   static Settings: typeof PiperHttpTTSSettings = PiperHttpTTSSettings;
@@ -368,7 +440,8 @@ export class PiperHttpTTSService extends TTSService {
   /**
    * Initialize the Piper TTS service.
    *
-   * @param options.baseUrl Base URL for the Piper TTS HTTP server.
+   * @param options.baseUrl URL of the Piper HTTP server's synthesis endpoint, which
+   *   requests are posted to as-is (e.g. `http://localhost:5000/synthesize`).
    * @param options.fetch `fetch` used for HTTP requests (upstream: an
    *   aiohttp ClientSession).
    * @param options.settings Runtime-updatable settings.
@@ -380,6 +453,10 @@ export class PiperHttpTTSService extends TTSService {
       model: null,
       voice: null,
       language: null,
+      speakerId: null,
+      lengthScale: null,
+      noiseScale: null,
+      noiseWScale: null,
     });
 
     // 2. The deprecated voice_id argument is not ported.
@@ -427,10 +504,16 @@ export class PiperHttpTTSService extends TTSService {
       "Content-Type": "application/json",
     };
     try {
-      const data = {
+      const data: Record<string, unknown> = {
         text,
         voice: this._settings.voice,
       };
+      for (const name of SYNTHESIS_FIELDS) {
+        const value = assertGiven(this._settings[name]);
+        if (value !== null) {
+          data[SYNTHESIS_WIRE_NAMES[name]] = value;
+        }
+      }
 
       const response = await abortable(
         this._fetch(this._baseUrl, {

@@ -6,88 +6,125 @@
 
 /**
  * Unit tests for OpenAILiveLLMService: session configuration, event → frame
- * mapping, and the Responses-delegation function call path.
+ * mapping, and the delegation paths.
  *
- * Server events are scripted through the receive handler; outgoing client
- * events are recorded from `sendClientEvent`. The constructor does no I/O.
+ * The service runs against a fake Live API WebSocket: the tests feed it server
+ * events and check the client events it sends back and the frames it pushes to
+ * the processors on either side of it. Client delegation runs against a fake
+ * backend worker under a real `WorkerRunner`.
  *
  * Porting notes:
- * - Upstream monkeypatches `live_llm._BackendSession`. An ES module binding
- *   can't be reassigned from outside, so the backend worker module is mocked
- *   with `mock.module`, with a `_BackendSession` that builds the test's fake
- *   while a test installs one and the real session otherwise.
- * - Upstream shortens `SESSION_CLOSE_TIMEOUT_SECS` with monkeypatch; an
- *   exported `const` can't be patched, so that test waits out the real
- *   timeout.
+ * - Upstream patches `websocket_connect` in the service module. An ES module
+ *   binding can't be reassigned from outside, so core's `websocket_service`
+ *   module is mocked with `mock.module`, with a `websocketConnect` that hands
+ *   out the harness's fake sockets while a test runs `_live()`.
+ * - Upstream monkeypatches the module constants `TURN_GAP_SECS`,
+ *   `SESSION_CLOSE_TIMEOUT_SECS` and `MAX_CONTEXT_APPEND_TOKENS`. An exported
+ *   `const` can't be patched, so: the turn gap is set on the service's two
+ *   turn groupers (upstream reads the constant only when it builds them);
+ *   the session-close test waits out the real timeout; the chunking tests
+ *   scale their input to the real token budget.
+ * - `frame_processor_setup` (tests/frame_processor_helpers.py) is ported
+ *   locally.
  */
 
-import { afterEach, expect, mock, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 
-import { gather, Queue, sleep } from "@pipedog/asyncio";
+import { createTask, Event, Queue, sleep, timeout, waitFor } from "@pipedog/asyncio";
 import { FunctionSchema } from "@pipedog/core/adapters/llm/schemas/function_schema";
 import { ToolsSchema } from "@pipedog/core/adapters/llm/schemas/tools_schema";
+import type { BusJobRequestMessage } from "@pipedog/core/bus/messages";
+import { SystemClock } from "@pipedog/core/clocks/system_clock";
 import {
+  EndFrame,
+  ErrorFrame,
   ExternalFunctionCallInProgressFrame,
+  type Frame,
   FunctionCallCancelFrame,
   FunctionCallResultFrame,
   FunctionCallResultProperties,
   InputAudioRawFrame,
   InterimTranscriptionFrame,
+  LLMContextFrame,
   LLMFullResponseEndFrame,
   LLMFullResponseStartFrame,
   LLMSetToolsFrame,
   LLMTextFrame,
+  MetricsFrame,
   ProposedUserStartedSpeakingFrame,
   ProposedUserStoppedSpeakingFrame,
   SpeechOutputAudioRawFrame,
+  StartFrame,
   TranscriptionFrame,
   TTSStartedFrame,
   TTSStoppedFrame,
   TTSTextFrame,
 } from "@pipedog/core/frames/frames";
-import { JobError } from "@pipedog/core/pipeline/job_context";
+import { LLMUsageMetricsData } from "@pipedog/core/metrics/metrics";
+import { JobStatus } from "@pipedog/core/pipeline/job_context";
+import { job } from "@pipedog/core/pipeline/job_decorator";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
-import { FrameDirection } from "@pipedog/core/processors/frame_processor";
-import { TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
-import { BaseObject } from "@pipedog/core/utils/base_object";
+import {
+  type FrameCallback,
+  FrameDirection,
+  FrameProcessor,
+  FrameProcessorSetup,
+  type FrameProcessorSetupOptions,
+} from "@pipedog/core/processors/frame_processor";
+import type { FunctionCallParams } from "@pipedog/core/services/llm_service";
+import * as websocketModule from "@pipedog/core/services/websocket_service";
+import { type BaseTaskManager, TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
 import { base64ToBytes, bytesToBase64 } from "@pipedog/core/utils/base64";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
-import * as backendModule from "@pipedog/core/workers/llm/backend_llm_worker";
+import { BaseWorker } from "@pipedog/core/workers/base_worker";
 import {
+  ATTACH_JOB_NAME,
   BackendError,
   BackendIdle,
   BackendOutput,
   BackendToolCall,
+  ERROR_UPDATE_TYPE,
+  IDLE_UPDATE_TYPE,
+  MESSAGE_JOB_NAME,
 } from "@pipedog/core/workers/llm/backend_llm_worker";
+import { WorkerRunner } from "@pipedog/core/workers/runner";
 
 import * as events from "../src/live/events.ts";
 import * as live_llm from "../src/live/llm.ts";
 import { OpenAILiveLLMService } from "../src/live/llm.ts";
 import { OpenAIResponsesLLMService } from "../src/responses/llm.ts";
 
+type Any = any;
+
 // ---------------------------------------------------------------------------
-// _BackendSession substitution (upstream: monkeypatch.setattr)
+// websocket_connect substitution (upstream: patch(...websocket_connect))
 // ---------------------------------------------------------------------------
 
-const RealBackendSession = backendModule._BackendSession;
-type SessionFactory = (worker: unknown, backendName: string, options?: any) => unknown;
-let backendSessionFactory: SessionFactory | null = null;
+let connectOverride: ((uri: string, options?: unknown) => Promise<unknown>) | null = null;
 
-function _BackendSessionSwitch(this: unknown, worker: any, backendName: string, options?: any) {
-  if (backendSessionFactory !== null) {
-    return backendSessionFactory(worker, backendName, options);
-  }
-  return new RealBackendSession(worker, backendName, options);
-}
-
-mock.module("@pipedog/core/workers/llm/backend_llm_worker", () => ({
-  ...backendModule,
-  _BackendSession: _BackendSessionSwitch,
+mock.module("@pipedog/core/services/websocket_service", () => ({
+  ...websocketModule,
+  websocketConnect: (uri: string, options?: unknown) =>
+    connectOverride !== null
+      ? connectOverride(uri, options)
+      : websocketModule.websocketConnect(uri, options as Any),
 }));
 
-afterEach(() => {
-  backendSessionFactory = null;
-});
+/** Local port of upstream tests/frame_processor_helpers.py `frame_processor_setup`. */
+function frameProcessorSetup(
+  taskManager: BaseTaskManager,
+  options: Partial<FrameProcessorSetupOptions> = {},
+): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    ...options,
+    taskManager,
+  });
+}
+
+/** Turn gap short enough to keep tests quick, long enough to survive scheduling. */
+const TEST_TURN_GAP_SECS = 0.05;
 
 // ---------------------------------------------------------------------------
 // Fixtures / helpers
@@ -111,40 +148,92 @@ function _responsesDelegation(
 }
 
 function _makeService(
-  options: { delegation?: any; settings?: any } = {},
-): any /* OpenAILiveLLMService, with its protected members reachable as upstream's are */ {
-  return new OpenAILiveLLMService({
+  options: {
+    delegation?: Any;
+    settings?: Any;
+    store?: boolean | null;
+    safetyIdentifier?: string | null;
+    turnGapSecs?: number;
+  } = {},
+): Any /* OpenAILiveLLMService, with its protected members reachable as upstream's are */ {
+  const { turnGapSecs, ...rest } = options;
+  const service: Any = new OpenAILiveLLMService({
     apiKey: "test-key",
-    settings: options.settings ?? null,
-    delegation: options.delegation ?? null,
+    ...rest,
+    settings: rest.settings ?? null,
+    delegation: rest.delegation ?? null,
   });
-}
-
-/** Turn gap short enough to keep tests quick, long enough to survive scheduling. */
-const TEST_TURN_GAP_SECS = 0.05;
-
-/** A service wired to a task manager, for the paths that run turn timers. */
-async function _makeServiceWithTasks(
-  options: { delegation?: any; settings?: any } = {},
-): Promise<any> {
-  const service = _makeService(options);
-  // The gap is a constant in the service; shorten it here to keep tests quick.
-  service._userTurn.gapSecs = service._assistantTurn.gapSecs = TEST_TURN_GAP_SECS;
-  await BaseObject.prototype.setup.call(service, new TaskManager());
+  // Services built in these tests close a quiet turn after the test gap.
+  service._userTurn.gapSecs = service._assistantTurn.gapSecs = turnGapSecs ?? TEST_TURN_GAP_SECS;
   return service;
 }
 
 /** Wait out the turn gap, so any open turn is closed by its timer. */
-async function _letTurnsClose(_service: any): Promise<void> {
+async function _letTurnsClose(): Promise<void> {
   await sleep(TEST_TURN_GAP_SECS * 3);
 }
 
-/** Minimal async-iterable websocket that yields scripted JSON strings. */
-class _FakeWebSocket implements AsyncIterableIterator<string> {
-  _messages: string[];
+/** Wait until `condition()` holds. */
+async function _until(condition: () => unknown, timeoutSecs = 5.0): Promise<void> {
+  await timeout(timeoutSecs, async () => {
+    while (!condition()) {
+      await sleep(0.005);
+    }
+  });
+}
 
-  constructor(messages: string[]) {
-    this._messages = [...messages];
+/**
+ * Stands in for the Live API WebSocket and records what is sent on it.
+ *
+ * `feed()` returns once the service has handled the events and is waiting for
+ * the next one.
+ */
+class FakeLiveSocket implements AsyncIterableIterator<string> {
+  sent: Record<string, Any>[] = [];
+  closed = false;
+  #closeError: Error | null;
+  #messages = new Queue<string | null>();
+  #idle = new Event();
+
+  constructor(options: { closeError?: Error | null } = {}) {
+    this.#closeError = options.closeError ?? null;
+  }
+
+  ofType(eventType: string): Record<string, Any>[] {
+    return this.sent.filter((e) => e.type === eventType);
+  }
+
+  /** Hand the service an event without waiting for it to be handled. */
+  put(event: Record<string, unknown> | string): void {
+    this.#idle.clear();
+    this.#messages.putNowait(typeof event === "string" ? event : pyJsonDumps(event));
+  }
+
+  /** Hand the service each event and wait until it has handled it. */
+  async feed(...evts: (Record<string, unknown> | string)[]): Promise<void> {
+    for (const event of evts) {
+      this.put(event);
+      await this.waitIdle();
+    }
+  }
+
+  /** Wait until the service is waiting for an event. */
+  async waitIdle(): Promise<void> {
+    await waitFor(() => this.#idle.wait(), 5);
+  }
+
+  async send(message: string): Promise<void> {
+    this.sent.push(pyJsonLoads(message) as Record<string, Any>);
+  }
+
+  async close(): Promise<void> {
+    if (this.#closeError !== null) {
+      const error = this.#closeError;
+      this.#closeError = null;
+      throw error;
+    }
+    this.closed = true;
+    this.#messages.putNowait(null);
   }
 
   [Symbol.asyncIterator](): this {
@@ -152,47 +241,135 @@ class _FakeWebSocket implements AsyncIterableIterator<string> {
   }
 
   async next(): Promise<IteratorResult<string>> {
-    if (this._messages.length === 0) {
+    if (this.#messages.empty()) {
+      this.#idle.set();
+    }
+    const message = await this.#messages.get();
+    if (message === null) {
       return { done: true, value: undefined };
     }
-    return { done: false, value: this._messages.shift() as string };
-  }
-
-  async close(): Promise<void> {
-    this._messages.length = 0;
+    return { done: false, value: message };
   }
 }
 
-/** Records frames passed to a service's `pushFrame`. */
-class _FrameRecorder {
-  frames: [any, FrameDirection][] = [];
+/**
+ * Sits next to the service and records the frames it pushes this way.
+ *
+ * `hold` names a frame type whose first arrival is held until `release` is
+ * set, with `held` set meanwhile.
+ */
+class FrameRecorder extends FrameProcessor {
+  frames: [Frame, FrameDirection][];
+  hold: (abstract new (...args: Any[]) => Frame) | null = null;
+  held = new Event();
+  release = new Event();
 
-  call = async (frame: any, direction: FrameDirection = FrameDirection.DOWNSTREAM) => {
+  constructor(frames: [Frame, FrameDirection][]) {
+    super();
+    this.frames = frames;
+  }
+
+  override async queueFrame(
+    frame: Frame,
+    direction: FrameDirection = FrameDirection.DOWNSTREAM,
+    _callback: FrameCallback | null = null,
+  ): Promise<void> {
     this.frames.push([frame, direction]);
-  };
-
-  ofTypes(...types: any[]): any[] {
-    return this.frames.filter(([f]) => types.some((t) => f instanceof t)).map(([f]) => f);
+    if (this.hold !== null && frame instanceof this.hold) {
+      this.hold = null;
+      this.held.set();
+      await this.release.wait();
+    }
   }
 }
 
-/** Records outgoing client events (as dicts) sent via `sendClientEvent`. */
-class _EventRecorder {
-  events: Record<string, any>[] = [];
+/** A service connected to fake sockets, with recorders on either side of it. */
+class LiveHarness {
+  service: Any;
+  sockets: FakeLiveSocket[] = [];
+  frames: [Frame, FrameDirection][] = [];
+  context: LLMContext | null = null;
+  upstream = new FrameRecorder(this.frames);
+  downstream = new FrameRecorder(this.frames);
+  #closeError: Error | null;
 
-  call = async (event: events.ClientEvent) => {
-    this.events.push(event.toPayload());
+  constructor(service: Any, options: { closeError?: Error | null } = {}) {
+    this.service = service;
+    this.#closeError = options.closeError ?? null;
+  }
+
+  /** The socket of the current connection. */
+  get socket(): FakeLiveSocket {
+    return this.sockets[this.sockets.length - 1]!;
+  }
+
+  connect = async (): Promise<FakeLiveSocket> => {
+    const socket = new FakeLiveSocket({ closeError: this.#closeError });
+    this.#closeError = null;
+    this.sockets.push(socket);
+    return socket;
   };
 
-  ofType(eventType: string): Record<string, any>[] {
-    return this.events.filter((e) => e.type === eventType);
+  /** Every event of a type sent, on any connection. */
+  sent(eventType: string): Record<string, Any>[] {
+    return this.sockets.flatMap((socket) => socket.ofType(eventType));
+  }
+
+  ofTypes<T = Any>(...types: (abstract new (...args: Any[]) => T)[]): T[] {
+    return this.frames.filter(([f]) => types.some((t) => f instanceof t)).map(([f]) => f as T);
+  }
+
+  errors(): ErrorFrame[] {
+    return this.ofTypes(ErrorFrame);
+  }
+
+  async feed(...evts: (Record<string, unknown> | string)[]): Promise<void> {
+    await this.socket.feed(...evts);
+  }
+
+  async sendContext(context: LLMContext): Promise<void> {
+    await this.service.processFrame(new LLMContextFrame({ context }), FrameDirection.DOWNSTREAM);
+  }
+
+  async process(frame: Frame): Promise<void> {
+    await this.service.processFrame(frame, FrameDirection.DOWNSTREAM);
   }
 }
 
-/** Feed scripted server-event dicts through the receive handler. */
-async function _drive(service: any, scripted: unknown[]): Promise<void> {
-  service._websocket = new _FakeWebSocket(scripted.map((e) => pyJsonDumps(e)));
-  await service._receiveTaskHandler();
+/** Set the service up against fake sockets and start it. */
+async function _live<T>(
+  service: Any,
+  body: (live: LiveHarness) => Promise<T>,
+  options: {
+    pipelineWorker?: Any;
+    enableUsageMetrics?: boolean;
+    closeError?: Error | null;
+  } = {},
+): Promise<LiveHarness> {
+  const harness = new LiveHarness(service, { closeError: options.closeError });
+  harness.upstream.link(service);
+  service.link(harness.downstream);
+  // The worker a function call reads its resources from.
+  const pipelineWorker = options.pipelineWorker ?? { appResources: null, workerRunner: null };
+  connectOverride = harness.connect;
+  try {
+    await service.setup(
+      frameProcessorSetup(new TaskManager(), {
+        pipelineWorker,
+        enableUsageMetrics: options.enableUsageMetrics ?? false,
+      }),
+    );
+    try {
+      await harness.process(new StartFrame());
+      harness.frames.length = 0;
+      await body(harness);
+    } finally {
+      await service.cleanup();
+    }
+  } finally {
+    connectOverride = null;
+  }
+  return harness;
 }
 
 function _transcriptDelta(
@@ -232,13 +409,27 @@ function _responseEvent(
 function _sessionStarted(): Record<string, unknown> {
   return {
     type: "session.started",
-    session: { id: "live_123", model: "gpt-live-1" },
+    session: { id: "live_123", model: "gpt-live-1.1" },
   };
 }
 
-/** The options a mocked `pushError` was last awaited with (upstream: `await_args.kwargs`). */
-function lastKwargs(fn: ReturnType<typeof mock>): Record<string, any> {
-  return (fn.mock.lastCall?.[1] as Record<string, any> | undefined) ?? {};
+function _error(message = "boom"): Record<string, unknown> {
+  return { type: "error", error: { type: "invalid_request", message } };
+}
+
+/** The service's token estimate: four ASCII characters, or one other character, per token. */
+function _estimatedTokens(text: string): number {
+  let sum = 0;
+  for (const char of text) {
+    sum += (char.codePointAt(0) as number) < 128 ? 1 : 4;
+  }
+  return Math.floor((sum + 3) / 4);
+}
+
+function _pattern01(bytes: number): Uint8Array {
+  const out = new Uint8Array(bytes);
+  for (let i = 1; i < bytes; i += 2) out[i] = 1;
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -250,8 +441,6 @@ test("test_initial_session_update_client_mode", async () => {
   const service = _makeService({
     settings: new OpenAILiveLLMService.Settings({ voice: "cedar" }),
   });
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
 
   const context = new LLMContext({
     messages: [
@@ -270,11 +459,13 @@ test("test_initial_session_update_client_mode", async () => {
         ],
       },
       { role: "tool", tool_call_id: "call_1", content: '{"temp": 62}' },
-    ] as any,
+    ] as Any,
   });
-  await service._handleContext(context);
+  const live = await _live(service, async (live) => {
+    await live.sendContext(context);
+  });
 
-  const starts = recorder.ofType("session.start");
+  const starts = live.sent("session.start");
   expect(starts.length).toBe(1);
   const session = starts[0]!.session;
   expect(session.model).toBe(live_llm.DEFAULT_MODEL);
@@ -302,18 +493,36 @@ test("test_initial_session_update_client_mode", async () => {
 
 test("test_no_voice_setting_leaves_the_choice_to_the_api", async () => {
   // Without a voice, no audio config is sent and the API picks its default.
-  const service = _makeService();
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
+  const live = await _live(_makeService(), async (live) => {
+    await live.sendContext(
+      new LLMContext({ messages: [{ role: "system", content: "Be brief." }] }),
+    );
+  });
 
-  await service._handleContext(
-    new LLMContext({ messages: [{ role: "system", content: "Be brief." }] }),
-  );
-
-  const starts = recorder.ofType("session.start");
+  const starts = live.sent("session.start");
   expect(starts.length).toBe(1);
   expect("audio" in starts[0]!.session).toBe(false);
 });
+
+test("test_store_and_safety_identifier_are_sent_with_session_start", async () => {
+  // `store` and the safety identifier given to the service go with `session.start`.
+  const service = _makeService({ store: true, safetyIdentifier: "user-123" });
+
+  const live = await _live(service, async (live) => {
+    await live.sendContext(
+      new LLMContext({ messages: [{ role: "system", content: "Be brief." }] }),
+    );
+  });
+
+  const starts = live.sent("session.start");
+  expect(starts.length).toBe(1);
+  expect(starts[0]!.session.store).toBe(true);
+  expect(starts[0]!.session.safety_identifier).toBe("user-123");
+});
+
+// DIVERGENCE: upstream's deprecated `Settings.store` is not ported (CONVENTIONS:
+// deprecated APIs are left out); `store` is a constructor option only.
+test.skip("test_deprecated_store_setting_warns_and_is_still_sent", async () => {});
 
 test("test_initial_session_update_responses_mode", async () => {
   // Responses settings map onto delegation.responses; tools/tool_choice come from the context.
@@ -328,18 +537,16 @@ test("test_initial_session_update_responses_mode", async () => {
     }),
     serviceTier: "priority",
   });
-  const service = _makeService({ delegation });
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
-
   const context = new LLMContext({
     messages: [{ role: "system", content: "Be brief." }],
     tools: [_weatherTool()],
-    toolChoice: { type: "function", function: { name: "get_weather" } } as any,
+    toolChoice: { type: "function", function: { name: "get_weather" } } as Any,
   });
-  await service._handleContext(context);
+  const live = await _live(_makeService({ delegation }), async (live) => {
+    await live.sendContext(context);
+  });
 
-  const starts = recorder.ofType("session.start");
+  const starts = live.sent("session.start");
   expect(starts.length).toBe(1);
   const session = starts[0]!.session;
   expect("input" in session).toBe(false);
@@ -374,30 +581,29 @@ test("test_system_instruction_setting_wins_over_context_system_message", async (
   const service = _makeService({
     settings: new OpenAILiveLLMService.Settings({ systemInstruction: "From settings." }),
   });
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
 
-  await service._handleContext(
-    new LLMContext({ messages: [{ role: "system", content: "From context." }] }),
-  );
+  const live = await _live(service, async (live) => {
+    await live.sendContext(
+      new LLMContext({ messages: [{ role: "system", content: "From context." }] }),
+    );
+  });
 
-  const starts = recorder.ofType("session.start");
+  const starts = live.sent("session.start");
   expect(starts.length).toBe(1);
   expect(starts[0]!.session.instructions).toBe("From settings.");
 });
 
 test("test_startup_history_keeps_the_most_recent_128", async () => {
-  const service = _makeService();
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
-
   const messages = Array.from({ length: 200 }, (_, i) => ({
-    role: "user" as const,
+    role: "user",
     content: `message ${i}`,
   }));
-  await service._handleContext(new LLMContext({ messages }));
 
-  const starts = recorder.ofType("session.start");
+  const live = await _live(_makeService(), async (live) => {
+    await live.sendContext(new LLMContext({ messages: messages as Any }));
+  });
+
+  const starts = live.sent("session.start");
   expect(starts.length).toBe(1);
   const items = starts[0]!.session.input;
   expect(items.length).toBe(events.MAX_INPUT_ITEMS);
@@ -406,47 +612,41 @@ test("test_startup_history_keeps_the_most_recent_128", async () => {
 });
 
 test("test_later_context_frames_send_nothing_in_client_mode", async () => {
-  const service = _makeService();
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
-
   const context = new LLMContext({ messages: [{ role: "user", content: "hi" }] });
-  await service._handleContext(context);
-  service._sessionStarted = true;
-  context.addMessage({ role: "developer", content: "Appended by the app." } as any);
-  await service._handleContext(context);
 
-  expect(recorder.events.length).toBe(1);
+  const live = await _live(_makeService(), async (live) => {
+    await live.sendContext(context);
+    await live.feed(_sessionStarted());
+    context.addMessage({ role: "developer", content: "Appended by the app." } as Any);
+    await live.sendContext(context);
+  });
+
+  expect(live.socket.sent.map((e) => e.type)).toEqual(["session.start"]);
 });
 
 test("test_a_set_tools_frame_sends_a_sparse_update_in_responses_mode", async () => {
   // The frame is what says the tools changed; a context frame carries no such news.
-  const service = await _makeServiceWithTasks({ delegation: _responsesDelegation() });
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
-  service.pushFrame = new _FrameRecorder().call;
-
   const context = new LLMContext({
     messages: [{ role: "user", content: "hi" }],
     tools: [_weatherTool()],
   });
-  await service._handleContext(context);
-  service._sessionStarted = true;
 
-  // Same tools: nothing to send.
-  await service.processFrame(
-    new LLMSetToolsFrame({ tools: context.tools as any }),
-    FrameDirection.DOWNSTREAM,
-  );
-  expect(recorder.ofType("session.update")).toEqual([]);
+  const live = await _live(_makeService({ delegation: _responsesDelegation() }), async (live) => {
+    await live.sendContext(context);
+    await live.feed(_sessionStarted());
 
-  // New tool set: sparse delegation update carrying only the tools. The user
-  // aggregator sets them on the shared context and forwards the frame.
-  const newTools = new ToolsSchema({ standardTools: [] });
-  context.setTools(newTools);
-  await service.processFrame(new LLMSetToolsFrame({ tools: newTools }), FrameDirection.DOWNSTREAM);
+    // Same tools: nothing to send.
+    await live.process(new LLMSetToolsFrame({ tools: context.tools as Any }));
+    expect(live.sent("session.update")).toEqual([]);
 
-  const updates = recorder.ofType("session.update");
+    // New tool set: sparse delegation update carrying only the tools. The user
+    // aggregator sets them on the shared context and forwards the frame.
+    const newTools = new ToolsSchema({ standardTools: [] });
+    context.setTools(newTools);
+    await live.process(new LLMSetToolsFrame({ tools: newTools }));
+  });
+
+  const updates = live.sent("session.update");
   expect(updates.length).toBe(1);
   expect(updates[0]!.session).toEqual({
     delegation: { type: "responses", responses: { tools: [] } },
@@ -455,25 +655,23 @@ test("test_a_set_tools_frame_sends_a_sparse_update_in_responses_mode", async () 
 
 test("test_tools_that_change_while_the_session_starts_are_sent_once_it_has", async () => {
   // A session update has nowhere to land until the session has started.
-  const service = await _makeServiceWithTasks({ delegation: _responsesDelegation() });
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
-  service.pushFrame = new _FrameRecorder().call;
-
   const context = new LLMContext({
     messages: [{ role: "user", content: "hi" }],
     tools: [_weatherTool()],
   });
-  await service._handleContext(context);
 
-  const newTools = new ToolsSchema({ standardTools: [] });
-  context.setTools(newTools);
-  await service.processFrame(new LLMSetToolsFrame({ tools: newTools }), FrameDirection.DOWNSTREAM);
-  expect(recorder.ofType("session.update")).toEqual([]);
+  const live = await _live(_makeService({ delegation: _responsesDelegation() }), async (live) => {
+    await live.sendContext(context);
 
-  await _drive(service, [_sessionStarted()]);
+    const newTools = new ToolsSchema({ standardTools: [] });
+    context.setTools(newTools);
+    await live.process(new LLMSetToolsFrame({ tools: newTools }));
+    expect(live.sent("session.update")).toEqual([]);
 
-  const updates = recorder.ofType("session.update");
+    await live.feed(_sessionStarted());
+  });
+
+  const updates = live.sent("session.update");
   expect(updates.length).toBe(1);
   expect(updates[0]!.session).toEqual({
     delegation: { type: "responses", responses: { tools: [] } },
@@ -481,68 +679,63 @@ test("test_tools_that_change_while_the_session_starts_are_sent_once_it_has", asy
 });
 
 test("test_a_failed_disconnect_still_allows_the_next_session_to_send", async () => {
-  // `_disconnecting` gates every send, so it is cleared even when teardown fails.
-  const service = await _makeServiceWithTasks();
-  service.pushError = mock(async () => {});
+  // Outgoing events are held back while disconnecting, even when teardown fails.
+  const service = _makeService();
 
-  class _FailingWebSocket {
-    async close(): Promise<void> {
-      throw new Error("close failed");
-    }
-  }
+  const live = await _live(
+    service,
+    async (live) => {
+      await live.sendContext(new LLMContext({ messages: [{ role: "user", content: "hi" }] }));
+      await service.resetConversation();
+    },
+    { closeError: new Error("close failed") },
+  );
 
-  service._websocket = new _FailingWebSocket();
-  await service._disconnect();
-
-  expect(service.pushError).toHaveBeenCalledTimes(1);
-  expect(service._disconnecting).toBe(false);
+  const errors = live.errors();
+  expect(errors.length).toBe(1);
+  expect(errors[0]!.error).toContain("close failed");
+  expect(live.sent("session.start").length).toBe(2);
 });
 
-function _error(message = "boom"): Record<string, unknown> {
-  return { type: "error", error: { type: "invalid_request", message } };
-}
-
-test("test_a_startup_error_is_fatal_for_every_session_not_just_the_first", async () => {
+test("test_a_startup_error_is_permanent_for_every_session_not_just_the_first", async () => {
   // A reset asks for a new session, so its startup can fail in turn.
-  const service = await _makeServiceWithTasks();
-  service.sendClientEvent = new _EventRecorder().call;
-  service.pushFrame = new _FrameRecorder().call;
-  service.pushError = mock(async () => {});
-  service._connect = mock(async () => {});
+  const service = _makeService();
 
-  const context = new LLMContext({ messages: [{ role: "user", content: "hi" }] });
-  await service._handleContext(context);
+  const live = await _live(service, async (live) => {
+    await live.sendContext(new LLMContext({ messages: [{ role: "user", content: "hi" }] }));
 
-  // First session: an error before it starts is a startup failure.
-  await _drive(service, [_error()]);
-  expect(lastKwargs(service.pushError).forceTreatAsPermanent).toBe(true);
+    // First session: an error before it starts is a startup failure.
+    await live.feed(_error());
+    expect(service.isUsable).toBe(false);
+    await service.setUsable(true);
 
-  // It starts, and a later error is just an error.
-  await _drive(service, [_sessionStarted(), _error()]);
-  expect(lastKwargs(service.pushError).forceTreatAsPermanent).not.toBe(true);
+    // It starts, and a later error is just an error.
+    await live.feed(_sessionStarted(), _error());
+    expect(service.isUsable).toBe(true);
 
-  // An error while it shuts down is not a startup failure either.
-  await _drive(service, [{ type: "session.closed", reason: "done" }, _error()]);
-  expect(lastKwargs(service.pushError).forceTreatAsPermanent).not.toBe(true);
+    // An error while it shuts down is not a startup failure either.
+    await live.feed({ type: "session.closed", reason: "done" }, _error());
+    expect(service.isUsable).toBe(true);
 
-  // A reset asks for a second session; its startup can fail the same way.
-  await service.resetConversation();
-  await _drive(service, [_error()]);
-  expect(lastKwargs(service.pushError).forceTreatAsPermanent).toBe(true);
+    // A reset asks for a second session; its startup can fail the same way.
+    await service.resetConversation();
+    await live.feed(_error());
+    expect(service.isUsable).toBe(false);
+  });
+
+  expect(live.errors().length).toBe(4);
 });
 
 test("test_the_opening_nudge_carries_a_null_delegation_id", async () => {
   // The append is session-wide, and the API requires the field even so.
-  const service = await _makeServiceWithTasks();
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
-  service.pushFrame = new _FrameRecorder().call;
+  const live = await _live(_makeService(), async (live) => {
+    await live.sendContext(
+      new LLMContext({ messages: [{ role: "developer", content: "Greet the user." }] }),
+    );
+    await live.feed(_sessionStarted());
+  });
 
-  const context = new LLMContext({ messages: [{ role: "developer", content: "Greet the user." }] });
-  await service._handleContext(context);
-  await _drive(service, [_sessionStarted()]);
-
-  const appends = recorder.ofType("session.commentary.append");
+  const appends = live.sent("session.commentary.append");
   expect(appends.length).toBe(1);
   expect(appends[0]!.delegation_id).toBeNull();
   expect(appends[0]!.content).toBe("Greet the user.");
@@ -553,64 +746,55 @@ test("test_the_opening_nudge_carries_a_null_delegation_id", async () => {
 // ---------------------------------------------------------------------------
 
 test("test_output_audio_delta_pushes_24khz_speech_audio_frame", async () => {
-  const service = _makeService();
-  const recorder = new _FrameRecorder();
-  service.pushFrame = recorder.call;
   const audio = new Uint8Array(480);
   for (let i = 0; i < 480; i += 2) {
     audio[i] = 1;
     audio[i + 1] = 2;
   }
 
-  await _drive(service, [
-    {
+  const live = await _live(_makeService(), async (live) => {
+    await live.feed({
       type: "session.output_audio.delta",
       delta: bytesToBase64(audio),
-    },
-  ]);
+    });
+  });
 
-  const frames = recorder.ofTypes(SpeechOutputAudioRawFrame);
+  const frames = live.ofTypes(SpeechOutputAudioRawFrame);
   expect(frames.length).toBe(1);
-  const frame = frames[0];
-  expect(frame.audio).toEqual(audio);
-  expect(frame.sampleRate).toBe(24000);
-  expect(frame.numChannels).toBe(1);
+  expect(frames[0]!.audio).toEqual(audio);
+  expect(frames[0]!.sampleRate).toBe(24000);
+  expect(frames[0]!.numChannels).toBe(1);
 });
 
-function _pattern01(bytes: number): Uint8Array {
-  const out = new Uint8Array(bytes);
-  for (let i = 1; i < bytes; i += 2) out[i] = 1;
-  return out;
-}
-
 test("test_input_audio_is_dropped_until_session_started_and_resampled_to_24khz", async () => {
-  const service = _makeService();
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
   const audio24k = _pattern01(960);
 
-  await service._sendUserAudio(
-    new InputAudioRawFrame({ audio: audio24k, sampleRate: 24000, numChannels: 1 }),
-  );
-  expect(recorder.events).toEqual([]);
-
-  service._sessionStarted = true;
-  await service._sendUserAudio(
-    new InputAudioRawFrame({ audio: audio24k, sampleRate: 24000, numChannels: 1 }),
-  );
-  const appends = recorder.ofType("session.input_audio.append");
-  expect(appends.length).toBe(1);
-  expect(base64ToBytes(appends[0]!.audio)).toEqual(audio24k);
-
-  // 16 kHz input is resampled to 24 kHz. The stream resampler emits in its
-  // own chunk sizes with some latency, so feed 200 ms and check the total.
-  for (let i = 0; i < 10; i++) {
-    await service._sendUserAudio(
-      new InputAudioRawFrame({ audio: _pattern01(640), sampleRate: 16000, numChannels: 1 }),
+  const live = await _live(_makeService(), async (live) => {
+    await live.sendContext(new LLMContext({ messages: [{ role: "user", content: "hi" }] }));
+    await live.process(
+      new InputAudioRawFrame({ audio: audio24k, sampleRate: 24000, numChannels: 1 }),
     );
-  }
-  const resampledLength = recorder
-    .ofType("session.input_audio.append")
+    expect(live.sent("session.input_audio.append")).toEqual([]);
+
+    await live.feed(_sessionStarted());
+    await live.process(
+      new InputAudioRawFrame({ audio: audio24k, sampleRate: 24000, numChannels: 1 }),
+    );
+    const appends = live.sent("session.input_audio.append");
+    expect(appends.length).toBe(1);
+    expect(base64ToBytes(appends[0]!.audio)).toEqual(audio24k);
+
+    // 16 kHz input is resampled to 24 kHz. The stream resampler emits in its
+    // own chunk sizes with some latency, so feed 200 ms and check the total.
+    for (let i = 0; i < 10; i++) {
+      await live.process(
+        new InputAudioRawFrame({ audio: _pattern01(640), sampleRate: 16000, numChannels: 1 }),
+      );
+    }
+  });
+
+  const resampledLength = live
+    .sent("session.input_audio.append")
     .slice(1)
     .reduce((n, e) => n + base64ToBytes(e.audio).length, 0);
   expect(resampledLength).toBeGreaterThan(0);
@@ -623,18 +807,15 @@ test("test_input_audio_is_dropped_until_session_started_and_resampled_to_24khz",
 // ---------------------------------------------------------------------------
 
 test("test_assistant_turn_brackets_text_with_one_response_and_tts_pair", async () => {
-  const service = await _makeServiceWithTasks();
-  const recorder = new _FrameRecorder();
-  service.pushFrame = recorder.call;
+  const live = await _live(_makeService(), async (live) => {
+    await live.feed(
+      _transcriptDelta("assistant", "Hi"),
+      _transcriptDelta("assistant", " there", { startMs: 200 }),
+    );
+    await _letTurnsClose();
+  });
 
-  await _drive(service, [
-    _transcriptDelta("assistant", "Hi"),
-    _transcriptDelta("assistant", " there", { startMs: 200 }),
-  ]);
-  await _letTurnsClose(service);
-
-  const frames = recorder.frames.map(([f]) => f);
-  expect(frames.map((f) => f.constructor)).toEqual([
+  expect(live.frames.map(([f]) => f.constructor)).toEqual([
     LLMFullResponseStartFrame,
     TTSStartedFrame,
     LLMTextFrame,
@@ -644,80 +825,74 @@ test("test_assistant_turn_brackets_text_with_one_response_and_tts_pair", async (
     TTSStoppedFrame,
     LLMFullResponseEndFrame,
   ]);
-  const llmText = recorder.ofTypes(LLMTextFrame);
+  const llmText = live.ofTypes(LLMTextFrame);
   expect(llmText.map((f) => f.text)).toEqual(["Hi", " there"]);
   expect(llmText.every((f) => f.appendToContext === false)).toBe(true);
-  const ttsText = recorder.ofTypes(TTSTextFrame);
+  const ttsText = live.ofTypes(TTSTextFrame);
   expect(ttsText.map((f) => f.text)).toEqual(["Hi", " there"]);
   expect(ttsText.every((f) => f.includesInterFrameSpaces)).toBe(true);
 });
 
 test("test_user_turn_emits_proposed_speaking_frames_and_transcriptions", async () => {
-  const service = await _makeServiceWithTasks();
-  const recorder = new _FrameRecorder();
-  service.pushFrame = recorder.call;
+  const live = await _live(_makeService(), async (live) => {
+    await live.feed(
+      _transcriptDelta("user", "what's"),
+      _transcriptDelta("user", " the weather", { startMs: 200 }),
+    );
+    await _letTurnsClose();
+  });
 
-  await _drive(service, [
-    _transcriptDelta("user", "what's"),
-    _transcriptDelta("user", " the weather", { startMs: 200 }),
-  ]);
-  await _letTurnsClose(service);
+  const started = live.ofTypes(ProposedUserStartedSpeakingFrame);
+  const stopped = live.ofTypes(ProposedUserStoppedSpeakingFrame);
+  expect(started.length === 2 && stopped.length === 2).toBe(true); // broadcast: one copy each direction
 
-  const started = recorder.ofTypes(ProposedUserStartedSpeakingFrame);
-  const stopped = recorder.ofTypes(ProposedUserStoppedSpeakingFrame);
-  // broadcast: one copy each direction
-  expect(started.length === 2 && stopped.length === 2).toBe(true);
-
-  const interim = recorder.frames.filter(([f]) => f instanceof InterimTranscriptionFrame);
-  expect(interim.map(([f]) => f.text)).toEqual(["what's", "what's the weather"]);
+  const interim = live.frames.filter(([f]) => f instanceof InterimTranscriptionFrame);
+  expect(interim.map(([f]) => (f as Any).text)).toEqual(["what's", "what's the weather"]);
   expect(interim.every(([, d]) => d === FrameDirection.UPSTREAM)).toBe(true);
 
-  const finals = recorder.frames.filter(([f]) => f instanceof TranscriptionFrame);
+  const finals = live.frames.filter(([f]) => f instanceof TranscriptionFrame);
   expect(finals.length).toBe(1);
   const [final, direction] = finals[0]!;
-  expect(final.text).toBe("what's the weather");
+  expect((final as Any).text).toBe("what's the weather");
   expect(direction).toBe(FrameDirection.UPSTREAM);
 
   // Transcription precedes the stop proposal.
-  const types = recorder.frames.map(([f]) => f.constructor);
+  const types = live.frames.map(([f]) => f.constructor);
   expect(types.indexOf(TranscriptionFrame)).toBeLessThan(
     types.indexOf(ProposedUserStoppedSpeakingFrame),
   );
 });
 
 test("test_a_gap_ends_a_turn_and_the_next_fragment_starts_another", async () => {
-  const service = await _makeServiceWithTasks();
-  const recorder = new _FrameRecorder();
-  service.pushFrame = recorder.call;
+  const live = await _live(_makeService(), async (live) => {
+    await live.feed(_transcriptDelta("assistant", "First."));
+    await _letTurnsClose();
+    await live.feed(_transcriptDelta("assistant", "Second.", { startMs: 5000 }));
+    await _letTurnsClose();
+  });
 
-  await _drive(service, [_transcriptDelta("assistant", "First.")]);
-  await _letTurnsClose(service);
-  await _drive(service, [_transcriptDelta("assistant", "Second.", { startMs: 5000 })]);
-  await _letTurnsClose(service);
-
-  expect(recorder.ofTypes(LLMFullResponseStartFrame).length).toBe(2);
-  expect(recorder.ofTypes(LLMFullResponseEndFrame).length).toBe(2);
-  expect(recorder.ofTypes(TTSTextFrame).map((f) => f.text)).toEqual(["First.", "Second."]);
+  expect(live.ofTypes(LLMFullResponseStartFrame).length).toBe(2);
+  expect(live.ofTypes(LLMFullResponseEndFrame).length).toBe(2);
+  expect(live.ofTypes(TTSTextFrame).map((f) => f.text)).toEqual(["First.", "Second."]);
 });
 
 test("test_a_turn_closing_as_the_next_one_opens_keeps_its_frames_together", async () => {
   // The gap timer closes a turn from its own task, alongside the receive loop.
-  const service = await _makeServiceWithTasks();
-  const recorder = new _FrameRecorder();
+  const live = await _live(_makeService(), async (live) => {
+    // The timer is held part-way through closing the first turn.
+    live.downstream.hold = TTSStoppedFrame;
+    await live.feed(_transcriptDelta("assistant", "First."));
+    await waitFor(() => live.downstream.held.wait(), 5);
 
-  service.pushFrame = async (frame: any, direction: FrameDirection = FrameDirection.DOWNSTREAM) => {
-    await sleep(0);
-    await recorder.call(frame, direction);
-  };
+    // The next fragment arrives meanwhile.
+    live.socket.put(_transcriptDelta("assistant", "Second.", { startMs: 5000 }));
+    await sleep(TEST_TURN_GAP_SECS);
+    live.downstream.release.set();
+    await live.socket.waitIdle();
+    await _letTurnsClose();
+  });
 
-  await _drive(service, [_transcriptDelta("assistant", "First.")]);
-  await gather(
-    () => service._closeTurn("assistant"),
-    () => _drive(service, [_transcriptDelta("assistant", "Second.", { startMs: 5000 })]),
-  );
-  await _letTurnsClose(service);
-
-  const brackets = recorder.ofTypes(LLMFullResponseStartFrame, LLMFullResponseEndFrame);
+  const brackets = live.ofTypes(LLMFullResponseStartFrame, LLMFullResponseEndFrame);
   expect(brackets.map((f) => f.constructor)).toEqual([
     LLMFullResponseStartFrame,
     LLMFullResponseEndFrame,
@@ -728,20 +903,18 @@ test("test_a_turn_closing_as_the_next_one_opens_keeps_its_frames_together", asyn
 
 test("test_both_speakers_can_hold_a_turn_at_once", async () => {
   // Full duplex: the two directions are grouped independently.
-  const service = await _makeServiceWithTasks();
-  const recorder = new _FrameRecorder();
-  service.pushFrame = recorder.call;
+  const live = await _live(_makeService(), async (live) => {
+    await live.feed(
+      _transcriptDelta("assistant", "Let me check"),
+      _transcriptDelta("user", "actually wait"),
+    );
+    await _letTurnsClose();
+  });
 
-  await _drive(service, [
-    _transcriptDelta("assistant", "Let me check"),
-    _transcriptDelta("user", "actually wait"),
-  ]);
-  await _letTurnsClose(service);
-
-  expect(recorder.ofTypes(TTSTextFrame).map((f) => f.text)).toEqual(["Let me check"]);
-  const finals = recorder.frames.filter(([f]) => f instanceof TranscriptionFrame);
+  expect(live.ofTypes(TTSTextFrame).map((f) => f.text)).toEqual(["Let me check"]);
+  const finals = live.ofTypes(TranscriptionFrame);
   expect(finals.length).toBe(1);
-  expect(finals[0]![0].text).toBe("actually wait");
+  expect(finals[0]!.text).toBe("actually wait");
 });
 
 test("test_metadata_frame_recommends_external_turns_without_interruptions", () => {
@@ -785,132 +958,144 @@ function _responseCompleted(
   };
 }
 
-test("test_completed_function_call_item_runs_the_function", async () => {
+/** A `get_weather` handler that records each call; the test reports its results. */
+class _WeatherTool {
+  calls: FunctionCallParams[] = [];
+
+  handler = async (params: FunctionCallParams): Promise<void> => {
+    this.calls.push(params);
+  };
+
+  call(toolCallId: string): FunctionCallParams {
+    const params = this.calls.filter((p) => p.toolCallId === toolCallId);
+    expect(params.length).toBe(1);
+    return params[0]!;
+  }
+}
+
+/** A Responses-delegation service with `get_weather` registered and a context sent. */
+async function _responsesLive(
+  body: (live: LiveHarness, tool: _WeatherTool) => Promise<void>,
+  options: { enableUsageMetrics?: boolean } = {},
+): Promise<LiveHarness> {
   const service = _makeService({ delegation: _responsesDelegation() });
-  service._context = new LLMContext({ messages: [], tools: [_weatherTool()] });
-  service.runFunctionCalls = mock(async () => {});
+  const tool = new _WeatherTool();
+  service.registerFunction("get_weather", tool.handler, { cancelOnInterruption: false });
+  return await _live(
+    service,
+    async (live) => {
+      live.context = new LLMContext({ messages: [], tools: [_weatherTool()] });
+      await live.sendContext(live.context);
+      await live.feed(_sessionStarted());
+      await body(live, tool);
+    },
+    options,
+  );
+}
 
-  await _drive(service, [
-    _responseEvent(_responseCreated()),
-    _responseEvent(_functionCallItem("call_1", "in_progress")),
-    _responseEvent(_functionCallItem("call_1")),
-  ]);
+test("test_completed_function_call_item_runs_the_function", async () => {
+  let tool!: _WeatherTool;
+  let context: LLMContext | null = null;
+  await _responsesLive(async (live, t) => {
+    tool = t;
+    context = live.context;
+    await live.feed(
+      _responseEvent(_responseCreated()),
+      _responseEvent(_functionCallItem("call_1", "in_progress")),
+    );
+    await sleep(0.05);
+    expect(tool.calls).toEqual([]);
 
-  expect(service.runFunctionCalls).toHaveBeenCalledTimes(1);
-  const calls = service.runFunctionCalls.mock.calls[0][0];
-  expect(calls.length).toBe(1);
-  const call = calls[0];
+    await live.feed(_responseEvent(_functionCallItem("call_1")));
+    await _until(() => tool.calls.length > 0);
+  });
+
+  expect(tool.calls.length).toBe(1);
+  const call = tool.calls[0]!;
   expect(call.toolCallId).toBe("call_1");
   expect(call.functionName).toBe("get_weather");
   expect(call.arguments).toEqual({ location: "Seattle" });
-  expect(call.context).toBe(service._context);
-  expect(service._openFunctionCalls.get("call_1")).toBe("item_d1");
+  expect(call.context).toBe(context as Any);
 });
 
 test("test_function_result_is_queued_and_the_response_continued_once_all_are_in", async () => {
-  const service = _makeService({ delegation: _responsesDelegation() });
-  service._context = new LLMContext({ messages: [], tools: [_weatherTool()] });
-  service.runFunctionCalls = mock(async () => {});
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
+  const live = await _responsesLive(async (live, tool) => {
+    await live.feed(
+      _responseEvent(_responseCreated()),
+      _responseEvent(_functionCallItem("call_1")),
+      _responseEvent(_functionCallItem("call_2")),
+      _responseEvent(_responseCompleted()),
+    );
+    await _until(() => tool.calls.length === 2);
 
-  await _drive(service, [
-    _responseEvent(_responseCreated()),
-    _responseEvent(_functionCallItem("call_1")),
-    _responseEvent(_functionCallItem("call_2")),
-    _responseEvent(_responseCompleted()),
-  ]);
+    await tool.call("call_1").resultCallback({ temp: 62 });
+    const items = live.sent("response.item.create");
+    expect(items.length).toBe(1);
+    expect(items[0]!.item).toEqual({
+      type: "function_call_output",
+      call_id: "call_1",
+      output: '{"temp": 62}',
+    });
+    // The other call is still outstanding, so the response is not continued yet.
+    expect(live.sent("response.create")).toEqual([]);
 
-  const frame = new FunctionCallResultFrame({
-    functionName: "get_weather",
-    toolCallId: "call_1",
-    arguments: { location: "Seattle" },
-    result: { temp: 62 },
+    await tool.call("call_2").resultCallback({ temp: 51 });
   });
-  await service.pushFrame(frame, FrameDirection.UPSTREAM);
-  expect(recorder.events).toEqual([]); // only the downstream broadcast copy is answered
 
-  await service.pushFrame(frame);
-  const items = recorder.ofType("response.item.create");
-  expect(items.length).toBe(1);
-  expect(items[0]!.item).toEqual({
-    type: "function_call_output",
-    call_id: "call_1",
-    output: '{"temp": 62}',
-  });
-  // The other call is still outstanding, so the response is not continued yet.
-  expect(recorder.ofType("response.create")).toEqual([]);
-
-  await service.pushFrame(
-    new FunctionCallResultFrame({
-      functionName: "get_weather",
-      toolCallId: "call_2",
-      arguments: { location: "Boston" },
-      result: { temp: 51 },
-    }),
-  );
-  expect(recorder.ofType("response.item.create").length).toBe(2);
-  expect(recorder.ofType("response.create").length).toBe(1);
+  expect(live.sent("response.item.create").length).toBe(2);
+  expect(live.sent("response.create").length).toBe(1);
 });
 
 test("test_an_envelope_without_a_delegation_id_still_correlates_its_events", async () => {
   // The wrapped Responses events do not all name their response.
-  const service = _makeService({ delegation: _responsesDelegation() });
-  service._context = new LLMContext({ messages: [], tools: [_weatherTool()] });
-  service.runFunctionCalls = mock(async () => {});
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
+  const live = await _responsesLive(async (live, tool) => {
+    await live.feed(
+      _responseEvent(_responseCreated(), null),
+      _responseEvent(_functionCallItem("call_1"), null),
+      _responseEvent(_responseCompleted(), null),
+    );
+    await _until(() => tool.calls.length > 0);
+    await tool.call("call_1").resultCallback({ temp: 62 });
+  });
 
-  await _drive(service, [
-    _responseEvent(_responseCreated(), null),
-    _responseEvent(_functionCallItem("call_1"), null),
-    _responseEvent(_responseCompleted(), null),
-  ]);
-  await service.pushFrame(
-    new FunctionCallResultFrame({
-      functionName: "get_weather",
-      toolCallId: "call_1",
-      arguments: { location: "Seattle" },
-      result: { temp: 62 },
-    }),
-  );
-
-  expect(recorder.ofType("response.create").length).toBe(1);
+  expect(live.sent("response.create").length).toBe(1);
 });
 
 test("test_a_response_that_asked_for_nothing_is_not_continued", async () => {
   // An empty terminal output list is not a reason to continue a response.
-  const service = _makeService({ delegation: _responsesDelegation() });
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
+  const live = await _responsesLive(async (live) => {
+    await live.feed(_responseEvent(_responseCreated()), _responseEvent(_responseCompleted()));
+  });
 
-  await _drive(service, [_responseEvent(_responseCreated()), _responseEvent(_responseCompleted())]);
-
-  expect(recorder.ofType("response.create")).toEqual([]);
+  expect(live.sent("response.create")).toEqual([]);
 });
 
 test("test_backend_token_usage_is_reported_from_the_completed_response", async () => {
-  const service = _makeService({ delegation: _responsesDelegation() });
-  service.startLlmUsageMetrics = mock(async () => {});
+  const live = await _responsesLive(
+    async (live) => {
+      await live.feed(
+        _responseEvent(_responseCreated()),
+        _responseEvent(
+          _responseCompleted("resp_1", {
+            usage: {
+              input_tokens: 120,
+              output_tokens: 30,
+              total_tokens: 150,
+              input_tokens_details: { cached_tokens: 100 },
+              output_tokens_details: { reasoning_tokens: 12 },
+            },
+          }),
+        ),
+      );
+    },
+    { enableUsageMetrics: true },
+  );
 
-  await _drive(service, [
-    _responseEvent(_responseCreated()),
-    _responseEvent(
-      _responseCompleted("resp_1", {
-        usage: {
-          input_tokens: 120,
-          output_tokens: 30,
-          total_tokens: 150,
-          input_tokens_details: { cached_tokens: 100 },
-          output_tokens_details: { reasoning_tokens: 12 },
-        },
-      }),
-    ),
-  ]);
-
-  const args = service.startLlmUsageMetrics.mock.lastCall;
-  expect(args.length).toBe(1);
-  const tokens = args[0];
+  const usages = live.ofTypes(MetricsFrame).flatMap((f: Any) => f.data as Any[]);
+  expect(usages.length).toBe(1);
+  const usage = usages[0];
+  expect(usage).toBeInstanceOf(LLMUsageMetricsData);
+  const tokens = usage.value;
   expect(tokens.promptTokens).toBe(120);
   expect(tokens.completionTokens).toBe(30);
   expect(tokens.totalTokens).toBe(150);
@@ -919,56 +1104,56 @@ test("test_backend_token_usage_is_reported_from_the_completed_response", async (
 });
 
 test("test_intermediate_function_call_result_is_dropped", async () => {
-  const service = _makeService({ delegation: _responsesDelegation() });
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
-  service._openFunctionCalls.set("call_1", "item_d1");
+  const live = await _responsesLive(async (live, tool) => {
+    await live.feed(_responseEvent(_functionCallItem("call_1")));
+    await _until(() => tool.calls.length > 0);
 
-  await service.pushFrame(
-    new FunctionCallResultFrame({
-      functionName: "get_weather",
-      toolCallId: "call_1",
-      arguments: {},
-      result: { progress: "50%" },
-      properties: new FunctionCallResultProperties({ isFinal: false }),
-    }),
-  );
+    await tool.call("call_1").resultCallback(
+      { progress: "50%" },
+      {
+        properties: new FunctionCallResultProperties({ isFinal: false }),
+      },
+    );
+    expect(live.sent("response.item.create")).toEqual([]);
 
-  expect(recorder.events).toEqual([]);
-  expect(service._openFunctionCalls.has("call_1")).toBe(true);
+    // The call is still waiting for its output.
+    await tool.call("call_1").resultCallback({ temp: 62 });
+  });
+
+  const items = live.sent("response.item.create");
+  expect(items.length).toBe(1);
+  expect(items[0]!.item.output).toBe('{"temp": 62}');
 });
 
 test("test_cancelled_function_call_reports_cancellation_to_the_backend", async () => {
-  const service = _makeService({ delegation: _responsesDelegation() });
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
-  service._openFunctionCalls.set("call_1", "item_d1");
+  const live = await _responsesLive(async (live, tool) => {
+    await live.feed(_responseEvent(_functionCallItem("call_1")));
+    await _until(() => tool.calls.length > 0);
 
-  await service.pushFrame(
-    new FunctionCallCancelFrame({ functionName: "get_weather", toolCallId: "call_1" }),
-  );
+    await live.service.pushFrame(
+      new FunctionCallCancelFrame({ functionName: "get_weather", toolCallId: "call_1" }),
+    );
+  });
 
-  const items = recorder.ofType("response.item.create");
+  const items = live.sent("response.item.create");
   expect(items.length).toBe(1);
   expect(items[0]!.item.call_id).toBe("call_1");
-  expect((pyJsonLoads(items[0]!.item.output) as any).error).toContain("cancelled");
+  expect((pyJsonLoads(items[0]!.item.output) as Any).error).toContain("cancelled");
 });
 
 test("test_results_for_unknown_calls_are_ignored", async () => {
-  const service = _makeService({ delegation: _responsesDelegation() });
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
+  const live = await _responsesLive(async (live) => {
+    await live.service.pushFrame(
+      new FunctionCallResultFrame({
+        functionName: "other",
+        toolCallId: "call_x",
+        arguments: {},
+        result: "ok",
+      }),
+    );
+  });
 
-  await service.pushFrame(
-    new FunctionCallResultFrame({
-      functionName: "other",
-      toolCallId: "call_x",
-      arguments: {},
-      result: "ok",
-    }),
-  );
-
-  expect(recorder.events).toEqual([]);
+  expect(live.sent("response.item.create")).toEqual([]);
 });
 
 // ---------------------------------------------------------------------------
@@ -976,13 +1161,11 @@ test("test_results_for_unknown_calls_are_ignored", async () => {
 // ---------------------------------------------------------------------------
 
 test("test_client_delegation_without_backend_is_declined", async () => {
-  const service = _makeService();
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
+  const live = await _live(_makeService(), async (live) => {
+    await live.feed(_delegationCreated("item_d1"));
+  });
 
-  await _drive(service, [_delegationCreated("item_d1")]);
-
-  const appends = recorder.ofType("session.commentary.append");
+  const appends = live.sent("session.commentary.append");
   expect(appends.length).toBe(1);
   expect(appends[0]!.delegation_id).toBe("item_d1");
   expect(appends[0]!.content).toContain("No backend");
@@ -990,32 +1173,43 @@ test("test_client_delegation_without_backend_is_declined", async () => {
 
 test("test_error_before_session_start_is_permanent_and_after_is_not", async () => {
   const service = _makeService();
-  service.pushError = mock(async () => {});
   const error = {
     type: "error",
     error: { type: "invalid_request_error", code: "bad", message: "nope" },
   };
 
-  await _drive(service, [error]);
-  expect(lastKwargs(service.pushError).forceTreatAsPermanent).toBe(true);
+  const live = await _live(service, async (live) => {
+    await live.feed(error);
+    expect(service.isUsable).toBe(false);
+    await service.setUsable(true);
 
-  await _drive(service, [_sessionStarted(), error]);
-  expect(service._sessionStarted).toBe(true);
-  expect(lastKwargs(service.pushError).forceTreatAsPermanent ?? false).toBe(false);
+    await live.feed(_sessionStarted(), error);
+    expect(service.isUsable).toBe(true);
+  });
+
+  const errors = live.errors();
+  expect(errors.length).toBe(2);
+  const [startup, later] = errors as [ErrorFrame, ErrorFrame];
+  expect(startup.error.startsWith("Session startup failed")).toBe(true);
+  expect(later.error).toContain("invalid_request_error/bad: nope");
 });
 
 test("test_unknown_and_response_events_do_not_break_the_receive_loop", async () => {
-  const service = _makeService();
-  service.pushFrame = new _FrameRecorder().call;
+  const live = await _live(_makeService(), async (live) => {
+    await live.sendContext(new LLMContext({ messages: [{ role: "user", content: "hi" }] }));
+    await live.feed(
+      { type: "some.future.event", payload: 1 },
+      _responseEvent({ type: "response.output_text.delta", delta: "hi" }),
+      "not json",
+      _sessionStarted(),
+    );
+    // The session started, so input audio goes out.
+    await live.process(
+      new InputAudioRawFrame({ audio: _pattern01(960), sampleRate: 24000, numChannels: 1 }),
+    );
+  });
 
-  await _drive(service, [
-    { type: "some.future.event", payload: 1 },
-    _responseEvent({ type: "response.output_text.delta", delta: "hi" }),
-    "not json",
-    _sessionStarted(),
-  ]);
-
-  expect(service._sessionStarted).toBe(true);
+  expect(live.sent("session.input_audio.append").length).toBe(1);
 });
 
 test("test_parse_server_event_unwraps_response_envelopes_and_tolerates_unknown_types", () => {
@@ -1051,185 +1245,209 @@ test("test_errors_correlate_to_the_command_that_caused_them", () => {
 
 test("test_live_usage_is_reported_as_cumulative_seconds", async () => {
   // The live model bills duration, not tokens; backend tokens arrive separately.
-  const service = _makeService();
-  service.startLlmUsageMetrics = mock(async () => {});
-
-  await _drive(service, [
-    { type: "session.usage.updated", usage: { seconds: 12.4 } },
-    {
-      type: "session.usage.updated",
-      usage: { seconds: 30.1 },
-      context_window: { usage_ratio: 0.42 },
+  const live = await _live(
+    _makeService(),
+    async (live) => {
+      await live.feed(
+        { type: "session.usage.updated", usage: { seconds: 12.4 } },
+        {
+          type: "session.usage.updated",
+          usage: { seconds: 30.1 },
+          context_window: { usage_ratio: 0.42 },
+        },
+      );
     },
-  ]);
+    { enableUsageMetrics: true },
+  );
 
-  expect(service.startLlmUsageMetrics).not.toHaveBeenCalled();
+  expect(live.ofTypes(MetricsFrame)).toEqual([]);
+});
+
+test("test_ending_waits_for_session_closed", async () => {
+  const service = _makeService();
+
+  await _live(service, async (live) => {
+    await live.sendContext(new LLMContext({ messages: [{ role: "user", content: "hi" }] }));
+    await live.feed(_sessionStarted());
+    const socket = live.socket;
+
+    const ending = createTask(() => live.process(new EndFrame()));
+    await _until(() => socket.ofType("session.close").length > 0);
+    expect(ending.done()).toBe(false);
+
+    await socket.feed({ type: "session.closed", reason: "client_request" });
+    await waitFor(ending, 1);
+
+    expect(socket.closed).toBe(true);
+  });
 });
 
 test(
-  "test_close_session_waits_for_session_closed",
+  "test_ending_without_session_closed_times_out",
   async () => {
-    const service = _makeService();
-    const recorder = new _EventRecorder();
-    service.sendClientEvent = recorder.call;
-    service._websocket = {};
-    service._sessionStarted = true;
+    // Upstream shortens SESSION_CLOSE_TIMEOUT_SECS here; an exported const can't
+    // be patched, so this waits out the real timeout.
+    const live = await _live(_makeService(), async (live) => {
+      await live.sendContext(new LLMContext({ messages: [{ role: "user", content: "hi" }] }));
+      await live.feed(_sessionStarted());
+      await waitFor(() => live.process(new EndFrame()), live_llm.SESSION_CLOSE_TIMEOUT_SECS + 2);
+    });
 
-    const closeFromServer = async () => {
-      await sleep(0);
-      await service._handleServerEvent(
-        events.parseServerEvent(pyJsonDumps({ type: "session.closed", reason: "client_request" })),
-      );
-    };
-
-    await gather(
-      () => service._closeSession(),
-      () => closeFromServer(),
-    );
-
-    expect(recorder.ofType("session.close").length).toBeGreaterThan(0);
-    expect(service._sessionStarted).toBe(false);
-
-    // Without a session.closed the wait times out and returns. (Upstream
-    // shortens SESSION_CLOSE_TIMEOUT_SECS here; an exported const can't be
-    // patched, so this waits out the real timeout.)
-    service._sessionStarted = true;
-    await service._closeSession();
-    expect(recorder.ofType("session.close").length).toBe(2);
+    expect(live.sent("session.close").length).toBe(1);
+    expect(live.socket.closed).toBe(true);
   },
   (live_llm.SESSION_CLOSE_TIMEOUT_SECS + 5) * 1000,
 );
 
 test("test_reset_conversation_starts_a_new_session_from_the_current_context", async () => {
-  const service = await _makeServiceWithTasks();
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
-  service._closeSession = mock(async () => {});
-  service._disconnect = mock(async () => {});
-  service._connect = mock(async () => {});
-
+  // A turn that stays open until the reset closes it.
+  const service = _makeService({ turnGapSecs: 5.0 });
   const context = new LLMContext({ messages: [{ role: "user", content: "hi" }] });
-  await service._handleContext(context);
-  service._sessionStarted = true;
+  let oldSocket!: FakeLiveSocket;
+  let closing: unknown[] = [];
 
-  context.setMessages([{ role: "assistant", content: "Restored history." }]);
-  const frames = new _FrameRecorder();
-  service.pushFrame = frames.call;
-  service._assistantTurn.open = true;
-  await service.resetConversation();
+  const live = await _live(service, async (live) => {
+    await live.sendContext(context);
+    await live.feed(_sessionStarted());
+    oldSocket = live.socket;
+
+    context.setMessages([{ role: "assistant", content: "Restored history." }] as Any);
+    await live.feed(_transcriptDelta("assistant", "Hello"));
+    live.frames.length = 0;
+    await service.resetConversation();
+    closing = live.frames.map(([f]) => f.constructor);
+
+    // A later context does not configure the new session again.
+    await live.sendContext(context);
+  });
 
   // The old session is dropped, not drained, and its open assistant turn is closed.
-  expect(service._closeSession).not.toHaveBeenCalled();
-  expect(service._disconnect).toHaveBeenCalledTimes(1);
-  expect(frames.frames.map(([f]) => f.constructor)).toEqual([
-    TTSStoppedFrame,
-    LLMFullResponseEndFrame,
-  ]);
-  expect(service._connect).toHaveBeenCalledTimes(1);
-  const starts = recorder.ofType("session.start");
-  expect(starts.length).toBe(2);
-  expect(starts[1]!.session.input).toEqual([
+  expect(oldSocket.closed).toBe(true);
+  expect(oldSocket.ofType("session.close")).toEqual([]);
+  expect(closing).toEqual([TTSStoppedFrame, LLMFullResponseEndFrame]);
+  expect(live.sockets.length).toBe(2);
+  const starts = live.socket.ofType("session.start");
+  expect(starts.length).toBe(1);
+  expect(starts[0]!.session.input).toEqual([
     {
       type: "message",
       role: "assistant",
       content: [{ type: "output_text", text: "Restored history." }],
     },
   ]);
-  expect(service._needsSessionConfig).toBe(false);
 });
 
 // ---------------------------------------------------------------------------
 // Client delegation
 // ---------------------------------------------------------------------------
 
-/** Stands in for the session with the backend: records what is sent, yields what a test feeds. */
-class _FakeSession implements AsyncIterableIterator<unknown> {
-  worker: unknown;
-  backendName: string;
-  timeoutSecs: number | null;
-  requests: string[] = [];
-  sendError: Error | null = null;
-  closed = false;
+/** One `attach` job: a frontend's session with the backend. */
+class _Attachment {
+  jobId: string;
   detached = false;
-  _events: Queue<unknown> = new Queue();
 
-  constructor(worker: unknown, backendName: string, options: { timeoutSecs?: number | null } = {}) {
-    this.worker = worker;
-    this.backendName = backendName;
-    this.timeoutSecs = options.timeoutSecs ?? null;
+  constructor(jobId: string) {
+    this.jobId = jobId;
+  }
+}
+
+/**
+ * Stands in for the backend worker.
+ *
+ * It records each attachment and the requests put to it, and sends the events
+ * a test hands to `send()` to the latest attachment. A message is refused with
+ * `refusal` when one is set.
+ */
+class _FakeBackend extends BaseWorker {
+  attachments: _Attachment[] = [];
+  requests: string[] = [];
+  refusal: string | null = null;
+
+  constructor() {
+    super({ name: "backend" });
   }
 
-  /** `async with`: enter, run the block, then exit. */
-  async run<R>(fn: (session: this) => Promise<R> | R): Promise<R> {
+  async onAttach(message: BusJobRequestMessage): Promise<void> {
+    const attachment = new _Attachment(message.jobId);
+    this.attachments.push(attachment);
     try {
-      return await fn(this);
+      // The attachment lasts until the frontend cancels it.
+      await new Event().wait();
     } finally {
-      this.closed = true;
+      attachment.detached = true;
     }
   }
 
-  [Symbol.asyncIterator](): this {
-    return this;
+  async onMessage(message: BusJobRequestMessage): Promise<void> {
+    if (this.refusal !== null) {
+      await this.sendJobResponse(
+        message.jobId,
+        { error: this.refusal },
+        { status: JobStatus.ERROR },
+      );
+      return;
+    }
+    this.requests.push((message.payload as Any).request);
+    await this.sendJobResponse(message.jobId, { backend: "idle" });
   }
 
-  async next(): Promise<IteratorResult<unknown>> {
-    const event = await this._events.get();
-    if (event === null) {
-      return { done: true, value: undefined };
+  async send(
+    ...backendEvents: (BackendOutput | BackendToolCall | BackendIdle | BackendError)[]
+  ): Promise<void> {
+    for (const event of backendEvents) {
+      let payload: Record<string, unknown>;
+      if (event instanceof BackendIdle) {
+        payload = { type: IDLE_UPDATE_TYPE };
+      } else if (event instanceof BackendError) {
+        payload = { type: ERROR_UPDATE_TYPE, error: event.error };
+      } else {
+        payload = event.toPayload();
+      }
+      await this.sendJobUpdate(this.attachments[this.attachments.length - 1]!.jobId, payload);
     }
-    return { done: false, value: event };
   }
 
-  async send(request: string): Promise<string> {
-    if (this.sendError !== null) {
-      throw this.sendError;
-    }
-    this.requests.push(request);
-    return "idle";
-  }
-
-  /** Hand events to the service's consumer and let it process them. */
-  async feed(...evts: unknown[]): Promise<void> {
-    for (const event of evts) {
-      this._events.putNowait(event);
-    }
-    for (let i = 0; i < 10; i++) {
-      await sleep(0);
-    }
+  static {
+    job({ name: ATTACH_JOB_NAME })(_FakeBackend.prototype.onAttach);
+    job({ name: MESSAGE_JOB_NAME })(_FakeBackend.prototype.onMessage);
   }
 }
 
-async function _clientDelegationService(
+/** A client-delegation service attached to a fake backend under a runner. */
+async function _clientDelegationLive(
+  body: (live: LiveHarness, backend: _FakeBackend) => Promise<void>,
   options: { timeoutSecs?: number } = {},
-): Promise<[any, _EventRecorder, _FakeSession]> {
-  const timeoutSecs = options.timeoutSecs ?? 5;
-  const sessions: _FakeSession[] = [];
-
-  backendSessionFactory = (worker, backendName, opts) => {
-    const session = new _FakeSession(worker, backendName, { timeoutSecs: opts?.timeoutSecs });
-    sessions.push(session);
-    return session;
-  };
-  const service = await _makeServiceWithTasks({
-    delegation: new OpenAILiveLLMService.ClientDelegation({ backend: "backend", timeoutSecs }),
+): Promise<LiveHarness> {
+  const frontend = new BaseWorker({ name: "frontend" });
+  const backend = new _FakeBackend();
+  const runner = new WorkerRunner({ handleSigint: false });
+  await runner.addWorkers(frontend, backend);
+  const running = createTask(() => runner.run());
+  const service = _makeService({
+    delegation: new OpenAILiveLLMService.ClientDelegation({
+      backend: "backend",
+      timeoutSecs: options.timeoutSecs ?? 5,
+    }),
   });
-  const recorder = new _EventRecorder();
-  service.sendClientEvent = recorder.call;
-  Object.defineProperty(service, "pipelineWorker", { get: () => "worker", configurable: true });
-  // What setup() does once the pipeline worker exists: attach to the backend.
-  service._backendSessionTask = service.createTask(
-    () => service._runBackendSession(),
-    "backend_session",
-  );
-  for (let i = 0; i < 5; i++) {
-    await sleep(0);
+  let harness: LiveHarness | null = null;
+  try {
+    harness = await _live(
+      service,
+      async (live) => {
+        await _until(() => backend.attachments.length > 0);
+        await body(live, backend);
+      },
+      { pipelineWorker: frontend },
+    );
+  } finally {
+    await runner.cancel();
+    await running;
   }
-  expect(sessions.length).toBe(1);
-  return [service, recorder, sessions[0]!];
+  return harness;
 }
 
-function _clientDelegation(delegationId: string): events.DelegationMetadata {
-  return new events.DelegationMetadata({ id: delegationId, target: "client" });
+function _commentary(live: LiveHarness): [string | null, string][] {
+  return live.sent("session.commentary.append").map((e) => [e.delegation_id, e.content]);
 }
 
 const _REPORT_LINE =
@@ -1239,64 +1457,64 @@ const _REPORT_LINE =
   "way, tell them nothing: the assistant already has.";
 
 test("test_client_delegation_sends_the_fragments_since_the_last_one", async () => {
-  const [service, recorder, session] = await _clientDelegationService();
+  let requestsAfterFirst: string[] = [];
+  const live = await _clientDelegationLive(async (live, backend) => {
+    await live.feed(
+      _transcriptDelta("user", "what's the weather in seattle"),
+      _transcriptDelta("assistant", "Let me check.", { startMs: 200 }),
+      _delegationCreated("item_d1"),
+    );
 
-  await _drive(service, [
-    _transcriptDelta("user", "what's the weather in seattle"),
-    _transcriptDelta("assistant", "Let me check.", { startMs: 200 }),
-  ]);
-  await service._handleClientDelegation(_clientDelegation("item_d1"));
+    // No task text: the delegation names none, so the backend is handed the
+    // conversation rendered as a transcript and works the request out from it.
+    requestsAfterFirst = [...backend.requests];
 
-  // No task text: the delegation names none, so the backend is handed the
-  // conversation rendered as a transcript and works the request out from it.
-  expect(session.backendName).toBe("backend");
-  expect(session.timeoutSecs).toBe(5);
-  expect(session.requests).toEqual([
+    await backend.send(
+      new BackendOutput({ text: "Checking the weather.", prefersSpoken: true }),
+      new BackendOutput({ text: "Still looking.", isThought: true, prefersSpoken: false }),
+      new BackendOutput({ text: "It's 62 and raining in Seattle.", prefersSpoken: true }),
+      new BackendIdle(),
+    );
+    await _until(() => _commentary(live).length === 2);
+
+    // The delegation is over, so the next one goes out at once.
+    await live.feed(_delegationCreated("item_d2"));
+    expect(backend.requests.length).toBe(2);
+  });
+
+  expect(requestsAfterFirst).toEqual([
     "Voice conversation so far:\n" +
       "USER: what's the weather in seattle\n" +
       "ASSISTANT: Let me check.\n" +
       "\n" +
       _REPORT_LINE,
   ]);
-  expect(service._transcriptFragments).toEqual([]);
-
-  await session.feed(
-    new BackendOutput({ text: "Checking the weather.", prefersSpoken: true }),
-    new BackendOutput({ text: "Still looking.", isThought: true, prefersSpoken: false }),
-    new BackendOutput({ text: "It's 62 and raining in Seattle.", prefersSpoken: true }),
-    new BackendIdle(),
-  );
-
-  const thinking = recorder
-    .ofType("session.thinking.append")
-    .map((e) => [e.delegation_id, e.content]);
-  const commentary = recorder
-    .ofType("session.commentary.append")
-    .map((e) => [e.delegation_id, e.content]);
+  const thinking = live.sent("session.thinking.append").map((e) => [e.delegation_id, e.content]);
   expect(thinking).toEqual([["item_d1", "Still looking."]]);
-  expect(commentary).toEqual([
+  expect(_commentary(live)).toEqual([
     ["item_d1", "Checking the weather."],
     ["item_d1", "It's 62 and raining in Seattle."],
   ]);
-  expect(service._currentDelegation).toBeNull();
 });
 
 test("test_the_backend_reads_whole_utterances_not_fragments", async () => {
   // Frame-boundary fragments are joined back up, spacing and all.
-  const [service, , session] = await _clientDelegationService();
+  let requests: string[] = [];
+  await _clientDelegationLive(async (live, backend) => {
+    await live.feed(
+      _transcriptDelta("assistant", "Hey there"),
+      _transcriptDelta("assistant", "!", { startMs: 200 }),
+      _transcriptDelta("user", "Get", { startMs: 400 }),
+      _transcriptDelta("user", " me the", { startMs: 600 }),
+      _transcriptDelta("user", " weather in", { startMs: 800 }),
+      _transcriptDelta("user", " Washington", { startMs: 1000 }),
+      _transcriptDelta("user", ", DC", { startMs: 1200 }),
+      _delegationCreated("item_d1"),
+    );
+    requests = [...backend.requests];
+  });
 
-  await _drive(service, [
-    _transcriptDelta("assistant", "Hey there"),
-    _transcriptDelta("assistant", "!", { startMs: 200 }),
-    _transcriptDelta("user", "Get", { startMs: 400 }),
-    _transcriptDelta("user", " me the", { startMs: 600 }),
-    _transcriptDelta("user", " weather in", { startMs: 800 }),
-    _transcriptDelta("user", " Washington", { startMs: 1000 }),
-    _transcriptDelta("user", ", DC", { startMs: 1200 }),
-  ]);
-  await service._handleClientDelegation(_clientDelegation("item_d1"));
-
-  expect(session.requests).toEqual([
+  expect(requests).toEqual([
     "Voice conversation so far:\n" +
       "ASSISTANT: Hey there!\n" +
       "USER: Get me the weather in Washington, DC\n" +
@@ -1307,205 +1525,261 @@ test("test_the_backend_reads_whole_utterances_not_fragments", async () => {
 
 test("test_delegations_take_the_backend_one_at_a_time", async () => {
   // A second delegation waits until the backend has nothing left to do.
-  const [service, recorder, session] = await _clientDelegationService();
+  const live = await _clientDelegationLive(async (live, backend) => {
+    await live.feed(
+      _transcriptDelta("user", "what's the weather in seattle"),
+      _delegationCreated("item_d1"),
+      _transcriptDelta("user", "and in boston", { startMs: 2000 }),
+      _delegationCreated("item_d2"),
+    );
 
-  await _drive(service, [_transcriptDelta("user", "what's the weather in seattle")]);
-  await service._handleClientDelegation(_clientDelegation("item_d1"));
-  await _drive(service, [_transcriptDelta("user", "and in boston", { startMs: 2000 })]);
-  await service._handleClientDelegation(_clientDelegation("item_d2"));
+    // Only the first has been sent; the second holds the transcript it was raised on.
+    expect(backend.requests.length).toBe(1);
 
-  // Only the first has been sent; the second holds the transcript it was raised on.
-  expect(session.requests.length).toBe(1);
-  expect(service._queuedDelegations.length).toBe(1);
+    await backend.send(new BackendOutput({ text: "62 and raining." }), new BackendIdle());
+    await _until(() => backend.requests.length === 2);
+    expect(
+      backend.requests[1]!.startsWith(
+        "Voice conversation since the previous delegation:\nUSER: and in boston\n",
+      ),
+    ).toBe(true);
 
-  await session.feed(new BackendOutput({ text: "62 and raining." }), new BackendIdle());
+    // Outputs from here on belong to the second delegation.
+    await backend.send(new BackendOutput({ text: "Boston is 55." }), new BackendIdle());
+    await _until(() => _commentary(live).length === 2);
+  });
 
-  expect(session.requests.length).toBe(2);
-  expect(
-    session.requests[1]!.startsWith(
-      "Voice conversation since the previous delegation:\nUSER: and in boston\n",
-    ),
-  ).toBe(true);
-  expect(service._currentDelegation).not.toBeNull();
-  expect(service._currentDelegation.id).toBe("item_d2");
-  // Outputs from here on belong to the second delegation.
-  await session.feed(new BackendOutput({ text: "Boston is 55." }), new BackendIdle());
-  const commentary = recorder
-    .ofType("session.commentary.append")
-    .map((e) => [e.delegation_id, e.content]);
-  expect(commentary).toEqual([
+  expect(_commentary(live)).toEqual([
     ["item_d1", "62 and raining."],
     ["item_d2", "Boston is 55."],
   ]);
-  expect(service._currentDelegation).toBeNull();
 });
 
 test("test_a_reset_starts_the_next_delegation_transcript_afresh", async () => {
   // A new session has no previous delegation for a transcript to run from.
-  const [service, , session] = await _clientDelegationService();
-  service._connect = mock(async () => {});
+  let requests: string[] = [];
+  await _clientDelegationLive(async (live, backend) => {
+    await live.feed(
+      _transcriptDelta("user", "what's the weather in seattle"),
+      _delegationCreated("item_d1"),
+    );
+    await backend.send(new BackendIdle());
+    await live.feed(
+      _transcriptDelta("user", "and in boston", { startMs: 2000 }),
+      _delegationCreated("item_d2"),
+    );
+    await _until(() => backend.requests.length === 2);
 
-  await _drive(service, [_transcriptDelta("user", "what's the weather in seattle")]);
-  await service._handleClientDelegation(_clientDelegation("item_d1"));
-  await session.feed(new BackendIdle());
+    // The reset drops the delegation in progress: the backend is detached,
+    // which stops its work, and the new connection attaches again.
+    await live.service.resetConversation();
+    await _until(() => backend.attachments[0]!.detached && backend.attachments.length === 2);
 
-  await _drive(service, [_transcriptDelta("user", "and in boston", { startMs: 2000 })]);
-  await service._handleClientDelegation(_clientDelegation("item_d2"));
+    await live.feed(
+      _transcriptDelta("user", "let's start over", { startMs: 4000 }),
+      _delegationCreated("item_d3"),
+    );
+    requests = [...backend.requests];
+  });
 
-  // The reset drops the delegation in progress: the backend is detached,
-  // which stops its work; connecting again (mocked here) attaches again.
-  await service.resetConversation();
-  expect(service._currentDelegation).toBeNull();
-  expect(service._backendSessionTask).toBeNull();
-  expect(service._connect).toHaveBeenCalled();
-  // What the real _connect does next.
-  await service._attachBackend();
-  for (let i = 0; i < 5; i++) {
-    await sleep(0);
-  }
-  const newSession = service._backendSession;
-  expect(newSession !== null && newSession !== session).toBe(true);
-
-  await _drive(service, [_transcriptDelta("user", "let's start over", { startMs: 4000 })]);
-  await service._handleClientDelegation(_clientDelegation("item_d3"));
-
-  expect(session.requests[0]!.startsWith("Voice conversation so far:")).toBe(true);
-  expect(session.requests[1]!.startsWith("Voice conversation since the previous delegation:")).toBe(
+  expect(requests[0]!.startsWith("Voice conversation so far:")).toBe(true);
+  expect(requests[1]!.startsWith("Voice conversation since the previous delegation:")).toBe(true);
+  expect(requests[2]!.startsWith("Voice conversation so far:\nUSER: let's start over\n")).toBe(
     true,
   );
-  expect(newSession.requests[0].startsWith("Voice conversation so far:")).toBe(true);
 });
 
 test("test_client_delegation_failure_is_reported_to_the_model", async () => {
-  const [service, recorder, session] = await _clientDelegationService();
-  service.pushError = mock(async () => {});
-  session.sendError = new JobError("timed out");
+  let requestCount = 0;
+  await _clientDelegationLive(async (live, backend) => {
+    backend.refusal = "timed out";
+    await live.feed(_delegationCreated("item_d1"));
 
-  await service._handleClientDelegation(_clientDelegation("item_d1"));
+    // The model is told the work failed; the detail goes to the error instead.
+    const [delegationId, content] = _commentary(live)[0]!;
+    expect(delegationId).toBe("item_d1");
+    expect(content).not.toContain("timed out");
+    const errors = live.errors();
+    expect(errors.length).toBe(1);
+    expect(errors[0]!.error).toContain("timed out");
 
-  // The model is told the work failed; the detail goes to the error instead.
-  const appends = recorder.ofType("session.commentary.append");
-  expect(appends.length).toBe(1);
-  expect(appends[0]!.content).not.toContain("timed out");
-  expect(service.pushError).toHaveBeenCalledTimes(1);
-  // upstream: await_args.kwargs["error_msg"] (the first positional argument here)
-  expect(service.pushError.mock.lastCall[0]).toContain("timed out");
-  expect(service._currentDelegation).toBeNull();
+    // The failed delegation is over, so the next one goes out at once.
+    backend.refusal = null;
+    await live.feed(_delegationCreated("item_d2"));
+    requestCount = backend.requests.length;
+  });
+
+  expect(requestCount).toBe(1);
 });
 
 test("test_a_backend_error_ends_the_delegation_and_starts_the_next", async () => {
-  const [service, recorder, session] = await _clientDelegationService();
-  service.pushError = mock(async () => {});
+  let requests: string[] = [];
+  const live = await _clientDelegationLive(async (live, backend) => {
+    await live.feed(_delegationCreated("item_d1"), _delegationCreated("item_d2"));
+    await backend.send(new BackendError({ error: "the provider is down" }));
+    await _until(() => backend.requests.length === 2);
 
-  await service._handleClientDelegation(_clientDelegation("item_d1"));
-  await service._handleClientDelegation(_clientDelegation("item_d2"));
-  await session.feed(new BackendError({ error: "the provider is down" }));
+    // Outputs from here on belong to the second delegation.
+    await backend.send(new BackendOutput({ text: "Done." }));
+    await _until(() => _commentary(live).length === 2);
+    requests = [...backend.requests];
+  });
 
-  const appends = recorder.ofType("session.commentary.append");
-  expect(appends.length).toBe(1);
-  expect(appends[0]!.delegation_id).toBe("item_d1");
-  expect(appends[0]!.content).toContain("could not be completed");
-  expect(service.pushError).toHaveBeenCalledTimes(1);
-  expect(session.requests.length).toBe(2);
-  expect(service._currentDelegation).not.toBeNull();
-  expect(service._currentDelegation.id).toBe("item_d2");
+  const commentary = _commentary(live);
+  expect(commentary.length).toBe(2);
+  const [failure, answer] = commentary as [[string, string], [string, string]];
+  expect(failure[0]).toBe("item_d1");
+  expect(failure[1]).toContain("could not be completed");
+  expect(answer).toEqual(["item_d2", "Done."]);
+  const errors = live.errors();
+  expect(errors.length).toBe(1);
+  expect(errors[0]!.error).toContain("the provider is down");
+  // Nothing was said, so each request is the instruction alone.
+  expect(requests).toEqual([_REPORT_LINE, _REPORT_LINE]);
 });
 
 test("test_a_delegation_the_backend_takes_too_long_on_is_abandoned", async () => {
-  const [service, recorder, session] = await _clientDelegationService({ timeoutSecs: 0.05 });
-
-  await service._handleClientDelegation(_clientDelegation("item_d1"));
-  await service._handleClientDelegation(_clientDelegation("item_d2"));
-  for (let i = 0; i < 100; i++) {
-    const newSession = service._backendSession;
-    if (session.closed && newSession !== null && newSession.requests.length > 0) {
-      break;
-    }
-    await sleep(0.005);
-  }
+  let attachmentCount = 0;
+  const live = await _clientDelegationLive(
+    async (live, backend) => {
+      await live.feed(_delegationCreated("item_d1"), _delegationCreated("item_d2"));
+      await _until(() => backend.requests.length === 2);
+      await _until(() => backend.attachments[0]!.detached);
+      attachmentCount = backend.attachments.length;
+    },
+    { timeoutSecs: 0.2 },
+  );
 
   // The session the work was sent on is closed, which stops the backend,
   // and the delegation that was waiting goes out on a new one.
-  expect(session.closed).toBe(true);
-  expect(session.requests).toEqual([session.requests[0]!]);
-  const newSession = service._backendSession;
-  expect(newSession !== null && newSession !== session).toBe(true);
-  expect(newSession.requests.length).toBe(1);
-  const appends = recorder.ofType("session.commentary.append");
+  expect(attachmentCount).toBe(2);
+  const appends = live.sent("session.commentary.append");
   expect(appends[0]!.delegation_id).toBe("item_d1");
   expect(appends[0]!.content).toContain("could not be completed");
 });
 
 test("test_the_backends_calls_are_reported_without_a_parent", async () => {
-  const [service, , session] = await _clientDelegationService();
-  service.pushFrame = mock(async () => {});
+  const live = await _clientDelegationLive(async (live, backend) => {
+    await live.feed(_delegationCreated("item_d1"));
+    await backend.send(
+      new BackendToolCall({
+        phase: "in_progress",
+        functionName: "get_weather",
+        toolCallId: "toolu_1",
+        arguments: { location: "DC" },
+      }),
+    );
+    await _until(() => live.ofTypes(ExternalFunctionCallInProgressFrame).length > 0);
+  });
 
-  await service._handleClientDelegation(_clientDelegation("item_d1"));
-  await session.feed(
-    new BackendToolCall({
-      phase: "in_progress",
-      functionName: "get_weather",
-      toolCallId: "toolu_1",
-      arguments: { location: "DC" },
-    }),
-  );
-
-  const pushedFrames = service.pushFrame.mock.calls.map((c: any[]) => c[0]);
-  expect(pushedFrames.length).toBe(1);
-  const pushed = pushedFrames[0];
-  expect(pushed).toBeInstanceOf(ExternalFunctionCallInProgressFrame);
-  expect([pushed.functionName, pushed.toolCallId]).toEqual(["get_weather", "toolu_1"]);
+  const pushed = live.ofTypes(ExternalFunctionCallInProgressFrame);
+  expect(pushed.length).toBe(1);
+  expect([pushed[0]!.functionName, pushed[0]!.toolCallId]).toEqual(["get_weather", "toolu_1"]);
 });
 
 test("test_a_delegation_that_produced_nothing_spoken_still_answers_the_model", async () => {
   // A note is not an answer: the live model holds the conversation until it hears something.
-  const [service, recorder, session] = await _clientDelegationService();
+  const live = await _clientDelegationLive(async (live, backend) => {
+    await live.feed(_delegationCreated("item_d1"));
+    await backend.send(new BackendOutput({ text: "Looking into it.", prefersSpoken: false }));
+    await backend.send(new BackendIdle());
+    await _until(() => live.sent("session.commentary.append").length > 0);
+  });
 
-  await service._handleClientDelegation(_clientDelegation("item_d1"));
-  await session.feed(new BackendOutput({ text: "Looking into it.", prefersSpoken: false }));
-  await session.feed(new BackendIdle());
-
-  const notes = recorder.ofType("session.thinking.append");
+  const notes = live.sent("session.thinking.append");
   expect(notes.length).toBe(1);
   expect(notes[0]!.content).toBe("Looking into it.");
-  const answers = recorder.ofType("session.commentary.append");
+  const answers = live.sent("session.commentary.append");
   expect(answers.length).toBe(1);
   expect(answers[0]!.delegation_id).toBe("item_d1");
   expect(answers[0]!.content).toContain("without an answer");
 });
 
 test("test_long_delegation_results_are_chunked_at_sentence_boundaries", async () => {
-  const [service, recorder, session] = await _clientDelegationService();
-
-  await service._handleClientDelegation(_clientDelegation("item_d1"));
   const text = Array.from({ length: 120 }, (_, i) => `Sentence number ${i} is here.`).join(" ");
-  await session.feed(new BackendOutput({ text, prefersSpoken: true }));
 
-  const appends = recorder.ofType("session.commentary.append");
-  expect(appends.length).toBeGreaterThan(1);
-  for (const append of appends) {
-    expect(live_llm._estimatedTokens(append.content)).toBeLessThanOrEqual(
-      live_llm.MAX_CONTEXT_APPEND_TOKENS,
+  const live = await _clientDelegationLive(async (live, backend) => {
+    await live.feed(_delegationCreated("item_d1"));
+    await backend.send(new BackendOutput({ text, prefersSpoken: true }));
+    await _until(
+      () =>
+        _commentary(live)
+          .map(([, c]) => c)
+          .join(" ")
+          .split("Sentence number").length -
+          1 ===
+        120,
     );
-    expect(append.content.endsWith(".")).toBe(true);
+  });
+
+  const appends = _commentary(live);
+  expect(appends.length).toBeGreaterThan(1);
+  for (const [, content] of appends) {
+    expect(_estimatedTokens(content)).toBeLessThanOrEqual(live_llm.MAX_CONTEXT_APPEND_TOKENS);
+    expect(content.endsWith(".")).toBe(true);
   }
-  const joined = appends.map((a) => a.content).join(" ");
-  expect(joined.split("Sentence number").length - 1).toBe(120);
 });
 
-test("test_chunk_text_splits_overlong_sentences_on_whitespace", () => {
-  const words = Array(400).fill("word").join(" ");
-  const chunks = live_llm._chunkText(words, 100);
-  expect(chunks.every((c) => live_llm._estimatedTokens(c) <= 100)).toBe(true);
+// ---------------------------------------------------------------------------
+// Context appends are split to fit the API's token budget
+// ---------------------------------------------------------------------------
+
+/** The commentary appends an opening instruction of `text` is sent as. */
+async function _openingAppends(text: string): Promise<string[]> {
+  const live = await _live(_makeService(), async (live) => {
+    await live.sendContext(new LLMContext({ messages: [{ role: "developer", content: text }] }));
+    await live.feed(_sessionStarted());
+  });
+  return _commentary(live).map(([, content]) => content);
+}
+
+// Upstream patches MAX_CONTEXT_APPEND_TOKENS to 100; an exported const can't
+// be patched, so these use the real budget (450) with the input scaled to it.
+const _BUDGET = live_llm.MAX_CONTEXT_APPEND_TOKENS;
+
+test("test_chunks_split_overlong_sentences_on_whitespace", async () => {
+  // Seven characters a word, so the budget runs out part-way through one.
+  const words = Array(1800).fill("cloudy").join(" ");
+  const chunks = await _openingAppends(words);
+  expect(chunks.length).toBeGreaterThan(1);
+  expect(chunks.every((c) => _estimatedTokens(c) <= _BUDGET)).toBe(true);
   expect(chunks.join(" ")).toBe(words);
-  expect(live_llm._chunkText("   ", 100)).toEqual([]);
 });
 
-test("test_chunk_text_keeps_cjk_within_the_token_budget", () => {
+test("test_chunks_keep_cjk_within_the_token_budget", async () => {
   // CJK costs about a token per character, so the same character count buys
   // far fewer of them than Latin script does.
-  const text = Array(200).fill("天気はどうですか。").join("");
-  const chunks = live_llm._chunkText(text, 100);
-  expect(chunks.every((c) => live_llm._estimatedTokens(c) <= 100)).toBe(true);
-  expect(chunks.join("").split("天気").length - 1).toBe(200);
+  const text = "天気はどうですか。".repeat(900);
+  const chunks = await _openingAppends(text);
+  expect(chunks.length).toBeGreaterThan(1);
+  expect(chunks.every((c) => _estimatedTokens(c) <= _BUDGET)).toBe(true);
+  expect(chunks.join("").split("天気").length - 1).toBe(900);
+});
+
+test("test_chunks_break_cjk_at_full_width_sentence_endings", async () => {
+  // Chinese and Japanese put no space after 。！？, so those are boundaries on their own.
+  const sentences = [
+    "天気はどうですか。",
+    "今日は晴れです！",
+    "明日は雨ですか？",
+    "这是一个测试句子。",
+  ];
+  const text = Array(225).fill(sentences).flat().join("");
+  const chunks = await _openingAppends(text);
+  expect(chunks.length).toBeGreaterThan(1);
+  expect(chunks.every((c) => _estimatedTokens(c) <= _BUDGET)).toBe(true);
+  expect(chunks.every((c) => /[。！？]$/.test(c))).toBe(true);
+  expect(chunks.join("")).toBe(text);
+});
+
+test("test_chunks_keep_spaces_between_latin_sentences_next_to_cjk", async () => {
+  const text = "First sentence. 第二句话。Third sentence.";
+  expect(await _openingAppends(text)).toEqual([text]);
+  // Upstream patches the budget to 6 tokens; the same split through the
+  // function the service calls with its (unpatchable) budget.
+  expect(live_llm._chunkText(text, 6)).toEqual([
+    "First sentence.",
+    "第二句话。",
+    "Third sentence.",
+  ]);
 });

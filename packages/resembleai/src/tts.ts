@@ -36,6 +36,7 @@ import { base64ToBytes } from "@pipedog/core/utils/base64";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
+import { NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
 
 type Dict = Record<string, any>;
 
@@ -50,10 +51,25 @@ function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
   return out;
 }
 
-export interface ResembleAITTSSettingsOptions extends TTSSettingsOptions {}
+export interface ResembleAITTSSettingsOptions extends TTSSettingsOptions {
+  /** Whether Resemble AI applies the team's custom pronunciations. */
+  applyCustomPronunciations?: boolean | null | NotGiven;
+}
 
-/** Settings for ResembleAITTSService. */
+/**
+ * Settings for ResembleAITTSService.
+ *
+ * - `applyCustomPronunciations`: whether Resemble AI applies the team's
+ *   custom pronunciations to matching words in the input text. Another way to
+ *   guide pronunciation is to pass `replaceText` find-and-replace rules
+ *   through the `textTransforms` option. Pipecat applies them before the text
+ *   reaches the provider, so the same rules can work across TTS services and
+ *   depend less on what each provider supports. They're worth trying if this
+ *   setting isn't giving you the results you want.
+ */
 export class ResembleAITTSSettings extends TTSSettings {
+  applyCustomPronunciations: boolean | null | NotGiven = NOT_GIVEN;
+
   constructor(options: ResembleAITTSSettingsOptions = {}) {
     super(options);
     this._assignOptions(options);
@@ -140,6 +156,7 @@ export class ResembleAITTSService extends WebsocketTTSService {
       model: null,
       voice: null,
       language: null,
+      applyCustomPronunciations: false,
     });
 
     if (options.settings !== undefined && options.settings !== null) {
@@ -182,6 +199,7 @@ export class ResembleAITTSService extends WebsocketTTSService {
       sample_rate: this._resembleSampleRate,
       precision: this._precision,
       no_audio_header: true,
+      apply_custom_pronunciations: this._settings.applyCustomPronunciations,
     };
     if (this._projectUuid) {
       msg.project_uuid = this._projectUuid;

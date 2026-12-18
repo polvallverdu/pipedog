@@ -118,6 +118,17 @@ export class BaseUserTurnStopStrategy extends BaseObject {
   }
 
   /**
+   * Whether this strategy needs voice activity detection to work.
+   *
+   * The user aggregator runs a default VAD analyzer while an active strategy
+   * needs one and none was given. Override to true in a strategy that decides
+   * from `VADUserStartedSpeakingFrame` or `VADUserStoppedSpeakingFrame`.
+   */
+  get requiresVad(): boolean {
+    return false;
+  }
+
+  /**
    * Whether this strategy waits for the turn's inference before deciding.
    *
    * In a `StrategyMode.ALL` list, the turn's inference runs once every other

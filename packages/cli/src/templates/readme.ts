@@ -324,7 +324,6 @@ export function renderReadme(config: ProjectConfig): string {
     out.push("│   └── package.json       # Client dependencies");
   }
   out.push("├── AGENTS.md              # Guide for coding agents");
-  out.push("├── CLAUDE.md              # Imports AGENTS.md for Claude Code");
   out.push("├── .gitignore");
   out.push("└── README.md              # This file", "```", "");
 
@@ -363,8 +362,8 @@ export function renderReadme(config: ProjectConfig): string {
 
   out.push("## Building with an AI coding agent", "");
   out.push(
-    "Extending this bot with Claude Code, Cursor, Codex or another coding assistant? `AGENTS.md` (and `CLAUDE.md`, which imports it)",
-    "tell the agent how pipedog projects work. For current, accurate API knowledge instead of stale training data, give it the docs:",
+    "Extending this bot with Claude Code, Cursor, Codex or another coding assistant? `AGENTS.md` tells the",
+    "agent how pipedog projects work. For current, accurate API knowledge instead of stale training data, give it the docs:",
     "",
     `- [llms.txt](${DOCS_URL}/llms.txt): the index of every docs page, as Markdown.`,
     "- The docs MCP server, `@pipedog/mcp`, which runs locally and bundles the docs of your pipedog version:",

@@ -30,6 +30,7 @@ export {
   FlowConfigFunction,
   FlowConfigMessage,
   FlowConfigNode,
+  FlowConfigSubflow,
   ValidationError,
 } from "./config.ts";
 export {
@@ -57,5 +58,6 @@ export {
   flowsToolOptions,
   NO_RESPONSE,
   type NodeConfig,
+  NodeEntered,
   TRANSITION_IN_YAML,
 } from "./types.ts";

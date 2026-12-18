@@ -72,8 +72,15 @@ export class PronunciationTransform {
     if (!pattern) return text;
     pattern.lastIndex = 0;
     return text.replace(pattern, (...args: unknown[]) => {
-      // `replace` passes (match, ...groups, offset, input); rebuild an exec array.
-      const match = [args[0] as string] as unknown as RegExpExecArray;
+      // `replace` passes (match, ...groups, offset, input[, namedGroups]); rebuild
+      // an exec array.
+      const last = args[args.length - 1];
+      const hasNamed = typeof last === "object" && last !== null;
+      const end = args.length - (hasNamed ? 3 : 2);
+      const match = args.slice(0, end) as unknown as RegExpExecArray;
+      match.index = args[end] as number;
+      match.input = args[end + 1] as string;
+      match.groups = hasNamed ? (last as Record<string, string>) : undefined;
       return this._replace(match);
     });
   }
@@ -82,6 +89,15 @@ export class PronunciationTransform {
 /** Python's `re.escape` for a JS (`u`-flag) regular expression. */
 function escapeRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+}
+
+/**
+ * Widen an escaped word so the `iu` flags match what Python's re.IGNORECASE
+ * does. JS case folding already pairs "ſ" with "s" and the Kelvin sign with
+ * "k", but not "İ" and "ı" with "i".
+ */
+function pyCaseless(source: string): string {
+  return source.replace(/[iIİı]/g, "[iİı]");
 }
 
 /**
@@ -128,23 +144,31 @@ export function pronunciationTransform(
   }
 
   let pattern: RegExp | null = null;
+  const ipaByGroup = new Map<string, string>();
   if (phonemes.size > 0) {
     // Python's `len` counts code points, not UTF-16 units.
     const words = [...phonemes.keys()].sort((a, b) => [...b].length - [...a].length);
+    const alternatives: string[] = [];
+    for (const [index, word] of words.entries()) {
+      const group = `word_${index}`;
+      alternatives.push(`(?<${group}>${pyCaseless(escapeRegex(word))})`);
+      ipaByGroup.set(group, phonemes.get(word) as string);
+    }
     // Python's Unicode `\w` is letters, digits and underscore.
     pattern = new RegExp(
-      `(?<![\\p{L}\\p{N}_-])(?:${words.map(escapeRegex).join("|")})(?![\\p{L}\\p{N}_-])`,
+      `(?<![\\p{L}\\p{N}_-])(?:${alternatives.join("|")})(?![\\p{L}\\p{N}_-])`,
       "giu",
     );
   }
 
   const replace = (match: RegExpExecArray): string => {
     const word = match[0];
-    // Python indexes the dict directly; a case-folding mismatch would raise
-    // there, here the word is kept as written.
-    const ipa = phonemes.get(word.toLowerCase());
-    if (ipa === undefined) return word;
-    return formatPronunciation(word, ipa) || word;
+    // Python's `match.lastgroup`: only one alternative group takes part in a match.
+    const group = Object.entries(match.groups ?? {}).find(([, v]) => v !== undefined)?.[0];
+    if (group === undefined) {
+      throw new Error("pronunciation match has no word group");
+    }
+    return formatPronunciation(word, ipaByGroup.get(group) as string) || word;
   };
 
   return new PronunciationTransform(pattern, replace);

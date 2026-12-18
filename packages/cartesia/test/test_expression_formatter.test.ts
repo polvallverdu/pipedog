@@ -458,10 +458,22 @@ test("test_emphasis_stays_on_its_words_on_a_sentence_service", async () => {
   const request = formatted.text;
   const spans = formatted.spans;
 
-  expect(request).toEqual("<calm> It's back now.");
-  expect(new Set(spans.map((span) => JSON.stringify(span.delivery)))).toEqual(
-    new Set([JSON.stringify(["calm"])]),
-  );
+  expect(request).toEqual("<calm> It's <calm,emphasis> back <calm> now.");
+  expect(spans.map((span) => span.delivery)).toEqual([["calm"], ["calm", "emphasis"], ["calm"]]);
+});
+
+test("test_stressed_first_words_dont_stress_a_whole_sentence_on_a_sentence_service", async () => {
+  const expression = formatter({ delivery: ["excited"], deliveryScope: DeliveryScope.SENTENCE });
+  const segments = expression.parse("<<excited>> ^^Really^^ good news!");
+
+  const formatted = await expression.format(segments, TextType.SENTENCE, same, identity);
+
+  expect(formatted.text).toEqual("<excited,emphasis> Really <excited> good news!");
+  expect(formatted.spans.map((span) => span.delivery)).toEqual([
+    ["excited"],
+    ["excited", "emphasis"],
+    ["excited"],
+  ]);
 });
 
 test("test_tags_are_stripped_to_the_words_clients_are_shown", () => {

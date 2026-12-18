@@ -53,6 +53,13 @@ function errorMessage(e: unknown): string {
 /** Moonshine expects 16 kHz mono PCM audio. */
 export const MOONSHINE_SAMPLE_RATE = 16000;
 
+// Moonshine truncates a decode whose token rate exceeds `maxTokensPerSecond`.
+// Its default of 6.5 is tuned for Latin scripts; the languages below pack more
+// tokens into the same speech and need the higher cap Moonshine documents for
+// them, or valid output is cut off.
+export const NON_LATIN_MAX_TOKENS_PER_SECOND = 13.0;
+export const NON_LATIN_LANGUAGES: ReadonlySet<string> = new Set(["ar", "ja", "ko", "uk", "zh"]);
+
 /**
  * Convert a pipecat Language to a Moonshine language code.
  *
@@ -175,10 +182,12 @@ export interface MoonshineSTTServiceOptions extends SegmentedSTTServiceOptions {
  * Runs on the CPU via ONNX Runtime, so it needs no GPU and no API key. The model
  * downloads once on first use and is cached. Each VAD-segmented utterance is
  * transcribed in a single batch call (`transcribeWithoutStreaming`); any
- * model works, including the streaming-capable ones. Audio is expected as 16-bit
- * mono PCM at 16 kHz.
+ * model works, including the streaming-capable ones. Segments are resampled to
+ * the 16 kHz the model reads.
  *
- * Models are language-specific, so a language change reloads the model. They are
+ * Models are language-specific, so a language change reloads the model. Arabic,
+ * Chinese, Japanese, Korean and Ukrainian decode at the raised token rate
+ * Moonshine documents for them, so long utterances are not truncated. They are
  * MIT-licensed in every language and size, except the legacy non-streaming models
  * for languages other than English (`TINY` and `BASE`), which are under the
  * non-commercial Moonshine Community License (https://www.moonshine.ai/license);
@@ -195,6 +204,11 @@ export class MoonshineSTTService extends SegmentedSTTService {
   /** Receive segments as raw 16-bit PCM, which the model reads directly. */
   override get wantsWavSegments(): boolean {
     return false;
+  }
+
+  /** Receive segments at 16 kHz, the rate Moonshine reads. */
+  override get segmentSampleRate(): number {
+    return MOONSHINE_SAMPLE_RATE;
   }
 
   /**
@@ -218,7 +232,7 @@ export class MoonshineSTTService extends SegmentedSTTService {
       defaultSettings.applyUpdate(options.settings);
     }
 
-    super({ ...options, sampleRate: MOONSHINE_SAMPLE_RATE, settings: defaultSettings });
+    super({ ...options, settings: defaultSettings });
 
     this._transcriberOptions = options.transcriberOptions ?? {};
     this._cacheRoot = options.cacheRoot;
@@ -333,7 +347,15 @@ export class MoonshineSTTService extends SegmentedSTTService {
       this._settings.model = archStr;
     }
 
-    const transcriber = new Transcriber(modelPath, modelArch, this._transcriberOptions);
+    const options: TranscriberOptions = {};
+    if (NON_LATIN_LANGUAGES.has(langCode)) {
+      options.maxTokensPerSecond = NON_LATIN_MAX_TOKENS_PER_SECOND;
+    }
+
+    const transcriber = new Transcriber(modelPath, modelArch, {
+      ...options,
+      ...this._transcriberOptions,
+    });
     logger.debug("Loaded Moonshine model");
     return transcriber;
   }

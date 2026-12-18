@@ -646,8 +646,9 @@ export class AggregatedFrameSequencer {
     }
     const slotIfs = includesInterFrameSpaces || (active ? active.includesInterFrameSpaces : false);
 
-    const frameText = active?.tracker ? active.tracker.getWordForFrame() : word;
-    const rawText = active?.tracker ? active.tracker.getLlmConsumed() : null;
+    const strip = !slotIfs;
+    const frameText = active?.tracker ? active.tracker.getWordForFrame(strip) : word;
+    const rawText = active?.tracker ? active.tracker.getLlmConsumed(strip) : null;
     const suppress = active?.tracker ? active.tracker.suppressInContext() : false;
     const emitContextId = active ? active.contextId : contextId;
 
@@ -758,11 +759,19 @@ export class AggregatedFrameSequencer {
    * @param contextId The audio context that has ended.
    * @param lastWordPts PTS of the last received word frame, used as the PTS
    *   for force-completed frames and forwarded to `flush`.
+   * @param options.emitRemaining Whether to emit the remaining unspoken text.
+   *   False when the context produced no audio, so none of its text was
+   *   spoken: the slots are completed without emitting their text.
    * @returns Combined list of TTSTextFrames (for incomplete spoken slots),
    *   AggregatedTextProgressFrames pairing the forced text, and
    *   AggregatedTextFrames (skipped slots now unblocked), in emission order.
    */
-  forceComplete(contextId: string, lastWordPts: number): Frame[] {
+  forceComplete(
+    contextId: string,
+    lastWordPts: number,
+    options: { emitRemaining?: boolean } = {},
+  ): Frame[] {
+    const emitRemaining = options.emitRemaining ?? true;
     const frames: Frame[] = [];
     if (this._streaming) {
       this._discardBufferedWords(contextId);
@@ -770,8 +779,17 @@ export class AggregatedFrameSequencer {
     for (const slot of this._slots) {
       if (slot.spoken && !slot.complete && slot.contextId === contextId) {
         if (slot.tracker) {
-          const remainingText = slot.tracker.getRemainingTtsText();
-          let rawRemaining = slot.tracker.getRemainingLlmText();
+          // Words that carry their own spacing get no space put before
+          // them, so the rest of the text brings the one it starts with.
+          const strip = !slot.includesInterFrameSpaces;
+          let remainingText = slot.tracker.getRemainingTtsText(strip).trimEnd();
+          let rawRemaining = slot.tracker.getRemainingLlmText(strip);
+          if (rawRemaining !== null) {
+            rawRemaining = rawRemaining.trimEnd();
+          }
+          if (!remainingText.trim()) {
+            remainingText = "";
+          }
           // The words left, not the markup the service was sent for its
           // tags, are what the LLM's text has to hold, read without its
           // own tags.
@@ -791,9 +809,15 @@ export class AggregatedFrameSequencer {
             );
             rawRemaining = null;
           }
+          if (remainingText && !emitRemaining) {
+            logger.warning(
+              `${this._name} context ${contextId} produced no audio, ` +
+                `dropping unspoken text ${repr(remainingText)}`,
+            );
+          }
           // A slot that is only tags, such as a sound, has LLM text and
           // nothing left to say.
-          if (remainingText || rawRemaining) {
+          else if (remainingText || rawRemaining) {
             logger.debug(
               `${this._name} force-completing slot with remaining text ${repr(remainingText)}`,
             );

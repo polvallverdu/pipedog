@@ -17,27 +17,24 @@
  *   those fields. Anthropic `SimpleNamespace` events are plain objects.
  * - Google services are imported by relative path from `@pipedog/google`,
  *   which this package does not depend on.
- * - `frame_processor_setup` (tests/frame_processor_helpers.py) is ported locally.
+ * - `StreamingGoogleLLMService` sets its canned chunks after `super()` (a TS
+ *   constructor cannot use `this` before it) and builds the client again.
  */
 
 import { describe, expect, mock, test } from "bun:test";
 import { time } from "@pipedog/asyncio";
-import { SystemClock } from "@pipedog/core/clocks/system_clock";
-import { MetricsFrame } from "@pipedog/core/frames/frames";
+import { LLMContextFrame, LLMTextFrame, MetricsFrame } from "@pipedog/core/frames/frames";
 import { TTFATMetricsData, TTFBMetricsData } from "@pipedog/core/metrics/metrics";
+import { PipelineParams } from "@pipedog/core/pipeline/worker";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
-import {
-  FrameProcessorSetup,
-  type FrameProcessorSetupOptions,
-} from "@pipedog/core/processors/frame_processor";
 import { FrameProcessorMetrics } from "@pipedog/core/processors/metrics/frame_processor_metrics";
-import { type BaseTaskManager, TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
+import { runTest } from "@pipedog/core/tests/utils";
+import { LLMTurnCompletionLLMExtension } from "@pipedog/core/turns/user_stop/llm_turn_completion/llm_extension";
 import { GeminiLiveLLMService } from "../../google/src/gemini_live/llm.ts";
 import { GoogleLLMService } from "../../google/src/llm.ts";
 import { AnthropicLLMService } from "../src/llm.ts";
 
 type Internals = any;
-type PatchStream = (service: Internals, generator: () => AsyncGenerator<unknown>) => () => void;
 
 /** Assign `value` to `obj[name]`, returning a function that restores it. */
 function patchObject(obj: Internals, name: string, value: unknown): () => void {
@@ -69,19 +66,6 @@ function expectApprox(value: number, expected: number, tol: number): void {
   expect(Math.abs(value - expected)).toBeLessThanOrEqual(tol);
 }
 
-/** Local port of upstream tests/frame_processor_helpers.py `frame_processor_setup`. */
-function frameProcessorSetup(
-  taskManager: BaseTaskManager | null = null,
-  options: Partial<FrameProcessorSetupOptions> = {},
-): FrameProcessorSetup {
-  return new FrameProcessorSetup({
-    clock: new SystemClock(),
-    pipelineWorker: null,
-    ...options,
-    taskManager: taskManager as BaseTaskManager,
-  });
-}
-
 /** A streamed chunk carrying model output. */
 function _googleChunk(text: string): Record<string, unknown> {
   return {
@@ -94,6 +78,50 @@ function _googleChunkWithFunctionCall(name: string): Record<string, unknown> {
   return {
     candidates: [{ content: { role: "model", parts: [{ functionCall: { name, args: {} } }] } }],
   };
+}
+
+/** An API call that returns the chunks as a stream. */
+function _stream(chunks: Iterable<unknown>) {
+  async function* generator(): AsyncGenerator<unknown> {
+    for (const chunk of chunks) {
+      yield chunk;
+    }
+  }
+  return mock(async (..._args: unknown[]) => generator());
+}
+
+/** A Google LLM service whose client streams canned chunks. */
+class StreamingGoogleLLMService extends GoogleLLMService {
+  chunks: Iterable<unknown> | undefined;
+
+  constructor(chunks: Iterable<unknown>, options: Record<string, unknown> = {}) {
+    super({ apiKey: "test-key", ...options });
+    this.chunks = chunks;
+    this.createClient();
+  }
+
+  override createClient(): void {
+    // Called by the base constructor before the chunks are set.
+    if (this.chunks === undefined) {
+      return;
+    }
+    (this as Internals)._client = { models: { generateContentStream: _stream(this.chunks) } };
+  }
+}
+
+/** An Anthropic LLM service whose client streams canned events. */
+function _anthropicService(events: Iterable<unknown>): AnthropicLLMService {
+  const client = { beta: { messages: { create: _stream(events) } } };
+  return new AnthropicLLMService({ apiKey: "test-key", client });
+}
+
+/** Run one LLM response and return the frames pushed downstream. */
+async function _runContext(service: Internals, options: { pipelineParams?: PipelineParams } = {}) {
+  const [down] = await runTest(service, {
+    framesToSend: [new LLMContextFrame({ context: new LLMContext() })],
+    ...options,
+  });
+  return down;
 }
 
 /** TTFAT measurement in the metrics collector. */
@@ -217,64 +245,32 @@ describe("TestTTFATServiceReporting", () => {
    * recording TTFAT downstream of that would time the filter instead.
    */
   test("test_recorded_even_when_turn_completion_withholds_the_text", async () => {
-    const service: Internals = new GoogleLLMService({ apiKey: "test-key" });
-    service._filterIncompleteUserTurns = true;
-    // State in which _pushTurnText drops the text outright.
-    service._userTurnCompletionVoiced = true;
-    service._turnMarker = null;
+    // The incomplete marker opens the response, so none of its text is spoken.
+    const service: Internals = new StreamingGoogleLLMService([_googleChunk("○ Hello")]);
+    service.addExtension(new LLMTurnCompletionLLMExtension());
 
-    const recorded: boolean[] = [];
-    const pushed: unknown[] = [];
-
-    async function fakeStopTtfat(..._args: unknown[]): Promise<void> {
-      recorded.push(true);
-    }
-
-    async function captureFrame(frame: unknown, _direction?: unknown): Promise<void> {
-      pushed.push(frame);
-    }
-
-    await withPatches(
-      [
-        patchObject(service, "stopTtfatMetrics", fakeStopTtfat),
-        patchObject(service, "pushFrame", captureFrame),
-      ],
-      () => service._pushLlmText("Hello"),
+    const stopTtfat = mock(async (..._args: unknown[]) => {});
+    const down = await withPatches([patchObject(service, "stopTtfatMetrics", stopTtfat)], () =>
+      _runContext(service),
     );
 
     // TTFAT should be recorded when the model produces the token
-    expect(recorded.length).toBeGreaterThan(0);
-    // no text reaches the pipeline in this state
-    expect(pushed).toHaveLength(0);
+    expect(stopTtfat.mock.calls.length).toBeGreaterThan(0);
+    // no text reaches the pipeline
+    expect(down.filter((f) => f instanceof LLMTextFrame)).toHaveLength(0);
   });
 
   /** The full path: a streamed response emits TTFAT alongside TTFB. */
   test("test_streamed_response_pushes_a_ttfat_frame", async () => {
-    const service: Internals = new GoogleLLMService({ apiKey: "test-key" });
-    await service.setup(frameProcessorSetup(new TaskManager(), { enableMetrics: true }));
+    const service = new StreamingGoogleLLMService([_googleChunk("Hello")]);
 
-    const frames: unknown[] = [];
+    const down = await _runContext(service, {
+      pipelineParams: new PipelineParams({ enableMetrics: true }),
+    });
 
-    async function captureFrame(frame: unknown, _direction?: unknown): Promise<void> {
-      frames.push(frame);
-    }
-
-    async function fakeStream(_context: unknown, ..._rest: unknown[]) {
-      async function* generator(): AsyncGenerator<unknown> {
-        yield _googleChunk("Hello");
-      }
-      return generator();
-    }
-
-    await withPatches(
-      [
-        patchObject(service, "pushFrame", captureFrame),
-        patchObject(service, "_streamContent", fakeStream),
-      ],
-      () => service._processContext(new LLMContext()),
-    );
-
-    const metrics = frames.flatMap((f) => (f instanceof MetricsFrame ? f.data : []));
+    // The worker reports zeroed metrics on start.
+    const [, ...reported] = down.filter((f) => f instanceof MetricsFrame) as MetricsFrame[];
+    const metrics = reported.flatMap((f) => f.data);
     const ttfat = metrics.filter((d) => d instanceof TTFATMetricsData) as TTFATMetricsData[];
     const ttfb = metrics.filter((d) => d instanceof TTFBMetricsData);
     // TTFB is still reported on its own
@@ -290,8 +286,7 @@ describe("TestTTFATServiceReporting", () => {
 describe("TestTTFATToolCalls", () => {
   /** Stream canned chunks and report which one ended TTFAT. */
   async function _stopIndex(
-    service: Internals,
-    patchStream: PatchStream,
+    makeService: (chunks: Iterable<unknown>) => Internals,
     chunks: unknown[],
   ): Promise<number | null> {
     const state: { index: number; stoppedAt: number | null } = { index: -1, stoppedAt: null };
@@ -302,63 +297,40 @@ describe("TestTTFATToolCalls", () => {
       }
     }
 
-    async function* generator(): AsyncGenerator<unknown> {
+    function* indexed(): Generator<unknown> {
       for (const [index, chunk] of chunks.entries()) {
         state.index = index;
         yield chunk;
       }
     }
 
-    async function captureFrame(_frame: unknown, _direction?: unknown): Promise<void> {}
-
+    const service = makeService(indexed());
     await withPatches(
       [
-        patchObject(service, "pushFrame", captureFrame),
         patchObject(service, "stopTtfatMetrics", fakeStopTtfat),
         patchObject(
           service,
           "runFunctionCalls",
           mock(async () => {}),
         ),
-        patchStream(service, generator),
       ],
-      () => service._processContext(new LLMContext()),
+      () => _runContext(service),
     );
 
     return state.stoppedAt;
   }
 
-  function _googlePatchStream(svc: Internals, generator: () => AsyncGenerator<unknown>) {
-    async function fakeStream(_context: unknown, ..._rest: unknown[]) {
-      return generator();
-    }
-
-    return patchObject(svc, "_streamContent", fakeStream);
-  }
-
   test("test_google_stops_at_the_tool_call_not_end_of_stream", async () => {
-    const service = new GoogleLLMService({ apiKey: "test-key" });
-
     const chunks = [
       _googleChunkWithFunctionCall("get_weather"),
       // Trailing chunks the model streams before the response ends.
       _googleChunk(""),
       _googleChunk(""),
     ];
-    expect(await _stopIndex(service, _googlePatchStream, chunks)).toBe(0);
+    expect(await _stopIndex((c) => new StreamingGoogleLLMService(c), chunks)).toBe(0);
   });
 
   test("test_anthropic_stops_at_the_tool_call_not_end_of_stream", async () => {
-    const service = new AnthropicLLMService({ apiKey: "test-key" });
-
-    function patchStream(svc: Internals, generator: () => AsyncGenerator<unknown>) {
-      async function fakeStream(_apiCall: unknown, _params: unknown) {
-        return generator();
-      }
-
-      return patchObject(svc, "_createMessageStream", fakeStream);
-    }
-
     const events = [
       { type: "message_start", message: { usage: null } },
       {
@@ -369,17 +341,15 @@ describe("TestTTFATToolCalls", () => {
       { type: "content_block_delta", delta: { partial_json: '{"city":' } },
       { type: "content_block_delta", delta: { partial_json: '"Paris"}' } },
     ];
-    expect(await _stopIndex(service, patchStream, events)).toBe(1);
+    expect(await _stopIndex(_anthropicService, events)).toBe(1);
   });
 
   /** Text and tool calls share one measurement; whichever comes first ends it. */
   test("test_answer_text_before_a_tool_call_wins", async () => {
-    const service = new GoogleLLMService({ apiKey: "test-key" });
-
     const chunks = [
       _googleChunk("Let me look that up."),
       _googleChunkWithFunctionCall("get_weather"),
     ];
-    expect(await _stopIndex(service, _googlePatchStream, chunks)).toBe(0);
+    expect(await _stopIndex((c) => new StreamingGoogleLLMService(c), chunks)).toBe(0);
   });
 });

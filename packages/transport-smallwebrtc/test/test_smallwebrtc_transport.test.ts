@@ -38,12 +38,14 @@ import { TransportParams } from "@pipedog/core/transports/base_transport";
 import { SmallWebRTCConnection } from "@pipedog/transport-smallwebrtc/connection";
 import {
   AudioFrame,
+  AudioStreamTrack,
   MediaStreamError,
   VideoStreamTrack,
 } from "@pipedog/transport-smallwebrtc/media";
-import { RTCPeerConnection, RtpPacketInfo } from "@pipedog/transport-smallwebrtc/rtc";
+import { RTCPeerConnection } from "@pipedog/transport-smallwebrtc/rtc";
 import {
   CAM_VIDEO_SOURCE,
+  RawAudioTrack,
   SCREEN_VIDEO_SOURCE,
   SmallWebRTCCallbacks,
   SmallWebRTCClient,
@@ -427,62 +429,23 @@ describe("TestScreenShareDelivery", () => {
   }, 20_000);
 });
 
-describe("TestVideoJitterBuffer", () => {
-  // The screen share receiver assembles frames larger than the default buffer.
-  function makeConnection() {
-    const receivers: [any, object][] = [];
-    for (const kind of ["audio", "video", "video"]) {
-      const defaultBuffer = {};
-      const receiver = { track: { kind }, _jitterBuffer: defaultBuffer, _enabled: true };
-      receivers.push([receiver, defaultBuffer]);
-    }
-    const connection = new SmallWebRTCConnection();
-    const realPc = connection._pc;
-    connection._pc = {
-      getTransceivers: () => receivers.map(([receiver]) => ({ receiver })),
-    } as any;
-    return { connection, receivers, close: () => realPc.close() };
-  }
-
-  test("test_screen_share_frame_of_many_packets_is_assembled", async () => {
-    const { connection, receivers, close } = makeConnection();
-    connection.screenVideoInputTrack();
-    const jitterBuffer = receivers[2]![0]._jitterBuffer;
-
-    // A keyframe of 300 packets, then the first packet of the next frame,
-    // which completes it.
-    let frame = null;
-    for (let seq = 0; seq < 301; seq++) {
-      const packet = new RtpPacketInfo({
-        payloadType: 96,
-        sequenceNumber: seq,
-        timestamp: seq < 300 ? 0 : 3000,
-      });
-      packet._data = new TextEncoder().encode("x");
-      const [pli, assembled] = jitterBuffer.add(packet);
-      expect(pli).toBe(false);
-      frame = assembled ?? frame;
-    }
-
-    expect(frame).not.toBeNull();
-    expect(frame.data.length).toEqual(300);
-    await close();
+describe("TestDeprecatedJitterBufferCapacity", () => {
+  // Deprecated upstream APIs are not ported (docs/CONVENTIONS.md): pipedog's
+  // SmallWebRTCTrack has no `jitter_buffer_capacity` parameter and connection
+  // has no SCREEN_VIDEO_JITTER_BUFFER_CAPACITY constant.
+  test.skip("test_jitter_buffer_capacity_warns", () => {
+    // DIVERGENCE: deprecated-only upstream test; the deprecated argument is not ported.
   });
 
-  test("test_camera_keeps_the_default_buffer", async () => {
-    const { connection, receivers, close } = makeConnection();
-    connection.videoInputTrack();
-
-    const [receiver, defaultBuffer] = receivers[1]!;
-    expect(receiver._jitterBuffer).toBe(defaultBuffer);
-    await close();
+  test.skip("test_screen_video_jitter_buffer_capacity_warns", () => {
+    // DIVERGENCE: deprecated-only upstream test; the deprecated constant is not ported.
   });
 });
 
 describe("TestTrackStatus", () => {
   // The peer turning a source on or off is reported with the source.
   test("test_turning_sources_on_and_off_reports_them", async () => {
-    const trackStatus = mock(async (_source: string, _enabled: boolean) => {});
+    const trackStatus = mock(async (..._args: unknown[]) => {});
     const connection = new SmallWebRTCConnection();
     const callbacks = new SmallWebRTCCallbacks({
       onAppMessage: noop,
@@ -492,36 +455,149 @@ describe("TestTrackStatus", () => {
     });
     new SmallWebRTCClient(connection, callbacks);
 
-    for (const [receiverIndex, enabled] of [
-      [2, true],
-      [2, false],
-      [1, false],
-      [0, false],
-    ] as const) {
-      await connection._handleSignallingMessage({
-        type: "trackStatus",
-        receiver_index: receiverIndex,
-        enabled,
-      });
-    }
-    await sleep(0.05);
+    try {
+      for (const [receiverIndex, enabled] of [
+        [2, true],
+        [2, false],
+        [1, false],
+        [0, false],
+      ] as const) {
+        await connection._handleSignallingMessage({
+          type: "trackStatus",
+          receiver_index: receiverIndex,
+          enabled,
+        });
+      }
+      await sleep(0.05);
 
-    expect(trackStatus.mock.calls).toEqual([
-      ["screenVideo", true],
-      ["screenVideo", false],
-      ["camera", false],
-      ["microphone", false],
-    ]);
+      expect(trackStatus.mock.calls).toEqual([
+        ["screenVideo", true],
+        ["screenVideo", false],
+        ["camera", false],
+        ["microphone", false],
+      ]);
+    } finally {
+      await connection._pc.close();
+    }
+  });
+});
+
+describe("TestDroppedOutputTrack", () => {
+  // A write waiting on an output track ends when the track is dropped, or it would time out.
+  let client: SmallWebRTCClient;
+  let connection: SmallWebRTCConnection;
+  let track: RawAudioTrack;
+  let write: Promise<boolean> & { done(): boolean; result(): boolean };
+
+  beforeEach(() => {
+    [client, connection] = makeClient();
+    track = new RawAudioTrack(16_000);
+    (client as any)._audioOutputTrack = track;
+    write = track.addAudioBytes(new Uint8Array(640)) as any;
+  });
+
+  afterEach(async () => {
     await connection._pc.close();
   });
+
+  test("test_stopping_the_track_ends_the_write", () => {
+    track.stop();
+
+    expect((write as any).done()).toBe(true);
+    expect((write as any).result()).toBe(false);
+  });
+
+  test("test_peer_disconnected_ends_the_write", async () => {
+    await (client as any)._handlePeerDisconnected();
+
+    expect((write as any).done()).toBe(true);
+  });
+
+  test("test_client_closed_ends_the_write", async () => {
+    await (client as any)._handleClientClosed();
+
+    expect((write as any).done()).toBe(true);
+  });
+});
+
+describe("TestRestartPeerConnection", () => {
+  // A `restart_pc` reconnect moves the media to a new peer connection for the same client.
+  test("test_restart_pc_keeps_the_client_connected", async () => {
+    const connected = mock(async (..._args: unknown[]) => {});
+    const disconnected = mock(async (..._args: unknown[]) => {});
+    const connection = new SmallWebRTCConnection({ werift: LOOPBACK });
+    const client = new SmallWebRTCClient(
+      connection,
+      new SmallWebRTCCallbacks({
+        onAppMessage: noop,
+        onClientConnected: connected,
+        onClientDisconnected: disconnected,
+        onTrackStatus: noop,
+      }),
+    );
+    const peers: RTCPeerConnection[] = [];
+
+    const offer = async (restartPc = false) => {
+      const [peer] = browserLikeClient();
+      peer.getTransceivers()[0]!.sender.replaceTrack(new AudioStreamTrack());
+      peers.push(peer);
+      await peer.setLocalDescription(await peer.createOffer());
+      const sdp = peer.localDescription!.sdp;
+      const type = peer.localDescription!.type;
+      if (restartPc) {
+        await connection.renegotiate({ sdp, type, restartPc: true });
+      } else {
+        await connection.initialize(sdp, type);
+      }
+      const answer = connection.getAnswer()!;
+      await peer.setRemoteDescription({ sdp: answer.sdp, type: answer.type } as any);
+    };
+
+    const readAudioFrame = async () => {
+      for await (const frame of client.readAudioFrame()) {
+        return frame;
+      }
+      return null;
+    };
+
+    try {
+      await offer();
+      const params = new TransportParams({
+        audioInEnabled: true,
+        audioOutEnabled: true,
+        audioInSampleRate: 16000,
+        audioOutSampleRate: 16000,
+      });
+      await client.setup(params, {} as any);
+      await client.connect();
+      expect(await waitFor(readAudioFrame(), 10)).not.toBeNull();
+
+      await offer(true);
+      await peers[0]!.close();
+
+      expect(await waitFor(readAudioFrame(), 10)).not.toBeNull();
+      expect((client as any)._audioOutputTrack).not.toBeNull();
+      expect(connection.pc.getTransceivers()[0]!.sender.track).toBe(
+        (client as any)._audioOutputTrack,
+      );
+      expect(connected).toHaveBeenCalledTimes(1);
+      expect(disconnected).not.toHaveBeenCalled();
+    } finally {
+      await connection.disconnect();
+      for (const peer of peers) await peer.close();
+    }
+  }, 30_000);
 });
 
 describe("TestSmallWebRTCTransportNames", () => {
   test("test_input_and_output_processors_take_their_own_names", () => {
     const transport = new SmallWebRTCTransport(
-      { eventHandler: () => {} } as unknown as SmallWebRTCConnection,
+      { eventHandler: () => {} } as any,
       new TransportParams(),
-      { inputName: "webrtc-in", outputName: "webrtc-out" },
+      {
+        inputName: "webrtc-in",
+        outputName: "webrtc-out",
+      },
     );
 
     expect(transport.input().name).toEqual("webrtc-in");

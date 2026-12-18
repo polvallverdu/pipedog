@@ -11,21 +11,20 @@
  * conversion, volume calculation, and codec transformations for various audio
  * formats used in Pipecat pipelines.
  *
- * Porting notes: numpy is replaced by typed arrays; Python's `audioop`
- * (G.711 μ-law/A-law), `wave` and the `loudness` package (ITU-R BS.1770
- * integrated loudness) are reimplemented here in plain TypeScript.
+ * Porting notes: numpy is replaced by typed arrays; Python's `wave` and the
+ * `loudness` package (ITU-R BS.1770 integrated loudness) are reimplemented
+ * here in plain TypeScript. The deprecated G.711 helpers `ulaw_to_pcm`,
+ * `pcm_to_ulaw`, `alaw_to_pcm` and `pcm_to_alaw` (since 1.16.0, removed in
+ * 2.0.0) are not ported: use the functions of the same names in `./g711.ts`,
+ * with a stream resampler when the rate changes.
  */
 
 import type { BaseAudioResampler } from "./resamplers/base_audio_resampler.ts";
+import { SincAudioResampler, type SincAudioResamplerOptions } from "./resamplers/sinc_resampler.ts";
 import {
-  bytesToInt16,
-  SOXRAudioResampler,
-  type SOXRAudioResamplerOptions,
-} from "./resamplers/soxr_resampler.ts";
-import {
-  SOXRStreamAudioResampler,
-  type SOXRStreamAudioResamplerOptions,
-} from "./resamplers/soxr_stream_resampler.ts";
+  SincStreamAudioResampler,
+  type SincStreamAudioResamplerOptions,
+} from "./resamplers/sinc_stream_resampler.ts";
 
 // Normal speech usually results in many samples between ±500 to ±5000,
 // depending on loudness and mic gain. So we are using a threshold that is well
@@ -36,27 +35,41 @@ function int16ToBytes(samples: Int16Array): Uint8Array {
   return new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
 }
 
+/** View (or copy, if unaligned) 16-bit PCM bytes as samples; a trailing odd byte is ignored. */
+function bytesToInt16(audio: Uint8Array): Int16Array {
+  const length = audio.length >> 1;
+  if (audio.byteOffset % 2 !== 0) {
+    return new Int16Array(audio.slice(0, length * 2).buffer);
+  }
+  return new Int16Array(audio.buffer, audio.byteOffset, length);
+}
+
 /**
  * Create an audio resampler instance for batch processing of complete audio
  * files.
  *
+ * Each call resamples a whole clip, and the output lines up with the input.
+ *
  * @param options Options passed to the resampler constructor.
- * @returns A configured SOXRAudioResampler instance.
+ * @returns A configured SincAudioResampler instance.
  */
-export function createFileResampler(options: SOXRAudioResamplerOptions = {}): BaseAudioResampler {
-  return new SOXRAudioResampler(options);
+export function createFileResampler(options: SincAudioResamplerOptions = {}): BaseAudioResampler {
+  return new SincAudioResampler(options);
 }
 
 /**
  * Create a stream audio resampler instance.
  *
+ * Its output keeps pace with its input, so audio that has already been paced
+ * stays evenly paced after resampling.
+ *
  * @param options Options passed to the resampler constructor.
- * @returns A configured SOXRStreamAudioResampler instance.
+ * @returns A configured SincStreamAudioResampler instance.
  */
 export function createStreamResampler(
-  options: SOXRStreamAudioResamplerOptions = {},
+  options: SincStreamAudioResamplerOptions = {},
 ): BaseAudioResampler {
-  return new SOXRStreamAudioResampler(options);
+  return new SincStreamAudioResampler(options);
 }
 
 function clipInt16(value: number): number {
@@ -137,6 +150,58 @@ export function interleaveStereoAudio(leftAudio: Uint8Array, rightAudio: Uint8Ar
   }
 
   return int16ToBytes(stereo);
+}
+
+/**
+ * Mix interleaved audio channels down to mono by averaging them.
+ *
+ * The audio is assumed to be 16-bit signed integer PCM data with
+ * `numChannels` interleaved channels. Each output sample is the average of
+ * one frame's channel samples. A trailing partial frame is dropped.
+ *
+ * @param audio Interleaved audio as raw bytes (16-bit signed integers).
+ * @param numChannels Number of interleaved channels in the audio.
+ * @returns Mono audio data as raw bytes.
+ */
+export function mixChannels(audio: Uint8Array, numChannels: number): Uint8Array {
+  if (numChannels === 1) {
+    return audio.subarray(0, audio.length & ~1);
+  }
+
+  const frames = Math.floor(audio.length / (2 * numChannels));
+  const samples = bytesToInt16(audio.subarray(0, frames * numChannels * 2));
+  const mono = new Int16Array(frames);
+  for (let i = 0; i < frames; i++) {
+    let sum = 0;
+    for (let c = 0; c < numChannels; c++) sum += samples[i * numChannels + c] as number;
+    // numpy's mean() is a float; astype(np.int16) truncates toward zero.
+    mono[i] = Math.trunc(sum / numChannels);
+  }
+  return int16ToBytes(mono);
+}
+
+/**
+ * Repeat mono audio across interleaved channels.
+ *
+ * The audio is assumed to be 16-bit signed integer mono PCM data. Each sample
+ * is written once per channel, so every output channel carries the same
+ * signal. A trailing odd byte is dropped.
+ *
+ * @param audio Mono audio as raw bytes (16-bit signed integers).
+ * @param numChannels Number of interleaved channels to produce.
+ * @returns Interleaved audio data as raw bytes.
+ */
+export function repeatChannels(audio: Uint8Array, numChannels: number): Uint8Array {
+  if (numChannels === 1) {
+    return audio.subarray(0, audio.length & ~1);
+  }
+
+  const samples = bytesToInt16(audio);
+  const out = new Int16Array(samples.length * numChannels);
+  for (let i = 0; i < samples.length; i++) {
+    out.fill(samples[i] as number, i * numChannels, (i + 1) * numChannels);
+  }
+  return int16ToBytes(out);
 }
 
 /**
@@ -393,201 +458,6 @@ export function expSmoothing(value: number, prevValue: number, factor: number): 
   return prevValue + factor * (value - prevValue);
 }
 
-//
-// G.711 codecs (replaces Python's `audioop`; same algorithms as CPython).
-//
-
-const SEG_UEND = [0x3f, 0x7f, 0xff, 0x1ff, 0x3ff, 0x7ff, 0xfff, 0x1fff];
-const SEG_AEND = [0x1f, 0x3f, 0x7f, 0xff, 0x1ff, 0x3ff, 0x7ff, 0xfff];
-const BIAS = 0x84;
-const CLIP = 32635;
-
-function search(value: number, table: number[]): number {
-  for (let i = 0; i < table.length; i++) {
-    if (value <= (table[i] as number)) return i;
-  }
-  return table.length;
-}
-
-function linear14ToUlaw(pcmVal: number): number {
-  let mask: number;
-  if (pcmVal < 0) {
-    pcmVal = -pcmVal;
-    mask = 0x7f;
-  } else {
-    mask = 0xff;
-  }
-  if (pcmVal > CLIP) pcmVal = CLIP;
-  pcmVal += BIAS >> 2;
-  const seg = search(pcmVal, SEG_UEND);
-  if (seg >= 8) return (0x7f ^ mask) & 0xff;
-  const uval = (seg << 4) | ((pcmVal >> (seg + 1)) & 0xf);
-  return (uval ^ mask) & 0xff;
-}
-
-function ulawToLinear16(uVal: number): number {
-  uVal = ~uVal & 0xff;
-  let t = ((uVal & 0xf) << 3) + BIAS;
-  t <<= (uVal & 0x70) >> 4;
-  return uVal & 0x80 ? BIAS - t : t - BIAS;
-}
-
-function linear13ToAlaw(pcmVal: number): number {
-  let mask: number;
-  if (pcmVal >= 0) {
-    mask = 0xd5;
-  } else {
-    mask = 0x55;
-    pcmVal = -pcmVal - 1;
-  }
-  const seg = search(pcmVal, SEG_AEND);
-  if (seg >= 8) return (0x7f ^ mask) & 0xff;
-  let aval = seg << 4;
-  if (seg < 2) aval |= (pcmVal >> 1) & 0xf;
-  else aval |= (pcmVal >> seg) & 0xf;
-  return (aval ^ mask) & 0xff;
-}
-
-function alawToLinear16(aVal: number): number {
-  aVal ^= 0x55;
-  let t = (aVal & 0xf) << 4;
-  const seg = (aVal & 0x70) >> 4;
-  switch (seg) {
-    case 0:
-      t += 8;
-      break;
-    case 1:
-      t += 0x108;
-      break;
-    default:
-      t += 0x108;
-      t <<= seg - 1;
-  }
-  return aVal & 0x80 ? t : -t;
-}
-
-function ulaw2lin(ulaw: Uint8Array): Uint8Array {
-  const out = new Int16Array(ulaw.length);
-  for (let i = 0; i < ulaw.length; i++) out[i] = ulawToLinear16(ulaw[i] as number);
-  return int16ToBytes(out);
-}
-
-function lin2ulaw(pcm: Uint8Array): Uint8Array {
-  const samples = bytesToInt16(pcm);
-  const out = new Uint8Array(samples.length);
-  for (let i = 0; i < samples.length; i++) out[i] = linear14ToUlaw((samples[i] as number) >> 2);
-  return out;
-}
-
-function alaw2lin(alaw: Uint8Array): Uint8Array {
-  const out = new Int16Array(alaw.length);
-  for (let i = 0; i < alaw.length; i++) out[i] = alawToLinear16(alaw[i] as number);
-  return int16ToBytes(out);
-}
-
-function lin2alaw(pcm: Uint8Array): Uint8Array {
-  const samples = bytesToInt16(pcm);
-  const out = new Uint8Array(samples.length);
-  for (let i = 0; i < samples.length; i++) out[i] = linear13ToAlaw((samples[i] as number) >> 3);
-  return out;
-}
-
-/**
- * Convert μ-law encoded audio to PCM and optionally resample.
- *
- * @param ulawBytes μ-law encoded audio data as raw bytes.
- * @param inRate Original sample rate of the μ-law audio in Hz.
- * @param outRate Desired output sample rate in Hz.
- * @param resampler Audio resampler instance for rate conversion.
- * @returns PCM audio data as raw bytes at the specified output rate.
- */
-export async function ulawToPcm(
-  ulawBytes: Uint8Array,
-  inRate: number,
-  outRate: number,
-  resampler: BaseAudioResampler,
-): Promise<Uint8Array> {
-  // Convert μ-law to PCM
-  const inPcmBytes = ulaw2lin(ulawBytes);
-
-  // Resample
-  const outPcmBytes = await resampler.resample(inPcmBytes, inRate, outRate);
-
-  return outPcmBytes;
-}
-
-/**
- * Convert PCM audio to μ-law encoding and optionally resample.
- *
- * @param pcmBytes PCM audio data as raw bytes (16-bit signed integers).
- * @param inRate Original sample rate of the PCM audio in Hz.
- * @param outRate Desired output sample rate in Hz.
- * @param resampler Audio resampler instance for rate conversion.
- * @returns μ-law encoded audio data as raw bytes at the specified output rate.
- */
-export async function pcmToUlaw(
-  pcmBytes: Uint8Array,
-  inRate: number,
-  outRate: number,
-  resampler: BaseAudioResampler,
-): Promise<Uint8Array> {
-  // Resample
-  const inPcmBytes = await resampler.resample(pcmBytes, inRate, outRate);
-
-  // Convert PCM to μ-law
-  const outUlawBytes = lin2ulaw(inPcmBytes);
-
-  return outUlawBytes;
-}
-
-/**
- * Convert A-law encoded audio to PCM and optionally resample.
- *
- * @param alawBytes A-law encoded audio data as raw bytes.
- * @param inRate Original sample rate of the A-law audio in Hz.
- * @param outRate Desired output sample rate in Hz.
- * @param resampler Audio resampler instance for rate conversion.
- * @returns PCM audio data as raw bytes at the specified output rate.
- */
-export async function alawToPcm(
-  alawBytes: Uint8Array,
-  inRate: number,
-  outRate: number,
-  resampler: BaseAudioResampler,
-): Promise<Uint8Array> {
-  // Convert a-law to PCM
-  const inPcmBytes = alaw2lin(alawBytes);
-
-  // Resample
-  const outPcmBytes = await resampler.resample(inPcmBytes, inRate, outRate);
-
-  return outPcmBytes;
-}
-
-/**
- * Convert PCM audio to A-law encoding and optionally resample.
- *
- * @param pcmBytes PCM audio data as raw bytes (16-bit signed integers).
- * @param inRate Original sample rate of the PCM audio in Hz.
- * @param outRate Desired output sample rate in Hz.
- * @param resampler Audio resampler instance for rate conversion.
- * @returns A-law encoded audio data as raw bytes at the specified output rate.
- */
-export async function pcmToAlaw(
-  pcmBytes: Uint8Array,
-  inRate: number,
-  outRate: number,
-  resampler: BaseAudioResampler,
-): Promise<Uint8Array> {
-  // Resample
-  const inPcmBytes = await resampler.resample(pcmBytes, inRate, outRate);
-
-  // Convert PCM to A-law
-  const outAlawBytes = lin2alaw(inPcmBytes);
-
-  return outAlawBytes;
-}
-
 /**
  * Determine if an audio sample contains silence by checking amplitude levels.
  *
@@ -681,27 +551,15 @@ export function detectSpeechOnset(
     return null;
   }
 
-  // A trailing partial sample can't be read as int16; ignore it.
-  const samples = bytesToInt16(pcmBytes.subarray(0, pcmBytes.length & ~1));
+  const samples = bytesToInt16(mixChannels(pcmBytes, numChannels));
   if (samples.length === 0) {
     return null;
   }
 
-  // Downmix to a mono signal normalized to [-1, 1], keeping the sign so that
-  // mean-removed RMS measures energy correctly.
-  let mono: Float32Array;
-  if (numChannels > 1) {
-    const usable = samples.length - (samples.length % numChannels);
-    mono = new Float32Array(usable / numChannels);
-    for (let i = 0; i < mono.length; i++) {
-      let sum = 0;
-      for (let c = 0; c < numChannels; c++) sum += samples[i * numChannels + c] as number;
-      mono[i] = sum / numChannels;
-    }
-  } else {
-    mono = Float32Array.from(samples);
-  }
-  for (let i = 0; i < mono.length; i++) mono[i] = (mono[i] as number) / 32768.0;
+  // Normalize to [-1, 1], keeping the sign so that mean-removed RMS measures
+  // energy correctly.
+  const mono = new Float32Array(samples.length);
+  for (let i = 0; i < mono.length; i++) mono[i] = (samples[i] as number) / 32768.0;
 
   const n = mono.length;
   const frame = Math.max(1, pyRound((sampleRate * frameMs) / 1000));

@@ -31,6 +31,9 @@ import { TimeoutError } from "@pipedog/asyncio";
  *   application-supplied content a provider rejected once the service
  *   has repaired its context (e.g. removed the rejected file message).
  *   Either way the failure says nothing about the service's own health.
+ * - CONTENT_FILTERED: The provider's content policy rejected the request's
+ *   content. The failure is about that content, not the service's
+ *   health, but no response is coming for the request.
  */
 export class ErrorCategory {
   static readonly UNKNOWN = new ErrorCategory("UNKNOWN", "unknown");
@@ -42,6 +45,7 @@ export class ErrorCategory {
   static readonly CONNECTIVITY = new ErrorCategory("CONNECTIVITY", "connectivity");
   static readonly SERVER = new ErrorCategory("SERVER", "server");
   static readonly APPLICATION = new ErrorCategory("APPLICATION", "application");
+  static readonly CONTENT_FILTERED = new ErrorCategory("CONTENT_FILTERED", "content_filtered");
 
   readonly name: string;
   readonly value: string;
@@ -63,6 +67,7 @@ export class ErrorCategory {
       ErrorCategory.CONNECTIVITY,
       ErrorCategory.SERVER,
       ErrorCategory.APPLICATION,
+      ErrorCategory.CONTENT_FILTERED,
     ];
   }
 

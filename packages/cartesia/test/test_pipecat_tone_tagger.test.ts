@@ -14,6 +14,22 @@ import { sleep } from "@pipedog/asyncio";
 import { PerceptionSignal } from "@pipedog/core/expressive/perception";
 import { ExpressionGuidance, ExpressionPolicy } from "@pipedog/core/expressive/policy";
 import {
+  encode,
+  Layout,
+  Message,
+  TurnContext,
+} from "@pipedog/core/expressive/processors/tone_tagger/_input";
+import {
+  LabelSpace,
+  SentenceLabels,
+  Span,
+} from "@pipedog/core/expressive/processors/tone_tagger/_labels";
+import {
+  PipecatToneTagger,
+  type PipecatToneTaggerModelOpener,
+  type PipecatToneTaggerOptions,
+} from "@pipedog/core/expressive/processors/tone_tagger/processor";
+import {
   AggregatedTextFrame,
   ErrorFrame,
   ExpressionMetadataFrame,
@@ -29,18 +45,11 @@ import {
 import { PipelineParams } from "@pipedog/core/pipeline/worker";
 import { FrameDirection } from "@pipedog/core/processors/frame_processor";
 import { RTVISendTextFrame } from "@pipedog/core/processors/frameworks/rtvi/frames";
-import * as _models from "@pipedog/core/processors/tone/_models";
-import { encode, Layout, Message, TurnContext } from "@pipedog/core/processors/tone/tagger/_input";
-import { LabelSpace, SentenceLabels, Span } from "@pipedog/core/processors/tone/tagger/_labels";
-import {
-  PipecatToneTagger,
-  type PipecatToneTaggerModelOpener,
-  type PipecatToneTaggerOptions,
-} from "@pipedog/core/processors/tone/tagger/processor";
 import { runTest, SleepFrame } from "@pipedog/core/tests/utils";
+import * as _models from "@pipedog/core/utils/models";
 
 import { ElevenLabsAudioTagExpressionAdapter } from "../../elevenlabs/src/elevenlabs_adapter.ts";
-import { PipecatToneTaggerModel } from "../../tone/src/tagger/model.ts";
+import { PipecatToneTaggerModel } from "../../model/src/tone_tagger/model.ts";
 import { CartesiaExpressionAdapter } from "../src/cartesia_adapter.ts";
 
 const EXPRESSIVE = new PipelineParams({ enableExpressiveConversation: true });
@@ -87,9 +96,9 @@ class FakeTaggerModel {
   }
 }
 
-// `@pipedog/tone` depends on `@pipedog/core`, so in this monorepo core can't resolve
+// `@pipedog/model` depends on `@pipedog/core`, so in this monorepo core can't resolve
 // it for the tagger's default opener. This opener is that default (upstream's
-// `_open_model`), on `@pipedog/tone`'s `PipecatToneTaggerModel`, so patching its
+// `_open_model`), on `@pipedog/model`'s `PipecatToneTaggerModel`, so patching its
 // `download` / `load` (upstream's `__init__`) works as upstream's monkeypatching does.
 const openModel: PipecatToneTaggerModelOpener = async (settings) => {
   if (settings.modelDir) {
@@ -728,7 +737,7 @@ test("test_the_model_downloads_at_the_size_and_release_asked_for", async () => {
   ]);
 });
 
-// DIVERGENCE (see `@pipedog/tone`'s tagger model): upstream downloads the folder's every
+// DIVERGENCE (see `@pipedog/model`'s tagger model): upstream downloads the folder's every
 // file (`snapshot_download(..., allow_patterns=["tagger/<size>/*"])`); the port fetches
 // `config.json`, `tokenizer.json` and the ONNX file `config.json` names, each from the
 // size's folder.

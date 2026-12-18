@@ -14,12 +14,35 @@
  */
 
 import { version as pipecatVersion } from "@pipedog/core";
+import type { OpenAILLMInvocationParams } from "@pipedog/core/adapters/llm/services/open_ai_adapter";
 import { logger } from "@pipedog/core/utils/logger";
-import { type OpenAIClientOptions, OpenAILLMSettings } from "@pipedog/openai/base_llm";
+import { NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
+import {
+  type OpenAIClientOptions,
+  OpenAILLMSettings,
+  type OpenAILLMSettingsOptions,
+} from "@pipedog/openai/base_llm";
 import { OpenAILLMService, type OpenAILLMServiceOptions } from "@pipedog/openai/llm";
 
-/** Settings for SmallestLLMService. */
-export class SmallestLLMSettings extends OpenAILLMSettings {}
+export interface SmallestLLMSettingsOptions extends OpenAILLMSettingsOptions {
+  promptCacheKey?: string | null | NotGiven;
+}
+
+/**
+ * Settings for SmallestLLMService.
+ *
+ * - `promptCacheKey`: Key grouping the requests of one conversation, so each
+ *   turn is served where that conversation is already cached. Use a fresh
+ *   value per conversation and never share one between conversations.
+ */
+export class SmallestLLMSettings extends OpenAILLMSettings {
+  promptCacheKey: string | null | NotGiven = NOT_GIVEN;
+
+  constructor(options: SmallestLLMSettingsOptions = {}) {
+    super(options);
+    this._assignOptions(options);
+  }
+}
 
 export interface SmallestLLMServiceOptions extends OpenAILLMServiceOptions {
   /** The API key for accessing Smallest AI's API. */
@@ -64,7 +87,7 @@ export class SmallestLLMService extends OpenAILLMService {
    */
   constructor(options: SmallestLLMServiceOptions) {
     const cls = new.target as typeof SmallestLLMService;
-    const defaultSettings = new cls.Settings({ model: "electron" });
+    const defaultSettings = new cls.Settings({ model: "electron", promptCacheKey: null });
 
     if (options.settings !== undefined && options.settings !== null) {
       defaultSettings.applyUpdate(options.settings);
@@ -100,5 +123,26 @@ export class SmallestLLMService extends OpenAILLMService {
 
     logger.debug(`Creating Smallest AI client with api ${options.baseUrl}`);
     return super.createClient({ ...options, defaultHeaders: mergedHeaders });
+  }
+
+  /**
+   * Build parameters for a Smallest AI chat completion request.
+   *
+   * Extends the base OpenAI parameters with Electron's `prompt_cache_key`.
+   *
+   * @param paramsFromContext Parameters, derived from the LLM context, to use
+   *   for the chat completion. Contains messages, tools, and tool choice.
+   * @returns Dictionary of parameters for the chat completion request.
+   */
+  override buildChatCompletionParams(
+    paramsFromContext: OpenAILLMInvocationParams,
+  ): Record<string, any> {
+    const params = super.buildChatCompletionParams(paramsFromContext);
+
+    SmallestLLMService._mergeExtraBody(params, {
+      prompt_cache_key: this._settings.promptCacheKey,
+    });
+
+    return params;
   }
 }

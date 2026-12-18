@@ -38,6 +38,7 @@ import {
 import { State, type WebsocketClientConnection } from "@pipedog/core/services/websocket_service";
 import { Language, resolveLanguage } from "@pipedog/core/transcriptions/language";
 import { base64ToBytes } from "@pipedog/core/utils/base64";
+import type { WordTime } from "@pipedog/core/utils/context/word_timestamp_tracker";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads, pyNumberRepr } from "@pipedog/core/utils/py_json";
 import { ipaPhones, normalizeIpa, stressBeforeVowels } from "@pipedog/core/utils/text/phonemes";
@@ -284,7 +285,26 @@ export interface CartesiaTTSSettingsOptions extends TTSSettingsOptions {
    * (numeric), and emotion (string) parameters.
    */
   generationConfig?: GenerationConfig | null | NotGiven;
-  /** The ID of the pronunciation dictionary to use for custom pronunciations. */
+  /**
+   * How Cartesia reads numbers, dates and phone numbers in the transcript.
+   * `"auto"` (Cartesia's default) follows the request's language, and a
+   * language or locale code such as `"en-GB"` reads them in that convention
+   * whatever language is spoken. `"off"` skips normalization and is only for
+   * text that is already spelled out: digits and symbols left in the text
+   * come out garbled or not at all. Word timestamps, and so the LLM context,
+   * carry the original text in every mode.
+   */
+  normalization?: string | null | NotGiven;
+  /**
+   * The ID of the pronunciation dictionary to use for custom pronunciations.
+   *
+   * Another way to guide pronunciation is to pass `replaceText`
+   * find-and-replace rules through the `textTransforms` parameter. Pipecat
+   * applies them before the text reaches the provider, so the same rules can
+   * work across TTS services and depend less on what each provider supports.
+   * They're worth trying if this setting isn't giving you the results you
+   * want.
+   */
   pronunciationDictId?: string | null | NotGiven;
 }
 
@@ -297,12 +317,22 @@ export interface CartesiaTTSSettingsOptions extends TTSSettingsOptions {
  *   pick the closest accent the voice supports for the requested language.
  * - `generationConfig`: generation configuration for Cartesia models.
  *   Includes volume, speed (numeric), and emotion (string) parameters.
+ * - `normalization`: how Cartesia reads numbers, dates and phone numbers in
+ *   the transcript. `"auto"` (Cartesia's default) follows the request's
+ *   language, and a language or locale code such as `"en-GB"` reads them in
+ *   that convention whatever language is spoken. `"off"` skips normalization
+ *   and is only for text that is already spelled out: digits and symbols left
+ *   in the text come out garbled or not at all. Word timestamps, and so the
+ *   LLM context, carry the original text in every mode.
  * - `pronunciationDictId`: the ID of the pronunciation dictionary to use for
- *   custom pronunciations.
+ *   custom pronunciations. Another way to guide pronunciation is to pass
+ *   `replaceText` find-and-replace rules through the `textTransforms`
+ *   parameter; they're applied before the text reaches the provider.
  */
 export class CartesiaTTSSettings extends TTSSettings {
   accent: string | null | NotGiven = NOT_GIVEN;
   generationConfig: GenerationConfig | null | NotGiven = NOT_GIVEN;
+  normalization: string | null | NotGiven = NOT_GIVEN;
   pronunciationDictId: string | null | NotGiven = NOT_GIVEN;
 
   constructor(options: CartesiaTTSSettingsOptions = {}) {
@@ -445,6 +475,7 @@ export class CartesiaTTSService extends WebsocketTTSService {
       accent: null,
       generationConfig: null,
       pronunciationDictId: null,
+      normalization: null,
     });
 
     // 2. Apply settings delta (canonical API, always wins)
@@ -470,6 +501,7 @@ export class CartesiaTTSService extends WebsocketTTSService {
     this._textAggregator = new SkipTagsAggregator({
       tags: [["<spell>", "</spell>"]],
       aggregationType: this._textAggregationMode,
+      language: this._textAggregator.language,
     });
 
     this._apiKey = options.apiKey;
@@ -557,14 +589,14 @@ export class CartesiaTTSService extends WebsocketTTSService {
   }
 
   /**
-   * Check if the given language is Chinese or Japanese.
+   * Check if Cartesia timestamps the given language one character at a time.
    *
    * @param language The language code to check.
-   * @returns True if the language is Chinese or Japanese.
+   * @returns True for Chinese, Japanese and Thai.
    */
-  protected _isChineseOrJapaneseLanguage(language: string): boolean {
+  protected _isCharacterTimestampLanguage(language: string): boolean {
     const baseLang = (language.split("-")[0] ?? "").toLowerCase();
-    return baseLang === "zh" || baseLang === "ja";
+    return baseLang === "zh" || baseLang === "ja" || baseLang === "th";
   }
 
   static _CARTESIA_TAG_RE: RegExp = CARTESIA_TAG_RE;
@@ -584,9 +616,10 @@ export class CartesiaTTSService extends WebsocketTTSService {
     const re = new RegExp(CartesiaTTSService._CARTESIA_TAG_RE.source, "gi");
     let result = text.replace(re, (match: string, offset: number) => {
       // Python's text[-1] wraps around; upstream guards with match.start().
-      const before = offset ? (text[offset - 1] ?? "") : "";
+      // Python indexes code points, so read whole characters (not UTF-16 halves).
+      const before = offset ? (Array.from(text.slice(0, offset)).at(-1) ?? "") : "";
       const end = offset + match.length;
-      const after = end < text.length ? (text[end] ?? "") : "";
+      const after = end < text.length ? String.fromCodePoint(text.codePointAt(end) as number) : "";
       return isAlnum(before) && isAlnum(after) ? " " : "";
     });
     result = result.replace(/\s+/g, " ");
@@ -598,19 +631,30 @@ export class CartesiaTTSService extends WebsocketTTSService {
    *
    * Strips Cartesia SSML tags (spell, emotion, break, volume, speed) from each
    * word and drops entries that become empty after stripping. Each entry
-   * keeps its own start time, so one entry in is at most one token out,
-   * whatever the language.
+   * keeps its own start and end times, so one entry in is at most one token
+   * out, whatever the language.
    *
    * @param words List of words/characters from Cartesia.
    * @param starts List of start timestamps for each word/character.
-   * @returns List of [word, startTime] tuples.
+   * @param ends List of end timestamps for each word/character, if reported.
+   * @returns List of [word, startTime, endTime] tuples, or [word, startTime]
+   *   tuples without `ends`.
    */
-  protected _normalizeWordTimestamps(words: string[], starts: number[]): [string, number][] {
-    const result: [string, number][] = [];
+  protected _normalizeWordTimestamps(
+    words: string[],
+    starts: number[],
+    ends: number[] | null = null,
+  ): WordTime[] {
+    const result: WordTime[] = [];
     const n = Math.min(words.length, starts.length);
     for (let i = 0; i < n; i++) {
       const cleaned = this._stripCartesiaTags(words[i] as string);
-      if (cleaned) {
+      if (!cleaned) {
+        continue;
+      }
+      if (ends && ends.length > 0 && i < ends.length) {
+        result.push([cleaned, starts[i] as number, ends[i] as number]);
+      } else {
         result.push([cleaned, starts[i] as number]);
       }
     }
@@ -620,7 +664,7 @@ export class CartesiaTTSService extends WebsocketTTSService {
   /** Whether timestamp text should be treated as carrying its own spacing. */
   protected _wordTimestampsIncludeInterFrameSpaces(): boolean {
     const currentLanguage = assertGiven(this._settings.language);
-    return Boolean(currentLanguage && this._isChineseOrJapaneseLanguage(String(currentLanguage)));
+    return Boolean(currentLanguage && this._isCharacterTimestampLanguage(String(currentLanguage)));
   }
 
   protected _buildMsg(
@@ -672,6 +716,10 @@ export class CartesiaTTSService extends WebsocketTTSService {
 
     if (this._settings.pronunciationDictId) {
       msg.pronunciation_dict_id = this._settings.pronunciationDictId;
+    }
+
+    if (assertGiven(this._settings.normalization)) {
+      msg.normalization = this._settings.normalization;
     }
 
     return pyJsonDumps(msg);
@@ -864,14 +912,16 @@ export class CartesiaTTSService extends WebsocketTTSService {
         const processedTimestamps = this._normalizeWordTimestamps(
           msg.word_timestamps.words,
           msg.word_timestamps.start,
+          msg.word_timestamps.end ?? null,
         );
-        // Cartesia reports Chinese and Japanese one character at a time, with
-        // each punctuation mark as its own token. Merging attaches the mark to
-        // the character before it ("す", "。" -> "す。").
-        const cjk = this._wordTimestampsIncludeInterFrameSpaces();
+        // Cartesia reports Chinese, Japanese and Thai one character at a time,
+        // with each punctuation mark, and each Thai vowel or tone mark, as its
+        // own token. Merging attaches the mark to the character before it
+        // ("す", "。" -> "す。"; "ด", "ี" -> "ดี").
+        const byCharacter = this._wordTimestampsIncludeInterFrameSpaces();
         await this.addWordTimestamps(processedTimestamps, ctxId, {
-          includesInterFrameSpaces: cjk ? true : null,
-          preMergeTokens: cjk,
+          includesInterFrameSpaces: byCharacter ? true : null,
+          preMergeTokens: byCharacter,
         });
       } else if (msg.type === "chunk") {
         const frame = new TTSAudioRawFrame({
@@ -1015,6 +1065,7 @@ export class CartesiaHttpTTSService extends TTSService {
       accent: null,
       generationConfig: null,
       pronunciationDictId: null,
+      normalization: null,
     });
 
     // 2. Apply settings delta (canonical API, always wins)
@@ -1150,6 +1201,10 @@ export class CartesiaHttpTTSService extends TTSService {
 
       if (this._settings.pronunciationDictId) {
         payload.pronunciation_dict_id = this._settings.pronunciationDictId;
+      }
+
+      if (assertGiven(this._settings.normalization)) {
+        payload.normalization = this._settings.normalization;
       }
 
       const headers: Record<string, string> = {

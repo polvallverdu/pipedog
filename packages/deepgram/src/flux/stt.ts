@@ -18,11 +18,15 @@
  *   available, and `describeRefusal()` (in `../_errors.ts`) only finds Deepgram's `dg-error`
  *   reason when the error thrown by the connect (e.g. from a custom
  *   `webSocketFactory`) carries a `response` with `headers`.
+ * - DIVERGENCE: upstream passes `user_agent_header=USER_AGENT` to the `websockets` connect. The
+ *   global `WebSocket` has no such option, so the value is sent as a `User-Agent` entry of the
+ *   handshake headers (runtimes that forbid setting it ignore it).
  * - Deprecated APIs are not ported: `DeepgramFluxSTTService.InputParams` and
  *   the `model` and `params` constructor options.
  */
 
 import { monotonic, rethrowIfCancelled, type Task } from "@pipedog/asyncio";
+import { version as pipecatVersion } from "@pipedog/core";
 import { ErrorFrame, type Frame } from "@pipedog/core/frames/frames";
 import {
   State,
@@ -44,6 +48,8 @@ import {
 
 // Re-export for backward compatibility
 export { DeepgramFluxSTTSettings, FluxEventType, FluxMessageType };
+
+const USER_AGENT = `pipecat/${pipecatVersion()}`;
 
 type Dict = Record<string, any>;
 
@@ -108,6 +114,10 @@ export interface DeepgramFluxSTTServiceOptions
  *   (EagerEOT)
  * - on_turn_resumed(service): User resumed speaking after EagerEOT
  *
+ * The turn events follow Flux's turns. With `vadForceTurnEndpoint: true`
+ * those aren't the pipeline's turns: `on_end_of_turn` fires on every Flux
+ * finalization, so possibly several times per user turn.
+ *
  * @example
  * stt.addEventHandler("on_end_of_turn", async (service, transcript: string) => {
  *   // ...
@@ -119,7 +129,6 @@ export class DeepgramFluxSTTService extends WebsocketService(DeepgramFluxSTTBase
 
   protected _apiKey: string;
   protected _url: string;
-  protected _websocketUrl: string | null = null;
   protected _receiveTask: Task<unknown> | null = null;
   protected _webSocketFactory: WebsocketConnectOptions["webSocketFactory"];
 
@@ -142,7 +151,11 @@ export class DeepgramFluxSTTService extends WebsocketService(DeepgramFluxSTTBase
    *   detects that the user is speaking. Passed along to the user turn
    *   strategies this service recommends, which own the interruption; a
    *   user-supplied `userTurnStrategies` overrides the recommendation and
-   *   this setting with it.
+   *   this setting with it. Ignored with `vadForceTurnEndpoint: true`.
+   * @param options.vadForceTurnEndpoint Whether the pipeline's user turn
+   *   strategies decide when user turns end, instead of Flux. Each
+   *   `VADUserStoppedSpeakingFrame` then asks Flux to finalize the audio sent
+   *   so far. Defaults to false.
    * @param options.watchdogMinTimeout Minimum silence duration in seconds
    *   before the watchdog sends silence to prevent dangling turns. Defaults
    *   to 0.5.
@@ -156,6 +169,8 @@ export class DeepgramFluxSTTService extends WebsocketService(DeepgramFluxSTTBase
    *   Flux reports no prediction without it.
    * @param options.settings Runtime-updatable settings.
    *   Other options are passed to the parent classes.
+   * @throws Error if `enableEagerEndOfTurn` and `vadForceTurnEndpoint` are
+   *   both set.
    *
    * @example
    * // Basic usage with default parameters
@@ -197,6 +212,7 @@ export class DeepgramFluxSTTService extends WebsocketService(DeepgramFluxSTTBase
       numerals: null,
       profanityFilter: null,
       redact: null,
+      redactUsage: null,
       languageHints: null,
     });
 
@@ -216,11 +232,6 @@ export class DeepgramFluxSTTService extends WebsocketService(DeepgramFluxSTTBase
     this._apiKey = options.apiKey;
     this._url = options.url ?? "wss://api.deepgram.com/v2/listen";
     this._webSocketFactory = options.webSocketFactory ?? null;
-  }
-
-  /** TTFS doesn't apply: Flux defines turn boundaries directly. */
-  override get supportsTtfs(): boolean {
-    return false;
   }
 
   // ------------------------------------------------------------------
@@ -263,7 +274,6 @@ export class DeepgramFluxSTTService extends WebsocketService(DeepgramFluxSTTBase
     // `DeepgramFluxSTTBase._connect` is abstract, so this reaches the
     // websocket side (`WebsocketService._connect`).
     await super._connect();
-    this._websocketUrl = `${this._url}?${this._buildQueryString()}`;
     await this._connectWebsocket();
     if (!this._receiveTask) {
       this._receiveTask = this.createTask(() =>
@@ -305,12 +315,8 @@ export class DeepgramFluxSTTService extends WebsocketService(DeepgramFluxSTTBase
 
       this._connectionEstablishedEvent.clear();
       this._userIsSpeaking = false;
-      // `_connect` sets `_websocketUrl` before calling us.
-      if (this._websocketUrl === null) {
-        throw new Error("AssertionError: _websocketUrl must be set");
-      }
-      this._websocket = await this._websocketConnect(this._websocketUrl, {
-        additionalHeaders: { Authorization: `Token ${this._apiKey}` },
+      this._websocket = await this._websocketConnect(`${this._url}?${this._buildQueryString()}`, {
+        additionalHeaders: { Authorization: `Token ${this._apiKey}`, "User-Agent": USER_AGENT },
         webSocketFactory: this._webSocketFactory,
       });
 

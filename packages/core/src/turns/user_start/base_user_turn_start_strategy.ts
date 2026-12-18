@@ -114,6 +114,17 @@ export class BaseUserTurnStartStrategy extends BaseObject {
   }
 
   /**
+   * Whether this strategy needs voice activity detection to work.
+   *
+   * The user aggregator runs a default VAD analyzer while an active strategy
+   * needs one and none was given. Override to true in a strategy that decides
+   * from `VADUserStartedSpeakingFrame` or `VADUserStoppedSpeakingFrame`.
+   */
+  get requiresVad(): boolean {
+    return false;
+  }
+
+  /**
    * Set up the strategy.
    *
    * @param setup Configuration object containing setup parameters.

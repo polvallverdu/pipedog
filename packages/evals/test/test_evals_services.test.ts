@@ -7,10 +7,10 @@
 /** Tests for the eval service constructors (config -> EvalJudge/CachingTTSService/STT). */
 
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
+import { createFileResampler, pcmToWav, readWav } from "@pipedog/core/audio/utils";
 import { BaseClassifier, type ClassifierResult } from "@pipedog/core/classifiers/base_classifier";
 import { LLMClassifier } from "@pipedog/core/classifiers/llm/classifier";
 import { TTSAudioRawFrame } from "@pipedog/core/frames/frames";
@@ -30,7 +30,7 @@ import {
   sttServiceFromConfig,
   ttsServiceFromConfig,
 } from "../src/services.ts";
-import { CachingTTSService, ttsCacheKey, ttsSampleRate } from "../src/tts.ts";
+import { CACHE_SAMPLE_RATE, CachingTTSService, ttsCacheKey, ttsSampleRate } from "../src/tts.ts";
 
 // Factories are named as "<module>.<export>": this file, and one of its exports.
 const HERE = import.meta.path;
@@ -211,55 +211,112 @@ class _CountingTTS {
   }
 }
 
-/** Drive `runTts` and return the concatenated audio it yields. */
-async function _runTtsPcm(tts: CachingTTSService, text: string): Promise<Uint8Array> {
+/** Drive `runTts` and return the audio it yields and the rates it's at. */
+async function _runTtsAudio(
+  tts: CachingTTSService,
+  text: string,
+): Promise<[Uint8Array, Set<number>]> {
   const chunks: number[] = [];
+  const rates = new Set<number>();
   for await (const frame of tts.runTts(text, "ctx")) {
     if (frame instanceof TTSAudioRawFrame) {
-      chunks.push(...frame.audio);
+      for (const byte of frame.audio) chunks.push(byte);
+      rates.add(frame.sampleRate);
     }
   }
-  return new Uint8Array(chunks);
+  return [new Uint8Array(chunks), rates];
+}
+
+/** The one utterance cached in `directory`. */
+async function _cachedWav(directory: string): Promise<string> {
+  const names = (await readdir(directory)).filter((n) => n.endsWith(".wav"));
+  expect(names).toHaveLength(1);
+  return join(directory, names[0] as string);
+}
+
+/** The audio of the one utterance cached in `directory`, and its rate. */
+async function _readCached(directory: string): Promise<[Uint8Array, number]> {
+  const wav = readWav(new Uint8Array(await readFile(await _cachedWav(directory))));
+  return [wav.audio, wav.sampleRate];
+}
+
+/** Replace the one utterance cached in `directory`. */
+async function _writeCached(directory: string, pcm: Uint8Array, sampleRate: number) {
+  await writeFile(await _cachedWav(directory), pcmToWav(pcm, sampleRate, 1));
+}
+
+/**
+ * A caching TTS over `inner`, for a pipeline at `sampleRate`.
+ *
+ * DIVERGENCE: the rate is set directly, in place of the FrameProcessor setup.
+ */
+function _cachingTts(inner: _CountingTTS, cacheDir: string, sampleRate: number): CachingTTSService {
+  const tts = new CachingTTSService(inner as unknown as TTSService, {
+    cacheKey: "k",
+    cacheDir,
+  });
+  (tts as unknown as { _sampleRate: number })._sampleRate = sampleRate;
+  return tts;
+}
+
+function _tone(rate: number, samples: number): Uint8Array {
+  const out = new Uint8Array(samples * 2);
+  const view = new DataView(out.buffer);
+  for (let i = 0; i < samples; i++) {
+    view.setInt16(i * 2, Math.trunc(Math.sin((2 * Math.PI * 220 * i) / rate) * 8000), true);
+  }
+  return out;
 }
 
 describe("TestCachingTTSCache", () => {
-  test("test_cache_round_trip_and_sr_mismatch", async () => {
-    // 100ms of 16kHz mono
-    const pcm = new Uint8Array(3200);
-    for (let i = 0; i < pcm.length; i += 2) {
-      pcm[i] = 1;
-      pcm[i + 1] = 2;
-    }
+  test("test_cache_round_trip_at_the_cache_rate", async () => {
+    const pcm = _tone(CACHE_SAMPLE_RATE, 2400);
 
     const tmp = await mkdtemp(join(tmpdir(), "evals-tts-"));
     try {
-      const inner = new _CountingTTS(pcm, 16000);
-      const tts = new CachingTTSService(inner as unknown as TTSService, {
-        cacheKey: "k",
-        cacheDir: tmp,
-      });
-      // set by setup(); skip the FrameProcessor lifecycle
-      (tts as unknown as { _sampleRate: number })._sampleRate = 16000;
+      const inner = new _CountingTTS(pcm, CACHE_SAMPLE_RATE);
+      const tts = _cachingTts(inner, tmp, 16000);
 
-      const out = await _runTtsPcm(tts, "hello");
-      expect(out).toEqual(pcm);
-      expect(inner.calls).toEqual(1);
+      expect(await _runTtsAudio(tts, "hello")).toEqual([pcm, new Set([CACHE_SAMPLE_RATE])]);
+      expect(await _readCached(tmp)).toEqual([pcm, CACHE_SAMPLE_RATE]);
 
       // Second call hits the WAV cache; the inner service is not called again.
-      const out2 = await _runTtsPcm(tts, "hello");
-      expect(out2).toEqual(pcm);
+      expect(await _runTtsAudio(tts, "hello")).toEqual([pcm, new Set([CACHE_SAMPLE_RATE])]);
       expect(inner.calls).toEqual(1);
 
-      // A different requested sample rate misses the cached file's rate and
-      // regenerates (the cache slot is shared across rates by design).
-      const inner24 = new _CountingTTS(pcm, 24000);
-      const tts24 = new CachingTTSService(inner24 as unknown as TTSService, {
-        cacheKey: "k",
-        cacheDir: tmp,
-      });
-      (tts24 as unknown as { _sampleRate: number })._sampleRate = 24000;
-      await _runTtsPcm(tts24, "hello");
-      expect(inner24.calls).toEqual(1);
+      // Another pipeline rate reuses the cached utterance; it's resampled as it plays.
+      const inner8 = new _CountingTTS(pcm, CACHE_SAMPLE_RATE);
+      const tts8 = _cachingTts(inner8, tmp, 8000);
+      expect(await _runTtsAudio(tts8, "hello")).toEqual([pcm, new Set([CACHE_SAMPLE_RATE])]);
+      expect(inner8.calls).toEqual(0);
+
+      // A file at another rate is regenerated at the cache's rate.
+      await _writeCached(tmp, _tone(16000, 1600), 16000);
+      expect(await _runTtsAudio(tts, "hello")).toEqual([pcm, new Set([CACHE_SAMPLE_RATE])]);
+      expect(inner.calls).toEqual(2);
+      expect(await _readCached(tmp)).toEqual([pcm, CACHE_SAMPLE_RATE]);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("test_audio_at_another_inner_rate_is_cached_at_the_cache_rate", async () => {
+    const resampler = createFileResampler();
+    const tone = _tone(22050, 2205);
+    const cached = await resampler.resample(tone, 22050, CACHE_SAMPLE_RATE);
+
+    const tmp = await mkdtemp(join(tmpdir(), "evals-tts-"));
+    try {
+      const inner = new _CountingTTS(tone, 22050);
+      const tts = _cachingTts(inner, tmp, 16000);
+
+      expect(await tts.synthesize("hello")).toEqual(await resampler.resample(tone, 22050, 16000));
+      expect(await _readCached(tmp)).toEqual([cached, CACHE_SAMPLE_RATE]);
+      // synthesize() returns the cached utterance at this service's rate too.
+      expect(await tts.synthesize("hello")).toEqual(
+        await resampler.resample(cached, CACHE_SAMPLE_RATE, 16000),
+      );
+      expect(inner.calls).toEqual(1);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

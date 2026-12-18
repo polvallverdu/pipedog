@@ -87,6 +87,10 @@ export interface HeyGenVideoServiceOptions extends AIServiceOptions {
  * interactions. It processes various frame types to coordinate the avatar's
  * behavior and maintains synchronization between audio and video streams.
  *
+ * The avatar speaks the bot's voice: `TTSAudioRawFrame` from a TTS service, or
+ * `SpeechOutputAudioRawFrame` from a speech-to-speech service that streams its
+ * voice in real time, such as `OpenAILiveLLMService`.
+ *
  * The service supports:
  *
  * - Real-time avatar animation based on audio input
@@ -274,7 +278,7 @@ export class HeyGenVideoService extends AIService {
    *
    * - UserStartedSpeakingFrame: Activates avatar's listening animation
    * - UserStoppedSpeakingFrame: Deactivates avatar's listening state
-   * - TTSAudioRawFrame: Processes audio for avatar speech
+   * - TTSAudioRawFrame, SpeechOutputAudioRawFrame: Processes audio for avatar speech
    * - Other frames: Forwards them through the pipeline
    *
    * @param frame The frame to be processed.
@@ -296,7 +300,7 @@ export class HeyGenVideoService extends AIService {
         this._client.transportReady();
       }
       await this.pushFrame(frame, direction);
-    } else if (frame instanceof TTSAudioRawFrame) {
+    } else if (frame instanceof TTSAudioRawFrame || frame instanceof SpeechOutputAudioRawFrame) {
       await this._handleAudioFrame(frame);
     } else if (frame instanceof TTSStartedFrame) {
       await this.startTtfbMetrics();
@@ -339,6 +343,7 @@ export class HeyGenVideoService extends AIService {
     this._isInterrupting = true;
     await this._client.interrupt(this._eventId);
     await this._cancelSendTask();
+    await this._resampler.reset();
     this._isInterrupting = false;
     await this._createSendTask();
     await this._client.startAgentListening();
@@ -418,7 +423,7 @@ export class HeyGenVideoService extends AIService {
         if (this._isInterrupting) {
           break;
         }
-        if (frame instanceof TTSAudioRawFrame) {
+        if (frame instanceof TTSAudioRawFrame || frame instanceof SpeechOutputAudioRawFrame) {
           // starting the new inference
           if (this._eventId === null) {
             this._eventId = String(frame.id);
@@ -445,6 +450,7 @@ export class HeyGenVideoService extends AIService {
         // Bot has stopped speaking
         if (this._eventId !== null) {
           // Flush any remaining buffered audio
+          audioBuffer = concat(audioBuffer, await this._resampler.flush());
           if (audioBuffer.length > 0) {
             await client.agentSpeak(audioBuffer, this._eventId);
             audioBuffer = new Uint8Array(0);

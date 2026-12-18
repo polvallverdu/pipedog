@@ -294,6 +294,67 @@ const PASS_THROUGH_VALIDATOR = {
 // Errors
 
 export const _MAX_ERROR_DETAIL = 200;
+export const _STOCK_ERROR = "Sorry, could not call the MCP tool";
+
+const MAX_INLINED_SCHEMA_NODES = 100_000;
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Replace each `#/$defs/<name>` reference in a tool schema with its definition.
+ *
+ * Only the `properties` and `required` of a tool's input schema reach the LLM, so its `$defs` are
+ * dropped and a reference into them would point at nothing. A reference back into a definition
+ * being expanded (a recursive model) keeps only the keywords beside it, so it accepts any value.
+ *
+ * @param schema The schema to process.
+ * @param defs The `$defs` of the tool's input schema.
+ * @param recursive Collects the references that recursed.
+ * @returns A copy of the schema with its references inlined.
+ * @throws {RangeError} If the copy would exceed the node limit, as each reference gets its own
+ *   copy of its definition.
+ */
+export function _inlineDefs(
+  schema: unknown,
+  defs: Record<string, unknown>,
+  recursive: Set<string>,
+): unknown {
+  let nodes = 0;
+  const inline = (node: unknown, expanding: string[]): unknown => {
+    if (Array.isArray(node) || isObject(node)) {
+      nodes += 1;
+      if (nodes > MAX_INLINED_SCHEMA_NODES) {
+        throw new RangeError(`inlining exceeds ${MAX_INLINED_SCHEMA_NODES} schema nodes`);
+      }
+    }
+    if (Array.isArray(node)) {
+      return node.map((item) => inline(item, expanding));
+    }
+    if (!isObject(node)) {
+      return node;
+    }
+    const ref = node.$ref;
+    if (typeof ref === "string" && ref.startsWith("#/$defs/")) {
+      const siblings: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(node)) {
+        if (k !== "$ref") siblings[k] = inline(v, expanding);
+      }
+      if (expanding.includes(ref)) {
+        recursive.add(ref);
+        return siblings;
+      }
+      const name = ref.slice("#/$defs/".length);
+      const target = Object.hasOwn(defs, name) ? defs[name] : undefined;
+      if (isObject(target)) {
+        return { ...(inline(target, [...expanding, ref]) as Record<string, unknown>), ...siblings };
+      }
+    }
+    return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, inline(v, expanding)]));
+  };
+  return inline(schema, []);
+}
 
 /** The client holds no session, and no owner has asked it for one. */
 export class _NotConnectedError extends Error {
@@ -851,6 +912,18 @@ export class MCPClient extends BaseObject {
       required = required.filter((r) => !Object.hasOwn(fixed, r));
     }
 
+    const defs = toolSchema.inputSchema.$defs;
+    if (isObject(defs) && Object.keys(defs).length > 0) {
+      const recursive = new Set<string>();
+      properties = _inlineDefs(properties, defs, recursive) as Record<string, unknown>;
+      if (recursive.size > 0) {
+        logger.warning(
+          `${this} tool '${toolName}' has a recursive schema` +
+            ` (${[...recursive].sort().join(", ")}); any value is accepted where it recurses`,
+        );
+      }
+    }
+
     const schema = new FunctionSchema({
       name: toolName,
       // DIVERGENCE: a tool with no description gets an empty one (upstream passes None through).
@@ -892,14 +965,24 @@ export class MCPClient extends BaseObject {
   protected async _callToolText(
     functionName: string,
     args: Record<string, unknown> | null,
-  ): Promise<string> {
+  ): Promise<unknown> {
     const fixed = this._fixedArguments(functionName);
     if (fixed) {
       // Fixed arguments win over model-supplied values.
       args = { ...(args ?? {}), ...fixed };
     }
 
-    logger.debug(`Calling mcp tool '${functionName}'`);
+    const { results, errorMsg } = await this._runTool(functionName, args);
+    const text = this._resultsText(functionName, results);
+    return this._toolOutput(functionName, text, errorMsg);
+  }
+
+  /** Call the tool, returning its results and the error message of a failed call. */
+  protected async _runTool(
+    functionName: string,
+    args: Record<string, unknown> | null,
+  ): Promise<{ results: MCPCallToolResult | null; errorMsg: string | null }> {
+    logger.debug(`Calling MCP tool '${functionName}'`);
     let session: MCPSession | null = null;
     let results: MCPCallToolResult | null = null;
     let errorMsg: string | null = null;
@@ -913,7 +996,7 @@ export class MCPClient extends BaseObject {
         // the model.
         throw e;
       }
-      errorMsg = `Error calling mcp tool ${functionName}: ${_errorDetail(e)}`;
+      errorMsg = `Error calling MCP tool ${functionName}: ${_errorDetail(e)}`;
       logger.error(errorMsg);
       if (session !== null && _isConnectionLost(e)) {
         logger.warning(`${this} dropping the session that tool '${functionName}' ran on`);
@@ -927,15 +1010,19 @@ export class MCPClient extends BaseObject {
         }
       }
     }
+    return { results, errorMsg };
+  }
 
-    let response: unknown = "";
+  /** Join the text chunks of a tool's results. */
+  protected _resultsText(functionName: string, results: MCPCallToolResult | null): string {
+    let text = "";
     if (results) {
       if (results.content && results.content.length > 0) {
         results.content.forEach((content, i) => {
           // Only text blocks carry text the model can read.
           if (content.type === "text" && content.text) {
             logger.debug(`Tool response chunk ${i}: ${content.text}`);
-            response = (response as string) + content.text;
+            text += content.text;
           } else {
             logger.debug(`Tool response chunk ${i} carries no text: ${content.type}`);
           }
@@ -944,28 +1031,37 @@ export class MCPClient extends BaseObject {
         logger.error(`Error getting content from ${functionName} results.`);
       }
     }
+    return text;
+  }
 
-    // Apply output filter if configured for this tool
-    const outputFilter = Object.hasOwn(this._toolsOutputFilters, functionName)
-      ? this._toolsOutputFilters[functionName]
-      : undefined;
-    if (outputFilter) {
-      try {
-        response = outputFilter(response);
-        logger.debug(`Final response (after filter): ${response}`);
-      } catch (e) {
-        rethrowIfCancelled(e);
-        logger.error(`Error applying output filter for ${functionName}`);
-        response = "";
-      }
+  /**
+   * Pick what the model reads: the error, the filter's output, or the text.
+   *
+   * A filter owns the output of a successful call, whatever its type.
+   */
+  protected _toolOutput(functionName: string, text: string, errorMsg: string | null): unknown {
+    if (errorMsg !== null) {
+      return errorMsg;
     }
+    if (Object.hasOwn(this._toolsOutputFilters, functionName)) {
+      return this._filtered(functionName, text);
+    }
+    return text ? text : _STOCK_ERROR;
+  }
 
-    if (typeof response === "string" && response) {
-      logger.info(`Tool '${functionName}' completed successfully`);
-      logger.debug(`Final response: ${response}`);
-      return response;
+  protected _filtered(functionName: string, text: string): unknown {
+    try {
+      // No optional call: a filter that is not callable raises, as in Python, and falls back to
+      // the stock error below.
+      const filter = this._toolsOutputFilters[functionName] as (output: any) => any;
+      const output = filter(text);
+      logger.debug(`Final response (after filter): ${output}`);
+      return output;
+    } catch (e) {
+      rethrowIfCancelled(e);
+      logger.error(`Error applying output filter for ${functionName}`);
+      return _STOCK_ERROR;
     }
-    return errorMsg || "Sorry, could not call the mcp tool";
   }
 
   /**
@@ -1029,7 +1125,9 @@ export class MCPClient extends BaseObject {
         logger.debug(`Successfully read tool '${toolName}'`);
       } catch (e) {
         rethrowIfCancelled(e);
-        logger.error(`Failed to read tool '${toolName}': ${e}`);
+        logger.error(
+          `Failed to read tool '${toolName}': ${e instanceof Error ? e.message : String(e)}`,
+        );
       }
     }
 

@@ -68,10 +68,12 @@ import {
   type TTSServiceOptions,
 } from "../src/services/tts_service.ts";
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
+import type { WordTime } from "../src/utils/context/word_timestamp_tracker.ts";
 import { concatenateAggregatedText, TextPartForConcatenation } from "../src/utils/string.ts";
 import { TextType } from "../src/utils/text/base_text_aggregator.ts";
 import { BaseTextFilter } from "../src/utils/text/base_text_filter.ts";
 import { SkipTagsAggregator } from "../src/utils/text/skip_tags_aggregator.ts";
+import { secondsToNanoseconds } from "../src/utils/time.ts";
 
 setDefaultTimeout(15_000);
 
@@ -392,7 +394,7 @@ class MockWebSocketPauseTTSServiceLongPlayback extends TTSService {
   }
 }
 
-type WordTimes = [string, number][];
+type WordTimes = WordTime[];
 
 interface MockWordTimestampTTSServiceOptions extends TTSServiceOptions {
   includesInterFrameSpaces?: boolean;
@@ -763,7 +765,7 @@ test("test_http_word_timestamps_verbatim_tokens", async () => {
   const ttsTextFrames = down.filter((f): f is TTSTextFrame => f instanceof TTSTextFrame);
   const audioFrames = down.filter((f) => f instanceof TTSAudioRawFrame);
 
-  expect(ttsTextFrames.map((f) => f.text)).toEqual(["hello", "world"]);
+  expect(ttsTextFrames.map((f) => f.text)).toEqual(["hello", " world"]);
 
   const ptsValues = ttsTextFrames.map((f) => f.pts);
   assert(strictlyIncreasing(ptsValues), `PTS values must be strictly increasing, got ${ptsValues}`);
@@ -856,7 +858,7 @@ test("test_websocket_word_timestamps_verbatim_tokens", async () => {
   const ttsTextFrames = down.filter((f): f is TTSTextFrame => f instanceof TTSTextFrame);
   const audioFrames = down.filter((f) => f instanceof TTSAudioRawFrame);
 
-  expect(ttsTextFrames.map((f) => f.text)).toEqual(["hello", "world"]);
+  expect(ttsTextFrames.map((f) => f.text)).toEqual(["hello", " world"]);
 
   const ptsValues = ttsTextFrames.map((f) => f.pts);
   assert(strictlyIncreasing(ptsValues), `PTS values must be strictly increasing, got ${ptsValues}`);
@@ -927,6 +929,57 @@ class _MockPerCallWordTimestampHttpTTSService extends TTSService {
     yield fakeAudio(contextId);
   }
 }
+
+test("test_next_context_words_start_where_previous_words_end", async () => {
+  // A context whose audio arrives while the one before is still playing is
+  // timed from where that context's words end, not where its last word starts.
+  const tts = new _MockPerCallWordTimestampHttpTTSService({
+    wordTimesPerCall: [
+      [
+        ["Hello", 0.0, 0.3],
+        ["there.", 0.3, 0.8],
+      ],
+      [
+        ["Bye", 0.0, 0.2],
+        ["now.", 0.2, 0.5],
+      ],
+    ],
+  });
+  const [down] = await runTest(tts, {
+    framesToSend: [
+      new TTSSpeakFrame({ text: "Hello there.", appendToContext: false }),
+      new TTSSpeakFrame({ text: "Bye now.", appendToContext: false }),
+    ],
+  });
+
+  const pts = new Map(
+    down.filter((f): f is TTSTextFrame => f instanceof TTSTextFrame).map((f) => [f.text, f.pts]),
+  );
+  expect((pts.get("Bye") as number) - (pts.get("Hello") as number)).toBe(secondsToNanoseconds(0.8));
+});
+
+test("test_interruption_forgets_where_dropped_words_end", async () => {
+  // Words dropped by an interruption don't delay the next context's words.
+  const tts = new _MockPerCallWordTimestampHttpTTSService({
+    wordTimesPerCall: [[["Hello.", 0.0, 30.0]], [["Bye.", 0.0, 0.2]]],
+  });
+  const [down] = await runTest(tts, {
+    framesToSend: [
+      new TTSSpeakFrame({ text: "Hello.", appendToContext: false }),
+      new SleepFrame({ sleep: 0.1 }),
+      new InterruptionFrame(),
+      new TTSSpeakFrame({ text: "Bye.", appendToContext: false }),
+      new SleepFrame({ sleep: 0.1 }),
+    ],
+  });
+
+  const pts = new Map(
+    down.filter((f): f is TTSTextFrame => f instanceof TTSTextFrame).map((f) => [f.text, f.pts]),
+  );
+  expect((pts.get("Bye.") as number) - (pts.get("Hello.") as number)).toBeLessThan(
+    secondsToNanoseconds(1),
+  );
+});
 
 // ---------------------------------------------------------------------------
 // Tests: skipped frame ordering (skipTextTypes)
@@ -2437,7 +2490,20 @@ test("test_sentence_inline_tts_markup_tracks_word_by_word", async () => {
   // Only the tagged span is unalignable — the TTS reports "1234." for it, so it can
   // only be committed whole. The words around it are byte-identical on both sides
   // and must still advance progress one at a time.
-  const tts = new _MockPerCallWordTimestampWSTTSService({
+  class _SpellTTSService extends _MockPerCallWordTimestampWSTTSService {
+    constructor(options: MockPerCallTTSServiceOptions) {
+      super(options);
+      setTextAggregator(
+        this,
+        new SkipTagsAggregator({
+          tags: [["<spell>", "</spell>"]],
+          aggregationType: TextAggregationMode.SENTENCE,
+        }),
+      );
+    }
+  }
+
+  const tts = new _SpellTTSService({
     // One runTts call carries the whole sentence, so all of its words arrive
     // from this single word-time list.
     // Cartesia echoes the tag block as one token; the service strips it to "1234.".
@@ -2452,13 +2518,6 @@ test("test_sentence_inline_tts_markup_tracks_word_by_word", async () => {
     ],
     textAggregationMode: TextAggregationMode.SENTENCE,
   });
-  setTextAggregator(
-    tts,
-    new SkipTagsAggregator({
-      tags: [["<spell>", "</spell>"]],
-      aggregationType: TextAggregationMode.SENTENCE,
-    }),
-  );
   const framesReceived = await runTest(tts, {
     framesToSend: [
       new LLMFullResponseStartFrame(),
@@ -2505,7 +2564,20 @@ test("test_token_inline_tts_markup_tracks_word_by_word", async () => {
   // among them, and the sequencer regroups them into one sentence before tracking
   // it. The result must match SENTENCE mode: only the tagged span is committed
   // whole, every other word advancing progress on its own.
-  const tts = new _MockTokenStreamingWSTTSService({
+  class _SpellTTSService extends _MockTokenStreamingWSTTSService {
+    constructor(options: MockPerCallTTSServiceOptions) {
+      super(options);
+      setTextAggregator(
+        this,
+        new SkipTagsAggregator({
+          tags: [["<spell>", "</spell>"]],
+          aggregationType: TextAggregationMode.TOKEN,
+        }),
+      );
+    }
+  }
+
+  const tts = new _SpellTTSService({
     // One runTts call per token, each with its own word-time list.
     // Cartesia echoes the tag block as one token; the service strips it to "1234.".
     wordTimesPerCall: [
@@ -2519,13 +2591,6 @@ test("test_token_inline_tts_markup_tracks_word_by_word", async () => {
     ],
     textAggregationMode: TextAggregationMode.TOKEN,
   });
-  setTextAggregator(
-    tts,
-    new SkipTagsAggregator({
-      tags: [["<spell>", "</spell>"]],
-      aggregationType: TextAggregationMode.TOKEN,
-    }),
-  );
   const framesReceived = await runTest(tts, {
     framesToSend: [
       new LLMFullResponseStartFrame(),

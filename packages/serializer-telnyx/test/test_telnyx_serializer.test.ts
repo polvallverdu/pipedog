@@ -73,7 +73,7 @@ describe("TestTelnyxOutputTransportMessagePassthrough", () => {
 
   test("test_output_transport_message_frame_is_passed_through", async () => {
     const payload = { foo: "bar" };
-    const result = await serializer.serialize(
+    const [result] = await serializer.serialize(
       new OutputTransportMessageFrame({ message: payload }),
     );
     expect(JSON.parse(result as string)).toEqual(payload);
@@ -81,7 +81,7 @@ describe("TestTelnyxOutputTransportMessagePassthrough", () => {
 
   test("test_output_transport_message_urgent_frame_is_passed_through", async () => {
     const payload = { foo: "urgent" };
-    const result = await serializer.serialize(
+    const [result] = await serializer.serialize(
       new OutputTransportMessageUrgentFrame({ message: payload }),
     );
     expect(JSON.parse(result as string)).toEqual(payload);
@@ -96,17 +96,14 @@ describe("TestTelnyxDeserializeRobustness", () => {
   });
 
   test("test_malformed_json_is_ignored_not_raised", async () => {
-    const frame = await serializer.deserialize("not json");
-    expect(frame).toBeNull();
+    expect(await serializer.deserialize("not json")).toEqual([]);
   });
 
   test("test_media_event_missing_payload_is_ignored_not_raised", async () => {
-    const frame = await serializer.deserialize(JSON.stringify({ event: "media", media: {} }));
-    expect(frame).toBeNull();
+    expect(await serializer.deserialize(JSON.stringify({ event: "media", media: {} }))).toEqual([]);
   });
 
   test("test_message_missing_event_key_is_ignored_not_raised", async () => {
-    const frame = await serializer.deserialize(JSON.stringify({ foo: "bar" }));
-    expect(frame).toBeNull();
+    expect(await serializer.deserialize(JSON.stringify({ foo: "bar" }))).toEqual([]);
   });
 });

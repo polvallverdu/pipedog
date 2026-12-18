@@ -6,40 +6,91 @@
 
 /** LLM switcher for switching between different LLMs at runtime, with different switching strategies. */
 
-import { type Frame, LLMContextFrame } from "../frames/frames.ts";
+import {
+  CancelFrame,
+  EndFrame,
+  type Frame,
+  FunctionCallsStartedFrame,
+  InterruptionFrame,
+  LLMContextFrame,
+  LLMFullResponseEndFrame,
+  LLMTextFrame,
+  OutputAudioRawFrame,
+  UserTurnResponseCancelFrame,
+} from "../frames/frames.ts";
 import type { LLMContext } from "../processors/aggregators/llm_context.ts";
-import type { FrameDirection, FrameProcessor } from "../processors/frame_processor.ts";
+import { FrameDirection, type FrameProcessor } from "../processors/frame_processor.ts";
 import type { FunctionCallHandler, LLMService } from "../services/llm_service.ts";
+import { logger } from "../utils/logger.ts";
 import {
   ServiceSwitcher,
   type ServiceSwitcherOptions,
   type ServiceSwitcherStrategy,
   type ServiceSwitcherStrategyManual,
 } from "./service_switcher.ts";
+import {
+  type _ServiceSwitcherRequest,
+  _ServiceSwitcherRequestTracker,
+} from "./service_switcher_request_tracker.ts";
 
 type AnyLLMService = LLMService<any>;
 
 /** Options forwarded to the active LLM's `runInference()`. */
 export type LLMSwitcherRunInferenceOptions = Parameters<AnyLLMService["runInference"]>[1];
 
+export interface LLMSwitcherOptions<S extends ServiceSwitcherStrategy>
+  extends ServiceSwitcherOptions<S> {
+  /**
+   * Whether to send a request again to the LLM the switcher fails over to,
+   * when the LLM that failed hadn't produced text, audio or a tool call for it
+   * yet. Defaults to false.
+   */
+  retryOnFailover?: boolean;
+}
+
 /**
  * A pipeline that switches between different LLMs at runtime.
  *
+ * With `retryOnFailover`, a request the failed LLM hadn't answered yet is sent
+ * again to the LLM the switcher fails over to, so the user's turn still gets a
+ * reply.
+ *
  * @example
  * const llmSwitcher = new LLMSwitcher([openaiLlm, anthropicLlm]);
+ *
+ * // Fail over to the backup, and have it answer the request that failed.
+ * const llmSwitcher = new LLMSwitcher([primaryLlm, backupLlm], {
+ *   strategyType: ServiceSwitcherStrategyFailover,
+ *   retryOnFailover: true,
+ * });
  */
 export class LLMSwitcher<
   S extends ServiceSwitcherStrategy = ServiceSwitcherStrategyManual,
 > extends ServiceSwitcher<S> {
+  protected _retryOnFailover: boolean;
+  protected _requests: _ServiceSwitcherRequestTracker;
+
   /**
    * Initialize the service switcher with a list of LLMs and a switching strategy.
    *
    * @param llms List of LLM services to switch between.
    * @param options.strategyType The strategy class to use for switching
    *   between LLMs. Defaults to `ServiceSwitcherStrategyManual`.
+   * @param options.retryOnFailover Whether to send a request again to the LLM
+   *   the switcher fails over to, when the LLM that failed hadn't produced
+   *   text, audio or a tool call for it yet. A request with a response under
+   *   way isn't sent again, since the user may already have heard part of it
+   *   or a tool may have run. The retry waits until the failed LLM is done
+   *   with the request, with no time limit; if that LLM is stuck, the user
+   *   speaking again drops the retry and the next turn goes to the new LLM. A
+   *   speculative inference isn't retried: the turn that confirms it doesn't
+   *   run inference again, so a failure during a speculative inference leaves
+   *   that turn unanswered.
    */
-  constructor(llms: AnyLLMService[], options: ServiceSwitcherOptions<S> = {}) {
+  constructor(llms: AnyLLMService[], options: LLMSwitcherOptions<S> = {}) {
     super(llms as FrameProcessor[], options);
+    this._retryOnFailover = options.retryOnFailover ?? false;
+    this._requests = new _ServiceSwitcherRequestTracker(this.strategy);
   }
 
   /**
@@ -53,14 +104,108 @@ export class LLMSwitcher<
    * active LLM receives the context frame and would otherwise sync its
    * handlers, leaving inactive LLMs out of step with the advertised tools.
    *
+   * With `retryOnFailover`, it also keeps the request being answered, until an
+   * interruption or the end of the pipeline makes it outdated.
+   *
    * @param frame The frame to process.
    * @param direction The direction of frame flow.
    */
   override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+    if (this._retryOnFailover) {
+      if (this._requests.shouldDropRetry(frame)) {
+        return;
+      }
+      this._updateTrackedRequest(frame, direction);
+    }
     await super.processFrame(frame, direction);
     if (frame instanceof LLMContextFrame) {
       this._syncRegisteredToolHandlers(frame.context.tools);
     }
+  }
+
+  /**
+   * Push a frame out of the switcher, retrying a failed request when enabled.
+   *
+   * With `retryOnFailover`, an error that fails the switcher over from the LLM
+   * answering a request it hadn't answered yet sends that request to the new
+   * active LLM. A frame queued behind the request on the failed LLM holds the
+   * retry until that LLM is done with the request, so the end of its response
+   * doesn't reach the context aggregators after the new response has started.
+   *
+   * @param frame The frame to push.
+   * @param direction The direction of frame flow.
+   */
+  override async pushFrame(
+    frame: Frame,
+    direction: FrameDirection = FrameDirection.DOWNSTREAM,
+  ): Promise<void> {
+    if (!this._retryOnFailover) {
+      await super.pushFrame(frame, direction);
+      return;
+    }
+
+    // The failed LLM is done with the request: send it to the new active LLM.
+    if (_ServiceSwitcherRequestTracker.isFailedServiceFinished(frame)) {
+      const request = this._requests.requestToRetry(frame);
+      if (request) {
+        await this._resendRequest(request);
+      }
+      return;
+    }
+
+    if (direction === FrameDirection.DOWNSTREAM && LLMSwitcher._isLlmAnswer(frame)) {
+      this._requests.markRequestAnswered();
+    }
+
+    // When the frame is an error from the active LLM, the switcher fails over here.
+    await super.pushFrame(frame, direction);
+
+    // If this error failed the request, wait for the failed LLM to finish it.
+    const failed = this._requests.findFailedRequest(frame);
+    if (failed) {
+      await this._requests.waitUntilFailedServiceFinishes(failed);
+    }
+  }
+
+  protected _updateTrackedRequest(frame: Frame, direction: FrameDirection): void {
+    if (
+      frame instanceof InterruptionFrame ||
+      frame instanceof UserTurnResponseCancelFrame ||
+      frame instanceof EndFrame ||
+      frame instanceof CancelFrame
+    ) {
+      this._requests.forgetRequest();
+    } else if (frame instanceof LLMContextFrame) {
+      // Speculative inferences aren't retried. Confirming one doesn't run
+      // inference again, so a failed speculation leaves the turn unanswered.
+      if (frame.speculation) {
+        this._requests.forgetRequest();
+      } else {
+        this._requests.trackRequest(frame, direction);
+      }
+    }
+  }
+
+  /** Whether a frame from the LLM answers the request it is working on. */
+  protected static _isLlmAnswer(frame: Frame): boolean {
+    // An LLM's own text is an LLMTextFrame; another TextFrame is one it
+    // only passed along.
+    if (frame instanceof LLMTextFrame) {
+      return Boolean(frame.text);
+    }
+    return (
+      frame instanceof FunctionCallsStartedFrame ||
+      frame instanceof OutputAudioRawFrame ||
+      frame instanceof LLMFullResponseEndFrame
+    );
+  }
+
+  protected async _resendRequest(request: _ServiceSwitcherRequest): Promise<void> {
+    const context = (request.frame as LLMContextFrame).context;
+    logger.debug(`${this}: sending the failed request again, to ${this.activeLlm}`);
+    const retry = new LLMContextFrame({ context });
+    this._requests.rememberRetry(retry, request);
+    await this.queueFrame(retry, request.direction);
   }
 
   /**

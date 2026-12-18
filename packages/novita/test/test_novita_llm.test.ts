@@ -16,7 +16,15 @@
 
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { CancelledError } from "@pipedog/asyncio";
+import { SystemClock } from "@pipedog/core/clocks/system_clock";
+import { LLMContextFrame } from "@pipedog/core/frames/frames";
 import { LLMContext } from "@pipedog/core/processors/aggregators/llm_context";
+import {
+  FrameDirection,
+  FrameProcessorSetup,
+  type FrameProcessorSetupOptions,
+} from "@pipedog/core/processors/frame_processor";
+import { type BaseTaskManager, TaskManager } from "@pipedog/core/utils/asyncio/task_manager";
 import { NovitaLLMService } from "../src/llm.ts";
 
 let createClientSpy: ReturnType<typeof spyOn> | null = null;
@@ -32,6 +40,19 @@ afterEach(() => {
   createClientSpy = null;
 });
 
+/** Local port of upstream tests/frame_processor_helpers.py `frame_processor_setup`. */
+function frameProcessorSetup(
+  taskManager: BaseTaskManager | null = null,
+  options: Partial<FrameProcessorSetupOptions> = {},
+): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    ...options,
+    taskManager: taskManager as BaseTaskManager,
+  });
+}
+
 function asyncMock(impl?: (...args: any[]) => any) {
   return mock(async (...args: any[]) => (impl ? impl(...args) : undefined));
 }
@@ -45,7 +66,7 @@ test("test_novita_llm_stream_closed_on_cancellation", async () => {
     apiKey: "test-key",
     settings: new NovitaLLMService.Settings({ model: "test-model" }),
   });
-  service._client = {};
+  await service.setup(frameProcessorSetup(new TaskManager()));
 
   let streamClosed = false;
 
@@ -80,7 +101,10 @@ test("test_novita_llm_stream_closed_on_cancellation", async () => {
 
   const context = new LLMContext({ messages: [{ role: "user", content: "Hello" }] });
 
-  await expect(service._processContext(context)).rejects.toThrow(CancelledError);
+  await expect(
+    service.processFrame(new LLMContextFrame({ context }), FrameDirection.DOWNSTREAM),
+  ).rejects.toThrow(CancelledError);
 
   expect(streamClosed).toBe(true);
+  await service.cleanup();
 });

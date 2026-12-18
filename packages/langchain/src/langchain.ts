@@ -118,12 +118,7 @@ export class LangchainProcessor extends FrameProcessor {
       return text;
     }
     if (AIMessageChunk.isInstance(text)) {
-      // `content` is `str | list[...]` (multi-modal); stringify if
-      // it's a list, since downstream consumers want plain text.
-      // DIVERGENCE: upstream stringifies the list with Python's `str()` (its
-      // repr); we use JSON.
-      const content = text.content;
-      return typeof content === "string" ? content : JSON.stringify(content);
+      return text.text;
     }
     return "";
   }
@@ -156,7 +151,9 @@ export class LangchainProcessor extends FrameProcessor {
       } finally {
         // Upstream logs a warning on GeneratorExit (the generator closed
         // prematurely); in JS that is closing the iterator early.
-        await iterator.return?.().catch(() => undefined);
+        await iterator.return?.().catch((e: unknown) => {
+          rethrowIfCancelled(e);
+        });
       }
     } catch (e) {
       rethrowIfCancelled(e);

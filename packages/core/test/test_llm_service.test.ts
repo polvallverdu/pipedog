@@ -6,7 +6,7 @@
 
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 
-import { CancelledError, sleep } from "@pipedog/asyncio";
+import { CancelledError, Event, sleep } from "@pipedog/asyncio";
 
 import { BaseLLMAdapter } from "../src/adapters/llm/base_llm_adapter.ts";
 import { FunctionSchema } from "../src/adapters/llm/schemas/function_schema.ts";
@@ -14,6 +14,9 @@ import { ToolsSchema } from "../src/adapters/llm/schemas/tools_schema.ts";
 import { OpenAILLMAdapter } from "../src/adapters/llm/services/open_ai_adapter.ts";
 import { SystemClock } from "../src/clocks/system_clock.ts";
 import {
+  BackgroundWorkFinishedFrame,
+  BackgroundWorkStartedFrame,
+  EndFrame,
   type ErrorFrame,
   type Frame,
   FunctionCallCancelFrame,
@@ -26,6 +29,7 @@ import {
   LLMContextFrame,
   LLMSetToolsFrame,
   LLMUpdateSettingsFrame,
+  StartFrame,
 } from "../src/frames/frames.ts";
 import { LLMContext } from "../src/processors/aggregators/llm_context.ts";
 import {
@@ -34,15 +38,16 @@ import {
   type FrameProcessorSetupOptions,
 } from "../src/processors/frame_processor.ts";
 import {
-  FunctionCallParams,
-  type FunctionCallRegistryItem,
+  type FunctionCallParams,
+  FunctionCallRegistryItem,
   FunctionCallRunnerItem,
   LLMService,
   type LLMServiceOptions,
 } from "../src/services/llm_service.ts";
 import { LLMSettings } from "../src/services/settings.ts";
 import { FunctionCallUserMuteStrategy } from "../src/turns/user_mute/function_call_user_mute_strategy.ts";
-import type { UserTurnCompletionConfig } from "../src/turns/user_turn_completion_mixin.ts";
+import { LLMTurnCompletionLLMExtension } from "../src/turns/user_stop/llm_turn_completion/llm_extension.ts";
+import type { UserTurnCompletionConfig } from "../src/turns/user_turn_completion.ts";
 import { cancelToolName } from "../src/utils/async_tool_cancellation.ts";
 import { type BaseTaskManager, TaskManager } from "../src/utils/asyncio/task_manager.ts";
 import { ErrorCategory } from "../src/utils/errors.ts";
@@ -117,8 +122,32 @@ function internals(service: LLMService): Internals {
   return service as Internals;
 }
 
-function fns(service: LLMService): Map<string | null, FunctionCallRegistryItem> {
-  return internals(service)._functions;
+/** Set the service up outside a pipeline, so it runs its function calls in tasks. */
+async function setUp(service: LLMService): Promise<void> {
+  await service.setup(
+    frameProcessorSetup(new TaskManager(), {
+      pipelineWorker: { appResources: null, workerRunner: null } as any,
+    }),
+  );
+}
+
+/** Wait until the service has no function call in flight. */
+async function finishFunctionCalls(service: LLMService): Promise<void> {
+  while (service.runningFunctionCalls().length > 0) {
+    await sleep(0.01);
+  }
+}
+
+/** Have the service sync its tools, as it does on every inference. */
+async function syncTools(service: LLMService, context: LLMContext | null = null): Promise<void> {
+  await service.processFrame(
+    new LLMContextFrame({ context: context ?? new LLMContext() }),
+    FrameDirection.DOWNSTREAM,
+  );
+}
+
+async function updateSettings(service: LLMService, delta: LLMSettings): Promise<void> {
+  await service.processFrame(new LLMUpdateSettingsFrame({ delta }), FrameDirection.DOWNSTREAM);
 }
 
 function call(
@@ -145,8 +174,11 @@ function asyncMock() {
 
 /** `patch("pipecat.services.llm_service.logger")`: capture warnings and errors. */
 const restores: (() => void)[] = [];
-afterEach(() => {
+/** `self.addAsyncCleanup(...)`. */
+const asyncCleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
   for (const restore of restores.splice(0)) restore();
+  for (const cleanup of asyncCleanups.splice(0).reverse()) await cleanup();
 });
 
 function patchLogger(): { warnings: string[]; errors: string[] } {
@@ -178,25 +210,15 @@ describe("TestUnparameterizedSubclass", () => {
 });
 
 describe("TestLLMService", () => {
-  function runFunctionCallsInline(service: MockLLMService): void {
-    const runInline = async (runnerItems: FunctionCallRunnerItem[]) => {
-      for (const runnerItem of runnerItems) {
-        await internals(service)._runFunctionCall(runnerItem);
-      }
-    };
-    internals(service)._runParallelFunctionCalls = runInline;
-    internals(service)._runSequentialFunctionCalls = runInline;
-  }
-
   test("test_missing_function_call_emits_terminal_result", async () => {
     const service = new MockLLMService();
-    internals(service)._callEventHandler = asyncMock();
-    runFunctionCallsInline(service);
+    await setUp(service);
 
     const recordedFrames = recordBroadcasts(service);
 
     const log = patchLogger();
     await service.runFunctionCalls([call("missing_tool", "call_1", { query: "weather" })]);
+    await finishFunctionCalls(service);
 
     expect(recordedFrames.map((f) => f.constructor)).toEqual([
       FunctionCallsStartedFrame,
@@ -220,8 +242,7 @@ describe("TestLLMService", () => {
   test("test_handler_that_raises_settles_the_call_with_the_failure", async () => {
     // The LLM reads a stand-in message; the frame says what went wrong.
     const service = new MockLLMService();
-    internals(service)._callEventHandler = asyncMock();
-    runFunctionCallsInline(service);
+    await setUp(service);
 
     service.registerFunction("weather", async () => {
       throw new RuntimeError("the API is down");
@@ -231,6 +252,7 @@ describe("TestLLMService", () => {
     internals(service).pushError = asyncMock();
 
     await service.runFunctionCalls([call("weather", "call_1")]);
+    await finishFunctionCalls(service);
 
     const result = recordedFrames.at(-1) as FunctionCallResultFrame;
     expect(result).toBeInstanceOf(FunctionCallResultFrame);
@@ -242,8 +264,7 @@ describe("TestLLMService", () => {
 
   test("test_a_call_that_returns_carries_no_error", async () => {
     const service = new MockLLMService();
-    internals(service)._callEventHandler = asyncMock();
-    runFunctionCallsInline(service);
+    await setUp(service);
 
     service.registerFunction("weather", async (params) => {
       await params.resultCallback({ temperature: 12 });
@@ -252,6 +273,7 @@ describe("TestLLMService", () => {
     const recordedFrames = recordBroadcasts(service);
 
     await service.runFunctionCalls([call("weather", "call_1")]);
+    await finishFunctionCalls(service);
 
     const result = recordedFrames.at(-1) as FunctionCallResultFrame;
     expect(result.result).toEqual({ temperature: 12 });
@@ -261,25 +283,18 @@ describe("TestLLMService", () => {
   test("test_function_unregistered_between_queue_and_execute", async () => {
     // Function unregistered between queuing and execution still terminates.
     const service = new MockLLMService();
-    internals(service)._callEventHandler = asyncMock();
 
     service.registerFunction("doomed_tool", async (params) => {
       await params.resultCallback("should not be called");
     });
 
     const recordedFrames = recordBroadcasts(service);
-
-    const runInline = async (runnerItems: FunctionCallRunnerItem[]) => {
-      // Simulate the function being unregistered after queuing but before execution.
-      service.unregisterFunction("doomed_tool");
-      for (const runnerItem of runnerItems) {
-        await internals(service)._runFunctionCall(runnerItem);
-      }
-    };
-    internals(service)._runParallelFunctionCalls = runInline;
-    internals(service)._runSequentialFunctionCalls = runInline;
+    await setUp(service);
 
     await service.runFunctionCalls([call("doomed_tool", "call_1")]);
+    // The call is queued, and its task hasn't taken its first step yet.
+    service.unregisterFunction("doomed_tool");
+    await finishFunctionCalls(service);
 
     expect(recordedFrames.map((f) => f.constructor)).toEqual([
       FunctionCallsStartedFrame,
@@ -291,11 +306,58 @@ describe("TestLLMService", () => {
     );
   });
 
+  async function recordStartedAndInProgress(
+    service: MockLLMService,
+  ): Promise<[FunctionCallsStartedFrame[], FunctionCallInProgressFrame[]]> {
+    const recordedFrames = recordBroadcasts(service);
+
+    const handler: Handler = async (params) => {
+      await params.resultCallback({});
+    };
+
+    service.registerFunction("tool_a", handler);
+    service.registerFunction("tool_b", handler);
+    await service.runFunctionCalls(["tool_a", "tool_b"].map((name) => call(name, `call_${name}`)));
+    await finishFunctionCalls(service);
+    const started = recordedFrames.filter(
+      (f): f is FunctionCallsStartedFrame => f instanceof FunctionCallsStartedFrame,
+    );
+    const inProgress = recordedFrames.filter(
+      (f): f is FunctionCallInProgressFrame => f instanceof FunctionCallInProgressFrame,
+    );
+    return [started, inProgress];
+  }
+
+  test("test_function_calls_started_frame_carries_the_group_id", async () => {
+    // The aggregator learns each call's group before its in-progress frame (#4908).
+    const service = new MockLLMService();
+    await setUp(service);
+
+    const [started, inProgress] = await recordStartedAndInProgress(service);
+
+    expect(started.length).toEqual(1);
+    expect(started[0]?.groupId).not.toBeNull();
+    expect(started[0]?.groupId).toBeDefined();
+    expect(inProgress.map((f) => f.groupId)).toEqual([
+      started[0]?.groupId ?? null,
+      started[0]?.groupId ?? null,
+    ]);
+  });
+
+  test("test_function_calls_started_frame_has_no_group_when_not_grouping", async () => {
+    const service = new MockLLMService({ groupParallelTools: false });
+    await setUp(service);
+
+    const [started, inProgress] = await recordStartedAndInProgress(service);
+
+    expect(started[0]?.groupId).toBeNull();
+    expect(inProgress.map((f) => f.groupId)).toEqual([null, null]);
+  });
+
   test("test_missing_function_call_dev_error_logged_as_error", async () => {
     // Tool advertised to the LLM but missing a handler → logger.error.
     const service = new MockLLMService();
-    internals(service)._callEventHandler = asyncMock();
-    runFunctionCallsInline(service);
+    await setUp(service);
     internals(service).broadcastFrame = asyncMock();
 
     const context = new LLMContext({
@@ -313,6 +375,7 @@ describe("TestLLMService", () => {
 
     const log = patchLogger();
     await service.runFunctionCalls([call("advertised_but_unhandled", "call_1", {}, context)]);
+    await finishFunctionCalls(service);
 
     expect(
       log.errors.some(
@@ -330,8 +393,7 @@ describe("TestLLMService", () => {
   test("test_missing_function_call_hallucination_logged_as_warning", async () => {
     // Tool not advertised to the LLM → logger.warning (hallucination).
     const service = new MockLLMService();
-    internals(service)._callEventHandler = asyncMock();
-    runFunctionCallsInline(service);
+    await setUp(service);
     internals(service).broadcastFrame = asyncMock();
 
     const context = new LLMContext({
@@ -349,6 +411,7 @@ describe("TestLLMService", () => {
 
     const log = patchLogger();
     await service.runFunctionCalls([call("never_advertised", "call_1", {}, context)]);
+    await finishFunctionCalls(service);
 
     expect(
       log.warnings.some(
@@ -364,8 +427,7 @@ describe("TestLLMService", () => {
   test("test_catch_all_handler_suppresses_missing_warnings", async () => {
     // register_function(None, ...) suppresses both dev-error and hallucination logs.
     const service = new MockLLMService();
-    internals(service)._callEventHandler = asyncMock();
-    runFunctionCallsInline(service);
+    await setUp(service);
     internals(service).broadcastFrame = asyncMock();
 
     service.registerFunction(null, async (params) => {
@@ -374,6 +436,7 @@ describe("TestLLMService", () => {
 
     const log = patchLogger();
     await service.runFunctionCalls([call("anything", "call_1")]);
+    await finishFunctionCalls(service);
 
     expect(log.errors.some((e) => e.includes("register_function"))).toBe(false);
     expect(log.warnings.some((w) => w.includes("not in the currently advertised tool set"))).toBe(
@@ -383,12 +446,12 @@ describe("TestLLMService", () => {
 
   test("test_missing_function_call_allows_user_mute_cleanup", async () => {
     const service = new MockLLMService();
-    internals(service)._callEventHandler = asyncMock();
-    runFunctionCallsInline(service);
+    await setUp(service);
 
     const recordedFrames = recordBroadcasts(service);
 
     await service.runFunctionCalls([call("missing_tool", "call_1")]);
+    await finishFunctionCalls(service);
 
     const strategy = new FunctionCallUserMuteStrategy();
     let muted = false;
@@ -404,8 +467,7 @@ describe("TestLLMService", () => {
     // so the mute strategy sees a result frame for a tool call id it is not
     // tracking.
     const service = new MockLLMService();
-    internals(service)._callEventHandler = asyncMock();
-    runFunctionCallsInline(service);
+    await setUp(service);
 
     service.registerFunction(
       "async_tool",
@@ -414,13 +476,14 @@ describe("TestLLMService", () => {
       },
       { cancelOnInterruption: false, cancellableByLlm: true },
     );
-    internals(service)._syncRegisteredToolHandlers(NOT_GIVEN);
+    await syncTools(service);
 
     const recordedFrames = recordBroadcasts(service);
 
     await service.runFunctionCalls([
       call(cancelToolName("async_tool"), "cancel_1", { tool_call_id: "call_1" }),
     ]);
+    await finishFunctionCalls(service);
 
     expect(recordedFrames.map((f) => f.constructor)).not.toContain(FunctionCallsStartedFrame);
 
@@ -437,8 +500,7 @@ describe("TestLLMService", () => {
     // An async tool reporting intermediate updates emits a result frame per
     // update, so the mute strategy sees the same tool call id finish twice.
     const service = new MockLLMService();
-    internals(service)._callEventHandler = asyncMock();
-    runFunctionCallsInline(service);
+    await setUp(service);
 
     service.registerFunction(
       "async_tool",
@@ -450,11 +512,12 @@ describe("TestLLMService", () => {
       },
       { cancelOnInterruption: false, cancellableByLlm: true },
     );
-    internals(service)._syncRegisteredToolHandlers(NOT_GIVEN);
+    await syncTools(service);
 
     const recordedFrames = recordBroadcasts(service);
 
     await service.runFunctionCalls([call("async_tool", "call_1")]);
+    await finishFunctionCalls(service);
 
     expect(recordedFrames.filter((f) => f instanceof FunctionCallResultFrame).length).toEqual(2);
 
@@ -465,6 +528,63 @@ describe("TestLLMService", () => {
     }
 
     expect(muted).toBe(false);
+  });
+});
+
+describe("TestBackgroundWorkFrames", () => {
+  // An async call is work the conversation waits on; a synchronous one holds it.
+
+  async function framesFor(service: MockLLMService, functionName: string): Promise<Frame[]> {
+    await setUp(service);
+
+    const frames = recordBroadcasts(service);
+    await service.runFunctionCalls([call(functionName, "call_1")]);
+    await finishFunctionCalls(service);
+    return frames;
+  }
+
+  test("test_an_async_call_is_bracketed_by_the_work_frames", async () => {
+    const service = new MockLLMService();
+
+    const asyncTool: Handler = async (params) => {
+      await params.resultCallback("working", {
+        properties: new FunctionCallResultProperties({ isFinal: false }),
+      });
+      await params.resultCallback("done");
+    };
+
+    service.registerFunction("async_tool", asyncTool, { cancelOnInterruption: false });
+
+    const frames = await framesFor(service, "async_tool");
+
+    expect(frames.map((f) => f.constructor)).toEqual([
+      FunctionCallsStartedFrame,
+      FunctionCallInProgressFrame,
+      BackgroundWorkStartedFrame,
+      FunctionCallResultFrame,
+      FunctionCallResultFrame,
+      BackgroundWorkFinishedFrame,
+    ]);
+    expect((frames[2] as BackgroundWorkStartedFrame).workId).toEqual("call_1");
+    expect((frames.at(-1) as BackgroundWorkFinishedFrame).workId).toEqual("call_1");
+  });
+
+  test("test_a_synchronous_call_broadcasts_no_work_frames", async () => {
+    const service = new MockLLMService();
+
+    const syncTool: Handler = async (params) => {
+      await params.resultCallback("done");
+    };
+
+    service.registerFunction("sync_tool", syncTool);
+
+    const frames = await framesFor(service, "sync_tool");
+
+    expect(frames.map((f) => f.constructor)).toEqual([
+      FunctionCallsStartedFrame,
+      FunctionCallInProgressFrame,
+      FunctionCallResultFrame,
+    ]);
   });
 });
 
@@ -485,20 +605,24 @@ describe("TestFunctionCallTimeout", () => {
   const HANDLER_DURATION = 0.4;
   const SETTLE = 0.6;
 
-  function makeService(options: MockLLMServiceOptions = {}): [MockLLMService, Frame[]] {
+  async function makeService(
+    options: MockLLMServiceOptions = {},
+  ): Promise<[MockLLMService, Frame[]]> {
     const service = new MockLLMService(options);
-    // These tests exercise real function call tasks, so the service needs
-    // the task manager a pipeline would otherwise hand it.
-    internals(service)._taskManager = new TaskManager();
+    await setUp(service);
+    // The sequential runner starts with the service.
+    await service.processFrame(new StartFrame(), FrameDirection.DOWNSTREAM);
+    asyncCleanups.push(() => service.cleanup());
+
     const broadcastFrames = recordBroadcasts(service);
     return [service, broadcastFrames];
   }
 
   async function assertTimeoutCancelsHandler(runInParallel: boolean): Promise<void> {
-    const [service, frames] = makeService({ functionCallTimeoutSecs: TIMEOUT, runInParallel });
-    if (!runInParallel) {
-      await internals(service)._createSequentialRunnerTask();
-    }
+    const [service, frames] = await makeService({
+      functionCallTimeoutSecs: TIMEOUT,
+      runInParallel,
+    });
 
     const sideEffects: string[] = [];
     const rolledBack: string[] = [];
@@ -527,10 +651,6 @@ describe("TestFunctionCallTimeout", () => {
       FunctionCallInProgressFrame,
       FunctionCallCancelFrame,
     ]);
-
-    if (!runInParallel) {
-      await internals(service)._cancelSequentialRunnerTask();
-    }
   }
 
   test("test_timeout_cancels_handler_before_its_side_effect", async () => {
@@ -542,7 +662,7 @@ describe("TestFunctionCallTimeout", () => {
   });
 
   test("test_timeout_notifies_application_code", async () => {
-    const [service] = makeService({ functionCallTimeoutSecs: TIMEOUT });
+    const [service] = await makeService({ functionCallTimeoutSecs: TIMEOUT });
     const cancelled: string[] = [];
 
     service.eventHandler(
@@ -563,7 +683,7 @@ describe("TestFunctionCallTimeout", () => {
 
   test("test_timeout_asks_for_inference", async () => {
     // Nothing else follows up on a deadline, so it has to run the LLM.
-    const [service, frames] = makeService({ functionCallTimeoutSecs: TIMEOUT });
+    const [service, frames] = await makeService({ functionCallTimeoutSecs: TIMEOUT });
 
     service.registerFunction("slow", async () => {
       await sleep(HANDLER_DURATION);
@@ -577,14 +697,14 @@ describe("TestFunctionCallTimeout", () => {
 
   test("test_interruption_does_not_ask_for_inference", async () => {
     // The user is talking; a cancelled call must not answer over them.
-    const [service, frames] = makeService();
+    const [service, frames] = await makeService();
 
     service.registerFunction("slow", async () => {
       await sleep(HANDLER_DURATION);
     });
     await runCall(service, "slow");
     await sleep(TIMEOUT);
-    await internals(service)._handleInterruptions(new InterruptionFrame());
+    await service.processFrame(new InterruptionFrame(), FrameDirection.DOWNSTREAM);
     await sleep(SETTLE);
 
     expect(frames.at(-1)).toBeInstanceOf(FunctionCallCancelFrame);
@@ -593,7 +713,7 @@ describe("TestFunctionCallTimeout", () => {
 
   test("test_llm_requested_cancellation_does_not_ask_for_inference", async () => {
     // The cancelling tool's own result runs the LLM; a second run would double up.
-    const [service, frames] = makeService();
+    const [service, frames] = await makeService();
 
     service.registerFunction(
       "slow",
@@ -604,17 +724,20 @@ describe("TestFunctionCallTimeout", () => {
     );
     await runCall(service, "slow");
     await sleep(TIMEOUT);
-    await internals(service)._cancelFunctionCallsByToolCallId("call_1");
+    await service.cancelFunctionCall("call_1");
     await sleep(SETTLE);
 
-    expect(frames.at(-1)).toBeInstanceOf(FunctionCallCancelFrame);
-    expect((frames.at(-1) as FunctionCallCancelFrame).runLlm).toBe(false);
+    expect(frames.at(-2)).toBeInstanceOf(FunctionCallCancelFrame);
+    expect((frames.at(-2) as FunctionCallCancelFrame).runLlm).toBe(false);
+    expect(frames.at(-1)).toBeInstanceOf(BackgroundWorkFinishedFrame);
   });
 
   test("test_sequential_runner_survives_a_timeout", async () => {
     // A cancelled call must not take the sequential runner down with it.
-    const [service] = makeService({ functionCallTimeoutSecs: TIMEOUT, runInParallel: false });
-    await internals(service)._createSequentialRunnerTask();
+    const [service] = await makeService({
+      functionCallTimeoutSecs: TIMEOUT,
+      runInParallel: false,
+    });
 
     const completed: string[] = [];
 
@@ -632,14 +755,11 @@ describe("TestFunctionCallTimeout", () => {
     await sleep(SETTLE);
 
     expect(completed).toEqual(["call_2"]);
-    expect(internals(service)._sequentialRunnerTask.done()).toBe(false);
-
-    await internals(service)._cancelSequentialRunnerTask();
   });
 
   test("test_result_delivered_after_a_timeout_is_rejected", async () => {
     // A handler that outlives its deadline can't settle the call late.
-    const [service, frames] = makeService({ functionCallTimeoutSecs: TIMEOUT });
+    const [service, frames] = await makeService({ functionCallTimeoutSecs: TIMEOUT });
 
     service.registerFunction("stubborn", async (params) => {
       try {
@@ -661,7 +781,7 @@ describe("TestFunctionCallTimeout", () => {
 
   test("test_result_delivered_after_an_interruption_is_rejected", async () => {
     // Cancellation settles a call whatever triggered it, not just a timeout.
-    const [service, frames] = makeService();
+    const [service, frames] = await makeService();
 
     service.registerFunction("stubborn", async (params) => {
       try {
@@ -675,7 +795,7 @@ describe("TestFunctionCallTimeout", () => {
     });
     await runCall(service, "stubborn");
     await sleep(TIMEOUT);
-    await internals(service)._handleInterruptions(new InterruptionFrame());
+    await service.processFrame(new InterruptionFrame(), FrameDirection.DOWNSTREAM);
     await sleep(SETTLE);
 
     expect(frames.some((f) => f instanceof FunctionCallResultFrame)).toBe(false);
@@ -683,7 +803,7 @@ describe("TestFunctionCallTimeout", () => {
   });
 
   test("test_handler_finishing_within_the_deadline_is_untouched", async () => {
-    const [service, frames] = makeService({ functionCallTimeoutSecs: HANDLER_DURATION });
+    const [service, frames] = await makeService({ functionCallTimeoutSecs: HANDLER_DURATION });
 
     service.registerFunction("quick", async (params) => {
       await sleep(TIMEOUT);
@@ -702,7 +822,7 @@ describe("TestFunctionCallTimeout", () => {
 
   test("test_deferred_result_after_the_handler_returns_is_delivered", async () => {
     // The deadline covers the handler; a call it deferred still settles.
-    const [service, frames] = makeService({ functionCallTimeoutSecs: TIMEOUT });
+    const [service, frames] = await makeService({ functionCallTimeoutSecs: TIMEOUT });
     const deferred: { resultCallback?: FunctionCallParams["resultCallback"] } = {};
 
     service.registerFunction(
@@ -720,9 +840,11 @@ describe("TestFunctionCallTimeout", () => {
     expect(frames.map((f) => f.constructor)).toEqual([
       FunctionCallsStartedFrame,
       FunctionCallInProgressFrame,
+      BackgroundWorkStartedFrame,
       FunctionCallResultFrame,
+      BackgroundWorkFinishedFrame,
     ]);
-    expect((frames.at(-1) as FunctionCallResultFrame).result).toEqual({ ok: true });
+    expect((frames.at(-2) as FunctionCallResultFrame).result).toEqual({ ok: true });
   });
 
   test("test_timeout_settles_a_call_with_no_task_left_to_cancel", async () => {
@@ -731,7 +853,7 @@ describe("TestFunctionCallTimeout", () => {
     // Its task is gone by the time the cancellation lands, but the deadline
     // has already settled the call and rejected its result, so the pipeline
     // still has to be told the call is over.
-    const [service, frames] = makeService({ functionCallTimeoutSecs: TIMEOUT });
+    const [service, frames] = await makeService({ functionCallTimeoutSecs: TIMEOUT });
     const cancelled: string[] = [];
 
     service.eventHandler(
@@ -741,18 +863,25 @@ describe("TestFunctionCallTimeout", () => {
       },
     );
 
-    service.registerFunction("quick", async () => {});
+    const quick: Handler = async () => {};
+
+    service.registerFunction("quick", quick);
     const runnerItem = new FunctionCallRunnerItem({
-      registryItem: fns(service).get("quick") as FunctionCallRegistryItem,
+      registryItem: new FunctionCallRegistryItem({
+        functionName: "quick",
+        handler: quick,
+        cancelOnInterruption: true,
+      }),
       functionName: "quick",
       toolCallId: "call_1",
       arguments: {},
       context: new LLMContext(),
+      inProgressSent: true,
     });
 
     // No task is tracked for this call, exactly as when the handler beat
     // the timeout to the finish.
-    expect(internals(service)._functionCallTasks.size).toEqual(0);
+    expect(service.runningFunctionCalls()).toEqual([]);
     await internals(service)._timeoutFunctionCall(runnerItem);
     // Event handlers run in their own task.
     await sleep(TIMEOUT);
@@ -764,8 +893,7 @@ describe("TestFunctionCallTimeout", () => {
 
   test("test_cancelling_the_sequential_runner_cancels_its_call", async () => {
     // A runner going away takes the call it was running with it.
-    const [service, frames] = makeService({ runInParallel: false });
-    await internals(service)._createSequentialRunnerTask();
+    const [service, frames] = await makeService({ runInParallel: false });
 
     const rolledBack: string[] = [];
 
@@ -783,15 +911,67 @@ describe("TestFunctionCallTimeout", () => {
     await runCall(service, "slow");
     await sleep(TIMEOUT);
 
-    await internals(service)._cancelSequentialRunnerTask();
+    // Stopping the service takes its sequential runner away.
+    await service.processFrame(new EndFrame(), FrameDirection.DOWNSTREAM);
     await sleep(SETTLE);
 
     expect(rolledBack).toEqual(["call_1"]);
     expect(frames.some((f) => f instanceof FunctionCallResultFrame)).toBe(false);
   });
 
+  test("test_a_call_cancelled_before_it_starts_still_sends_its_in_progress_frame", async () => {
+    // The aggregator settles a cancel against the call's in-progress frame.
+    const [service, frames] = await makeService();
+    const ran: string[] = [];
+
+    service.registerFunction("tool", async (params) => {
+      ran.push(params.toolCallId);
+    });
+    await runCall(service, "tool");
+    // Cancel before the call's task gets its first step.
+    await service.cancelFunctionCalls();
+    await sleep(TIMEOUT);
+
+    expect(ran).toEqual([]);
+    expect(frames.map((f) => f.constructor)).toEqual([
+      FunctionCallsStartedFrame,
+      FunctionCallInProgressFrame,
+      FunctionCallCancelFrame,
+    ]);
+  });
+
+  test("test_a_call_that_reported_its_result_is_not_cancelled", async () => {
+    // A handler still running after its final result keeps that result.
+    const [service, frames] = await makeService();
+    const cancelled: string[] = [];
+    const cleanedUp: string[] = [];
+
+    service.eventHandler(
+      "on_function_calls_cancelled",
+      async (_service: unknown, functionCalls: FunctionCallFromLLM[]) => {
+        cancelled.push(...functionCalls.map((f) => f.toolCallId));
+      },
+    );
+
+    service.registerFunction("tool", async (params) => {
+      await params.resultCallback({ answer: 42 });
+      await sleep(TIMEOUT);
+      cleanedUp.push(params.toolCallId);
+    });
+    await runCall(service, "tool");
+    await sleep(TIMEOUT / 2);
+
+    expect(await service.cancelFunctionCalls()).toEqual([]);
+    await sleep(SETTLE);
+
+    expect(cleanedUp).toEqual(["call_1"]);
+    expect(cancelled).toEqual([]);
+    expect(frames.some((f) => f instanceof FunctionCallCancelFrame)).toBe(false);
+    expect((frames.at(-1) as FunctionCallResultFrame).result).toEqual({ answer: 42 });
+  });
+
   test("test_per_tool_timeout_overrides_the_global_one", async () => {
-    const [service, frames] = makeService({ functionCallTimeoutSecs: 10.0 });
+    const [service, frames] = await makeService({ functionCallTimeoutSecs: 10.0 });
 
     service.registerFunction(
       "slow",
@@ -808,7 +988,7 @@ describe("TestFunctionCallTimeout", () => {
   });
 
   test("test_no_timeout_configured_leaves_the_call_running", async () => {
-    const [service, frames] = makeService();
+    const [service, frames] = await makeService();
 
     service.registerFunction("slow", async (params) => {
       await sleep(HANDLER_DURATION);
@@ -823,7 +1003,7 @@ describe("TestFunctionCallTimeout", () => {
 
   test("test_intermediate_result_does_not_disarm_the_deadline", async () => {
     // An update isn't a result, so it can't buy the handler more time.
-    const [service, frames] = makeService();
+    const [service, frames] = await makeService();
     const sideEffects: string[] = [];
     const rolledBack: string[] = [];
 
@@ -855,16 +1035,18 @@ describe("TestFunctionCallTimeout", () => {
     expect(frames.map((f) => f.constructor)).toEqual([
       FunctionCallsStartedFrame,
       FunctionCallInProgressFrame,
+      BackgroundWorkStartedFrame,
       FunctionCallResultFrame,
       FunctionCallCancelFrame,
+      BackgroundWorkFinishedFrame,
     ]);
-    expect((frames[2] as FunctionCallResultFrame).properties?.isFinal).toBe(false);
-    expect((frames.at(-1) as FunctionCallCancelFrame).runLlm).toBe(true);
+    expect((frames[3] as FunctionCallResultFrame).properties?.isFinal).toBe(false);
+    expect((frames.at(-2) as FunctionCallCancelFrame).runLlm).toBe(true);
   });
 
   test("test_a_hanging_async_tool_times_out_without_any_update", async () => {
     // Control for the test above, differing only in the missing update.
-    const [service, frames] = makeService();
+    const [service, frames] = await makeService();
     const rolledBack: string[] = [];
 
     const hang: Handler = async (params) => {
@@ -887,9 +1069,11 @@ describe("TestFunctionCallTimeout", () => {
     expect(frames.map((f) => f.constructor)).toEqual([
       FunctionCallsStartedFrame,
       FunctionCallInProgressFrame,
+      BackgroundWorkStartedFrame,
       FunctionCallCancelFrame,
+      BackgroundWorkFinishedFrame,
     ]);
-    expect((frames.at(-1) as FunctionCallCancelFrame).runLlm).toBe(true);
+    expect((frames.at(-2) as FunctionCallCancelFrame).runLlm).toBe(true);
   });
 });
 
@@ -905,11 +1089,14 @@ describe("TestFunctionCallError", () => {
     category?: ErrorCategory | null;
   }
 
-  function makeService(
+  async function makeService(
     options: MockLLMServiceOptions = {},
-  ): [MockLLMService, Frame[], PushedError[]] {
+  ): Promise<[MockLLMService, Frame[], PushedError[]]> {
     const service = new MockLLMService(options);
-    internals(service)._taskManager = new TaskManager();
+    await setUp(service);
+    // The sequential runner starts with the service.
+    await service.processFrame(new StartFrame(), FrameDirection.DOWNSTREAM);
+    asyncCleanups.push(() => service.cleanup());
 
     const broadcastFrames = recordBroadcasts(service);
     const errors: PushedError[] = [];
@@ -924,7 +1111,7 @@ describe("TestFunctionCallError", () => {
   }
 
   test("test_a_raising_handler_settles_its_call", async () => {
-    const [service, frames] = makeService();
+    const [service, frames] = await makeService();
 
     service.registerFunction("boom", async () => {
       throw new RuntimeError("kaboom");
@@ -943,7 +1130,7 @@ describe("TestFunctionCallError", () => {
   });
 
   test("test_a_raising_handler_still_reports_the_error_upstream", async () => {
-    const [service, , errors] = makeService();
+    const [service, , errors] = await makeService();
 
     service.registerFunction("boom", async () => {
       throw new RuntimeError("kaboom");
@@ -958,7 +1145,7 @@ describe("TestFunctionCallError", () => {
 
   test("test_the_exception_is_kept_out_of_the_llm_context", async () => {
     // Exception text reaches the user through the LLM; the ErrorFrame carries it instead.
-    const [service, frames] = makeService();
+    const [service, frames] = await makeService();
 
     service.registerFunction("boom", async () => {
       throw new RuntimeError("connection refused: token=sk-secret");
@@ -972,7 +1159,7 @@ describe("TestFunctionCallError", () => {
   });
 
   test("test_a_handler_that_reports_then_raises_keeps_its_result", async () => {
-    const [service, frames] = makeService();
+    const [service, frames] = await makeService();
 
     service.registerFunction("report_then_boom", async (params) => {
       await params.resultCallback({ ok: true });
@@ -990,7 +1177,7 @@ describe("TestFunctionCallError", () => {
 
   test("test_a_raising_handler_does_not_also_time_out", async () => {
     // The deadline is cancelled on the way out, so the call settles once.
-    const [service, frames] = makeService({ functionCallTimeoutSecs: TIMEOUT });
+    const [service, frames] = await makeService({ functionCallTimeoutSecs: TIMEOUT });
 
     service.registerFunction("boom", async () => {
       throw new RuntimeError("kaboom");
@@ -1002,8 +1189,7 @@ describe("TestFunctionCallError", () => {
   });
 
   test("test_the_sequential_runner_survives_a_raising_handler", async () => {
-    const [service, frames] = makeService({ runInParallel: false });
-    await internals(service)._createSequentialRunnerTask();
+    const [service, frames] = await makeService({ runInParallel: false });
 
     service.registerFunction("boom", async () => {
       throw new RuntimeError("kaboom");
@@ -1020,8 +1206,6 @@ describe("TestFunctionCallError", () => {
     );
     expect(results.map((f) => f.toolCallId)).toEqual(["call_1", "call_2"]);
     expect(results.at(-1)?.result).toEqual({ ok: true });
-
-    await internals(service)._cancelSequentialRunnerTask();
   });
 });
 
@@ -1035,7 +1219,7 @@ describe("TestAppendSystemInstruction", () => {
   }
 
   function si(service: MockLLMService): string | null {
-    return internals(service)._settings.systemInstruction;
+    return service.settings.systemInstruction as string | null;
   }
 
   test("test_append_preserves_existing_prompt", () => {
@@ -1057,7 +1241,7 @@ describe("TestAppendSystemInstruction", () => {
     expect(si(service)).toEqual("APP\n\nG1\n\nG2");
   });
 
-  test("test_composition_is_logged_only_when_it_changes", () => {
+  test("test_composition_is_logged_only_when_it_changes", async () => {
     const service = makeService("APP");
     const logged: string[] = [];
     logger.setLevel("DEBUG");
@@ -1067,8 +1251,8 @@ describe("TestAppendSystemInstruction", () => {
     try {
       service.appendSystemInstruction("GUIDE");
       // Every tool sync recomposes; an unchanged instruction stays quiet.
-      internals(service)._composeSystemInstruction();
-      internals(service)._composeSystemInstruction();
+      await syncTools(service);
+      await syncTools(service);
       service.appendSystemInstruction("MORE");
     } finally {
       remove();
@@ -1079,20 +1263,10 @@ describe("TestAppendSystemInstruction", () => {
     expect(composed[1]).toContain("MORE");
   });
 
-  test("test_appended_guide_survives_turn_completion_toggle", async () => {
-    const service = makeService("APP");
-    service.appendSystemInstruction("GUIDE");
-
-    // Enabling turn completion composes after the appended guide, once.
-    await internals(service)._updateSettings(new LLMSettings({ filterIncompleteUserTurns: true }));
-    const composed = si(service) as string;
-    expect(composed.startsWith("APP\n\nGUIDE\n\n")).toBe(true);
-    expect(composed.split("GUIDE").length - 1).toEqual(1);
-
-    // Disabling restores base + guide (without the turn instructions).
-    await internals(service)._updateSettings(new LLMSettings({ filterIncompleteUserTurns: false }));
-    expect(si(service)).toEqual("APP\n\nGUIDE");
-  });
+  // Deprecated upstream API: the test disables turn completion with the
+  // deprecated `filter_incomplete_user_turns` settings flag (asserting its
+  // DeprecationWarning), which is not ported.
+  test.skip("test_appended_guide_survives_turn_completion_toggle", () => {});
 
   test("test_runtime_system_instruction_update_preserves_appended", async () => {
     const service = makeService("APP");
@@ -1100,7 +1274,7 @@ describe("TestAppendSystemInstruction", () => {
 
     // A runtime system_instruction change replaces the base but keeps the
     // appended guide composed onto the end.
-    await internals(service)._updateSettings(new LLMSettings({ systemInstruction: "NEW" }));
+    await updateSettings(service, new LLMSettings({ systemInstruction: "NEW" }));
     expect(si(service)).toEqual("NEW\n\nGUIDE");
   });
 
@@ -1111,11 +1285,11 @@ describe("TestAppendSystemInstruction", () => {
     service.appendSystemInstruction("GUIDE");
     expect(si(service)).toEqual("GUIDE");
 
-    await internals(service)._updateSettings(new LLMSettings({ systemInstruction: "APP" }));
+    await updateSettings(service, new LLMSettings({ systemInstruction: "APP" }));
     expect(si(service)).toEqual("APP\n\nGUIDE");
   });
 
-  test("test_appended_guide_survives_async_tool_cancellation", () => {
+  test("test_appended_guide_survives_async_tool_cancellation", async () => {
     const handler = async () => {};
 
     const service = makeService("APP");
@@ -1127,7 +1301,7 @@ describe("TestAppendSystemInstruction", () => {
       cancelOnInterruption: false,
       cancellableByLlm: true,
     });
-    internals(service)._syncRegisteredToolHandlers(NOT_GIVEN);
+    await syncTools(service);
     const composed = si(service) as string;
     expect(composed.startsWith("APP\n\nGUIDE\n\n")).toBe(true);
     expect(composed.split("GUIDE").length - 1).toEqual(1);
@@ -1138,102 +1312,88 @@ describe("TestAppendSystemInstruction", () => {
 describe("TestCancellationToolBehaviour", () => {
   // What the built-in tools report and refuse.
 
-  const handler: Handler = async () => {};
+  const handler: Handler = async () => {
+    // Runs until it is cancelled.
+    await new Event().wait();
+  };
 
-  function serviceWithRunningCalls(): MockLLMService {
-    // A service holding two in-flight calls, one cancellable and one not.
-    const service = new MockLLMService();
+  async function makeService(
+    options: MockLLMServiceOptions = {},
+  ): Promise<[MockLLMService, Frame[]]> {
+    // A set-up service, and the frames it broadcasts.
+    const service = new MockLLMService(options);
+    const frames = recordBroadcasts(service);
     service.registerFunction("write_report", handler, {
       cancelOnInterruption: false,
       cancellableByLlm: true,
     });
     service.registerFunction("get_current_weather", handler, { cancelOnInterruption: false });
-    internals(service)._syncRegisteredToolHandlers(NOT_GIVEN);
-    // A null task stands for a call with no live task behind it, which is
-    // what lets these run without a task manager.
-    const entries: [unknown, [string, string]][] = [
-      [null, ["write_report", "call-1"]],
-      [{}, ["get_current_weather", "call-2"]],
-    ];
-    for (const [task, [name, callId]] of entries) {
-      internals(service)._functionCallTasks.set(
-        task,
-        new FunctionCallRunnerItem({
-          registryItem: fns(service).get(name) as FunctionCallRegistryItem,
-          functionName: name,
-          toolCallId: callId,
-          arguments: {},
-          context: null as unknown as LLMContext,
-        }),
-      );
-    }
-    return service;
+    await setUp(service);
+    asyncCleanups.push(() => service.cleanup());
+    return [service, frames];
+  }
+
+  async function serviceWithRunningCalls(): Promise<[MockLLMService, Frame[]]> {
+    // A service running two calls, one cancellable and one not.
+    const [service, frames] = await makeService();
+    await startCalls(service, ["write_report", "call-1"], ["get_current_weather", "call-2"]);
+    return [service, frames];
+  }
+
+  async function startCalls(service: MockLLMService, ...calls: [string, string][]): Promise<void> {
+    await service.runFunctionCalls(calls.map(([name, callId]) => call(name, callId)));
   }
 
   async function invoke(
     service: MockLLMService,
+    frames: Frame[],
     name: string,
     args: Record<string, unknown>,
   ): Promise<any> {
-    const results: unknown[] = [];
-
-    const resultCallback = async (result: unknown) => {
-      results.push(result);
-    };
-
-    const registered = fns(service).get(name) as FunctionCallRegistryItem;
-    await (registered.handler as Handler)(
-      new FunctionCallParams({
-        functionName: name,
-        toolCallId: "builtin-call",
-        arguments: args,
-        llm: service,
-        pipelineWorker: service.pipelineWorker,
-        context: null as unknown as LLMContext,
-        resultCallback,
-        appResources: null,
-      }),
-    );
-    return results[0];
+    await service.runFunctionCalls([call(name, "builtin-call", args)]);
+    const results = () =>
+      frames.filter(
+        (f): f is FunctionCallResultFrame =>
+          f instanceof FunctionCallResultFrame && f.toolCallId === "builtin-call",
+      );
+    while (results().length === 0) {
+      await sleep(0.01);
+    }
+    return results()[0]?.result;
   }
 
   test("test_cancelling_falls_back_to_the_only_running_call", async () => {
     // Omitting tool_call_id with one call running means that call, which is
     // why the schema doesn't ask for it.
-    const service = serviceWithRunningCalls();
-    const result = await invoke(service, cancelToolName("write_report"), {});
+    const [service, frames] = await serviceWithRunningCalls();
+    const result = await invoke(service, frames, cancelToolName("write_report"), {});
     expect(result.cancelled).toEqual("call-1");
+    expect(
+      frames
+        .filter((f): f is FunctionCallCancelFrame => f instanceof FunctionCallCancelFrame)
+        .map((f) => f.toolCallId),
+    ).toEqual(["call-1"]);
   });
 
   test("test_cancelling_by_tool_call_id", async () => {
-    const service = serviceWithRunningCalls();
-    const result = await invoke(service, cancelToolName("write_report"), {
+    const [service, frames] = await serviceWithRunningCalls();
+    const result = await invoke(service, frames, cancelToolName("write_report"), {
       tool_call_id: "call-1",
     });
     expect(result.cancelled).toEqual("call-1");
   });
 
   test("test_refused_when_no_such_call_is_running", async () => {
-    const service = serviceWithRunningCalls();
-    internals(service)._functionCallTasks.clear();
-    const result = await invoke(service, cancelToolName("write_report"), {});
+    const [service, frames] = await makeService();
+    const result = await invoke(service, frames, cancelToolName("write_report"), {});
     expect(result.cancelled).toBeNull();
   });
 
   test("test_ambiguous_call_asks_for_a_tool_call_id", async () => {
-    const service = serviceWithRunningCalls();
+    const [service, frames] = await serviceWithRunningCalls();
     // A second call of the same tool: the tool name no longer picks one out.
-    internals(service)._functionCallTasks.set(
-      {},
-      new FunctionCallRunnerItem({
-        registryItem: fns(service).get("write_report") as FunctionCallRegistryItem,
-        functionName: "write_report",
-        toolCallId: "call-3",
-        arguments: {},
-        context: null as unknown as LLMContext,
-      }),
-    );
-    const result = await invoke(service, cancelToolName("write_report"), {});
+    await startCalls(service, ["write_report", "call-3"]);
+    const result = await invoke(service, frames, cancelToolName("write_report"), {});
     expect(result.cancelled).toBeNull();
     expect(new Set(result.running.map((r: { tool_call_id: string }) => r.tool_call_id))).toEqual(
       new Set(["call-1", "call-3"]),
@@ -1249,39 +1409,39 @@ describe("TestAsyncToolCancellationExposure", () => {
 
   const handler: Handler = async () => {};
 
-  function sync(service: MockLLMService): void {
-    internals(service)._syncRegisteredToolHandlers(NOT_GIVEN);
+  async function sync(service: MockLLMService): Promise<void> {
+    await syncTools(service);
   }
 
   function advertised(service: MockLLMService): Set<string> {
     return new Set(Object.keys(service.getLlmAdapter().builtinTools));
   }
 
-  test("test_a_cancellable_tool_gets_its_own_cancel_tool", () => {
+  test("test_a_cancellable_tool_gets_its_own_cancel_tool", async () => {
     const service = new MockLLMService();
     service.registerFunction("write_report", handler, {
       cancelOnInterruption: false,
       cancellableByLlm: true,
     });
-    sync(service);
+    await sync(service);
     expect(advertised(service)).toEqual(new Set([cancelToolName("write_report")]));
-    expect(fns(service).has(cancelToolName("write_report"))).toBe(true);
+    expect(service.hasFunction(cancelToolName("write_report"))).toBe(true);
   });
 
-  test("test_built_in_tools_are_sent_alone_when_there_are_no_others", () => {
+  test("test_built_in_tools_are_sent_alone_when_there_are_no_others", async () => {
     const service = new MockLLMService();
     service.registerFunction("write_report", handler, {
       cancelOnInterruption: false,
       cancellableByLlm: true,
     });
-    sync(service);
+    await sync(service);
     const converted = service.getLlmAdapter().fromStandardTools(NOT_GIVEN) as {
       function: { name: string };
     }[];
     expect(converted.map((t) => t.function.name)).toEqual([cancelToolName("write_report")]);
   });
 
-  test("test_the_cancel_tool_does_not_ask_for_a_tool_call_id", () => {
+  test("test_the_cancel_tool_does_not_ask_for_a_tool_call_id", async () => {
     // Requiring it would make every cancellation go looking for an id first,
     // including the common case of one call running.
     const service = new MockLLMService();
@@ -1289,51 +1449,50 @@ describe("TestAsyncToolCancellationExposure", () => {
       cancelOnInterruption: false,
       cancellableByLlm: true,
     });
-    sync(service);
-    const schema = internals(service)._adapter.builtinTools[
+    await sync(service);
+    const schema = service.getLlmAdapter().builtinTools[
       cancelToolName("write_report")
     ] as FunctionSchema;
     expect(schema.required).toEqual([]);
     expect(Object.keys(schema.properties)).toContain("tool_call_id");
   });
 
-  test("test_a_tool_that_did_not_opt_in_gets_none", () => {
+  test("test_a_tool_that_did_not_opt_in_gets_none", async () => {
     const service = new MockLLMService();
     service.registerFunction("write_report", handler, {
       cancelOnInterruption: false,
       cancellableByLlm: true,
     });
     service.registerFunction("get_current_weather", handler, { cancelOnInterruption: false });
-    sync(service);
+    await sync(service);
     // The weather tool has no cancel tool, so there is nothing to call against it.
     expect(advertised(service).has(cancelToolName("get_current_weather"))).toBe(false);
   });
 
-  test("test_nothing_advertised_without_a_cancellable_tool", () => {
+  test("test_nothing_advertised_without_a_cancellable_tool", async () => {
     const service = new MockLLMService();
     service.registerFunction("get_current_weather", handler, { cancelOnInterruption: false });
-    sync(service);
+    await sync(service);
     expect(advertised(service)).toEqual(new Set());
   });
 
-  test("test_withdrawn_when_the_cancellable_tool_goes", () => {
+  test("test_withdrawn_when_the_cancellable_tool_goes", async () => {
     const service = new MockLLMService();
     service.registerFunction("write_report", handler, {
       cancelOnInterruption: false,
       cancellableByLlm: true,
     });
-    sync(service);
+    await sync(service);
     service.unregisterFunction("write_report");
-    sync(service);
+    await sync(service);
     expect(advertised(service)).toEqual(new Set());
   });
 
-  test("test_cancellable_by_llm_ignored_on_a_synchronous_tool", () => {
+  test("test_cancellable_by_llm_ignored_on_a_synchronous_tool", async () => {
     // There is no moment at which the LLM could cancel a call it is waiting on.
     const service = new MockLLMService();
     service.registerFunction("lookup", handler, { cancellableByLlm: true });
-    sync(service);
-    expect(fns(service).get("lookup")?.cancellableByLlm).toBe(false);
+    await sync(service);
     expect(advertised(service)).toEqual(new Set());
   });
 
@@ -1349,34 +1508,34 @@ describe("TestAsyncToolInstructions", () => {
   const handler: Handler = async () => {};
 
   function composedOf(service: MockLLMService): string {
-    return internals(service)._settings.systemInstruction || "";
+    return (service.settings.systemInstruction as string | null) || "";
   }
 
-  test("test_manual_async_registration", () => {
+  test("test_manual_async_registration", async () => {
     const service = new MockLLMService({ systemInstruction: "BASE" });
     service.registerFunction("weather", handler, { cancelOnInterruption: false });
     // A manual registration never goes through the advertised-tool path, and a
     // context can advertise nothing at all; the sync still settles the registry.
-    internals(service)._syncRegisteredToolHandlers(NOT_GIVEN);
+    await syncTools(service);
     expect(composedOf(service)).toContain("ASYNC TOOLS:");
   });
 
-  test("test_advertised_async_tool", () => {
+  test("test_advertised_async_tool", async () => {
     const service = new MockLLMService({ systemInstruction: "BASE" });
     service.registerFunction("weather", handler, { cancelOnInterruption: false });
-    internals(service)._syncRegisteredToolHandlers(new LLMContext({ tools: NOT_GIVEN }).tools);
+    await syncTools(service, new LLMContext({ tools: NOT_GIVEN }));
     expect(composedOf(service)).toContain("ASYNC TOOLS:");
   });
 
-  test("test_absent_without_async_tools", () => {
+  test("test_absent_without_async_tools", async () => {
     const service = new MockLLMService({ systemInstruction: "BASE" });
     service.registerFunction("weather", handler);
-    internals(service)._syncRegisteredToolHandlers(NOT_GIVEN);
+    await syncTools(service);
     expect(composedOf(service)).not.toContain("ASYNC TOOLS:");
     expect(composedOf(service)).toEqual("BASE");
   });
 
-  test("test_absent_for_a_cancel_tool_alone", () => {
+  test("test_absent_for_a_cancel_tool_alone", async () => {
     // A cancel tool registers as synchronous, so it never brings the async
     // guidance in on its own.
     const service = new MockLLMService({ systemInstruction: "BASE" });
@@ -1384,24 +1543,39 @@ describe("TestAsyncToolInstructions", () => {
       cancelOnInterruption: false,
       cancellableByLlm: true,
     });
-    internals(service)._syncRegisteredToolHandlers(NOT_GIVEN);
+    await syncTools(service);
     service.unregisterFunction("write_report");
-    internals(service)._syncRegisteredToolHandlers(NOT_GIVEN);
+    await syncTools(service);
     expect(composedOf(service)).not.toContain("ASYNC TOOLS:");
   });
 });
+
+/**
+ * Get the current weather.
+ *
+ * @param location The city and state, e.g. "San Francisco, CA".
+ */
+const get_current_weather = Object.assign(
+  async function get_current_weather(params: FunctionCallParams, location: string) {
+    void location;
+    await params.resultCallback({ conditions: "sunny" });
+  },
+  {
+    description: "Get the current weather.",
+    parameters: {
+      location: { type: "string", description: 'The city and state, e.g. "San Francisco, CA".' },
+    },
+  },
+);
 
 describe("TestProcessFrameToolWiring", () => {
   // processFrame syncs handlers from the context frame's advertised tools.
 
   test("test_context_frame_syncs_registered_direct_functions", async () => {
     const service = new MockLLMService();
-    const syncMock = mock((_tools: unknown) => {});
-    internals(service)._syncRegisteredToolHandlers = syncMock;
-    const ctx = new LLMContext({ tools: NOT_GIVEN });
+    const ctx = new LLMContext({ tools: [get_current_weather] });
     await service.processFrame(new LLMContextFrame({ context: ctx }), FrameDirection.DOWNSTREAM);
-    expect(syncMock).toHaveBeenCalledTimes(1);
-    expect(syncMock).toHaveBeenCalledWith(ctx.tools);
+    expect(service.hasFunction("get_current_weather")).toBe(true);
   });
 
   test("test_base_service_does_not_handle_set_tools_frame", async () => {
@@ -1409,13 +1583,9 @@ describe("TestProcessFrameToolWiring", () => {
     // LLMSetToolsFrame is a pure aggregator concern here; only realtime
     // services that run continuously handle it for handler sync.
     const service = new MockLLMService();
-    const syncMock = mock((_tools: unknown) => {});
-    internals(service)._syncRegisteredToolHandlers = syncMock;
-    await service.processFrame(
-      new LLMSetToolsFrame({ tools: NOT_GIVEN }),
-      FrameDirection.DOWNSTREAM,
-    );
-    expect(syncMock).not.toHaveBeenCalled();
+    const tools = new LLMContext({ tools: [get_current_weather] }).tools;
+    await service.processFrame(new LLMSetToolsFrame({ tools }), FrameDirection.DOWNSTREAM);
+    expect(service.hasFunction("get_current_weather")).toBe(false);
   });
 });
 
@@ -1442,14 +1612,20 @@ describe("TestTurnCompletionSettingsDeprecation", () => {
   });
 
   test("test_strategy_settings_update_is_silent", async () => {
-    // The strategy's own update is how the setting is meant to arrive.
+    // The strategy's own update, which installs the extension, is how it is meant to arrive.
     const service = new MockLLMService();
     await service.processFrame(
-      new LLMUpdateSettingsFrame({ delta: new LLMSettings({ filterIncompleteUserTurns: true }) }),
+      new LLMUpdateSettingsFrame({
+        delta: new LLMSettings({ extensions: [() => new LLMTurnCompletionLLMExtension()] }),
+      }),
       FrameDirection.DOWNSTREAM,
     );
-    expect(internals(service)._filterIncompleteUserTurns).toBe(true);
+    expect(service.getExtension(LLMTurnCompletionLLMExtension)).not.toBeNull();
   });
+
+  // Deprecated upstream API: `filter_incomplete_user_turns` in a settings
+  // update (and its DeprecationWarning) is not ported.
+  test.skip("test_the_flag_in_a_settings_update_warns_and_installs_the_extension", () => {});
 });
 
 describe("TestToolHandlerErrorClassification", () => {
@@ -1457,7 +1633,6 @@ describe("TestToolHandlerErrorClassification", () => {
 
   async function runFailingTool(exception: Error): Promise<[MockLLMService, ErrorFrame[]]> {
     const service = new MockLLMService();
-    internals(service)._callEventHandler = asyncMock();
     internals(service).broadcastFrame = asyncMock();
 
     service.registerFunction("call_some_api", async () => {
@@ -1469,16 +1644,10 @@ describe("TestToolHandlerErrorClassification", () => {
     internals(service).pushErrorFrame = async (error: ErrorFrame) => {
       errors.push(error);
     };
-
-    const runInline = async (runnerItems: FunctionCallRunnerItem[]) => {
-      for (const runnerItem of runnerItems) {
-        await internals(service)._runFunctionCall(runnerItem);
-      }
-    };
-    internals(service)._runParallelFunctionCalls = runInline;
-    internals(service)._runSequentialFunctionCalls = runInline;
+    await setUp(service);
 
     await service.runFunctionCalls([call("call_some_api", "call_1")]);
+    await finishFunctionCalls(service);
 
     return [service, errors];
   }

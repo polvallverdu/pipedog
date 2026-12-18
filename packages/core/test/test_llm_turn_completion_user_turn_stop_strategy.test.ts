@@ -48,7 +48,8 @@ import {
   LLMTurnCompletionUserTurnStopStrategy,
   SpeechTimeoutUserTurnStopStrategy,
 } from "../src/turns/user_stop/index.ts";
-import { UserTurnCompletionConfig } from "../src/turns/user_turn_completion_mixin.ts";
+import { LLMTurnCompletionLLMExtension } from "../src/turns/user_stop/llm_turn_completion/llm_extension.ts";
+import { UserTurnCompletionConfig } from "../src/turns/user_turn_completion.ts";
 import {
   EagerUserTurnStrategies,
   FilterIncompleteUserTurnStrategies,
@@ -119,8 +120,12 @@ describe("TestLLMTurnCompletionUserTurnStopStrategy", () => {
     expect(pushed.length).toEqual(1);
     const update = pushed[0] as LLMUpdateSettingsFrame;
     const delta = update.delta as LLMSettings;
-    expect(delta.filterIncompleteUserTurns).toBe(true);
-    expect(delta.userTurnCompletionConfig).toBe(strategy.config);
+    const extensions = delta.extensions as (() => LLMTurnCompletionLLMExtension)[];
+    expect(extensions.length).toEqual(1);
+    const buildExtension = extensions[0]!;
+    const extension = buildExtension();
+    expect(extension).toBeInstanceOf(LLMTurnCompletionLLMExtension);
+    expect(extension.config).toBe(strategy.config);
     expect(update.reachInactiveServices).toBe(true);
   });
 
@@ -244,6 +249,8 @@ class ScriptedMarkerLLM extends LLMService {
   protected _replies: string[];
   protected _delays: number[];
   inferences = 0;
+  // The messages each inference ran against.
+  requests: LLMContextMessage[][] = [];
 
   constructor(replies: string[], options: { delays?: number[] | null } & LLMServiceOptions = {}) {
     const { delays, ...rest } = options;
@@ -260,6 +267,7 @@ class ScriptedMarkerLLM extends LLMService {
     }
 
     this.inferences += 1;
+    this.requests.push([...frame.context.getMessages()]);
     const reply = this._replies.shift() as string;
     await sleep(this._delays.length > 0 ? (this._delays.shift() as number) : 0);
     await this.pushFrame(new LLMFullResponseStartFrame());
@@ -514,5 +522,29 @@ describe("TestFilteringIncompleteTurnsWithEagerEndOfTurn", () => {
     );
 
     assertAnsweredOnce(recorder, context);
+  });
+
+  test("test_a_turn_held_open_speculates_on_what_the_context_lacks", async () => {
+    // The first transcript was answered ◐ and written with its answer, so
+    // the speculation for the rest of the turn carries only the rest.
+    const [recorder, context] = await run(
+      ["◐", "◐", "● Sure, Boston it is."],
+      [...turn("Book a flight"), ...turn("to Boston")],
+    );
+
+    expect(recorder.spoken).toEqual(["Sure, Boston it is."]);
+    const pairs = (messages: LLMContextMessage[]) =>
+      (messages as { role: string; content: string }[]).map((m) => [m.role, m.content]);
+    expect(pairs(llm.requests[llm.requests.length - 1]!)).toEqual([
+      ["user", "Book a flight"],
+      ["assistant", "◐"],
+      ["user", "to Boston"],
+    ]);
+    expect(pairs(context.getMessages())).toEqual([
+      ["user", "Book a flight"],
+      ["assistant", "◐"],
+      ["user", "to Boston"],
+      ["assistant", "● Sure, Boston it is."],
+    ]);
   });
 });

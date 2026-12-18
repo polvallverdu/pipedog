@@ -46,6 +46,7 @@ import {
   RTVIClientSerializer,
   type RTVIClientSerializerOptions,
 } from "@pipedog/serializer-rtvi-client/rtvi_client";
+import { pyRepr } from "./_pyutil.ts";
 
 // A `client-message` with this `t` is the first message the harness sends on
 // every connection, carrying the connection's flags (`EvalConnectionFlags`).
@@ -108,6 +109,16 @@ function truthy(value: unknown): boolean {
   if (Array.isArray(value)) return value.length > 0;
   if (isDict(value)) return Object.keys(value).length > 0;
   return true;
+}
+
+/** Python's `repr()` of a decoded JSON value. */
+function jsonRepr(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(jsonRepr).join(", ")}]`;
+  if (isDict(value)) {
+    const items = Object.entries(value).map(([k, v]) => `${pyRepr(k)}: ${jsonRepr(v)}`);
+    return `{${items.join(", ")}}`;
+  }
+  return pyRepr(value);
 }
 
 /** Python's `dict.get(key, default)`. */
@@ -352,35 +363,39 @@ export class EvalSerializer extends FrameSerializer {
    * Serialize an outbound frame for the harness; only RTVI server messages go out.
    *
    * @param frame The frame to serialize.
-   * @returns JSON text for an RTVI server message, or `null` to drop the frame.
+   * @returns JSON text for an RTVI server message, or an empty list to drop the frame.
    */
-  override async serialize(frame: Frame): Promise<SerializedData | null> {
+  override async serialize(frame: Frame): Promise<SerializedData[]> {
     if (
       frame instanceof OutputTransportMessageFrame ||
       frame instanceof OutputTransportMessageUrgentFrame
     ) {
       const message = frame.message;
       if (isDict(message) && get(message, "label") === RTVI.MESSAGE_LABEL) {
-        return pyJsonDumps(message);
+        return [pyJsonDumps(message)];
       }
     } else if (this._captureAudio && frame instanceof OutputAudioRawFrame) {
-      return pyJsonDumps({
-        label: RTVI.MESSAGE_LABEL,
-        type: EVAL_BOT_AUDIO_TYPE,
-        data: {
-          audio: bytesToBase64(frame.audio),
-          sampleRate: frame.sampleRate,
-        },
-      });
+      return [
+        pyJsonDumps({
+          label: RTVI.MESSAGE_LABEL,
+          type: EVAL_BOT_AUDIO_TYPE,
+          data: {
+            audio: bytesToBase64(frame.audio),
+            sampleRate: frame.sampleRate,
+          },
+        }),
+      ];
     } else if (this._captureImages && frame instanceof OutputImageRawFrame) {
       const [width, height] = frame.size;
-      return pyJsonDumps({
-        label: RTVI.MESSAGE_LABEL,
-        type: EVAL_BOT_IMAGE_TYPE,
-        data: { width, height, format: frame.format },
-      });
+      return [
+        pyJsonDumps({
+          label: RTVI.MESSAGE_LABEL,
+          type: EVAL_BOT_IMAGE_TYPE,
+          data: { width, height, format: frame.format },
+        }),
+      ];
     }
-    return null;
+    return [];
   }
 
   /**
@@ -388,50 +403,50 @@ export class EvalSerializer extends FrameSerializer {
    *
    * @param data JSON text (or bytes) sent by the harness.
    * @returns An `LLMMessagesUpdateFrame` for the eval-context control message, an
-   *   `InputTransportMessageFrame` wrapping any other RTVI message, or `null` if
-   *   the payload is not a valid RTVI message.
+   *   `InputTransportMessageFrame` wrapping any other RTVI message, or an empty
+   *   list if the payload is not a valid RTVI message.
    */
-  override async deserialize(data: SerializedData): Promise<Frame | null> {
+  override async deserialize(data: SerializedData): Promise<Frame[]> {
     let message: unknown;
     try {
       message = jsonLoads(data);
     } catch (e) {
       if (!(e instanceof SyntaxError || e instanceof TypeError)) throw e;
       logger.warning(`EvalSerializer: dropping non-JSON message: ${e.message}`);
-      return null;
+      return [];
     }
 
     if (!isDict(message) || get(message, "label") !== RTVI.MESSAGE_LABEL) {
-      logger.warning(`EvalSerializer: ignoring non-RTVI message: ${pyJsonDumps(message)}`);
-      return null;
+      logger.warning(`EvalSerializer: ignoring non-RTVI message: ${jsonRepr(message)}`);
+      return [];
     }
 
     // The transport already applied the connection's flags from this message
     // when it was built.
     if (parseEvalConnect(message) !== null) {
-      return null;
+      return [];
     }
 
     const context = this._maybeContextFrame(message);
     if (context !== null) {
-      return context;
+      return [context];
     }
 
     const configure = this._maybeConfigureFrame(message);
     if (configure !== null) {
-      return configure;
+      return [configure];
     }
 
     const cancel = this._maybeCancelFrame(message);
     if (cancel !== null) {
-      return cancel;
+      return [cancel];
     }
 
     if (this._maybeStoreImage(message)) {
-      return null;
+      return [];
     }
 
-    return new InputTransportMessageFrame({ message });
+    return [new InputTransportMessageFrame({ message })];
   }
 
   /** The eval control message's `data` dict when it is a `client-message` with `t`, else null. */
@@ -503,7 +518,7 @@ export class EvalSerializer extends FrameSerializer {
       reportLevel = Object.fromEntries(
         Object.entries(levels).map(([k, v]) => {
           if (!valid.includes(v)) {
-            throw new Error(`${pyJsonDumps(v)} is not a valid RTVIFunctionCallReportLevel`);
+            throw new Error(`${jsonRepr(v)} is not a valid RTVIFunctionCallReportLevel`);
           }
           return [k, v as RTVIFunctionCallReportLevel];
         }),
@@ -521,41 +536,16 @@ export class EvalSerializer extends FrameSerializer {
   }
 }
 
-// The bot's reports about *the user it is talking to* (i.e. about the harness):
-// its raw VAD, turn-level speaking, and the transcription of what it heard. The
-// harness surfaces these as scenario events, but does not let them drive its own
-// pipeline. They are kept as raw messages (mapped to events by the sink) for two
-// reasons: a `TranscriptionFrame` in the eval pipeline already means "our STT
-// transcribed the bot's audio" (the `response`), and the VAD/speaking frames are
-// computed locally by the harness's own user aggregator from the bot's audio (a
-// different signal than the bot's VAD on the harness's audio). Routing the reports
-// as messages keeps both sides available without colliding by frame type.
-const _REPORTED_EVENT_TYPES: ReadonlySet<string> = new Set([
-  "user-started-speaking",
-  "user-stopped-speaking",
-  "vad-user-started-speaking",
-  "vad-user-stopped-speaking",
-  // The bot reporting *its* output was interrupted. Kept as a message so it
-  // doesn't become an InterruptionFrame, which the harness's own user
-  // aggregator already broadcasts when our VAD detects the bot speaking.
-  "bot-interrupted",
-  // What the bot said, read for its backchannels, and what the user said:
-  // its transcriptions and backchannels.
-  "bot-output",
-  "user-input",
-]);
-
 /**
- * The harness's serializer: RTVI client messages, plus the eval's own.
+ * The harness's serializer: RTVI client messages, plus the bot's audio.
  *
  * `eval-bot-audio` becomes an `InputAudioRawFrame` so the harness's STT
- * can transcribe what the bot actually said. The bot's reports about the
- * harness (its transcription, VAD, and speaking messages) stay raw messages
- * rather than becoming frames, so they cannot be mistaken for what the
- * harness computes from the bot's audio. So does `eval-bot-image`, which
- * has no frame on the harness's side to become. The deprecated
- * `user-transcription` is dropped: `user-input` carries the same
- * transcriptions.
+ * can transcribe what the bot actually said. Every other message from the
+ * bot stays a raw message, as `RTVIClientSerializer` keeps it, and the
+ * event stream maps the ones a scenario reads to its events. Its reports
+ * about the harness (its VAD, speaking and transcription of the harness's
+ * speech) can't be mistaken for what the harness computes from the bot's
+ * audio that way, and its reports about itself for the harness's own output.
  */
 export class EvalClientSerializer extends RTVIClientSerializer {
   // Lazily created on the first bot-audio chunk; resamples the bot's audio to
@@ -572,12 +562,14 @@ export class EvalClientSerializer extends RTVIClientSerializer {
   }
 
   /**
-   * Deserialize an RTVI server message, handling the eval-specific types.
+   * Deserialize an RTVI server message: the bot's audio as audio, any other raw.
    *
    * @param data JSON text (or bytes) sent by the bot.
-   * @returns The corresponding frame, or `null` to drop the message.
+   * @returns An `InputAudioRawFrame` for the bot's audio, the bot's message as an
+   *   `InputTransportMessageFrame` otherwise, or an empty list if it is not an
+   *   RTVI message.
    */
-  override async deserialize(data: SerializedData): Promise<Frame | null> {
+  override async deserialize(data: SerializedData): Promise<Frame[]> {
     let message: unknown;
     try {
       message = jsonLoads(data);
@@ -586,29 +578,19 @@ export class EvalClientSerializer extends RTVIClientSerializer {
       return await super.deserialize(data);
     }
 
-    if (isDict(message) && get(message, "label") === RTVI.MESSAGE_LABEL) {
-      const msgType = get(message, "type");
-      if (msgType === EVAL_BOT_AUDIO_TYPE) {
-        const payload = or(get(message, "data"), {}) as Dict;
-        let audio: Uint8Array = base64ToBytes(get(payload, "audio", "") as string);
-        let sampleRate = Math.trunc(Number(get(payload, "sampleRate", 0)));
-        if (sampleRate && sampleRate !== EVAL_STT_SAMPLE_RATE && audio.length > 0) {
-          audio = await this._resample(audio, sampleRate);
-          sampleRate = EVAL_STT_SAMPLE_RATE;
-        }
-        return new InputAudioRawFrame({ audio, sampleRate, numChannels: 1 });
+    if (
+      isDict(message) &&
+      get(message, "label") === RTVI.MESSAGE_LABEL &&
+      get(message, "type") === EVAL_BOT_AUDIO_TYPE
+    ) {
+      const payload = or(get(message, "data"), {}) as Dict;
+      let audio: Uint8Array = base64ToBytes(get(payload, "audio", "") as string);
+      let sampleRate = Math.trunc(Number(get(payload, "sampleRate", 0)));
+      if (sampleRate && sampleRate !== EVAL_STT_SAMPLE_RATE && audio.length > 0) {
+        audio = await this._resample(audio, sampleRate);
+        sampleRate = EVAL_STT_SAMPLE_RATE;
       }
-      if (msgType === "user-transcription") {
-        return null;
-      }
-      if (
-        (typeof msgType === "string" && _REPORTED_EVENT_TYPES.has(msgType)) ||
-        msgType === EVAL_BOT_IMAGE_TYPE
-      ) {
-        // Kept as the raw message so the sink maps it to a scenario event;
-        // see the class docstring for why these aren't frames.
-        return new InputTransportMessageFrame({ message });
-      }
+      return [new InputAudioRawFrame({ audio, sampleRate, numChannels: 1 })];
     }
 
     return await super.deserialize(data);

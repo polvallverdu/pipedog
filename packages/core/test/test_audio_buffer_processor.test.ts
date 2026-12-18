@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as asyncio from "@pipedog/asyncio";
 import { Event, sleep, waitFor } from "@pipedog/asyncio";
+import { createStreamResampler } from "../src/audio/utils.ts";
 import { SystemClock } from "../src/clocks/system_clock.ts";
 import {
   AudioBufferStartRecordingFrame,
@@ -18,40 +19,20 @@ import {
   InputAudioRawFrame,
   OutputAudioRawFrame,
   StartFrame,
+  UserMuteStartedFrame,
+  UserMuteStoppedFrame,
   UserStartedSpeakingFrame,
   UserStoppedSpeakingFrame,
 } from "../src/frames/frames.ts";
 import { PipelineParams } from "../src/pipeline/worker.ts";
 import {
   AudioBufferProcessor,
-  type ByteBuffer,
   type TurnAudioData,
 } from "../src/processors/audio/audio_buffer_processor.ts";
 import { FrameDirection, FrameProcessorSetup } from "../src/processors/frame_processor.ts";
 import { runTest, SleepFrame } from "../src/tests/utils.ts";
 import { TaskManager } from "../src/utils/asyncio/task_manager.ts";
 import { logger } from "../src/utils/logger.ts";
-
-class _PassthroughResampler {
-  async resample(audio: Uint8Array, _inRate: number, _outRate: number): Promise<Uint8Array> {
-    return audio;
-  }
-}
-
-/** The processor's protected state, as the upstream tests reach into it. */
-interface _Internals {
-  _userAudioBuffer: ByteBuffer;
-  _botAudioBuffer: ByteBuffer;
-  _lastUserBufferUpdateTime: number | null;
-  _lastBotBufferUpdateTime: number | null;
-  _recording: boolean;
-  _inputResampler: unknown;
-  _outputResampler: unknown;
-}
-
-function priv(processor: AudioBufferProcessor): _Internals {
-  return processor as unknown as _Internals;
-}
 
 /** `struct.pack("<h...", ...)`: 16-bit little-endian samples. */
 function pack16(...samples: number[]): Uint8Array {
@@ -75,6 +56,28 @@ function repeat(chunk: Uint8Array, times: number): Uint8Array {
   const out = new Uint8Array(chunk.length * times);
   for (let i = 0; i < times; i++) out.set(chunk, i * chunk.length);
   return out;
+}
+
+function concat(...chunks: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+/** `haystack.index(needle)` / `haystack.rindex(needle)`; throws when absent, like Python. */
+function indexOf(haystack: Uint8Array, needle: Uint8Array, fromEnd = false): number {
+  const last = haystack.length - needle.length;
+  const matches = (i: number) => needle.every((b, j) => haystack[i + j] === b);
+  if (fromEnd) {
+    for (let i = last; i >= 0; i--) if (matches(i)) return i;
+  } else {
+    for (let i = 0; i <= last; i++) if (matches(i)) return i;
+  }
+  throw new Error("subsection not found");
 }
 
 /**
@@ -118,8 +121,6 @@ async function _makeProcessor(
     bufferSize,
     autoStartRecording: autoStart,
   });
-  priv(processor)._inputResampler = new _PassthroughResampler();
-  priv(processor)._outputResampler = new _PassthroughResampler();
 
   const taskManager = new TaskManager();
   await processor.setup(
@@ -157,6 +158,13 @@ async function _captureTrackAudio(
   return [captured.user as Uint8Array, captured.bot as Uint8Array];
 }
 
+async function _sendUserAudio(processor: AudioBufferProcessor): Promise<void> {
+  await processor.processFrame(
+    new InputAudioRawFrame({ audio: pack16(1000, -1000), sampleRate: 16000, numChannels: 1 }),
+    FrameDirection.DOWNSTREAM,
+  );
+}
+
 describe("TestAudioBufferProcessor", () => {
   let processor: AudioBufferProcessor;
 
@@ -165,9 +173,7 @@ describe("TestAudioBufferProcessor", () => {
   });
 
   afterEach(async () => {
-    if (priv(processor)._recording) {
-      await processor.stopRecording();
-    }
+    await processor.stopRecording();
     await processor.cleanup();
   });
 
@@ -221,8 +227,28 @@ describe("TestAudioBufferProcessor", () => {
     expect(mergedAudio.slice(2, 4)).toEqual(bytes(0, 0));
     expect(mergedAudio.slice(4, 6)).toEqual(userAudio.slice(2, 4));
     expect(mergedAudio.slice(6, 8)).toEqual(bytes(0, 0));
-    expect(priv(processor)._userAudioBuffer.length).toEqual(0);
-    expect(priv(processor)._botAudioBuffer.length).toEqual(0);
+    expect(processor.hasAudio()).toBe(false);
+  });
+
+  test("test_stereo_user_audio_is_downmixed_before_recording", async () => {
+    // Stereo input is recorded as one mono sample per source frame.
+    const captured: { user?: Uint8Array } = {};
+    const trackEvent = new Event();
+
+    processor.addEventHandler(
+      "on_track_audio_data",
+      async (_: unknown, user: Uint8Array, _bot: Uint8Array, _sr: number, _nc: number) => {
+        captured.user = user;
+        trackEvent.set();
+      },
+    );
+
+    const stereoAudio = pack16(1000, 3000, -1000, 1000);
+    const frame = new InputAudioRawFrame({ audio: stereoAudio, sampleRate: 16000, numChannels: 2 });
+    await processor.processFrame(frame, FrameDirection.DOWNSTREAM);
+    await waitFor(() => trackEvent.wait(), 1);
+
+    expect(captured.user).toEqual(pack16(2000, 0));
   });
 
   test("test_flush_bot_audio_pads_user_track", async () => {
@@ -275,8 +301,29 @@ describe("TestAudioBufferProcessor", () => {
     expect(mergedAudio.slice(2, 4)).toEqual(botAudio.slice(0, 2));
     expect(mergedAudio.slice(4, 6)).toEqual(bytes(0, 0));
     expect(mergedAudio.slice(6, 8)).toEqual(botAudio.slice(2, 4));
-    expect(priv(processor)._userAudioBuffer.length).toEqual(0);
-    expect(priv(processor)._botAudioBuffer.length).toEqual(0);
+    expect(processor.hasAudio()).toBe(false);
+  });
+
+  test("test_stereo_bot_audio_is_downmixed_before_recording", async () => {
+    // Stereo bot audio occupies one sample per frame on the right track.
+    const recorded = new Promise<[Uint8Array, number, number]>((resolve) => {
+      processor.addEventHandler(
+        "on_audio_data",
+        async (_: unknown, audio: Uint8Array, sampleRate: number, numChannels: number) => {
+          resolve([audio, sampleRate, numChannels]);
+        },
+      );
+    });
+
+    const stereoAudio = pack16(1000, 3000, -4000, 1000);
+    const frame = new OutputAudioRawFrame({
+      audio: stereoAudio,
+      sampleRate: 16000,
+      numChannels: 2,
+    });
+    await processor.processFrame(frame, FrameDirection.DOWNSTREAM);
+
+    expect(await waitFor(recorded, 1)).toEqual([pack16(0, 2000, 0, -1500), 16000, 2]);
   });
 });
 
@@ -404,8 +451,13 @@ describe("TestSilenceInjectionGuards", () => {
   });
 });
 
+// Shared helpers for the silence gap tests, which run on a mocked clock.
+
 // 16-bit mono at 16 kHz → 2 bytes per sample
 const _BYTES_PER_SECOND = 16000 * 2;
+
+const USER_AUDIO = bytes(0x01, 0x02, 0x03, 0x04);
+const BOT_AUDIO = bytes(0xaa, 0xbb, 0xcc, 0xdd);
 
 /** Expected silence bytes for a given elapsed time and incoming frame size. */
 function _silenceForGap(elapsed: number, frameBytes: number): number {
@@ -420,7 +472,7 @@ function _silenceForGap(elapsed: number, frameBytes: number): number {
 
 async function _sendUserFrame(
   processor: AudioBufferProcessor,
-  audio: Uint8Array = bytes(1, 2, 3, 4),
+  audio: Uint8Array = USER_AUDIO,
 ): Promise<void> {
   await processor.processFrame(
     new InputAudioRawFrame({ audio, sampleRate: 16000, numChannels: 1 }),
@@ -430,7 +482,7 @@ async function _sendUserFrame(
 
 async function _sendBotFrame(
   processor: AudioBufferProcessor,
-  audio: Uint8Array = bytes(1, 2, 3, 4),
+  audio: Uint8Array = BOT_AUDIO,
 ): Promise<void> {
   await processor.processFrame(
     new OutputAudioRawFrame({ audio, sampleRate: 16000, numChannels: 1 }),
@@ -438,193 +490,192 @@ async function _sendBotFrame(
   );
 }
 
+async function _sendAt<A extends unknown[]>(
+  setNow: (value: number) => void,
+  at: number,
+  send: (...args: A) => Promise<void>,
+  ...args: A
+): Promise<void> {
+  setNow(at);
+  await send(...args);
+}
+
 /**
- * Tests for _fillBufferSilenceGap (user buffer path).
+ * Tests for the silence gap fill on the user track.
  *
  * When the microphone is muted, no InputAudioRawFrame arrives. Without gap
  * detection the next utterance is appended directly after the previous one,
  * making two utterances spoken seconds apart sound concatenated.
  *
  * These tests verify that silence proportional to the wall-clock gap is
- * inserted into the user buffer so the recorded timeline stays accurate.
+ * inserted into the user track so the recorded timeline stays accurate.
  */
 describe("TestMuteGapSilenceInsertion", () => {
   test("test_no_silence_when_no_prior_timestamp", async () => {
+    // The first user frame of a recording must not trigger silence insertion.
     const p = await _makeProcessor();
-    priv(p)._lastUserBufferUpdateTime = null;
 
-    const audio = bytes(1, 2, 3, 4);
-    await _sendUserFrame(p, audio);
+    await _sendUserFrame(p);
 
-    expect(priv(p)._userAudioBuffer.length).toEqual(4);
-    expect(priv(p)._userAudioBuffer.bytes()).toEqual(audio);
+    const [userTrack] = await _captureTrackAudio(p);
+    expect(userTrack).toEqual(USER_AUDIO);
     await p.cleanup();
   });
 
   test("test_no_silence_for_gap_below_threshold", async () => {
+    // A 100 ms gap (below the 200 ms threshold) must not insert any silence.
     const p = await _makeProcessor();
-    const audio = bytes(1, 2, 3, 4);
+    const audio = USER_AUDIO;
+    let userTrack = new Uint8Array();
 
     await withMockedMonotonic(async (setNow) => {
-      priv(p)._lastUserBufferUpdateTime = 0.0;
-      setNow(0.1); // 100 ms later
-      await _sendUserFrame(p, audio);
+      await _sendAt(setNow, 0.0, _sendUserFrame, p);
+      await _sendAt(setNow, 0.1, _sendUserFrame, p); // 100 ms later
+      [userTrack] = await _captureTrackAudio(p);
     });
 
-    expect(priv(p)._userAudioBuffer.length).toEqual(4);
-    expect(priv(p)._userAudioBuffer.bytes()).toEqual(audio);
+    expect(userTrack).toEqual(concat(audio, audio));
     await p.cleanup();
   });
 
   test("test_silence_proportional_to_mute_gap", async () => {
+    // A 1-second mute gap must insert ~1 second of silence before the new audio.
     const p = await _makeProcessor();
-    const audio = bytes(1, 2, 3, 4);
+    const audio = USER_AUDIO;
+    let userTrack = new Uint8Array();
 
     await withMockedMonotonic(async (setNow) => {
-      priv(p)._lastUserBufferUpdateTime = 0.0;
-      setNow(1.0); // 1-second gap
-      await _sendUserFrame(p, audio);
+      await _sendAt(setNow, 0.0, _sendUserFrame, p);
+      await _sendAt(setNow, 1.0, _sendUserFrame, p); // 1-second gap
+      [userTrack] = await _captureTrackAudio(p);
     });
 
     const expectedSilence = _silenceForGap(1.0, audio.length);
-    const buffer = priv(p)._userAudioBuffer.bytes();
 
-    expect(buffer.length).toEqual(expectedSilence + audio.length);
-    // Silence prefix.
-    expect(buffer.slice(0, expectedSilence)).toEqual(zeros(expectedSilence));
-    // Audio at the end.
-    expect(buffer.slice(-audio.length)).toEqual(audio);
+    expect(userTrack).toEqual(concat(audio, zeros(expectedSilence), audio));
     await p.cleanup();
   });
 
   test("test_two_utterances_separated_by_mute_have_silence_gap", async () => {
+    // Two utterances with a muted-mic gap between them must not be concatenated.
+    //
     // This is the original bug report: without the fix the second utterance
     // is appended directly after the first with no silence, making them sound
     // like one continuous utterance.
     const p = await _makeProcessor();
     const utterance = bytes(0x11, 0x22, 0x33, 0x44);
+    let userTrack = new Uint8Array();
 
     await withMockedMonotonic(async (setNow) => {
-      // Utterance 1 is already in the buffer at t=0.
-      setNow(0.0);
-      priv(p)._lastUserBufferUpdateTime = 0.0;
-      priv(p)._userAudioBuffer.extend(utterance);
-
+      // Utterance 1 at t=0.
+      await _sendAt(setNow, 0.0, _sendUserFrame, p, utterance);
       // One second later the user unmutes and speaks utterance 2.
-      setNow(1.0);
-      await _sendUserFrame(p, utterance);
+      await _sendAt(setNow, 1.0, _sendUserFrame, p, utterance);
+      [userTrack] = await _captureTrackAudio(p);
     });
 
-    const buffer = priv(p)._userAudioBuffer.bytes();
     // Must be longer than both utterances back-to-back (the bug).
-    expect(buffer.length).toBeGreaterThan(utterance.length * 2);
+    expect(userTrack.length).toBeGreaterThan(utterance.length * 2);
     // Utterance 1 at the start.
-    expect(buffer.slice(0, utterance.length)).toEqual(utterance);
+    expect(userTrack.slice(0, utterance.length)).toEqual(utterance);
     // Utterance 2 at the end.
-    expect(buffer.slice(-utterance.length)).toEqual(utterance);
+    expect(userTrack.slice(-utterance.length)).toEqual(utterance);
     // Everything in between must be silence.
-    const silenceRegion = buffer.slice(utterance.length, -utterance.length);
+    const silenceRegion = userTrack.slice(utterance.length, -utterance.length);
     expect(silenceRegion.every((b) => b === 0)).toBe(true);
     await p.cleanup();
   });
 
   test("test_bot_audio_during_mute_advances_timestamp_preventing_double_counting", async () => {
+    // Bot audio that syncs the user track must advance the user track's timestamp.
+    //
+    // Timeline (all times mocked):
+    //   t=0.0  user speaks
+    //   t=1.0  bot speaks; the user track is synced to the bot's position
+    //   t=2.0  user unmutes and speaks
+    //
     // The gap fill must measure from t=1.0 (last sync by bot audio), not from
     // t=0.0 (last real user audio). Without this guard the silence would be
     // doubled (~2 s instead of ~1 s).
     const p = await _makeProcessor();
-    const audio = bytes(1, 2, 3, 4);
+    const audio = USER_AUDIO;
+    let userTrack = new Uint8Array();
+    let botTrack = new Uint8Array();
 
     await withMockedMonotonic(async (setNow) => {
-      // Pin timestamp at t=0 (simulates prior user audio with no frames sent).
-      priv(p)._lastUserBufferUpdateTime = 0.0;
-
-      // Bot speaks at t=1 → must advance _lastUserBufferUpdateTime to 1.0.
-      setNow(1.0);
-      await _sendBotFrame(p, audio);
-
-      // User unmutes at t=2.
-      setNow(2.0);
-      await _sendUserFrame(p, audio);
+      await _sendAt(setNow, 0.0, _sendUserFrame, p);
+      await _sendAt(setNow, 1.0, _sendBotFrame, p);
+      await _sendAt(setNow, 2.0, _sendUserFrame, p);
+      [userTrack, botTrack] = await _captureTrackAudio(p);
     });
+
+    // The user track was synced to where the bot audio starts, and the gap
+    // fill is what lies between there and the new user audio at the end.
+    const gapFill = userTrack.length - audio.length - indexOf(botTrack, BOT_AUDIO);
 
     const expectedSilence1s = _silenceForGap(2.0 - 1.0, audio.length);
     const expectedSilence2s = _silenceForGap(2.0 - 0.0, audio.length);
 
-    const actualSilence = priv(p)._userAudioBuffer.length - audio.length;
     // Gap should be ~1 s worth of silence, not ~2 s.
-    expect(Math.abs(actualSilence - expectedSilence1s)).toBeLessThanOrEqual(4);
-    expect(Math.abs(actualSilence - expectedSilence2s)).toBeGreaterThan(4);
+    expect(Math.abs(gapFill - expectedSilence1s)).toBeLessThanOrEqual(4);
+    expect(Math.abs(gapFill - expectedSilence2s)).toBeGreaterThan(4);
     await p.cleanup();
   });
 
   test("test_bot_buffer_synced_to_user_position_after_gap_fill", async () => {
-    // The sync targets the user buffer length *after* the silence is inserted
-    // but *before* the new user audio is appended, so both buffers share the
-    // same temporal reference point.
+    // After gap silence is inserted in the user track, the bot track is synced.
+    //
+    // The sync targets the user track length *after* the silence is inserted
+    // but *before* the new user audio is appended, so both tracks share the
+    // same temporal reference point: bot audio arriving right then lines up
+    // with the new user audio.
     const p = await _makeProcessor();
-    const audio = bytes(1, 2, 3, 4);
+    let userTrack = new Uint8Array();
+    let botTrack = new Uint8Array();
 
     await withMockedMonotonic(async (setNow) => {
-      priv(p)._lastUserBufferUpdateTime = 0.0;
-      setNow(1.0);
-      await _sendUserFrame(p, audio);
+      await _sendAt(setNow, 0.0, _sendUserFrame, p);
+      await _sendAt(setNow, 1.0, _sendUserFrame, p);
+      await _sendAt(setNow, 1.0, _sendBotFrame, p);
+      [userTrack, botTrack] = await _captureTrackAudio(p);
     });
 
-    const expectedSilence = _silenceForGap(1.0, audio.length);
+    const expectedSilence = _silenceForGap(1.0, USER_AUDIO.length);
+    const newAudioPosition = USER_AUDIO.length + expectedSilence;
 
-    // Bot buffer should equal the silence that was inserted (user position
-    // after silence, before the new audio frame was appended).
-    expect(priv(p)._botAudioBuffer.length).toEqual(expectedSilence);
-    expect(priv(p)._botAudioBuffer.bytes()).toEqual(zeros(expectedSilence));
-    await p.cleanup();
-  });
-
-  test("test_reset_recording_clears_timestamp", async () => {
-    const p = await _makeProcessor();
-    priv(p)._lastUserBufferUpdateTime = 999.0;
-
-    await withMockedMonotonic(async (setNow) => {
-      setNow(1000.0);
-      await p.stopRecording();
-    });
-
-    expect(priv(p)._lastUserBufferUpdateTime).toBeNull();
+    expect(indexOf(userTrack, USER_AUDIO, true)).toEqual(newAudioPosition);
+    expect(indexOf(botTrack, BOT_AUDIO)).toEqual(newAudioPosition);
     await p.cleanup();
   });
 
   test("test_buffer_flush_resets_timestamp_to_flush_time", async () => {
+    // After a buffer flush, the gap is measured from the flush time.
+    //
     // This ensures that when the next user frame arrives after a flush the
     // gap is measured from the flush point, not from a stale earlier
     // timestamp.
-    const audio = bytes(1, 2, 3, 4, 5, 6, 7, 8); // 8 bytes == bufferSize
-    const p = await _makeProcessor({ bufferSize: audio.length });
+    const audio = USER_AUDIO;
+    // Large enough that only the 5 s gap reaches it.
+    const p = await _makeProcessor({ bufferSize: 100_000 });
+    let userTrack = new Uint8Array();
 
     await withMockedMonotonic(async (setNow) => {
-      setNow(5.0);
-      priv(p)._lastUserBufferUpdateTime = 0.0;
-
-      const flushed = new Event();
-
-      p.addEventHandler("on_audio_data", async (..._args: unknown[]) => {
-        flushed.set();
-      });
-      await _sendUserFrame(p, audio);
-      // _resetPrimaryAudioBuffers is called synchronously inside
-      // processFrame once bufferSize is hit, so no wait is needed — but we
-      // yield to let any background tasks settle.
-      await sleep(0);
+      await _sendAt(setNow, 0.0, _sendUserFrame, p);
+      // The 5 s gap fills the buffer, which is flushed at t=5.
+      await _sendAt(setNow, 5.0, _sendUserFrame, p);
+      await _sendAt(setNow, 6.0, _sendUserFrame, p);
+      [userTrack] = await _captureTrackAudio(p);
     });
 
-    // Timestamp should be set to the mocked flush time, not null.
-    expect(priv(p)._lastUserBufferUpdateTime).not.toBeNull();
-    expect(priv(p)._lastUserBufferUpdateTime).toEqual(5.0);
+    const expectedSilence = _silenceForGap(1.0, audio.length);
+
+    expect(userTrack).toEqual(concat(zeros(expectedSilence), audio));
     await p.cleanup();
   });
 });
 
 /**
- * Tests for _fillBufferSilenceGap (bot buffer path).
+ * Tests for the silence gap fill on the bot track.
  *
  * Mirror of TestMuteGapSilenceInsertion for the bot-audio path. When the bot
  * is briefly idle between utterances (e.g. progressive hold messages spoken
@@ -632,109 +683,113 @@ describe("TestMuteGapSilenceInsertion", () => {
  * gap detection on the bot side the next utterance is appended directly after
  * the previous one, making two utterances spoken seconds apart sound
  * concatenated in the recording.
+ *
+ * These tests verify that silence proportional to the wall-clock gap is
+ * inserted into the bot track so the recorded timeline stays accurate.
  */
 describe("TestBotSilenceGapInsertion", () => {
   test("test_no_silence_when_no_prior_timestamp", async () => {
+    // The first bot frame of a recording must not trigger silence insertion.
     const p = await _makeProcessor();
-    priv(p)._lastBotBufferUpdateTime = null;
 
-    const audio = bytes(1, 2, 3, 4);
-    await _sendBotFrame(p, audio);
+    await _sendBotFrame(p);
 
-    expect(priv(p)._botAudioBuffer.length).toEqual(4);
-    expect(priv(p)._botAudioBuffer.bytes()).toEqual(audio);
+    const [, botTrack] = await _captureTrackAudio(p);
+    expect(botTrack).toEqual(BOT_AUDIO);
     await p.cleanup();
   });
 
   test("test_no_silence_for_gap_below_threshold", async () => {
+    // A 100 ms gap (below the 200 ms threshold) must not insert any silence.
     const p = await _makeProcessor();
-    const audio = bytes(1, 2, 3, 4);
+    const audio = BOT_AUDIO;
+    let botTrack = new Uint8Array();
 
     await withMockedMonotonic(async (setNow) => {
-      priv(p)._lastBotBufferUpdateTime = 0.0;
-      setNow(0.1); // 100 ms later
-      await _sendBotFrame(p, audio);
+      await _sendAt(setNow, 0.0, _sendBotFrame, p);
+      await _sendAt(setNow, 0.1, _sendBotFrame, p); // 100 ms later
+      [, botTrack] = await _captureTrackAudio(p);
     });
 
-    expect(priv(p)._botAudioBuffer.length).toEqual(4);
-    expect(priv(p)._botAudioBuffer.bytes()).toEqual(audio);
+    expect(botTrack).toEqual(concat(audio, audio));
     await p.cleanup();
   });
 
   test("test_silence_proportional_to_idle_gap", async () => {
+    // A 1-second idle gap must insert ~1 second of silence before the new audio.
     const p = await _makeProcessor();
-    const audio = bytes(1, 2, 3, 4);
+    const audio = BOT_AUDIO;
+    let botTrack = new Uint8Array();
 
     await withMockedMonotonic(async (setNow) => {
-      priv(p)._lastBotBufferUpdateTime = 0.0;
-      setNow(1.0); // 1-second gap
-      await _sendBotFrame(p, audio);
+      await _sendAt(setNow, 0.0, _sendBotFrame, p);
+      await _sendAt(setNow, 1.0, _sendBotFrame, p); // 1-second gap
+      [, botTrack] = await _captureTrackAudio(p);
     });
 
     const expectedSilence = _silenceForGap(1.0, audio.length);
-    const buffer = priv(p)._botAudioBuffer.bytes();
 
-    expect(buffer.length).toEqual(expectedSilence + audio.length);
-    // Silence prefix.
-    expect(buffer.slice(0, expectedSilence)).toEqual(zeros(expectedSilence));
-    // Audio at the end.
-    expect(buffer.slice(-audio.length)).toEqual(audio);
+    expect(botTrack).toEqual(concat(audio, zeros(expectedSilence), audio));
     await p.cleanup();
   });
 
   test("test_two_utterances_separated_by_pause_have_silence_gap", async () => {
+    // Two bot utterances spoken seconds apart must not be concatenated.
+    //
+    // This is the bug report for the progressive hold messages: without the
+    // fix the second hold line is appended directly after the first with no
+    // silence, making them sound like one continuous utterance in the
+    // recording.
     const p = await _makeProcessor();
     const utterance = bytes(0x11, 0x22, 0x33, 0x44);
+    let botTrack = new Uint8Array();
 
     await withMockedMonotonic(async (setNow) => {
-      // Utterance 1 is already in the buffer at t=0.
-      setNow(0.0);
-      priv(p)._lastBotBufferUpdateTime = 0.0;
-      priv(p)._botAudioBuffer.extend(utterance);
-
+      // Utterance 1 at t=0.
+      await _sendAt(setNow, 0.0, _sendBotFrame, p, utterance);
       // One second later the bot speaks utterance 2.
-      setNow(1.0);
-      await _sendBotFrame(p, utterance);
+      await _sendAt(setNow, 1.0, _sendBotFrame, p, utterance);
+      [, botTrack] = await _captureTrackAudio(p);
     });
 
-    const buffer = priv(p)._botAudioBuffer.bytes();
     // Must be longer than both utterances back-to-back (the bug).
-    expect(buffer.length).toBeGreaterThan(utterance.length * 2);
+    expect(botTrack.length).toBeGreaterThan(utterance.length * 2);
     // Utterance 1 at the start.
-    expect(buffer.slice(0, utterance.length)).toEqual(utterance);
+    expect(botTrack.slice(0, utterance.length)).toEqual(utterance);
     // Utterance 2 at the end.
-    expect(buffer.slice(-utterance.length)).toEqual(utterance);
+    expect(botTrack.slice(-utterance.length)).toEqual(utterance);
     // Everything in between must be silence.
-    const silenceRegion = buffer.slice(utterance.length, -utterance.length);
+    const silenceRegion = botTrack.slice(utterance.length, -utterance.length);
     expect(silenceRegion.every((b) => b === 0)).toBe(true);
     await p.cleanup();
   });
 
   test("test_user_audio_during_pause_advances_timestamp_preventing_double_counting", async () => {
+    // User audio that syncs the bot track must advance the bot track's timestamp.
+    //
+    // Timeline (all times mocked):
+    //   t=0.0  bot speaks
+    //   t=1.0  user speaks; the bot track is synced to the user's position
+    //   t=2.0  bot resumes speaking
+    //
+    // The gap fill must measure from t=1.0 (last sync by user audio), not from
+    // t=0.0 (last real bot audio). Without this guard the silence would be
+    // doubled (~2 s instead of ~1 s).
     const p = await _makeProcessor();
-    const audio = bytes(1, 2, 3, 4);
-    let botLenAfterUser = 0;
+    const audio = BOT_AUDIO;
+    let userTrack = new Uint8Array();
+    let botTrack = new Uint8Array();
 
     await withMockedMonotonic(async (setNow) => {
-      // Pin bot timestamp at t=0 (simulates prior bot audio with no frames sent).
-      priv(p)._lastBotBufferUpdateTime = 0.0;
-
-      // User speaks at t=1 → must advance _lastBotBufferUpdateTime to 1.0.
-      setNow(1.0);
-      await _sendUserFrame(p, audio);
-
-      // Snapshot the bot buffer size right after the user frame; everything
-      // added after this is from the bot frame (gap fill + new audio).
-      botLenAfterUser = priv(p)._botAudioBuffer.length;
-
-      // Bot resumes at t=2.
-      setNow(2.0);
-      await _sendBotFrame(p, audio);
+      await _sendAt(setNow, 0.0, _sendBotFrame, p);
+      await _sendAt(setNow, 1.0, _sendUserFrame, p);
+      await _sendAt(setNow, 2.0, _sendBotFrame, p);
+      [userTrack, botTrack] = await _captureTrackAudio(p);
     });
 
-    // New bytes added by the bot frame = gap fill + audio frame.
-    const botFrameContribution = priv(p)._botAudioBuffer.length - botLenAfterUser;
-    const gapFillBytes = botFrameContribution - audio.length;
+    // The bot track was synced to where the user audio starts, and the gap
+    // fill is what lies between there and the new bot audio at the end.
+    const gapFill = botTrack.length - audio.length - indexOf(userTrack, USER_AUDIO);
 
     const expectedSilence1s = _silenceForGap(2.0 - 1.0, audio.length);
     const expectedSilence2s = _silenceForGap(2.0 - 0.0, audio.length);
@@ -742,64 +797,137 @@ describe("TestBotSilenceGapInsertion", () => {
     // Gap fill should reflect a 1 s gap (since user frame advanced the bot
     // timestamp), not a 2 s gap (which would happen without the advance,
     // double-counting the silence the user-sync already added).
-    expect(Math.abs(gapFillBytes - expectedSilence1s)).toBeLessThanOrEqual(4);
-    expect(Math.abs(gapFillBytes - expectedSilence2s)).toBeGreaterThan(4);
+    expect(Math.abs(gapFill - expectedSilence1s)).toBeLessThanOrEqual(4);
+    expect(Math.abs(gapFill - expectedSilence2s)).toBeGreaterThan(4);
     await p.cleanup();
   });
 
   test("test_user_buffer_synced_to_bot_position_after_gap_fill", async () => {
+    // After gap silence is inserted in the bot track, the user track is synced.
+    //
+    // The sync targets the bot track length *after* the silence is inserted
+    // but *before* the new bot audio is appended, so both tracks share the
+    // same temporal reference point: user audio arriving right then lines up
+    // with the new bot audio.
     const p = await _makeProcessor();
-    const audio = bytes(1, 2, 3, 4);
+    let userTrack = new Uint8Array();
+    let botTrack = new Uint8Array();
 
     await withMockedMonotonic(async (setNow) => {
-      priv(p)._lastBotBufferUpdateTime = 0.0;
-      setNow(1.0);
-      await _sendBotFrame(p, audio);
+      await _sendAt(setNow, 0.0, _sendBotFrame, p);
+      await _sendAt(setNow, 1.0, _sendBotFrame, p);
+      await _sendAt(setNow, 1.0, _sendUserFrame, p);
+      [userTrack, botTrack] = await _captureTrackAudio(p);
     });
 
-    const expectedSilence = _silenceForGap(1.0, audio.length);
+    const expectedSilence = _silenceForGap(1.0, BOT_AUDIO.length);
+    const newAudioPosition = BOT_AUDIO.length + expectedSilence;
 
-    // User buffer should equal the silence that was inserted (bot position
-    // after silence, before the new audio frame was appended).
-    expect(priv(p)._userAudioBuffer.length).toEqual(expectedSilence);
-    expect(priv(p)._userAudioBuffer.bytes()).toEqual(zeros(expectedSilence));
-    await p.cleanup();
-  });
-
-  test("test_reset_recording_clears_bot_timestamp", async () => {
-    const p = await _makeProcessor();
-    priv(p)._lastBotBufferUpdateTime = 999.0;
-
-    await withMockedMonotonic(async (setNow) => {
-      setNow(1000.0);
-      await p.stopRecording();
-    });
-
-    expect(priv(p)._lastBotBufferUpdateTime).toBeNull();
+    expect(indexOf(botTrack, BOT_AUDIO, true)).toEqual(newAudioPosition);
+    expect(indexOf(userTrack, USER_AUDIO)).toEqual(newAudioPosition);
     await p.cleanup();
   });
 
   test("test_buffer_flush_resets_bot_timestamp_to_flush_time", async () => {
-    const audio = bytes(1, 2, 3, 4, 5, 6, 7, 8); // 8 bytes == bufferSize
-    const p = await _makeProcessor({ bufferSize: audio.length });
+    // After a buffer flush, the bot gap is measured from the flush time.
+    const audio = BOT_AUDIO;
+    // Large enough that only the 5 s gap reaches it.
+    const p = await _makeProcessor({ bufferSize: 100_000 });
+    let botTrack = new Uint8Array();
 
     await withMockedMonotonic(async (setNow) => {
-      setNow(5.0);
-      priv(p)._lastBotBufferUpdateTime = 0.0;
-
-      const flushed = new Event();
-
-      p.addEventHandler("on_audio_data", async (..._args: unknown[]) => {
-        flushed.set();
-      });
-      await _sendBotFrame(p, audio);
-      await sleep(0);
+      await _sendAt(setNow, 0.0, _sendBotFrame, p);
+      // The 5 s gap fills the buffer, which is flushed at t=5.
+      await _sendAt(setNow, 5.0, _sendBotFrame, p);
+      await _sendAt(setNow, 6.0, _sendBotFrame, p);
+      [, botTrack] = await _captureTrackAudio(p);
     });
 
-    // Timestamp should be set to the mocked flush time, not null.
-    expect(priv(p)._lastBotBufferUpdateTime).not.toBeNull();
-    expect(priv(p)._lastBotBufferUpdateTime).toEqual(5.0);
+    const expectedSilence = _silenceForGap(1.0, audio.length);
+
+    expect(botTrack).toEqual(concat(zeros(expectedSilence), audio));
     await p.cleanup();
+  });
+});
+
+/** `struct.pack("<480h", *([sample] * 480))`: 20 ms at 24 kHz. */
+function _chunk24k(sample: number): Uint8Array {
+  return pack16(...new Array<number>(480).fill(sample));
+}
+
+/**
+ * Audio resumed after a pause doesn't start with audio from before it.
+ *
+ * The 24 kHz audio is resampled to the processor's 16 kHz, and the
+ * resampler's filter holds the last few milliseconds it was given.
+ */
+describe("TestResamplingAcrossPauses", () => {
+  let processor: AudioBufferProcessor;
+
+  beforeEach(async () => {
+    processor = await _makeProcessor();
+  });
+
+  afterEach(async () => {
+    await processor.cleanup();
+  });
+
+  async function _send(frame: Frame): Promise<void> {
+    await processor.processFrame(frame, FrameDirection.DOWNSTREAM);
+  }
+
+  async function _sendUserAudio24k(sample: number, ms: number): Promise<void> {
+    for (let i = 0; i < Math.floor(ms / 20); i++) {
+      const audio = _chunk24k(sample);
+      await _send(new InputAudioRawFrame({ audio, sampleRate: 24000, numChannels: 1 }));
+    }
+  }
+
+  async function _sendBotReply(sample: number, ms: number): Promise<void> {
+    await _send(new BotStartedSpeakingFrame());
+    for (let i = 0; i < Math.floor(ms / 20); i++) {
+      const audio = _chunk24k(sample);
+      await _send(new OutputAudioRawFrame({ audio, sampleRate: 24000, numChannels: 1 }));
+    }
+    await _send(new BotStoppedSpeakingFrame());
+  }
+
+  test("test_stereo_bot_audio_is_downmixed_before_resampling", async () => {
+    const stereoSamples: number[] = [];
+    for (let i = 0; i < 480; i++) stereoSamples.push(1000, 3000);
+    const stereoAudio = pack16(...stereoSamples);
+    await _send(new OutputAudioRawFrame({ audio: stereoAudio, sampleRate: 24000, numChannels: 2 }));
+    const [, bot] = await _captureTrackAudio(processor);
+
+    // The 480 stereo frames average to 480 mono samples at 24 kHz.
+    const monoAudio = _chunk24k(2000);
+    const expected = await createStreamResampler().resample(monoAudio, 24000, 16000);
+    expect(bot.length).toEqual(640);
+    expect(bot).toEqual(expected);
+  });
+
+  test("test_bot_reply_doesnt_start_with_the_end_of_the_previous_one", async () => {
+    await _sendBotReply(1000, 100);
+    await _sendUserAudio24k(0, 200);
+    await _sendBotReply(0, 100);
+
+    const [, bot] = await _captureTrackAudio(processor);
+
+    // 100 ms at 16 kHz, 16-bit.
+    expect(bot.slice(3200)).toEqual(zeros(bot.length - 3200));
+  });
+
+  test("test_unmuted_user_audio_doesnt_start_with_audio_from_before_the_mute", async () => {
+    await _sendUserAudio24k(1000, 100);
+    await _send(new UserMuteStartedFrame());
+    await _sendBotReply(0, 200);
+    await _send(new UserMuteStoppedFrame());
+    await _sendUserAudio24k(0, 100);
+
+    const [user] = await _captureTrackAudio(processor);
+
+    // 100 ms at 16 kHz, 16-bit.
+    expect(user.slice(3200)).toEqual(zeros(user.length - 3200));
   });
 });
 
@@ -814,10 +942,8 @@ describe("TestBotSilenceGapInsertion", () => {
 describe("TestRecordingControlFrames", () => {
   test("test_start_recording_frame_enables_recording", async () => {
     const p = await _makeProcessor({ start: false });
-    expect(priv(p)._recording).toBe(false);
 
     await p.processFrame(new AudioBufferStartRecordingFrame(), FrameDirection.DOWNSTREAM);
-    expect(priv(p)._recording).toBe(true);
 
     const audio = pack16(1000, -1000);
     await p.processFrame(
@@ -865,8 +991,9 @@ describe("TestRecordingControlFrames", () => {
 
     await waitFor(() => event.wait(), 1);
     expect(captured.user).toEqual(audio);
-    expect(priv(p)._recording).toBe(false);
     expect(p.hasAudio()).toBe(false);
+    await _sendUserAudio(p);
+    expect(p.hasAudio(), "audio after the stop is not recorded").toBe(false);
     await p.cleanup();
   });
 
@@ -890,7 +1017,6 @@ describe("TestRecordingControlFrames", () => {
 describe("TestAutoStartRecording", () => {
   test("test_auto_start_begins_recording_on_start_frame", async () => {
     const p = await _makeProcessor({ start: false, autoStart: true });
-    expect(priv(p)._recording).toBe(true);
 
     const audio = pack16(1000, -1000);
     await p.processFrame(
@@ -905,7 +1031,8 @@ describe("TestAutoStartRecording", () => {
 
   test("test_auto_start_disabled_by_default", async () => {
     const p = await _makeProcessor({ start: false });
-    expect(priv(p)._recording).toBe(false);
+    await _sendUserAudio(p);
+    expect(p.hasAudio()).toBe(false);
     await p.cleanup();
   });
 
@@ -996,7 +1123,8 @@ describe("TestRecordingLifecycleEvents", () => {
     await waitFor(() => audioFired.wait(), 1);
     await waitFor(() => stoppedFired.wait(), 1);
     // By the time stop signals, recording is off and buffers are cleared.
-    expect(priv(p)._recording).toBe(false);
+    expect(p.hasAudio()).toBe(false);
+    await _sendUserAudio(p);
     expect(p.hasAudio()).toBe(false);
     await p.cleanup();
   });

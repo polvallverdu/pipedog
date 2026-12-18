@@ -35,31 +35,13 @@ import {
   TextType,
   TTSTextFrame,
 } from "../src/frames/frames.ts";
-import {
-  type _AggregatedFrameSlot,
-  type _BufferedWord,
-  _ParallelSentenceAggregator,
-  type _StreamingContext,
-  AggregatedFrameSequencer,
-} from "../src/utils/context/aggregated_frame_sequencer.ts";
+import { AggregatedFrameSequencer } from "../src/utils/context/aggregated_frame_sequencer.ts";
 import { concatenateAggregatedText, TextPartForConcatenation } from "../src/utils/string.ts";
 import { mergePunctTokens } from "../src/utils/text/word_timestamp_utils.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/** Access to the sequencer's protected state, as the Python tests do. */
-interface SequencerInternals {
-  _slots: _AggregatedFrameSlot[];
-  _contextAppendToContext: Map<string, boolean>;
-  _streamingContexts: Map<string, _StreamingContext>;
-  _bufferedWords: _BufferedWord[];
-}
-
-function internals(seq: AggregatedFrameSequencer): SequencerInternals {
-  return seq as unknown as SequencerInternals;
-}
 
 function _seq(streaming = false): AggregatedFrameSequencer {
   return new AggregatedFrameSequencer({ name: "test", streaming });
@@ -71,6 +53,20 @@ function _spokenFrame(text: string, rawText: string | null = null): AggregatedTe
 
 function _skippedFrame(text: string): AggregatedTextFrame {
   return new AggregatedTextFrame({ text, textType: "code" });
+}
+
+/** Whether a skipped frame registered now waits behind an unspoken slot. */
+async function _skippedWaits(seq: AggregatedFrameSequencer): Promise<boolean> {
+  return (await seq.registerSkipped(_skippedFrame("probe"), "probe", null)).length === 0;
+}
+
+/** The sentence frames a streaming sequencer announced among `frames`. */
+function _promoted(frames: Frame[]): AggregatedTextFrame[] {
+  return frames.filter((f): f is AggregatedTextFrame => f.constructor === AggregatedTextFrame);
+}
+
+function _words(frames: Frame[]): string[] {
+  return frames.filter((f): f is TTSTextFrame => f instanceof TTSTextFrame).map((f) => f.text);
 }
 
 function ttsFrames(frames: Frame[]): TTSTextFrame[] {
@@ -234,8 +230,7 @@ describe("TestFlush", () => {
       buildTracker: false,
     });
     seq.completeSpokenSlot();
-    // Queue should be empty after sweeping the complete spoken slot
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _skippedWaits(seq)).toBe(false);
   });
 });
 
@@ -368,7 +363,7 @@ describe("TestProcessWordBasic", () => {
     expect(words.map((f) => f.text)).toEqual(["hello"]);
     expect(words[0]!.contextId).toBe("ctx1");
     // The completed slot flushed out; nothing is left pending.
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _skippedWaits(seq)).toBe(false);
   });
 });
 
@@ -547,6 +542,29 @@ describe("TestForceComplete", () => {
     expect(tts[0]!.segmentId).toBe(segment.id);
   });
 
+  test("test_remaining_text_keeps_its_space_when_words_carry_spacing", async () => {
+    const seq = _seq();
+    const sentence = "สวัสดีค่ะ คุณต้องการอะไรคะ";
+    await seq.registerSpoken(_spokenFrame(sentence), "ctx1", sentence, true, {
+      includesInterFrameSpaces: true,
+    });
+    const frames = seq.processWord("สวัสดีค่ะ", 10, "ctx1", true);
+    frames.push(...seq.forceComplete("ctx1", 50)); // the rest never arrives
+
+    const words = ttsFrames(frames);
+    expect(words.map((f) => f.text)).toEqual(["สวัสดีค่ะ", " คุณต้องการอะไรคะ"]);
+    const context = concatenateAggregatedText(
+      words.map(
+        (f) =>
+          new TextPartForConcatenation({
+            text: f.rawText || f.text,
+            includesInterPartSpaces: f.includesInterFrameSpaces,
+          }),
+      ),
+    );
+    expect(context).toBe(sentence);
+  });
+
   test("test_emits_full_text_when_no_words_arrived", async () => {
     const seq = _seq();
     await seq.registerSpoken(_spokenFrame("hello world"), "ctx1", "hello world", true);
@@ -555,6 +573,27 @@ describe("TestForceComplete", () => {
     const tts = ttsFrames(result);
     expect(tts.length).toBe(1);
     expect(tts[0]!.text).toBe("hello world");
+  });
+
+  test("test_drops_remaining_text_without_audio", async () => {
+    const seq = _seq();
+    await seq.registerSpoken(_spokenFrame("hello world"), "ctx1", "hello world", true);
+
+    const result = seq.forceComplete("ctx1", 0, { emitRemaining: false });
+    expect(result).toEqual([]);
+    // The slot is complete, so a word arriving afterwards emits nothing.
+    expect(seq.processWord("hello", 10, "ctx1")).toEqual([]);
+  });
+
+  test("test_flushes_skipped_frames_without_audio", async () => {
+    const seq = _seq();
+    await seq.registerSpoken(_spokenFrame("hello"), "ctx1", "hello", true);
+    const skipped = _skippedFrame("code");
+    await seq.registerSkipped(skipped, "ctx2", null);
+
+    const result = seq.forceComplete("ctx1", 20, { emitRemaining: false });
+    expect(result).toEqual([skipped]);
+    expect(skipped.appendToContext).toBe(true);
   });
 
   test("test_already_complete_slot_emits_nothing", async () => {
@@ -847,14 +886,8 @@ describe("TestClear", () => {
     await seq.registerSpoken(_spokenFrame("hello"), "ctx1", "hello", true);
     await seq.registerSkipped(_skippedFrame("code"), "ctx2", null);
     seq.clear();
-    expect(internals(seq)._slots).toEqual([]);
-  });
-
-  test("test_clears_context_map", async () => {
-    const seq = _seq();
-    await seq.registerSpoken(_spokenFrame("hello"), "ctx1", "hello", true);
-    seq.clear();
-    expect(internals(seq)._contextAppendToContext).toEqual(new Map());
+    // Neither the spoken text nor the skipped frame is left to emit.
+    expect(seq.forceComplete("ctx1", 0)).toEqual([]);
   });
 
   test("test_after_clear_skipped_emits_immediately", async () => {
@@ -1191,8 +1224,7 @@ describe("TestAggregatedTextProgressFrame", () => {
       expect(progress[0]!.remainingText).toBe(expRem);
     }
 
-    // The "va" (last alnum) word must NOT complete the slot; only "?" does.
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _skippedWaits(seq)).toBe(false);
   });
 
   test("test_french_same_sentence_twice_word_by_word", async () => {
@@ -1228,8 +1260,8 @@ describe("TestAggregatedTextProgressFrame", () => {
       expect(progress[0]!.remainingText).toBe(expRem);
     }
 
-    // ctx1 is complete and swept; ctx2 is now the active slot.
-    expect(internals(seq)._slots.length).toBe(1);
+    // ctx1 is complete; ctx2 still holds back a skipped frame.
+    expect(await _skippedWaits(seq)).toBe(true);
 
     // Second sentence: consumes ctx2 and empties the queue.
     for (const [word, expAcc, expRem] of steps) {
@@ -1244,7 +1276,7 @@ describe("TestAggregatedTextProgressFrame", () => {
       expect(progress[0]!.remainingText).toBe(expRem);
     }
 
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _skippedWaits(seq)).toBe(false);
   });
 
   test("test_card_scenario_word_by_word", async () => {
@@ -1498,7 +1530,7 @@ describe("TestVoiceFormattingTransforms", () => {
     for (const word of _BILL_WORDS) {
       seq.processWord(word, 10, "ctx1");
     }
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _skippedWaits(seq)).toBe(false);
   });
 
   // --- forceComplete during transform ---
@@ -1554,8 +1586,8 @@ describe("TestRegisterSpokenStreaming", () => {
     const seq = _seq(true);
     const frame = new AggregatedTextFrame({ text: "One moment, please.", textType: "status" });
     await seq.registerSpoken(frame, "ctx1", "One moment, please.", false);
-    await seq.finalize("ctx1");
-    expect(internals(seq)._slots[0]!.frame.textType).toBe("status");
+    const sentences = _promoted(await seq.finalize("ctx1"));
+    expect(sentences.map((f) => f.textType)).toEqual(["status"]);
   });
 
   test("test_sentence_spoken_in_one_piece_carries_its_segment_id", async () => {
@@ -1572,36 +1604,36 @@ describe("TestRegisterSpokenStreaming", () => {
 
   test("test_streamed_tokens_promote_as_a_sentence", async () => {
     const seq = _seq(true);
+    const frames: Frame[] = [];
     for (const token of ["Hi", " there", "!"]) {
       const frame = new AggregatedTextFrame({ text: token, textType: TextType.TOKEN });
-      await seq.registerSpoken(frame, "ctx1", token, true);
+      frames.push(...(await seq.registerSpoken(frame, "ctx1", token, true)));
     }
-    await seq.finalize("ctx1");
-    expect(internals(seq)._slots[0]!.frame.textType).toBe(TextType.SENTENCE);
+    frames.push(...(await seq.finalize("ctx1")));
+    expect(_promoted(frames).map((f) => f.textType)).toEqual([TextType.SENTENCE]);
   });
 
   test("test_non_terminal_tokens_do_not_promote", async () => {
     const seq = _seq(true);
-    await _stream(seq, "ctx1", "Hi", " there");
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _stream(seq, "ctx1", "Hi", " there")).toEqual([]);
+    expect(await _skippedWaits(seq)).toBe(false);
   });
 
   test("test_terminal_token_alone_does_not_promote", async () => {
     // Needs the next sentence's lookahead token before the boundary confirms.
     const seq = _seq(true);
-    await _stream(seq, "ctx1", "Hi", " there", "!");
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _stream(seq, "ctx1", "Hi", " there", "!")).toEqual([]);
+    expect(await _skippedWaits(seq)).toBe(false);
   });
 
   test("test_next_sentence_token_promotes_clean_first_sentence", async () => {
     const seq = _seq(true);
     // The lookahead token " How" confirms "Hi there!" but is NOT folded in.
-    await _stream(seq, "ctx1", "Hi", " there", "!", " How");
-    expect(internals(seq)._slots.length).toBe(1);
-    const slot = internals(seq)._slots[0]!;
-    expect(slot.tracker).not.toBeNull();
-    expect(slot.frame.textType).toBe(TextType.SENTENCE);
-    expect(slot.frame.text).toBe("Hi there!");
+    const sentences = _promoted(await _stream(seq, "ctx1", "Hi", " there", "!", " How"));
+    expect(sentences.map((f) => f.text)).toEqual(["Hi there!"]);
+    expect(sentences[0]!.textType).toBe(TextType.SENTENCE);
+    // The sentence waits for its words.
+    expect(await _skippedWaits(seq)).toBe(true);
   });
 
   test("test_promoted_slot_processes_words_normally", async () => {
@@ -1622,7 +1654,6 @@ describe("TestRegisterSpokenStreaming", () => {
     // word timestamps must still be joined with spaces in the context.
     const seq = _seq(true);
     await _stream(seq, "ctx1", "Hi", " there", "!", " How");
-    expect(internals(seq)._slots[0]!.includesInterFrameSpaces).toBe(false);
     const r1 = seq.processWord("Hi", 10, "ctx1");
     const r2 = seq.processWord("there!", 20, "ctx1");
     const parts = ttsFrames([...r1, ...r2]).map(
@@ -1638,26 +1669,26 @@ describe("TestRegisterSpokenStreaming", () => {
   test("test_multi_sentence_promotes_each_cleanly", async () => {
     const seq = _seq(true);
     // Two sentences streamed; the first promotes when the second starts.
-    await _stream(seq, "ctx1", "Hi", " there", "!", " How", " are", " you", "?");
-    expect(internals(seq)._slots.map((s) => s.frame.text)).toEqual(["Hi there!"]);
+    let frames = await _stream(seq, "ctx1", "Hi", " there", "!", " How", " are", " you", "?");
+    expect(_promoted(frames).map((f) => f.text)).toEqual(["Hi there!"]);
     // The trailing sentence promotes on finalize.
-    await seq.finalize("ctx1");
-    expect(internals(seq)._slots.map((s) => s.frame.text)).toEqual(["Hi there!", " How are you?"]);
+    frames = await seq.finalize("ctx1");
+    expect(_promoted(frames).map((f) => f.text)).toEqual([" How are you?"]);
   });
 
   test("test_transformed_tts_text_preserved_through_promotion", async () => {
     const seq = _seq(true);
     // tts differs from user-facing (a simulated transform): "$5" -> "five dollars".
+    const frames: Frame[] = [];
     for (const [tts, txt] of [
       ["five dollars", "$5"],
       [".", "."],
       [" Ok", " Ok"],
     ] as const) {
-      await seq.registerSpoken(_spokenFrame(txt), "ctx1", tts, true);
+      frames.push(...(await seq.registerSpoken(_spokenFrame(txt), "ctx1", tts, true)));
     }
-    expect(internals(seq)._slots.length).toBe(1);
-    const slot = internals(seq)._slots[0]!;
-    expect(slot.frame.text).toBe("$5."); // user-facing unaffected
+    // User-facing text is unaffected.
+    expect(_promoted(frames).map((f) => f.text)).toEqual(["$5."]);
     const result = seq.processWord("five", 10, "ctx1");
     const words = ttsFrames(result);
     expect(words[0]!.text).toBe("five");
@@ -1669,15 +1700,16 @@ describe("TestRegisterSpokenStreaming", () => {
     // slot completes immediately (no tracker to progress it), so it's swept from
     // _slots as soon as it promotes.
     const seq = _seq(true);
-    await seq.registerSpoken(_spokenFrame("Hi"), "ctx1", "Hi", true, { buildTracker: false });
-    expect(internals(seq)._slots).toEqual([]); // nothing promoted yet
-    const result: Frame[] = [];
+    const result = await seq.registerSpoken(_spokenFrame("Hi"), "ctx1", "Hi", true, {
+      buildTracker: false,
+    });
+    expect(result).toEqual([]); // nothing promoted yet
     for (const t of [" there", "!", " How"]) {
       result.push(
         ...(await seq.registerSpoken(_spokenFrame(t), "ctx1", t, true, { buildTracker: false })),
       );
     }
-    expect(internals(seq)._slots).toEqual([]); // promoted and immediately completed
+    expect(await _skippedWaits(seq)).toBe(false); // promoted and immediately completed
     const aggFrames = result.filter(
       (f): f is AggregatedTextFrame => f.constructor === AggregatedTextFrame,
     );
@@ -1715,7 +1747,8 @@ describe("TestRegisterSpokenBufferedWords", () => {
     await _stream(seq, "ctx1", "Hi", " there"); // nothing promoted yet
     const result = seq.processWord("Hi", 10, "ctx1");
     expect(result).toEqual([]);
-    expect(internals(seq)._bufferedWords.length).toBe(1);
+    // The word is replayed once its sentence promotes.
+    expect(_words(await seq.finalize("ctx1"))).toEqual(["Hi"]);
   });
 
   test("test_buffered_word_replayed_once_boundary_confirmed", async () => {
@@ -1732,14 +1765,12 @@ describe("TestRegisterSpokenBufferedWords", () => {
   test("test_word_still_unmatched_after_one_promotion_is_rebuffered", async () => {
     const seq = _seq(true);
     await _stream(seq, "ctx1", "Hi", " there", "!", " How"); // promotes "Hi there!"
-    expect(internals(seq)._slots.length).toBe(1);
     // A word for the second (not-yet-promoted) sentence is buffered.
     expect(seq.processWord("How", 5, "ctx1")).toEqual([]);
-    expect(internals(seq)._bufferedWords.length).toBe(1);
     // First sentence completes via its own words.
     seq.processWord("Hi", 10, "ctx1");
     seq.processWord("there!", 20, "ctx1");
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _skippedWaits(seq)).toBe(false);
     // Second sentence promotes; the buffered "How" now matches.
     const result = await seq.finalize("ctx1");
     const words = ttsFrames(result);
@@ -1752,7 +1783,6 @@ describe("TestRegisterSpokenBufferedWords", () => {
     const seq = _seq(false);
     await seq.registerSpoken(_spokenFrame("hello world"), "ctx1", "hello world", true);
     expect(seq.processWord("zzz", 5, "ctx1")).toEqual([]);
-    expect(internals(seq)._bufferedWords).toEqual([]);
   });
 });
 
@@ -1767,13 +1797,13 @@ describe("TestRegisterSkippedForcesFinalize", () => {
     const skipped = _skippedFrame("code");
     // A turn's skipped frame shares the turn context ID, so registerSkipped
     // finalizes this same context's pending sentence first.
-    await seq.registerSkipped(skipped, "ctx1", null);
-    const slots = internals(seq)._slots;
-    expect(slots.length).toBe(2);
-    expect(slots[0]!.spoken).toBe(true);
-    expect(slots[0]!.frame.text).toBe("Hi there");
-    expect(slots[1]!.spoken).toBe(false);
-    expect(slots[1]!.frame).toBe(skipped);
+    let result = await seq.registerSkipped(skipped, "ctx1", null);
+    expect(_promoted(result).map((f) => f.text)).toEqual(["Hi there"]);
+    // The sentence comes first: ending the context emits its text, then the
+    // skipped frame.
+    result = seq.forceComplete("ctx1", 0);
+    expect(_words(result)).toEqual(["Hi there"]);
+    expect(result[result.length - 1]).toBe(skipped);
   });
 
   test("test_register_skipped_with_nothing_pending_behaves_as_today", async () => {
@@ -1805,8 +1835,7 @@ describe("TestRegisterSkippedForcesFinalize", () => {
 describe("TestFinalizeEndOfTurn", () => {
   test("test_finalize_promotes_pending_sentence_with_no_terminal_punctuation", async () => {
     const seq = _seq(true);
-    await _stream(seq, "ctx1", "Hi", " there");
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _stream(seq, "ctx1", "Hi", " there")).toEqual([]);
     const result = await seq.finalize("ctx1");
     // The promoted sentence frame is emitted (the "new" announcement).
     expect(result.length).toBe(1);
@@ -1814,14 +1843,14 @@ describe("TestFinalizeEndOfTurn", () => {
     const promoted = result[0] as AggregatedTextFrame;
     expect(promoted.text).toBe("Hi there");
     expect(promoted.willBeSpoken).toBe(true);
-    expect(internals(seq)._slots.length).toBe(1);
-    expect(internals(seq)._slots[0]!.frame.text).toBe("Hi there");
+    // The sentence waits for its words.
+    expect(await _skippedWaits(seq)).toBe(true);
   });
 
   test("test_finalize_with_nothing_pending_is_a_noop", async () => {
     const seq = _seq(true);
     expect(await seq.finalize("ctx1")).toEqual([]);
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _skippedWaits(seq)).toBe(false);
   });
 
   test("test_finalize_on_non_streaming_is_a_noop", async () => {
@@ -1834,7 +1863,7 @@ describe("TestFinalizeEndOfTurn", () => {
     await _stream(seq, "ctx1", "   ");
     const result = await seq.finalize("ctx1");
     expect(result).toEqual([]);
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _skippedWaits(seq)).toBe(false);
   });
 
   test("test_finalize_then_processing_words_drains_the_slot", async () => {
@@ -1843,7 +1872,7 @@ describe("TestFinalizeEndOfTurn", () => {
     await seq.finalize("ctx1");
     seq.processWord("Hi", 10, "ctx1");
     seq.processWord("there", 20, "ctx1");
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _skippedWaits(seq)).toBe(false);
   });
 
   test("test_finalize_keeps_context_live_for_later_words", async () => {
@@ -1862,10 +1891,10 @@ describe("TestFinalizeEndOfTurn", () => {
     const seq = _seq(true);
     await _stream(seq, "ctx1", "Hello");
     await _stream(seq, "ctx2", "World");
-    await seq.finalize("ctx1");
-    expect(internals(seq)._slots.map((s) => s.frame.text)).toEqual(["Hello"]);
-    await seq.finalize("ctx2");
-    expect(internals(seq)._slots.map((s) => s.frame.text)).toEqual(["Hello", "World"]);
+    let frames = await seq.finalize("ctx1");
+    expect(_promoted(frames).map((f) => f.text)).toEqual(["Hello"]);
+    frames = await seq.finalize("ctx2");
+    expect(_promoted(frames).map((f) => f.text)).toEqual(["World"]);
   });
 });
 
@@ -1882,8 +1911,7 @@ describe("TestFinalizeRescuesMidSentencePrefix", () => {
   test("test_word_after_finalize_emits_progress_for_heard_prefix", async () => {
     const seq = _seq(true);
     // A sentence is mid-stream: two tokens, no terminal boundary yet.
-    await _stream(seq, "ctx1", "Hi", " there");
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _stream(seq, "ctx1", "Hi", " there")).toEqual([]);
     // The context is closed early — finalize force-promotes the prefix.
     await seq.finalize("ctx1");
     // A word-timestamp for the flushed prefix now lands on the promoted slot
@@ -1900,12 +1928,10 @@ describe("TestFinalizeRescuesMidSentencePrefix", () => {
     // word for the still-pending sentence is buffered and no progress frame
     // is emitted for the heard prefix.
     const seq = _seq(true);
-    await _stream(seq, "ctx1", "Hi", " there");
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _stream(seq, "ctx1", "Hi", " there")).toEqual([]);
     const result = seq.processWord("Hi", 10, "ctx1");
     expect(result).toEqual([]);
     expect(result.some((f) => f instanceof AggregatedTextProgressFrame)).toBe(false);
-    expect(internals(seq)._bufferedWords.length).toBe(1);
   });
 });
 
@@ -1947,9 +1973,8 @@ describe("TestConcurrentContexts", () => {
     const words = ttsFrames(result);
     expect(words.map((f) => f.text)).toEqual(["world"]);
     expect(words[0]!.contextId).toBe("ctx2");
-    // ctx1's slot is untouched (still the first, still incomplete).
-    expect(internals(seq)._slots[0]!.contextId).toBe("ctx1");
-    expect(internals(seq)._slots[0]!.complete).toBe(false);
+    // ctx1's slot is untouched: its whole text is still left to emit.
+    expect(_words(seq.forceComplete("ctx1", 0))).toEqual(["hello"]);
   });
 
   test("test_force_complete_scoped_to_context_id_streaming", async () => {
@@ -1964,7 +1989,7 @@ describe("TestConcurrentContexts", () => {
     const texts = new Set(ttsFrames(result).map((f) => f.text));
     expect(texts).toEqual(new Set(["Hello"]));
     // ctx2's slot survives.
-    expect(internals(seq)._slots.map((s) => s.frame.text)).toEqual(["World"]);
+    expect(_words(seq.forceComplete("ctx2", 0))).toEqual(["World"]);
   });
 
   test("test_stale_gate_recognizes_non_latest_pending_context", async () => {
@@ -1973,10 +1998,11 @@ describe("TestConcurrentContexts", () => {
     await _stream(seq, "ctx1", "Comment", " ça"); // pending, not promoted
     await _stream(seq, "ctx2", "Bom", " jour"); // a more recent pending context
     // The word for ctx1 (registered first) must be buffered, not dropped.
-    const result = seq.processWord("Comment", 10, "ctx1");
+    let result = seq.processWord("Comment", 10, "ctx1");
     expect(result).toEqual([]);
-    expect(internals(seq)._bufferedWords.length).toBe(1);
-    expect(internals(seq)._bufferedWords[0]!.contextId).toBe("ctx1");
+    result = await seq.finalize("ctx1");
+    const words = ttsFrames(result);
+    expect(words.map((f) => [f.text, f.contextId])).toEqual([["Comment", "ctx1"]]);
   });
 });
 
@@ -1991,25 +2017,25 @@ describe("TestClearResetsStreamingState", () => {
     seq.clear();
     // No streaming contexts remain: finalize now yields nothing.
     expect(await seq.finalize("ctx1")).toEqual([]);
-    expect(internals(seq)._streamingContexts).toEqual(new Map());
   });
 
   test("test_clear_empties_buffered_words", async () => {
     const seq = _seq(true);
     await _stream(seq, "ctx1", "Hi", " there");
     seq.processWord("Hi", 10, "ctx1"); // buffered
-    expect(internals(seq)._bufferedWords.length).toBe(1);
     seq.clear();
-    expect(internals(seq)._bufferedWords).toEqual([]);
+    // The same sentence again promotes without replaying the old word.
+    await _stream(seq, "ctx1", "Hi", " there");
+    const result = await seq.finalize("ctx1");
+    expect(result.map((f) => (f as AggregatedTextFrame).text)).toEqual(["Hi there"]);
   });
 
   test("test_sequencer_behaves_fresh_after_clear", async () => {
     const seq = _seq(true);
     await _stream(seq, "ctx1", "Hi");
     seq.clear();
-    await _stream(seq, "ctx1", "Bye", "!", " Ok");
-    expect(internals(seq)._slots.length).toBe(1);
-    expect(internals(seq)._slots[0]!.frame.text).toBe("Bye!");
+    const frames = await _stream(seq, "ctx1", "Bye", "!", " Ok");
+    expect(_promoted(frames).map((f) => f.text)).toEqual(["Bye!"]);
   });
 
   test("test_clear_wipes_all_concurrent_contexts", async () => {
@@ -2023,217 +2049,158 @@ describe("TestClearResetsStreamingState", () => {
     await _stream(seq, "ctx2", "World");
     await seq.finalize("ctx1"); // promoted slot; ctx1 stays live for later words
     seq.processWord("World", 1, "ctx2"); // buffered: ctx2 still pending
-    expect(internals(seq)._bufferedWords.length).toBe(1);
 
     seq.clear();
 
-    expect(internals(seq)._slots).toEqual([]);
-    expect(internals(seq)._streamingContexts).toEqual(new Map());
-    expect(internals(seq)._contextAppendToContext).toEqual(new Map());
-    expect(internals(seq)._bufferedWords).toEqual([]);
+    expect(seq.forceComplete("ctx1", 2)).toEqual([]);
     // Delayed words from both wiped contexts are stale and dropped.
     expect(seq.processWord("Hello", 2, "ctx1")).toEqual([]);
     expect(seq.processWord("World", 2, "ctx2")).toEqual([]);
     expect(await seq.finalize("ctx2")).toEqual([]);
+    // A new sentence for ctx2 does not replay the word buffered before.
+    await _stream(seq, "ctx2", "World");
+    expect((await seq.finalize("ctx2")).map((f) => (f as AggregatedTextFrame).text)).toEqual([
+      "World",
+    ]);
   });
 });
 
 // ---------------------------------------------------------------------------
-// _ParallelSentenceAggregator — the sequencer's internal token→sentence grouper
+// Streamed sentence grouping: how tokens are cut into sentences
 //
-// Emits a sentence only once the NEXT sentence's first token supplies the
-// lookahead (no over-grouping), and keeps the three channels token-aligned.
+// A sentence is promoted only once the NEXT sentence's first token supplies the
+// lookahead, and its text, LLM text and TTS text cover the same span.
 // ---------------------------------------------------------------------------
 
-/**
- * Feed same-text tokens through the aggregator, collecting emitted sentences.
- *
- * Each token is used for all three channels. Returns the list of
- * [tts, llm, user] tuples emitted across the whole run.
- */
-async function _aggFeed(
-  agg: _ParallelSentenceAggregator,
-  ...tokens: string[]
-): Promise<[string, string, string][]> {
-  const out: [string, string, string][] = [];
-  for (const t of tokens) {
-    for await (const s of agg.aggregate(t, t, t)) {
-      out.push([s.ttsText, s.llmText, s.userFacingText]);
+/** One text for every channel, or a [tts, llm, user] triple. */
+type _Part = string | [string, string, string];
+
+describe("TestStreamedSentenceGrouping", () => {
+  /** Stream parts and return the sentences they promote. */
+  async function _feed(
+    seq: AggregatedFrameSequencer,
+    ...parts: _Part[]
+  ): Promise<AggregatedTextFrame[]> {
+    const frames: Frame[] = [];
+    for (const part of parts) {
+      const [tts, llm, user] = typeof part === "string" ? [part, part, part] : part;
+      const frame = new AggregatedTextFrame({ text: user, textType: TextType.TOKEN, rawText: llm });
+      frames.push(...(await seq.registerSpoken(frame, "ctx1", tts, true)));
     }
+    return _promoted(frames);
   }
-  return out;
-}
 
-/** Feed (tts, llm, user) triples through the aggregator, collecting emitted sentences. */
-async function _aggFeedTriples(
-  agg: _ParallelSentenceAggregator,
-  triples: [string, string, string][],
-): Promise<[string, string, string][]> {
-  const out: [string, string, string][] = [];
-  for (const [tts, llm, user] of triples) {
-    for await (const s of agg.aggregate(tts, llm, user)) {
-      out.push([s.ttsText, s.llmText, s.userFacingText]);
-    }
+  /** The sentences finalizing ctx1 promotes. */
+  async function _finalized(seq: AggregatedFrameSequencer): Promise<string[]> {
+    return _promoted(await seq.finalize("ctx1")).map((f) => f.text);
   }
-  return out;
-}
 
-describe("TestParallelSentenceAggregator", () => {
-  test("test_no_boundary_yields_nothing", async () => {
-    const agg = new _ParallelSentenceAggregator();
-    expect(await _aggFeed(agg, "Hi", " there")).toEqual([]);
-  });
-
-  test("test_terminal_token_alone_does_not_emit", async () => {
-    // A sentence-ending token needs lookahead (the next sentence's first
-    // token) before it is confirmed, so "!" alone emits nothing.
-    const agg = new _ParallelSentenceAggregator();
-    expect(await _aggFeed(agg, "Hi", " there", "!")).toEqual([]);
-  });
-
-  test("test_next_sentence_token_confirms_first_sentence_only", async () => {
-    // The lookahead token (" How") confirms "Hi there!" — but must NOT be
-    // folded into it (that was the over-grouping bug that broke progress).
-    const agg = new _ParallelSentenceAggregator();
-    const out = await _aggFeed(agg, "Hi", " there", "!", " How");
-    expect(out.map((e) => e[0])).toEqual(["Hi there!"]);
-  });
-
-  test("test_multi_sentence_stream_yields_each_cleanly", async () => {
-    const agg = new _ParallelSentenceAggregator();
-    const emitted = await _aggFeed(agg, "Hi", " there", "!", " How", " are", " you", "?");
-    // Only the first sentence is confirmed mid-stream; the second waits.
-    expect(emitted.map((e) => e[0])).toEqual(["Hi there!"]);
-    // The trailing sentence comes out on flush.
-    const f = await agg.flush();
-    expect(f).not.toBeNull();
-    expect(f!.ttsText).toBe(" How are you?");
-  });
-
-  test("test_flush_emits_trailing_partial_sentence", async () => {
-    const agg = new _ParallelSentenceAggregator();
-    await _aggFeed(agg, "Just", " a", " fragment");
-    const f = await agg.flush();
-    expect(f).not.toBeNull();
-    expect(f!.userFacingText).toBe("Just a fragment");
-  });
-
-  test("test_flush_returns_none_when_empty", async () => {
-    expect(await new _ParallelSentenceAggregator().flush()).toBeNull();
-  });
-
-  test("test_flush_returns_none_for_whitespace_only", async () => {
-    const agg = new _ParallelSentenceAggregator();
-    await _aggFeed(agg, "   ");
-    expect(await agg.flush()).toBeNull();
-  });
-
-  test("test_handle_interruption_resets", async () => {
-    const agg = new _ParallelSentenceAggregator();
-    await _aggFeed(agg, "Hi", " there");
-    await agg.handleInterruption();
-    expect(await agg.flush()).toBeNull();
-    // Behaves fresh afterwards.
-    const out = await _aggFeed(agg, "Bye", "!", " Next");
-    expect(out.map((e) => e[0])).toEqual(["Bye!"]);
+  test("test_numbered_list_marker_stays_with_item", async () => {
+    const seq = _seq(true);
+    const sentences = await _feed(
+      seq,
+      "1",
+      ".",
+      " Take",
+      " a",
+      " walk",
+      ".",
+      "\n",
+      "2",
+      ".",
+      " Read",
+    );
+    expect(sentences.map((f) => f.text)).toEqual(["1. Take a walk."]);
+    expect(await _finalized(seq)).toEqual(["\n2. Read"]);
   });
 
   test("test_channels_stay_token_aligned_under_transform", async () => {
-    // ttsText differs from user-facing/llm (a simulated transform), but
-    // because emission is token-aligned (whole tokens only), the three
-    // channels correspond to the same sentence span.
-    const agg = new _ParallelSentenceAggregator();
-    // (tts, llm, user) per token: "$5" is spoken as "five dollars".
-    const out = await _aggFeedTriples(agg, [
-      ["five dollars", "$5", "$5"],
-      [".", ".", "."],
-      [" Thanks", " Thanks", " Thanks"],
+    // The TTS text differs from the user-facing and LLM text (a simulated
+    // transform), but whole tokens are grouped, so every channel covers the
+    // same sentence.
+    const seq = _seq(true);
+    const sentences = await _feed(seq, ["five dollars", "$5", "$5"], ".", [
+      " Thanks",
+      " Thanks",
+      " Thanks",
     ]);
-    expect(out).toEqual([["five dollars.", "$5.", "$5."]]);
+    expect(sentences.map((f) => [f.text, f.rawText])).toEqual([["$5.", "$5."]]);
+    const spoken = seq.forceComplete("ctx1", 0);
+    expect(_words(spoken)).toEqual(["five dollars."]);
   });
 
   test("test_coarse_chunk_straddling_boundary_splits_inside_token", async () => {
     // A coarse chunk carries the tail of one sentence and the head of the
     // next ("Hey" then " there! I'm ..."). The boundary must be sliced
-    // inside the chunk so "Hey there!" is emitted whole — not split into a
+    // inside the chunk so "Hey there!" is promoted whole, not split into a
     // bare "Hey" with " there!" wrongly carried into the next sentence.
-    const agg = new _ParallelSentenceAggregator();
-    const out = await _aggFeed(agg, "Hey", " there! I'm your friendly assistant, here to");
-    expect(out.map((e) => e[0])).toEqual(["Hey there!"]);
-    // The remainder (post-boundary head of the chunk) stays buffered.
-    const f = await agg.flush();
-    expect(f).not.toBeNull();
-    expect(f!.ttsText).toBe(" I'm your friendly assistant, here to");
+    const seq = _seq(true);
+    const sentences = await _feed(seq, "Hey", " there! I'm your friendly assistant, here to");
+    expect(sentences.map((f) => f.text)).toEqual(["Hey there!"]);
+    expect(await _finalized(seq)).toEqual([" I'm your friendly assistant, here to"]);
   });
 
   test("test_single_chunk_with_two_boundaries_splits_both", async () => {
     // One chunk containing two full sentence endings plus the lookahead of a
     // third confirms both completed sentences at once, sliced cleanly.
-    const agg = new _ParallelSentenceAggregator();
-    const out = await _aggFeed(agg, "One. Two. Three");
-    expect(out.map((e) => e[0])).toEqual(["One.", " Two."]);
-    const f = await agg.flush();
-    expect(f).not.toBeNull();
-    expect(f!.ttsText).toBe(" Three");
+    const seq = _seq(true);
+    const sentences = await _feed(seq, "One. Two. Three");
+    expect(sentences.map((f) => f.text)).toEqual(["One.", " Two."]);
+    expect(await _finalized(seq)).toEqual([" Three"]);
   });
 
   test("test_straddling_split_keeps_all_three_channels_equal", async () => {
-    // On the identical-channel path the sliced sentence is reported the same
-    // in every channel, so downstream user/llm/tts stay in agreement.
-    const agg = new _ParallelSentenceAggregator();
-    const out = await _aggFeedTriples(agg, [
-      ["Hi", "Hi", "Hi"],
-      [" there! Next", " there! Next", " there! Next"],
-    ]);
-    expect(out.length).toBe(1);
-    expect(out[0]).toEqual(["Hi there!", "Hi there!", "Hi there!"]);
+    // With identical channels, a sentence sliced inside a token is the same
+    // in every channel, so user, LLM and TTS text stay in agreement.
+    const seq = _seq(true);
+    const sentences = await _feed(seq, "Hi", " there! Next");
+    expect(sentences.map((f) => [f.text, f.rawText])).toEqual([["Hi there!", "Hi there!"]]);
+    expect(_words(seq.forceComplete("ctx1", 0))).toEqual(["Hi there!"]);
   });
 
   test("test_divergent_channel_straddle_falls_back_to_token_boundary", async () => {
     // When a transform has diverged the channels, a straddling chunk cannot be
-    // split at a shared offset, so emission falls back to the token boundary:
-    // the text accumulated before the chunk is emitted whole.
-    const agg = new _ParallelSentenceAggregator();
-    const out = await _aggFeedTriples(agg, [
-      ["five dollars", "$5", "$5"],
-      [" spent! More", " spent! More", " spent! More"],
-    ]);
-    expect(out).toEqual([["five dollars", "$5", "$5"]]);
+    // split at a shared offset, so the cut falls back to the token boundary:
+    // the text accumulated before the chunk is promoted whole.
+    const seq = _seq(true);
+    const sentences = await _feed(seq, ["five dollars", "$5", "$5"], " spent! More");
+    expect(sentences.map((f) => [f.text, f.rawText])).toEqual([["$5", "$5"]]);
+    expect(_words(seq.forceComplete("ctx1", 0))).toEqual(["five dollars"]);
   });
 
   test("test_divergent_cut_does_not_poison_later_sentences", async () => {
-    // After a divergent-channel token-boundary cut whose triggering token
-    // straddled a boundary, the inner aggregator has consumed past that boundary
-    // while the whole token stays buffered here. Alignment must NOT be falsely
-    // restored: a later identical-channel chunk must still be grouped correctly
-    // instead of being sliced against a stale buffer (which used to emit a
-    // spurious partial-sentence anchor and drop a real sentence).
-    const agg = new _ParallelSentenceAggregator();
-    // "$5" is spoken as "five dollars" (length-changing transform diverges the
+    // After a token-boundary cut whose triggering token straddled a boundary,
+    // a later identical-channel chunk must still be grouped correctly instead
+    // of being sliced against a stale buffer, which would promote a spurious
+    // partial sentence and drop a real one.
+    const seq = _seq(true);
+    // "$5" is spoken as "five dollars" (a length-changing transform diverges the
     // channels); " spent! More" then straddles a sentence boundary.
-    const out = await _aggFeedTriples(agg, [
+    const sentences = await _feed(
+      seq,
       ["five dollars", "$5", "$5"],
-      [" spent! More", " spent! More", " spent! More"],
-      [" stuff.", " stuff.", " stuff."],
-      [" X", " X", " X"],
-    ]);
-    // Token-boundary cuts only — no spurious " spent!" anchor, and " More stuff."
-    // is not lost (it rides out with the second emitted unit).
-    expect(out.map((e) => e[0])).toEqual(["five dollars", " spent! More stuff."]);
+      " spent! More",
+      " stuff.",
+      " X",
+    );
+    // Token-boundary cuts only: no spurious " spent!" sentence, and " More
+    // stuff." is not lost (it rides out with the second sentence).
+    expect(sentences.map((f) => f.text)).toEqual(["$5", " spent! More stuff."]);
   });
 
   test("test_alignment_recovers_after_divergent_cut", async () => {
     // Once a divergent run resolves back to identical channels at a token edge,
-    // the fast path must re-engage so a later straddling chunk is again sliced
-    // inside the token rather than cut coarsely at the token boundary.
-    const agg = new _ParallelSentenceAggregator();
-    const out = await _aggFeedTriples(agg, [
+    // a later straddling chunk is again sliced inside the token rather than cut
+    // coarsely at the token boundary.
+    const seq = _seq(true);
+    const sentences = await _feed(
+      seq,
       ["five dollars", "$5", "$5"], // diverge the channels
-      [" spent!", " spent!", " spent!"], // completes the diverged sentence
-      [" Buy", " Buy", " Buy"], // confirms the cut; buffer realigns to " Buy"
-      [" more! Now", " more! Now", " more! Now"], // fast path slices inside token
-    ]);
-    expect(out.map((e) => e[0])).toEqual(["five dollars spent!", " Buy more!"]);
+      " spent!", // completes the diverged sentence
+      " Buy", // confirms the cut; the buffer realigns to " Buy"
+      " more! Now", // sliced inside the token
+    );
+    expect(sentences.map((f) => f.text)).toEqual(["$5 spent!", " Buy more!"]);
   });
 });
 
@@ -2387,7 +2354,7 @@ describe("TestProcessWordResyncWithMarkup", () => {
     seq.processWord("whenx", 20, "ctx1");
     seq.processWord("ís", 30, "ctx1");
     seq.processWord("ready", 40, "ctx1");
-    expect(internals(seq)._slots).toEqual([]);
+    expect(await _skippedWaits(seq)).toBe(false);
   });
 });
 
@@ -2412,21 +2379,19 @@ describe("TestForceCompleteWordStream", () => {
     ["您", "好", "。"].forEach((ch, i) => {
       seq.processWord(ch, (i + 1) * 10, "ctx1");
     });
-    expect(internals(seq)._bufferedWords.map((w) => w.word)).toEqual(["。"]);
-
-    const words = ttsFrames(seq.forceComplete("ctx1", 30));
-    expect(words).toEqual([]);
-    expect(internals(seq)._bufferedWords).toEqual([]);
+    expect(_words(seq.forceComplete("ctx1", 30))).toEqual([]);
+    // A later sentence under the same context ID does not replay it.
+    await seq.registerSpoken(_spokenFrame("。", "。"), "ctx1", "。", true);
+    expect(_words(await seq.finalize("ctx1"))).toEqual([]);
   });
 
   test("test_buffered_word_for_another_context_is_left_alone", async () => {
     const seq = await _streamedSlot("您好", "。", "谢谢");
-    ["您", "好", "。"].forEach((ch, i) => {
-      seq.processWord(ch, (i + 1) * 10, "ctx1");
-    });
-    internals(seq)._bufferedWords[0]!.contextId = "ctx2";
+    await seq.registerSpoken(_spokenFrame("Hi", "Hi"), "ctx2", "Hi", true);
+    // Buffered: ctx2's sentence is still pending.
+    expect(seq.processWord("Hi", 10, "ctx2")).toEqual([]);
     seq.forceComplete("ctx1", 30);
-    expect(internals(seq)._bufferedWords.map((w) => w.word)).toEqual(["。"]);
+    expect(_words(await seq.finalize("ctx2"))).toEqual(["Hi"]);
   });
 
   test("test_forced_tail_reports_progress_to_the_end", async () => {

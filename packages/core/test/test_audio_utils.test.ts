@@ -6,7 +6,7 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { pcmToWav } from "../src/audio/utils.ts";
+import { mixChannels, pcmToWav, repeatChannels } from "../src/audio/utils.ts";
 
 /** Minimal RIFF/WAVE reader standing in for Python's `wave` module. */
 function readWav(data: Uint8Array): [number, number, number, Uint8Array] {
@@ -60,6 +60,67 @@ function int16View(pcm: Uint8Array): Int16Array {
   const copy = pcm.slice();
   return new Int16Array(copy.buffer, 0, copy.length / 2);
 }
+
+function concat(...parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+describe("TestMixChannels", () => {
+  test("test_mono_is_unchanged", () => {
+    const pcm = packInt16([1000, -2000, 3000]);
+    expect(mixChannels(pcm, 1)).toEqual(pcm);
+  });
+
+  test("test_averages_each_frame", () => {
+    const stereo = packInt16([1000, 3000, -1000, 1000]);
+    expect(mixChannels(stereo, 2)).toEqual(packInt16([2000, 0]));
+
+    const three = packInt16([100, 200, 300, -300, -300, -300]);
+    expect(mixChannels(three, 3)).toEqual(packInt16([200, -300]));
+  });
+
+  test("test_full_scale_does_not_overflow", () => {
+    const stereo = packInt16([32767, 32767, -32768, -32768]);
+    expect(mixChannels(stereo, 2)).toEqual(packInt16([32767, -32768]));
+  });
+
+  test("test_drops_partial_trailing_frame", () => {
+    const stereo = concat(packInt16([1000, 3000, 500]), new Uint8Array([0x01]));
+    expect(mixChannels(stereo, 2)).toEqual(packInt16([2000]));
+    expect(mixChannels(new Uint8Array([0x01]), 1)).toEqual(new Uint8Array(0));
+  });
+});
+
+describe("TestRepeatChannels", () => {
+  test("test_mono_is_unchanged", () => {
+    const pcm = packInt16([1000, -2000, 3000]);
+    expect(repeatChannels(pcm, 1)).toEqual(pcm);
+  });
+
+  test("test_repeats_each_sample", () => {
+    const mono = packInt16([1000, -2000]);
+    expect(repeatChannels(mono, 2)).toEqual(packInt16([1000, 1000, -2000, -2000]));
+    expect(repeatChannels(mono, 3)).toEqual(packInt16([1000, 1000, 1000, -2000, -2000, -2000]));
+  });
+
+  test("test_mix_channels_undoes_it", () => {
+    const mono = packInt16([32767, -32768, 7]);
+    expect(mixChannels(repeatChannels(mono, 2), 2)).toEqual(mono);
+  });
+
+  test("test_drops_trailing_odd_byte", () => {
+    const mono = concat(packInt16([1000]), new Uint8Array([0x01]));
+    expect(repeatChannels(mono, 2)).toEqual(packInt16([1000, 1000]));
+    expect(repeatChannels(new Uint8Array([0x01]), 1)).toEqual(new Uint8Array(0));
+    expect(repeatChannels(new Uint8Array(0), 2)).toEqual(new Uint8Array(0));
+  });
+});
 
 describe("TestPcmToWav", () => {
   test("test_mono", () => {

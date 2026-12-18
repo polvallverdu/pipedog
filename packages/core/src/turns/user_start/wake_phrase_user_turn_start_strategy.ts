@@ -18,6 +18,7 @@ import {
 } from "../../frames/frames.ts";
 import type { FrameProcessorSetup } from "../../processors/frame_processor.ts";
 import { logger } from "../../utils/logger.ts";
+import { compilePhrasePattern } from "../../utils/string.ts";
 import {
   BaseUserTurnStartStrategy,
   type BaseUserTurnStartStrategyOptions,
@@ -31,15 +32,13 @@ export const _WakeState = {
 export type _WakeState = (typeof _WakeState)[keyof typeof _WakeState];
 
 // Python's `\w` is Unicode-aware; JS's is ASCII-only even with the `u` flag.
-const WORD_CHAR = "[\\p{L}\\p{N}\\p{M}_]";
 const NON_WORD_NON_SPACE = /[^\p{L}\p{N}\p{M}_\s]/gu;
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&");
-}
-
 export interface WakePhraseUserTurnStartStrategyOptions extends BaseUserTurnStartStrategyOptions {
-  /** List of wake phrases to detect. */
+  /**
+   * List of wake phrases to detect. Entries that are blank after stripping
+   * punctuation are ignored.
+   */
   phrases: string[];
   /**
    * Inactivity timeout in seconds before returning to IDLE. In timeout mode,
@@ -111,10 +110,10 @@ export interface WakePhraseUserTurnStartStrategyOptions extends BaseUserTurnStar
  * turn to complete before returning to IDLE.
  */
 export class WakePhraseUserTurnStartStrategy extends BaseUserTurnStartStrategy {
-  protected _phrases: string[];
   protected _timeout: number;
   protected _singleActivation: boolean;
-  protected _patterns: RegExp[] = [];
+  // The transcript is matched with its punctuation stripped, so the phrases are too.
+  protected _patterns: [string, RegExp][] = [];
   protected _state: _WakeState = _WakeState.IDLE;
   protected _accumulatedText = "";
   protected _timeoutEvent = new Event();
@@ -122,17 +121,14 @@ export class WakePhraseUserTurnStartStrategy extends BaseUserTurnStartStrategy {
 
   constructor(options: WakePhraseUserTurnStartStrategyOptions) {
     super(options);
-    this._phrases = options.phrases;
     this._timeout = options.timeout ?? 10.0;
     this._singleActivation = options.singleActivation ?? false;
 
-    for (const phrase of this._phrases) {
-      const words = phrase.split(/\s+/).filter((word) => word.length > 0);
-      const pattern = new RegExp(
-        `(?<!${WORD_CHAR})${words.map(escapeRegExp).join("\\s*")}(?!${WORD_CHAR})`,
-        "iu",
-      );
-      this._patterns.push(pattern);
+    for (const phrase of options.phrases) {
+      const normalized = WakePhraseUserTurnStartStrategy._stripPunctuation(phrase).trim();
+      if (normalized) {
+        this._patterns.push([phrase, compilePhrasePattern(normalized)]);
+      }
     }
 
     this._registerEventHandler("on_wake_phrase_detected");
@@ -264,9 +260,8 @@ export class WakePhraseUserTurnStartStrategy extends BaseUserTurnStartStrategy {
       this._accumulatedText = this._accumulatedText.slice(-250);
     }
 
-    for (const [i, pattern] of this._patterns.entries()) {
+    for (const [phrase, pattern] of this._patterns) {
       if (pattern.test(this._accumulatedText)) {
-        const phrase = this._phrases[i] as string;
         logger.debug(`${this} wake phrase detected: '${phrase}'`);
         this._transitionToAwake(phrase);
         return true;

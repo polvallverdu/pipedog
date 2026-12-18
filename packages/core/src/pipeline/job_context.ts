@@ -181,7 +181,7 @@ export interface JobGroupOptions {
   label?: string | null;
   cancellable?: boolean;
   terminated?: Set<string>;
-  eventQueue?: Queue<JobGroupEvent | null> | null;
+  eventQueue?: Queue<JobGroupEvent | null>;
 }
 
 /**
@@ -198,8 +198,10 @@ export interface JobGroupOptions {
  *   cancelled, from `JobGroupParams.cancellable`.
  * - `terminated`: names of the workers that have reached a terminal state,
  *   whether by responding or by ending their stream.
- * - `eventQueue`: optional queue for streaming events to a `JobGroupContext`
- *   async iterator.
+ * - `eventQueue`: events the workers send, for whoever iterates the group,
+ *   such as `for await` over a `JobGroupContext` or `JobContext`. It exists
+ *   from the start, since a worker can send events before every request has
+ *   gone out.
  */
 export class JobGroup {
   jobId: string;
@@ -210,7 +212,7 @@ export class JobGroup {
   label: string | null;
   cancellable: boolean;
   terminated: Set<string>;
-  eventQueue: Queue<JobGroupEvent | null> | null;
+  eventQueue: Queue<JobGroupEvent | null>;
   protected _done = new Event();
   protected _error: string | null = null;
 
@@ -223,7 +225,7 @@ export class JobGroup {
     this.label = options.label ?? null;
     this.cancellable = options.cancellable ?? true;
     this.terminated = options.terminated ?? new Set();
-    this.eventQueue = options.eventQueue ?? null;
+    this.eventQueue = options.eventQueue ?? new Queue();
   }
 
   /** Whether the group has completed or failed. */
@@ -246,9 +248,7 @@ export class JobGroup {
   /** Signal that all workers have responded. */
   complete(): void {
     this._done.set();
-    if (this.eventQueue) {
-      this.eventQueue.putNowait(null);
-    }
+    this.eventQueue.putNowait(null);
   }
 
   /**
@@ -259,9 +259,7 @@ export class JobGroup {
   fail(reason: string | null = null): void {
     this._error = reason;
     this._done.set();
-    if (this.eventQueue) {
-      this.eventQueue.putNowait(null);
-    }
+    this.eventQueue.putNowait(null);
   }
 
   toString(): string {
@@ -333,7 +331,7 @@ export class JobGroupContext implements AsyncIterable<JobGroupEvent> {
 
   async *[Symbol.asyncIterator](): AsyncIterator<JobGroupEvent> {
     for (;;) {
-      if (!this._group?.eventQueue) return;
+      if (!this._group) return;
       const event = await this._group.eventQueue.get();
       if (event === null) return;
       yield event;
@@ -345,7 +343,6 @@ export class JobGroupContext implements AsyncIterable<JobGroupEvent> {
     const group: JobGroup = await this._worker.createJobGroupAndRequestJob([...this._workerNames], {
       params: this._params,
     });
-    group.eventQueue = new Queue();
     this._group = group;
     return this;
   }
@@ -451,7 +448,7 @@ export class JobContext implements AsyncIterable<JobEvent> {
 
   async *[Symbol.asyncIterator](): AsyncIterator<JobEvent> {
     for (;;) {
-      if (!this._group?.eventQueue) return;
+      if (!this._group) return;
       const event = await this._group.eventQueue.get();
       if (event === null) return;
       yield new JobEvent({ type: event.type, data: event.data });
@@ -463,7 +460,6 @@ export class JobContext implements AsyncIterable<JobEvent> {
     const group: JobGroup = await this._worker.createJobGroupAndRequestJob([this._workerName], {
       params: new JobGroupParams({ ...this._params }),
     });
-    group.eventQueue = new Queue();
     this._group = group;
     return this;
   }

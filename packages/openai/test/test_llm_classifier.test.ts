@@ -379,7 +379,7 @@ test("test_images_go_to_the_llm_before_the_questions", async () => {
   const question = { red: new YesNoQuestion({ instructions: "is there a red circle?" }) };
   expect(classifier.supportsImages).toBe(true);
 
-  const results = await classifier.yesNo("A camera frame.", question, { images: [image, image] });
+  const results = await classifier.yesNo("A camera frame.", question, { inputs: [image, image] });
   await classifier.yesNo("No frame.", question);
 
   expect(results.red!.probability).toEqual(0.9);
@@ -429,10 +429,10 @@ test.skipIf(!process.env.OPENAI_API_KEY)(
     };
 
     const red = await classifier.yesNo("A camera frame.", question, {
-      images: [await circle([255, 0, 0])],
+      inputs: [await circle([255, 0, 0])],
     });
     const blue = await classifier.yesNo("A camera frame.", question, {
-      images: [await circle([0, 0, 255])],
+      inputs: [await circle([0, 0, 255])],
     });
 
     expect(red.red!.isYes).toBe(true);

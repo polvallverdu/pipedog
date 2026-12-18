@@ -44,6 +44,7 @@ import {
   rethrowIfCancelled,
   type Task,
 } from "@pipedog/asyncio";
+import type { BaseExpressionAdapter } from "@pipedog/core/adapters/tts/base_expression_adapter";
 import {
   type CancelFrame,
   type EndFrame,
@@ -67,6 +68,7 @@ import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps, pyJsonLoads } from "@pipedog/core/utils/py_json";
 import { installTracedTts } from "@pipedog/core/utils/tracing/service_decorators";
 import { assertGiven, NOT_GIVEN, type NotGiven } from "@pipedog/core/utils/types";
+import { AzureHDExpressionAdapter } from "./azure_adapter.ts";
 import { languageToAzureLanguage } from "./common.ts";
 import {
   buildTextMessage,
@@ -311,6 +313,31 @@ function constructSsml(settings: AzureTTSSettings, text: string): string {
 }
 
 /**
+ * The adapter for the voice: style markers on DragonHD and DragonHD Omni voices.
+ *
+ * DragonHD Flash voices each have styles of their own, so they perform none.
+ * Shared by both Azure TTS services (upstream's `AzureBaseTTSService`).
+ *
+ * @param settings The service's settings.
+ * @param adapter The HD expression adapter.
+ * @returns The adapter, or null for a voice that performs none.
+ */
+function voiceExpressionAdapter(
+  settings: AzureTTSSettings,
+  adapter: AzureHDExpressionAdapter,
+): BaseExpressionAdapter | null {
+  const voice = settings.voice;
+  if (
+    typeof voice === "string" &&
+    voice.includes(":DragonHD") &&
+    !voice.includes(":DragonHDFlash")
+  ) {
+    return adapter;
+  }
+  return null;
+}
+
+/**
  * Escapes XML/SSML reserved characters according to Microsoft documentation.
  *
  * `&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;`, `"` → `&quot;`, `'` → `&apos;`.
@@ -459,6 +486,9 @@ export class AzureTTSService extends TTSService {
   protected _lastWord: string | null = null; // Track last word for punctuation merging
   protected _lastTimestamp: number | null = null; // Track last timestamp
   protected _currentContextId: string | null = null; // Track current context_id for word timestamps
+  // An HD voice's style marker still being reported, across word boundaries.
+  protected _styleMarker: string | null = null;
+  protected _hdExpressionAdapter = new AzureHDExpressionAdapter();
 
   /**
    * Initialize the Azure streaming TTS service.
@@ -523,6 +553,18 @@ export class AzureTTSService extends TTSService {
   /** Escape XML/SSML reserved characters. */
   _escapeText(text: string): string {
     return escapeText(text);
+  }
+
+  /**
+   * The adapter for the voice: style markers on HD voices, otherwise none.
+   *
+   * @returns The expression adapter for the current voice.
+   */
+  override getExpressionAdapter(): BaseExpressionAdapter {
+    return (
+      voiceExpressionAdapter(this._settings, this._hdExpressionAdapter) ??
+      super.getExpressionAdapter()
+    );
   }
 
   /**
@@ -872,12 +914,54 @@ export class AzureTTSService extends TTSService {
       return;
     }
 
-    // Route to language-specific handler
-    if (this._isCjkLanguage()) {
-      this._handleCjkWordBoundary(word, absoluteSeconds);
-    } else {
-      this._handleNonCjkWordBoundary(word, absoluteSeconds);
+    const words = voiceExpressionAdapter(this._settings, this._hdExpressionAdapter)
+      ? this._splitStyleMarkers(word)
+      : [word];
+    for (const piece of words) {
+      // Route to language-specific handler
+      if (this._isCjkLanguage()) {
+        this._handleCjkWordBoundary(piece, absoluteSeconds);
+      } else {
+        this._handleNonCjkWordBoundary(piece, absoluteSeconds);
+      }
     }
+  }
+
+  /**
+   * Split an HD voice's style and sound markers out of a word boundary's text.
+   *
+   * Azure reports a marker such as `[slow]` across boundaries and joined to
+   * the words around it, as `"["` then `"slow] A"`. Each marker is reported as
+   * a word of its own, `"[slow]"` then `"A"`, so a marker unfinished at the end
+   * of one boundary carries over to the next.
+   *
+   * @param word The boundary's text.
+   * @returns The boundary's words and markers, in order.
+   */
+  protected _splitStyleMarkers(word: string): string[] {
+    const pieces: string[] = [];
+    let text = "";
+    for (const char of word) {
+      if (char === "[" && this._styleMarker === null) {
+        if (text.trim()) {
+          pieces.push(text.trim());
+        }
+        text = "";
+        this._styleMarker = "[";
+      } else if (this._styleMarker !== null) {
+        this._styleMarker += char;
+        if (char === "]") {
+          pieces.push(this._styleMarker);
+          this._styleMarker = null;
+        }
+      } else {
+        text += char;
+      }
+    }
+    if (text.trim()) {
+      pieces.push(text.trim());
+    }
+    return pieces;
   }
 
   /** Emit the currently buffered word if one exists. */
@@ -1144,6 +1228,7 @@ export class AzureTTSService extends TTSService {
         this._currentSentenceBaseOffset = this._cumulativeAudioOffset;
         this._currentSentenceDuration = 0.0;
         this._currentSentenceMaxWordOffset = 0.0;
+        this._styleMarker = null;
 
         const ssml = this._constructSsml(text);
         await this._speakSsml(ssml);
@@ -1225,6 +1310,7 @@ export class AzureHttpTTSService extends TTSService {
   protected _privateEndpoint: string | null;
   protected _fetch: typeof fetch;
   protected _speechConfig: AzureSynthesisConfig | null = null;
+  protected _hdExpressionAdapter = new AzureHDExpressionAdapter();
 
   /**
    * Initialize the Azure HTTP TTS service.
@@ -1285,6 +1371,18 @@ export class AzureHttpTTSService extends TTSService {
   /** Escape XML/SSML reserved characters. */
   _escapeText(text: string): string {
     return escapeText(text);
+  }
+
+  /**
+   * The adapter for the voice: style markers on HD voices, otherwise none.
+   *
+   * @returns The expression adapter for the current voice.
+   */
+  override getExpressionAdapter(): BaseExpressionAdapter {
+    return (
+      voiceExpressionAdapter(this._settings, this._hdExpressionAdapter) ??
+      super.getExpressionAdapter()
+    );
   }
 
   /**

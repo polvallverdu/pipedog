@@ -29,20 +29,24 @@ import {
 import {
   type CancelFrame,
   type EndFrame,
+  type Frame,
   InterimTranscriptionFrame,
   ProposedUserStartedSpeakingFrame,
   ProposedUserStoppedSpeakingFrame,
   type STTMetadataFrame,
   TranscriptionFrame,
+  VADUserStoppedSpeakingFrame,
 } from "@pipedog/core/frames/frames";
-import type { FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
+import type { FrameDirection, FrameProcessorSetup } from "@pipedog/core/processors/frame_processor";
 import { STTSettings, type STTSettingsOptions } from "@pipedog/core/services/settings";
+import { DEEPGRAM_FLUX_TTFS_P99 } from "@pipedog/core/services/stt_latency";
 import { STTService, type STTServiceOptions } from "@pipedog/core/services/stt_service";
 import { isLanguage, Language, resolveLanguage } from "@pipedog/core/transcriptions/language";
 import {
   EagerEndOfTurnSTTServiceMixin,
   type EagerEndOfTurnSTTServiceMixinOptions,
 } from "@pipedog/core/turns/eager_end_of_turn_mixin";
+import { ExternalUserTurnStrategies } from "@pipedog/core/turns/user_turn_strategies";
 import { ErrorCategory } from "@pipedog/core/utils/errors";
 import { logger } from "@pipedog/core/utils/logger";
 import { pyJsonDumps } from "@pipedog/core/utils/py_json";
@@ -152,6 +156,7 @@ export const FluxMessageType = {
   TURN_INFO: "TurnInfo",
   CONFIGURE_SUCCESS: "ConfigureSuccess",
   CONFIGURE_FAILURE: "ConfigureFailure",
+  WARNING: "Warning",
 } as const;
 export type FluxMessageType = (typeof FluxMessageType)[keyof typeof FluxMessageType];
 
@@ -190,6 +195,8 @@ export interface DeepgramFluxSTTSettingsOptions extends STTSettingsOptions {
   profanityFilter?: boolean | null | NotGiven;
   /** Remove sensitive numbers from the transcript: "numbers" or "aggressive_numbers". */
   redact?: string | null | NotGiven;
+  /** Store keyterms as `[REDACTED]` in Deepgram's usage records. */
+  redactUsage?: boolean | null | NotGiven;
   /** Languages to bias transcription toward (`flux-general-multi` only). */
   languageHints?: Language[] | null | NotGiven;
 }
@@ -202,7 +209,8 @@ export interface DeepgramFluxSTTSettingsOptions extends STTSettingsOptions {
  *   calls). Higher values = more conservative (slower response, fewer LLM
  *   calls).
  * - `eotThreshold`: end-of-turn confidence required to finish a turn
- *   (default 0.7).
+ *   (default 0.7). At 1.0 Flux ends a turn only on `eotTimeoutMs` or
+ *   `ForceEndTurn`.
  * - `eotTimeoutMs`: time in ms after speech to finish a turn regardless of
  *   EOT confidence (default 5000).
  * - `keyterm`: keyterms to boost recognition accuracy for specialized
@@ -216,6 +224,10 @@ export interface DeepgramFluxSTTSettingsOptions extends STTSettingsOptions {
  * - `redact`: remove sensitive numbers from the transcript: `"numbers"` or
  *   `"aggressive_numbers"`. Read only from the connection URL, so an update
  *   is applied by reconnecting.
+ * - `redactUsage`: store keyterms as `[REDACTED]` in Deepgram's usage
+ *   records. Turning it on via `STTUpdateSettingsFrame` applies to the live
+ *   connection. Flux keeps it on for the rest of a connection once enabled,
+ *   so turning it off is applied by reconnecting.
  * - `languageHints`: languages to bias transcription toward. Only honored by
  *   the `flux-general-multi` model. An empty list clears any active hints;
  *   `null`/`NOT_GIVEN` means no hints (auto-detect). Can be updated
@@ -230,6 +242,7 @@ export class DeepgramFluxSTTSettings extends STTSettings {
   numerals: boolean | null | NotGiven = NOT_GIVEN;
   profanityFilter: boolean | null | NotGiven = NOT_GIVEN;
   redact: string | null | NotGiven = NOT_GIVEN;
+  redactUsage: boolean | null | NotGiven = NOT_GIVEN;
   languageHints: Language[] | null | NotGiven = NOT_GIVEN;
 
   constructor(options: DeepgramFluxSTTSettingsOptions = {}) {
@@ -249,10 +262,21 @@ export interface DeepgramFluxSTTBaseOptions
   tag?: string[] | null;
   /** Whether to interrupt the bot when Flux detects that the user is speaking. */
   shouldInterrupt?: boolean;
+  /**
+   * Whether the pipeline's user turn strategies decide when user turns end,
+   * instead of Flux. Each `VADUserStoppedSpeakingFrame` then asks Flux to
+   * finalize the audio sent so far. Defaults to false.
+   */
+  vadForceTurnEndpoint?: boolean;
   /** Minimum idle timeout before sending silence to prevent dangling turns. */
   watchdogMinTimeout?: number;
   /** Fully resolved settings instance (built by concrete subclass). */
   settings: DeepgramFluxSTTSettings;
+  /**
+   * P99 latency from speech end to final transcript in seconds. Only
+   * reported with `vadForceTurnEndpoint: true`.
+   */
+  ttfsP99Latency?: number | null;
 }
 
 /**
@@ -275,6 +299,7 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
     "languageHints",
     "numerals",
     "profanityFilter",
+    "redactUsage",
   ]);
   /** Fields Flux only accepts in the connection URL, so changing them reconnects. */
   static readonly _CONNECTION_FIELDS: ReadonlySet<string> = new Set(["model", "redact"]);
@@ -319,6 +344,7 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
   protected _mipOptOut: boolean | null;
   protected _tag: string[];
   protected _shouldInterrupt: boolean;
+  protected _vadForceTurnEndpoint: boolean;
   protected _watchdogMinTimeout: number;
 
   /** Connection readiness: Flux sends a "Connected" message when ready. */
@@ -356,7 +382,11 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
    *   detects that the user is speaking. Passed along to the user turn
    *   strategies this service recommends, which own the interruption; a
    *   user-supplied `userTurnStrategies` overrides the recommendation and
-   *   this setting with it.
+   *   this setting with it. Ignored with `vadForceTurnEndpoint: true`.
+   * @param options.vadForceTurnEndpoint Whether the pipeline's user turn
+   *   strategies decide when user turns end, instead of Flux. Each
+   *   `VADUserStoppedSpeakingFrame` then asks Flux to finalize the audio sent
+   *   so far. Defaults to false.
    * @param options.watchdogMinTimeout Minimum idle timeout before sending
    *   silence to prevent dangling turns. The actual threshold is
    *   `max(chunkDuration * 2, watchdogMinTimeout)`. Defaults to 0.5.
@@ -369,12 +399,25 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
    *   Flux reports no prediction without it.
    * @param options.settings Fully resolved settings instance (built by
    *   concrete subclass).
+   * @param options.ttfsP99Latency P99 latency from speech end to final
+   *   transcript in seconds. Only reported with `vadForceTurnEndpoint: true`.
    *   Other options are passed to the parent STTService (e.g. `sampleRate`).
+   * @throws Error if `enableEagerEndOfTurn` and `vadForceTurnEndpoint` are
+   *   both set.
    */
   constructor(options: DeepgramFluxSTTBaseOptions) {
+    if (options.vadForceTurnEndpoint && options.enableEagerEndOfTurn) {
+      throw new Error(
+        "enable_eager_end_of_turn is not supported with vad_force_turn_endpoint=True, " +
+          "where the pipeline's user turn strategies decide when the turn ends",
+      );
+    }
+
     const baseOptions: DeepgramFluxSTTBaseOptions = {
       ...options,
       enableEagerEndOfTurn: options.enableEagerEndOfTurn ?? false,
+      ttfsP99Latency:
+        options.ttfsP99Latency === undefined ? DEEPGRAM_FLUX_TTFS_P99 : options.ttfsP99Latency,
     };
     super(baseOptions);
 
@@ -390,7 +433,15 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
     this._mipOptOut = options.mipOptOut ?? null;
     this._tag = options.tag ?? [];
     this._shouldInterrupt = options.shouldInterrupt ?? true;
+    this._vadForceTurnEndpoint = options.vadForceTurnEndpoint ?? false;
     this._watchdogMinTimeout = options.watchdogMinTimeout ?? 0.5;
+
+    if (this._vadForceTurnEndpoint && !(options.shouldInterrupt ?? true)) {
+      logger.warning(
+        `${this}: should_interrupt is ignored with vad_force_turn_endpoint=True; ` +
+          "configure interruptions on the user turn start strategy instead",
+      );
+    }
 
     // Flux event handlers
     this._registerEventHandler("on_start_of_turn");
@@ -414,6 +465,11 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
     return true;
   }
 
+  /** Whether TTFS applies: only when VAD, not Flux, marks the end of speech. */
+  override get supportsTtfs(): boolean {
+    return this._vadForceTurnEndpoint;
+  }
+
   /**
    * Recommend turn strategies that leave turn detection to Flux.
    *
@@ -422,13 +478,16 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
    * resolves those rather than running local VAD/smart-turn. With
    * `enableEagerEndOfTurn`, the recommendation also answers Flux's predicted
    * end of turn. Applied unless the user passed their own
-   * `userTurnStrategies`.
+   * `userTurnStrategies`. Nothing is recommended with
+   * `vadForceTurnEndpoint: true`.
    */
   override serviceMetadataFrame(): STTMetadataFrame {
     const frame = super.serviceMetadataFrame();
-    frame.userTurnStrategies = this.recommendedUserTurnStrategies({
-      enableInterruptions: this._shouldInterrupt,
-    });
+    if (!this._vadForceTurnEndpoint) {
+      frame.userTurnStrategies =
+        this.eagerUserTurnStrategies({ enableInterruptions: this._shouldInterrupt }) ??
+        new ExternalUserTurnStrategies({ enableInterruptions: this._shouldInterrupt });
+    }
     return frame;
   }
 
@@ -542,6 +601,10 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
       params.push(urlencode("redact", this._settings.redact));
     }
 
+    if (this._settings.redactUsage !== null) {
+      params.push(`redact_usage=${String(this._settings.redactUsage)}`);
+    }
+
     if (this._mipOptOut !== null) {
       params.push(`mip_opt_out=${String(this._mipOptOut)}`);
     }
@@ -633,8 +696,41 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
   }
 
   // ------------------------------------------------------------------
+  // Turn control
+  // ------------------------------------------------------------------
+
+  /**
+   * Ask Flux to finalize the audio sent so far, e.g. on a push-to-talk release.
+   *
+   * Does nothing while no turn is in progress.
+   */
+  async forceEndTurn(): Promise<void> {
+    if (!this._transportIsActive() || !this._userIsSpeaking) {
+      return;
+    }
+
+    this.requestFinalize();
+    logger.trace(`${this}: sending ForceEndTurn`);
+    await this._transportSendJson({ type: "ForceEndTurn" });
+  }
+
+  // ------------------------------------------------------------------
   // Lifecycle
   // ------------------------------------------------------------------
+
+  /**
+   * Process frames, calling `forceEndTurn()` on each VAD stop when enabled.
+   *
+   * @param frame The frame to process.
+   * @param direction The direction of frame processing.
+   */
+  override async processFrame(frame: Frame, direction: FrameDirection): Promise<void> {
+    await super.processFrame(frame, direction);
+
+    if (frame instanceof VADUserStoppedSpeakingFrame && this._vadForceTurnEndpoint) {
+      await this.forceEndTurn();
+    }
+  }
 
   /**
    * Set up the service and connect.
@@ -728,6 +824,10 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
       message.profanity_filter = this._settings.profanityFilter;
     }
 
+    if (fields.has("redactUsage")) {
+      message.redact_usage = this._settings.redactUsage;
+    }
+
     const thresholds: Dict = {};
     if (fields.has("eotThreshold")) {
       thresholds.eot_threshold = this._settings.eotThreshold;
@@ -807,8 +907,9 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
    * Apply a settings delta.
    *
    * Fields in `_CONFIGURE_FIELDS` are sent to Deepgram via a Configure
-   * message. Fields Flux only reads from the connection URL trigger a
-   * reconnect, which waits until the user stops speaking.
+   * message. Fields Flux only reads from the connection URL, and turning
+   * `redactUsage` off, trigger a reconnect, which waits until the user stops
+   * speaking.
    */
   protected override async _updateSettings(delta: STTSettings): Promise<Record<string, unknown>> {
     const changed = await super._updateSettings(delta);
@@ -820,11 +921,20 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
 
     const cls = this._cls;
     const configureFields = new Set(changedKeys.filter((k) => cls._CONFIGURE_FIELDS.has(k)));
+    let reconnect = changedKeys.some((k) => cls._CONNECTION_FIELDS.has(k));
+
+    // Flux keeps redact_usage on for the rest of a connection once it is
+    // enabled, so only a new connection can turn it off.
+    if (changed.redactUsage && !this._settings.redactUsage) {
+      configureFields.delete("redactUsage");
+      reconnect = true;
+    }
+
     if (configureFields.size > 0 && this._transportIsActive()) {
       await this._sendConfigure(configureFields);
     }
 
-    if (changedKeys.some((k) => cls._CONNECTION_FIELDS.has(k))) {
+    if (reconnect) {
       await this._requestReconnect();
     }
 
@@ -910,6 +1020,9 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
         await this.pushError(errorMsg);
         break;
       }
+      case FluxMessageType.WARNING:
+        await this._handleWarning(data);
+        break;
     }
   }
 
@@ -927,6 +1040,24 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
     );
     // Notify connection is established
     this._connectionEstablishedEvent.set();
+  }
+
+  /**
+   * Log non-fatal Warning messages from Deepgram Flux.
+   *
+   * `FORCE_END_TURN_NO_ACTIVE_TURN` means Flux had already ended the turn, so
+   * it is logged at trace.
+   *
+   * @param data The Warning message data.
+   */
+  protected async _handleWarning(data: Dict): Promise<void> {
+    const code = data.code ?? "unknown";
+    const description = data.description ?? "no description";
+    if (code === "FORCE_END_TURN_NO_ACTIVE_TURN") {
+      logger.trace(`${this}: ForceEndTurn arrived with no active turn`);
+    } else {
+      logger.warning(`${this}: Flux warning: [${code}] ${description}`);
+    }
   }
 
   /**
@@ -999,8 +1130,9 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
    * a new speaking turn.
    *
    * The service will:
-   * - Propose a turn start, which the user turn strategies resolve into a
-   *   UserStartedSpeakingFrame and an interruption
+   * - Propose a turn start, unless `vadForceTurnEndpoint` is set, which the
+   *   user turn strategies resolve into a UserStartedSpeakingFrame and an
+   *   interruption
    *
    * @param transcript Maybe the first few words of the turn.
    */
@@ -1009,7 +1141,9 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
     this._userIsSpeaking = true;
     this._turnTranscript = transcript;
     this._turnLanguage = null;
-    await this.broadcastFrame(ProposedUserStartedSpeakingFrame);
+    if (!this._vadForceTurnEndpoint) {
+      await this.broadcastFrame(ProposedUserStartedSpeakingFrame);
+    }
     await this._callEventHandler("on_start_of_turn", transcript);
     if (transcript) {
       logger.trace(`Start of turn transcript: ${transcript}`);
@@ -1081,19 +1215,25 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
    * The service will:
    * - Create and send a final TranscriptionFrame with the complete transcript
    * - Trigger transcription handling with tracing for metrics
-   * - Propose a turn stop, which the user turn strategies resolve into a
-   *   UserStoppedSpeakingFrame
+   * - Propose a turn stop, unless `vadForceTurnEndpoint` is set, which the
+   *   user turn strategies resolve into a UserStoppedSpeakingFrame
    *
    * @param transcript The final transcript text for the completed turn.
    * @param data The TurnInfo message data containing event type, transcript
    *   and some extra metadata.
    */
   protected async _handleEndOfTurn(transcript: string, data: Dict): Promise<void> {
-    logger.debug("User stopped speaking");
+    const trigger: string | null = data.trigger ?? null;
+    logger.debug(`User stopped speaking (trigger=${trigger === null ? "None" : `'${trigger}'`})`);
     this._userIsSpeaking = false;
     this._turnTranscript = "";
     // The turn is committed, so any eager prediction it followed is resolved.
     this._clearEagerEndOfTurn();
+
+    // Only a "manual" trigger answers our ForceEndTurn.
+    if (trigger === "manual") {
+      this.confirmFinalize();
+    }
 
     // Compute the average confidence
     const averageConfidence = this._calculateAverageConfidence(data);
@@ -1125,7 +1265,9 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
     }
 
     await this._handleTranscription(transcript, true, detectedLanguage);
-    await this.broadcastFrame(ProposedUserStoppedSpeakingFrame);
+    if (!this._vadForceTurnEndpoint) {
+      await this.broadcastFrame(ProposedUserStoppedSpeakingFrame);
+    }
     await this._callEventHandler("on_end_of_turn", transcript);
   }
 
@@ -1160,8 +1302,8 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
    * A Flux turn lives in one connection, so a new connection never ends the
    * old one's turn. The transcript received so far is pushed as the turn's
    * transcription, unfinalized since Flux never committed it, and the turn
-   * stop is proposed. If the user keeps talking on a new connection, the rest
-   * is transcribed as a new turn.
+   * stop is proposed unless `vadForceTurnEndpoint` is set. If the user keeps
+   * talking on a new connection, the rest is transcribed as a new turn.
    */
   protected async _endTurnCutShort(): Promise<void> {
     if (!this._userIsSpeaking) {
@@ -1183,7 +1325,9 @@ export abstract class DeepgramFluxSTTBase extends EagerEndOfTurnSTTServiceMixin(
         }),
       );
     }
-    await this.broadcastFrame(ProposedUserStoppedSpeakingFrame);
+    if (!this._vadForceTurnEndpoint) {
+      await this.broadcastFrame(ProposedUserStoppedSpeakingFrame);
+    }
   }
 
   /**

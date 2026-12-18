@@ -57,7 +57,8 @@ describe("TestMiniMaxExpressionAdapter", () => {
   test("test_vocabulary_is_fixed", () => {
     // MiniMax reads an interjection outside its list aloud.
     const capabilities = new MiniMaxExpressionAdapter().capabilities();
-    expect(capabilities.allowsFreeText).toBeFalsy();
+    expect(capabilities.allowsFreeTextSounds).toBeFalsy();
+    expect(capabilities.allowsFreeTextDelivery).toBeFalsy();
   });
 });
 

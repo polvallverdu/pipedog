@@ -12,6 +12,9 @@
  *   camelCase; `modelDump()` mirrors pydantic's `model_dump(exclude_none=True)`
  *   and produces the snake_case dict that goes on the wire (a protocol is not
  *   an API).
+ * - DIVERGENCE: fields deprecated since 1.19.0 (`CustomVocabularyItem.language`,
+ *   `TranslationConfig.matchOriginalUtterances`/`lipsync`,
+ *   `RealtimeProcessingConfig.wordsAccurateTimestamps`) are not ported.
  * - DIVERGENCE: `GladiaInputParams` (deprecated since 0.0.105) is not ported;
  *   use `GladiaSTTService.Settings` and the `encoding`/`bitDepth`/`channels`
  *   init options instead.
@@ -59,14 +62,14 @@ export class LanguageConfig {
 export interface PreProcessingConfigOptions {
   /** Apply pre-processing to the audio stream to enhance quality. */
   audioEnhancer?: boolean | null;
-  /** Sensitivity for speech detection (0-1). */
-  speechThreshold?: number | null;
+  /** Sensitivity for speech detection (0-1), or `"auto"` to let solaria-3 pick it. */
+  speechThreshold?: number | "auto" | null;
 }
 
 /** Configuration for audio pre-processing options. */
 export class PreProcessingConfig {
   audioEnhancer: boolean | null;
-  speechThreshold: number | null;
+  speechThreshold: number | "auto" | null;
 
   constructor(options: PreProcessingConfigOptions = {}) {
     this.audioEnhancer = options.audioEnhancer ?? null;
@@ -88,8 +91,6 @@ export interface CustomVocabularyItemOptions {
   intensity: number;
   /** The pronunciations used in the transcription. */
   pronunciations?: string[] | null;
-  /** Language in which it is pronounced when sound comparison occurs. Defaults to the transcription language. */
-  language?: string | null;
 }
 
 /** Represents a custom vocabulary item with an intensity value. */
@@ -97,13 +98,10 @@ export class CustomVocabularyItem {
   value: string;
   intensity: number;
   pronunciations: string[] | null;
-  language: string | null;
-
   constructor(options: CustomVocabularyItemOptions) {
     this.value = options.value;
     this.intensity = options.intensity;
     this.pronunciations = options.pronunciations ?? null;
-    this.language = options.language ?? null;
   }
 
   modelDump(): Dict {
@@ -111,7 +109,6 @@ export class CustomVocabularyItem {
       ["value", this.value],
       ["intensity", this.intensity],
       ["pronunciations", this.pronunciations],
-      ["language", this.language],
     ]);
   }
 }
@@ -166,12 +163,10 @@ export class CustomSpellingConfig {
 export interface TranslationConfigOptions {
   /** List of target language codes for translation. */
   targetLanguages?: string[] | null;
-  /** Translation model to use ("base", "batch" or "enhanced"). Gladia defaults to "batch". */
+  /** Translation model to use ("base", "batch" or "enhanced"). */
   model?: string | null;
-  /** Whether to align translations with original utterances. */
-  matchOriginalUtterances?: boolean | null;
-  /** Whether to enable lip-sync optimization for translations. */
-  lipsync?: boolean | null;
+  /** Translation mode ("auto", "direct" or "cascade"). */
+  mode?: string | null;
   /** Whether to enable context-aware translation adaptation. */
   contextAdaptation?: boolean | null;
   /** Additional context to help with translation accuracy. */
@@ -184,8 +179,7 @@ export interface TranslationConfigOptions {
 export class TranslationConfig {
   targetLanguages: string[] | null;
   model: string | null;
-  matchOriginalUtterances: boolean | null;
-  lipsync: boolean | null;
+  mode: string | null;
   contextAdaptation: boolean | null;
   context: string | null;
   informal: boolean | null;
@@ -193,8 +187,7 @@ export class TranslationConfig {
   constructor(options: TranslationConfigOptions = {}) {
     this.targetLanguages = options.targetLanguages ?? null;
     this.model = options.model ?? null;
-    this.matchOriginalUtterances = options.matchOriginalUtterances ?? null;
-    this.lipsync = options.lipsync ?? null;
+    this.mode = options.mode ?? null;
     this.contextAdaptation = options.contextAdaptation ?? null;
     this.context = options.context ?? null;
     this.informal = options.informal ?? null;
@@ -204,8 +197,7 @@ export class TranslationConfig {
     return compact([
       ["target_languages", this.targetLanguages],
       ["model", this.model],
-      ["match_original_utterances", this.matchOriginalUtterances],
-      ["lipsync", this.lipsync],
+      ["mode", this.mode],
       ["context_adaptation", this.contextAdaptation],
       ["context", this.context],
       ["informal", this.informal],
@@ -214,8 +206,6 @@ export class TranslationConfig {
 }
 
 export interface RealtimeProcessingConfigOptions {
-  /** Whether to provide per-word timestamps. */
-  wordsAccurateTimestamps?: boolean | null;
   /** Whether to enable custom vocabulary. */
   customVocabulary?: boolean | null;
   /** Custom vocabulary configuration. */
@@ -232,11 +222,12 @@ export interface RealtimeProcessingConfigOptions {
   namedEntityRecognition?: boolean | null;
   /** Whether to enable sentiment analysis. */
   sentimentAnalysis?: boolean | null;
+  /** Terms to favor in the transcription (up to 100 terms of up to 6 words each), for terms custom vocabulary misses. */
+  keytermsPrompt?: string[] | null;
 }
 
 /** Configuration for real-time processing features. */
 export class RealtimeProcessingConfig {
-  wordsAccurateTimestamps: boolean | null;
   customVocabulary: boolean | null;
   customVocabularyConfig: CustomVocabularyConfig | null;
   customSpelling: boolean | null;
@@ -245,9 +236,9 @@ export class RealtimeProcessingConfig {
   translationConfig: TranslationConfig | null;
   namedEntityRecognition: boolean | null;
   sentimentAnalysis: boolean | null;
+  keytermsPrompt: string[] | null;
 
   constructor(options: RealtimeProcessingConfigOptions = {}) {
-    this.wordsAccurateTimestamps = options.wordsAccurateTimestamps ?? null;
     this.customVocabulary = options.customVocabulary ?? null;
     this.customVocabularyConfig = options.customVocabularyConfig ?? null;
     this.customSpelling = options.customSpelling ?? null;
@@ -256,11 +247,11 @@ export class RealtimeProcessingConfig {
     this.translationConfig = options.translationConfig ?? null;
     this.namedEntityRecognition = options.namedEntityRecognition ?? null;
     this.sentimentAnalysis = options.sentimentAnalysis ?? null;
+    this.keytermsPrompt = options.keytermsPrompt ?? null;
   }
 
   modelDump(): Dict {
     return compact([
-      ["words_accurate_timestamps", this.wordsAccurateTimestamps],
       ["custom_vocabulary", this.customVocabulary],
       ["custom_vocabulary_config", this.customVocabularyConfig?.modelDump()],
       ["custom_spelling", this.customSpelling],
@@ -269,6 +260,7 @@ export class RealtimeProcessingConfig {
       ["translation_config", this.translationConfig?.modelDump()],
       ["named_entity_recognition", this.namedEntityRecognition],
       ["sentiment_analysis", this.sentimentAnalysis],
+      ["keyterms_prompt", this.keytermsPrompt],
     ]);
   }
 }
@@ -276,6 +268,8 @@ export class RealtimeProcessingConfig {
 export interface MessagesConfigOptions {
   /** Whether to receive intermediate transcription results. */
   receivePartialTranscripts?: boolean | null;
+  /** Whether partial transcripts carry the text that can no longer change. */
+  receiveCommittedText?: boolean | null;
   /** Whether to receive final transcription results. */
   receiveFinalTranscripts?: boolean | null;
   /** Whether to receive speech begin/end events. */
@@ -297,6 +291,7 @@ export interface MessagesConfigOptions {
 /** Configuration for controlling which message types are sent via WebSocket. */
 export class MessagesConfig {
   receivePartialTranscripts: boolean | null;
+  receiveCommittedText: boolean | null;
   receiveFinalTranscripts: boolean | null;
   receiveSpeechEvents: boolean | null;
   receivePreProcessingEvents: boolean | null;
@@ -308,6 +303,7 @@ export class MessagesConfig {
 
   constructor(options: MessagesConfigOptions = {}) {
     this.receivePartialTranscripts = options.receivePartialTranscripts ?? null;
+    this.receiveCommittedText = options.receiveCommittedText ?? null;
     this.receiveFinalTranscripts = options.receiveFinalTranscripts ?? null;
     this.receiveSpeechEvents = options.receiveSpeechEvents ?? null;
     this.receivePreProcessingEvents = options.receivePreProcessingEvents ?? null;
@@ -321,6 +317,7 @@ export class MessagesConfig {
   modelDump(): Dict {
     return compact([
       ["receive_partial_transcripts", this.receivePartialTranscripts],
+      ["receive_committed_text", this.receiveCommittedText],
       ["receive_final_transcripts", this.receiveFinalTranscripts],
       ["receive_speech_events", this.receiveSpeechEvents],
       ["receive_pre_processing_events", this.receivePreProcessingEvents],
@@ -329,6 +326,36 @@ export class MessagesConfig {
       ["receive_acknowledgments", this.receiveAcknowledgments],
       ["receive_errors", this.receiveErrors],
       ["receive_lifecycle_events", this.receiveLifecycleEvents],
+    ]);
+  }
+}
+
+export interface DiarizationConfigOptions {
+  /** Exact number of speakers, when known. */
+  numberOfSpeakers?: number | null;
+  /** Upper bound on the number of speakers. */
+  maxSpeakers?: number | null;
+  /** How readily a new speaker is detected (-5 to 5). */
+  speakerSensitivity?: number | null;
+}
+
+/** Configuration for speaker diarization. */
+export class DiarizationConfig {
+  numberOfSpeakers: number | null;
+  maxSpeakers: number | null;
+  speakerSensitivity: number | null;
+
+  constructor(options: DiarizationConfigOptions = {}) {
+    this.numberOfSpeakers = options.numberOfSpeakers ?? null;
+    this.maxSpeakers = options.maxSpeakers ?? null;
+    this.speakerSensitivity = options.speakerSensitivity ?? null;
+  }
+
+  modelDump(): Dict {
+    return compact([
+      ["number_of_speakers", this.numberOfSpeakers],
+      ["max_speakers", this.maxSpeakers],
+      ["speaker_sensitivity", this.speakerSensitivity],
     ]);
   }
 }

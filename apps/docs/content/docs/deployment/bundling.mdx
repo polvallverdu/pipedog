@@ -41,7 +41,7 @@ bun dist/bot.js
 | `/ws` answers 404 from `@pipedog/runner`, or `WebRTC routes disabled` in its log | The runner checked that its transports resolve by name. Fixed: they are now always counted as there. SmallWebRTC's `reflect-metadata` import is also kept in order. | Update `@pipedog/runner` and `@pipedog/transport-smallwebrtc`. |
 
 SmallWebRTC (werift, with Opus compiled to WebAssembly in `libopus-wasm`), the WebSocket
-transports, the OpenAI and Gemini services, the resampler and the telephony serializers bundle
+transports, the OpenAI and Gemini services and the telephony serializers bundle
 without any option. `reflect-metadata`, which werift's X.509 code needs, is loaded by
 `@pipedog/transport-smallwebrtc` itself, first: you don't mark it external or import it.
 
@@ -62,12 +62,6 @@ working directory, so it fails when a service manager starts the bot from anothe
 **RNNoise** (`@pipedog/audio-rnnoise-filter/rnnoise.wasm`, 1.4 MB):
 
 <include cwd meta='title="bundling_rnnoise.ts"'>snippets/bundling_rnnoise.ts#rnnoise</include>
-
-**The resampler** (`@pipedog/resampler-wasm/resampler.wasm`, 39 KB) needs nothing: the package
-embeds a copy of the module in its JavaScript and uses it when the file isn't there. To load the
-file instead:
-
-<include cwd meta='title="bundling_resampler.ts"'>snippets/bundling_resampler.ts#resampler</include>
 
 The model options also take bytes (`new Uint8Array(await Bun.file(url).arrayBuffer())`) or a path.
 The models are not embedded in the JavaScript: they are 2 to 9 MB.

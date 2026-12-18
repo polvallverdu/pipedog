@@ -96,6 +96,9 @@ export interface FishAudioTTSSettingsOptions extends TTSSettingsOptions {
 /**
  * Settings for FishAudioTTSService.
  *
+ * - `language`: BCP-47 tag of the text, such as `en` or `es-MX`. Fish Audio
+ *   uses it only to spell out numbers, dates, units and symbols; it does not
+ *   change the voice. Unset detects the language of each chunk.
  * - `latency`: latency mode ("normal" or "balanced"). Defaults to "balanced".
  * - `normalize`: whether to normalize audio output. Defaults to true.
  * - `temperature`: controls randomness in speech generation (0.0-1.0).
@@ -140,12 +143,13 @@ export class FishAudioTTSSettings extends TTSSettings {
     if (nested !== null && typeof nested === "object" && !Array.isArray(nested)) {
       const n = nested as Record<string, unknown>;
       // Keys missing from the nested dict stay unset in the delta.
-      for (const [key, name] of [
-        ["speed", "prosody_speed"],
-        ["volume", "prosody_volume"],
-        ["normalize_loudness", "prosody_normalize_loudness"],
+      // `setdefault`: a flat key (either spelling) wins over the nested one.
+      for (const [key, name, camel] of [
+        ["speed", "prosody_speed", "prosodySpeed"],
+        ["volume", "prosody_volume", "prosodyVolume"],
+        ["normalize_loudness", "prosody_normalize_loudness", "prosodyNormalizeLoudness"],
       ] as const) {
-        if (key in n && !(name in flat)) {
+        if (key in n && !(name in flat) && !(camel in flat)) {
           flat[name] = n[key];
         }
       }
@@ -160,7 +164,7 @@ export interface FishAudioTTSServiceOptions extends WebsocketTTSServiceOptions {
   apiKey: string;
   /** Audio output format. Defaults to "pcm". */
   outputFormat?: FishAudioOutputFormat;
-  /** Runtime-updatable settings (defaults: model "s2.1-pro"). */
+  /** Runtime-updatable settings (defaults: model "s3-pro"). */
   settings?: FishAudioTTSSettings | null;
 }
 
@@ -171,8 +175,8 @@ export interface FishAudioTTSServiceOptions extends WebsocketTTSServiceOptions {
  * API. Supports various audio formats, customizable prosody controls, and
  * streaming audio generation with interruption handling.
  *
- * Uses the `s2.1-pro` model by default. Set `Settings({ model })` to use
- * another Fish Audio model, such as `s1`, `s2-pro`, or `drama-3`.
+ * Uses the `s3-pro` model by default. Set `Settings({ model })` to use
+ * another Fish Audio model, such as `s2.1-pro` or `drama-3`.
  */
 export class FishAudioTTSService extends InterruptibleTTSService {
   static Settings: typeof FishAudioTTSSettings = FishAudioTTSSettings;
@@ -201,7 +205,7 @@ export class FishAudioTTSService extends InterruptibleTTSService {
   constructor(options: FishAudioTTSServiceOptions) {
     // 1. Initialize defaultSettings with hardcoded defaults
     const defaultSettings = new (new.target as typeof FishAudioTTSService).Settings({
-      model: "s2.1-pro",
+      model: "s3-pro",
       voice: null,
       language: null,
       latency: "balanced",
@@ -251,13 +255,13 @@ export class FishAudioTTSService extends InterruptibleTTSService {
   }
 
   /**
-   * The adapter for the model: S2 tags on S2 models, otherwise none.
+   * The adapter for the model: bracket tags on S2 and S3 models, otherwise none.
    *
    * @returns The expression adapter for the current model.
    */
   override getExpressionAdapter(): BaseExpressionAdapter {
     const model = this._settings.model;
-    if (typeof model === "string" && model.startsWith("s2")) {
+    if (typeof model === "string" && (model.startsWith("s2") || model.startsWith("s3"))) {
       return this._s2ExpressionAdapter;
     }
     return super.getExpressionAdapter();
@@ -348,8 +352,11 @@ export class FishAudioTTSService extends InterruptibleTTSService {
       if (model !== null) {
         headers.model = model;
       }
+      // 16 MiB so large audio messages from latency="normal" fit (the standard
+      // WebSocket enforces no limit itself).
       const websocket = await this._websocketConnect(this._baseUrl, {
         additionalHeaders: headers,
+        maxSize: 16 * 1024 * 1024,
       });
       this._websocket = websocket;
 
@@ -383,6 +390,9 @@ export class FishAudioTTSService extends InterruptibleTTSService {
         if (value !== null) {
           requestSettings[name] = value;
         }
+      }
+      if (s.language !== null) {
+        requestSettings.language = String(s.language);
       }
       const startMessage = { event: "start", request: { text: "", ...requestSettings } };
       await websocket.send(encode(startMessage));

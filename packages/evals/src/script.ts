@@ -35,8 +35,9 @@
  * `vad_user_stopped_speaking`, `user_transcription`, `bot_started_speaking`,
  * `bot_stopped_speaking`, `llm_started`, `response`, `llm_response`,
  * `llm_marker`, `tts_response`, `function_call`, `function_call_stopped`,
- * `image`, `bot_backchannel`, `user_backchannel`, `expression`. The `vad_*`
- * events are the raw VAD signal, useful as a timing anchor when a turn-detection strategy
+ * `image`, `bot_backchannel`, `user_backchannel`, `expression`, `metrics`,
+ * `server_message`, `flow_node`. The `vad_*` events are the raw VAD signal, useful as a
+ * timing anchor when a turn-detection strategy
  * gates or defers the turn-level `user_stopped_speaking` (e.g. filtering incomplete
  * turns).
  *
@@ -50,12 +51,64 @@
  *         within_ms: 60000
  * ```
  *
+ * `metrics` is a report of what the bot's processors measured, such as a
+ * service's TTFB, its processing time or its usage. A bot sends them when its
+ * pipeline has `enable_metrics` on, grouped by kind (`ttfb`, `processing`,
+ * `tokens`, ...). `metric:` names the kind the report must hold and
+ * `processor:` text the measuring processor's name must contain; a bare
+ * `metrics` takes any report. A report that arrived while an expectation above
+ * was waiting for its own event is behind this one, so look back for it:
+ *
+ * ```yaml
+ * turns:
+ *   - user: "What is the capital of Germany?"
+ *     expect:
+ *       - event: user_transcription
+ *       - event: metrics
+ *         metric: ttfb
+ *         processor: STT
+ *         check_from: turn_start
+ * ```
+ *
+ * Every report of a run is kept with its result, expected or not, so an
+ * expectation is only needed to hold a turn open until one arrives.
+ *
+ * `server_message` is a message of the bot's own making: whatever data it
+ * pushed in an `RTVIServerMessageFrame`. It is how a bot built for an eval
+ * reports what only it can know, such as a result it computed or that it has
+ * finished its work on a turn. The event's text is the data as JSON (or the
+ * data itself when it is a string), so the content checks read it and a matched
+ * expectation records it in the run's result:
+ *
+ * ```yaml
+ * turns:
+ *   - user: "What is the capital of Germany?"
+ *     expect:
+ *       - event: server_message
+ *         text_contains: '"done": true'
+ * ```
+ *
+ * `flow_node` is the bot's conversation flow, built with Pipecat Flows,
+ * entering a node. The event's text is the node's name, so `text_matches`
+ * pins the node a turn leads to; a node of a subflow is named
+ * `<parent>.<node>`:
+ *
+ * ```yaml
+ * turns:
+ *   - user: "I'd like to book an appointment."
+ *     expect:
+ *       - event: flow_node
+ *         text_matches: ['^verify_to_book[.]']
+ * ```
+ *
  * `llm_marker` is the sideband marker the bot's LLM emitted in a response, such
  * as the turn-completion markers of `filter_incomplete_user_turns`. It arrives
  * when the response ends. `marker:` says which one: `complete` (the turn was
  * finished and the bot answers), `short` (the user was cut off and the bot
- * waits), `long` (the user asked for time), or `incomplete` (either of the
- * last two). A bare `llm_marker` asserts only that the bot read a response.
+ * waits), `long` (the user asked for time), `incomplete` (either of the
+ * last two), or `silent` (the LLM answered with its silent mark and the bot
+ * dropped the reply unspoken). A bare `llm_marker` asserts only that the bot
+ * read a response.
  * Markers never reach clients by default; a scenario that asserts on one asks the
  * bot to report them:
  *
@@ -130,6 +183,10 @@
  *   `llm_marker` — checks on the response's raw text: whether the first marker
  *   comes before any text, how many markers the text holds, and whether text
  *   follows the first marker
+ * - `metric: <str>`, `processor: <str>`: for `metrics` — the kind of metric the
+ *   report must hold (`ttfb`, `processing`, `tokens`, ...), and text the name of
+ *   the processor that measured it must contain. The zero a pipeline reports for
+ *   every processor as it starts is not a measurement and never matches
  * - `calls:`: for `function_call` — the set of calls the turn should make,
  *   matched by name in any order; the expectation passes only when all are
  *   found:
@@ -168,6 +225,19 @@
  *     calls:
  *       - name: submit_session_suggestion
  *     eval: "a session about OpenTelemetry tracing, submitted for Jennifer Smith"
+ *   ```
+ *
+ * - `allow_continue: false`: with `eval:` — judge the reply yes or no, never
+ *   `continue`. The judge answers `continue` for a reply on the way to its
+ *   answer, a "let me check" before the result, and the harness then waits for
+ *   more of the reply. Setting `allow_continue: false` forces the judge to
+ *   consider the reply as final, the thing to be judged, rather than skipping
+ *   it: a wait reassurance ("still working on it...") is judged that way:
+ *
+ *   ```yaml
+ *   - event: response
+ *     eval: "says it is still working on the task, reporting no result"
+ *     allow_continue: false
  *   ```
  *
  * - `absent: true`: invert the expectation: assert that NO event of this type
@@ -256,7 +326,8 @@
  *
  * In audio modality a spoken turn may also pause, as a person does mid-thought:
  * `user:` is then a list of text and `pause_ms:` silences, played to the bot
- * as one stretch of audio. The judge and `text_contains` see the text alone:
+ * as one stretch of audio. The judge and `text_contains` see the text alone.
+ * A turn's pauses can total at most 60 seconds (`MAX_TURN_PAUSE_MS`):
  *
  * ```yaml
  * turns:
@@ -309,7 +380,8 @@
  *       # explainer: an LLM block giving the reasons behind the verdicts
  *       # (see judge.ts)
  *     transcription:           # required when modality is audio
- *       factory: ./my_evals.ts.stt  # STT for the bot's audio (see services.ts)
+ *       factory: ./my_evals.ts.stt  # STT for the bot's audio (see services.ts);
+ *                              # a factory returns a SegmentedSTTService
  *       language: en           # optional; the language the bot speaks
  *       padding_secs: 0        # optional; silence padded around the
  *                              # segment (default: 2)
@@ -320,7 +392,7 @@
  *   LLM text (`llm_response`), which is faster and silent.
  *
  * Any value can be pulled from a separate file with `!include`, resolved
- * relative to the scenario file's directory. This is handy for sharing the
+ * relative to the file that names it. This is handy for sharing the
  * `judge:` and `user:` blocks across scenarios:
  *
  * ```yaml
@@ -354,6 +426,12 @@ import {
 import type { ServiceConfig } from "./services.ts";
 
 /**
+ * The most a turn's pauses can add up to. A caller silent for longer has stopped
+ * taking part, and the turn's audio, silence included, is built in memory.
+ */
+export const MAX_TURN_PAUSE_MS = 60_000;
+
+/**
  * Events whose payloads carry bot-generated text the judge can sensibly
  * evaluate, including the expression the bot's TTS performed. Asserting
  * `eval:` on anything else but a function call (user transcripts,
@@ -379,9 +457,10 @@ export const FUNCTION_CALL_EVENTS = ["function_call", "function_call_stopped"] a
 /**
  * What a `marker:` may name on an `llm_marker` expectation. The first three
  * are the kinds the turn-completion mixin stamps on its markers; `incomplete`
- * accepts `short` or `long`.
+ * accepts `short` or `long`; `silent` is the LLM service's kind for a reply it
+ * dropped as its silent mark.
  */
-export const MARKER_KINDS = ["complete", "short", "long", "incomplete"] as const;
+export const MARKER_KINDS = ["complete", "short", "long", "incomplete", "silent"] as const;
 
 /**
  * Where an expectation checks for its event from: where the expectation above
@@ -439,7 +518,10 @@ export interface EvalExpectationOptions {
   markerFirst?: boolean | null;
   markers?: number | null;
   textAfter?: boolean | null;
+  metric?: string | null;
+  processor?: string | null;
   checkFrom?: string;
+  allowContinue?: boolean | null;
   absent?: boolean;
 }
 
@@ -499,11 +581,28 @@ export class EvalExpectation {
   /** For an `llm_marker` event, whether text must (true) or must not (false) follow the first marker in the raw text. */
   textAfter: boolean | null;
   /**
+   * For a `metrics` event, the kind of metric the report must hold, as the bot
+   * names it: `ttfb`, `processing`, `tokens`, ...
+   */
+  metric: string | null;
+  /**
+   * For a `metrics` event, text the name of the processor that measured the
+   * metric must contain.
+   */
+  processor: string | null;
+  /**
    * Where the expectation checks for its event from: `previous` (the
    * default), where the expectation above it was met; or `turn_start`, the
    * beginning of the turn, at events the expectations above it did not use.
    */
   checkFrom: string;
+  /**
+   * With `eval`, whether the judge may answer `continue` and have the harness
+   * wait for more of the reply; `null` leaves it to the judge's own setting.
+   * `false` forces the judge to consider the reply as final, the thing to be
+   * judged, rather than skipping it.
+   */
+  allowContinue: boolean | null;
   /**
    * When true, the expectation is inverted: it passes only when NO event of
    * this type arrives before the `withinMs` budget expires, and fails as soon
@@ -525,7 +624,10 @@ export class EvalExpectation {
     this.markerFirst = options.markerFirst ?? null;
     this.markers = options.markers ?? null;
     this.textAfter = options.textAfter ?? null;
+    this.metric = options.metric ?? null;
+    this.processor = options.processor ?? null;
     this.checkFrom = options.checkFrom ?? "previous";
+    this.allowContinue = options.allowContinue ?? null;
     this.absent = options.absent ?? false;
   }
 
@@ -624,7 +726,8 @@ export class EvalScriptTurn {
   /**
    * The turn's text and pauses, in order, when it pauses: text to speak, or the
    * milliseconds of silence between texts. `user` then holds the text alone.
-   * Requires `user.modality: audio`.
+   * Requires `user.modality: audio`, and the pauses can total at most
+   * `MAX_TURN_PAUSE_MS`.
    */
   parts: (string | number)[] | null;
   /**
@@ -766,7 +869,7 @@ export class EvalScriptScenario implements EvalConfigured {
    * args, `name` for names, else `null`.
    *
    * A call with an `eval:` needs `full` too: the judge is asked about the
-   * call's arguments.
+   * call's arguments. A run can ask for more with `EvalSessionParams.functionCallReportLevel`.
    */
   requiredReportLevel(): string | null {
     let needsName = false;
@@ -1045,6 +1148,16 @@ function _parseUser(
   const parts = user.map((part) => _parseUserPart(part, path, turnIdx));
   const texts = parts.filter((part): part is string => typeof part === "string");
   if (!texts.length) throw new Error(`${path}: turn #${turnIdx} 'user:' has pauses but no text`);
+  const pauseMs = parts.reduce<number>(
+    (sum, part) => (typeof part === "number" ? sum + part : sum),
+    0,
+  );
+  if (pauseMs > MAX_TURN_PAUSE_MS) {
+    throw new Error(
+      `${path}: turn #${turnIdx} pauses for ${pauseMs} ms in total; ` +
+        `a turn can pause for at most ${MAX_TURN_PAUSE_MS} ms`,
+    );
+  }
   return [texts.join(" "), parts];
 }
 
@@ -1130,6 +1243,8 @@ const ABSENT_CONFLICTS = [
   "marker_first",
   "markers",
   "text_after",
+  "metric",
+  "processor",
 ];
 
 /** Parse one entry from a turn's `expect:` list. */
@@ -1162,6 +1277,19 @@ function _parseExpectation(
         `event ${_pyRepr(event)} — judge only makes sense on bot-generated text ` +
         `events (${[...JUDGEABLE_EVENTS].sort().join(", ")}) and 'function_call'. ` +
         "Will run but is unlikely to be meaningful.",
+    );
+  }
+
+  const allowContinue = _get(e, "allow_continue");
+  if (allowContinue !== null && typeof allowContinue !== "boolean") {
+    throw new Error(
+      `${path}: turn #${turnIdx} expectation #${expIdx} 'allow_continue:' must be a boolean`,
+    );
+  }
+  if (allowContinue !== null && criterion === null) {
+    throw new Error(
+      `${path}: turn #${turnIdx} expectation #${expIdx} 'allow_continue:' ` +
+        "only applies with 'eval:'",
     );
   }
 
@@ -1229,6 +1357,19 @@ function _parseExpectation(
     if (!ok) throw new Error(`${where} '${key}:' must be a ${kind}`);
   }
 
+  for (const key of ["metric", "processor"]) {
+    const value = _get(e, key);
+    if (value === null) continue;
+    if (event !== "metrics") {
+      throw new Error(
+        `${where} '${key}:' only applies to the 'metrics' event, not ${_pyRepr(event)}`,
+      );
+    }
+    if (typeof value !== "string" || !value) {
+      throw new Error(`${where} '${key}:' must be a non-empty string`);
+    }
+  }
+
   let textMatches = _get(e, "text_matches");
   if (typeof textMatches === "string") {
     textMatches = [textMatches];
@@ -1262,7 +1403,10 @@ function _parseExpectation(
     markerFirst: _get(e, "marker_first") as boolean | null,
     markers: _get(e, "markers") as number | null,
     textAfter: _get(e, "text_after") as boolean | null,
+    metric: _get(e, "metric") as string | null,
+    processor: _get(e, "processor") as string | null,
     checkFrom: checkFrom as string,
+    allowContinue: allowContinue as boolean | null,
     absent,
   });
 }

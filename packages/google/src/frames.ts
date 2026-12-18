@@ -24,17 +24,21 @@ function pyRepr(value: unknown): string {
 }
 
 export interface LLMSearchResultOptions {
-  /** The search result text content. */
+  /** A part of the answer that the site supports. */
   text: string;
-  /** List of confidence scores associated with the result. */
+  /**
+   * How confident the LLM is in each site this part of the answer cites, from
+   * 0 to 1, one score per site.
+   */
   confidence?: number[];
 }
 
 /**
  * Represents a single search result with confidence scores.
  *
- * - `text`: the search result text content.
- * - `confidence`: list of confidence scores associated with the result.
+ * - `text`: a part of the answer that the site supports.
+ * - `confidence`: how confident the LLM is in each site this part of the
+ *   answer cites, from 0 to 1, one score per site.
  */
 export class LLMSearchResult {
   text: string;
@@ -55,7 +59,7 @@ export interface LLMSearchOriginOptions {
   siteUri?: string | null;
   /** Title of the source website. */
   siteTitle?: string | null;
-  /** List of search results from this origin. */
+  /** The parts of the answer this site supports. */
   results?: LLMSearchResult[];
 }
 
@@ -64,7 +68,7 @@ export interface LLMSearchOriginOptions {
  *
  * - `siteUri`: URI of the source website.
  * - `siteTitle`: title of the source website.
- * - `results`: list of search results from this origin.
+ * - `results`: the parts of the answer this site supports.
  */
 export class LLMSearchOrigin {
   siteUri: string | null;

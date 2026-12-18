@@ -2,9 +2,14 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 /**
- * Tests for the resampler engine behind the SOXR resamplers: injection, the
+ * Tests for the pluggable resampler engine (`engine.ts`) and the
+ * `soxrResample()` / `SoxrResampleStream` helpers that drive it: injection, the
  * default WASM engine, the pure-TypeScript fallback, and that both engines
  * actually resample (frequency preserved, streams continuous across chunks).
+ *
+ * `createFileResampler()` / `createStreamResampler()` return Sinc resamplers
+ * that do not go through this engine, so they are covered by
+ * `test_sinc_resampler.test.ts` and `test_sinc_stream_resampler.test.ts`.
  */
 
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
@@ -19,9 +24,8 @@ import {
   setResamplerEngine,
 } from "../src/audio/resamplers/engine.ts";
 import { createSincResamplerEngine } from "../src/audio/resamplers/sinc_engine.ts";
-import { SOXRAudioResampler, soxrResample } from "../src/audio/resamplers/soxr_resampler.ts";
-import { SOXRStreamAudioResampler } from "../src/audio/resamplers/soxr_stream_resampler.ts";
-import { createFileResampler, createStreamResampler } from "../src/audio/utils.ts";
+import { soxrResample } from "../src/audio/resamplers/soxr_resampler.ts";
+import { SoxrResampleStream } from "../src/audio/resamplers/soxr_stream_resampler.ts";
 import { logger } from "../src/utils/logger.ts";
 
 afterEach(() => {
@@ -36,14 +40,6 @@ function sine(freq: number, rate: number, seconds: number, amplitude = 10000): I
   for (let i = 0; i < n; i++)
     out[i] = Math.round(amplitude * Math.sin((2 * Math.PI * freq * i) / rate));
   return out;
-}
-
-function bytes(samples: Int16Array): Uint8Array {
-  return new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
-}
-
-function samples(audio: Uint8Array): Int16Array {
-  return new Int16Array(audio.slice().buffer);
 }
 
 /** Frequency from interpolated rising zero crossings, ignoring the edges. */
@@ -88,38 +84,45 @@ describe("default engine", () => {
     expect(engine.resample(audio, 8000, 16000, "HQ")).toEqual(
       wasmEngine.resample(audio, 8000, 16000, "HQ"),
     );
+    expect(soxrResample(audio, 8000, 16000, "HQ")).toEqual(
+      engine.resample(audio, 8000, 16000, "HQ"),
+    );
+    const stream = new SoxrResampleStream({
+      inRate: 8000,
+      outRate: 16000,
+      numChannels: 1,
+      quality: "HQ",
+    });
+    expect(stream.resampleChunk(audio, true).length).toEqual(audio.length * 2);
+    stream.destroy();
   });
 
-  test("equal rates return the input unchanged without loading anything", async () => {
+  test("a stream cannot be created before an engine is loaded", () => {
+    _resetResamplerEngineForTests();
+    expect(
+      () => new SoxrResampleStream({ inRate: 8000, outRate: 16000, numChannels: 1, quality: "HQ" }),
+    ).toThrow(/getResamplerEngine/);
+  });
+
+  test("concurrent loads share one load", async () => {
     let loads = 0;
     _resetResamplerEngineForTests(async () => {
       loads++;
       return wasmEngine;
     });
-    const audio = bytes(sine(440, 16000, 0.05));
-    expect(await new SOXRAudioResampler().resample(audio, 16000, 16000)).toBe(audio);
-    expect(await new SOXRStreamAudioResampler().resample(audio, 16000, 16000)).toBe(audio);
-    expect(loads).toEqual(0);
-  });
-
-  test("concurrent first uses share one load", async () => {
-    let loads = 0;
-    _resetResamplerEngineForTests(async () => {
-      loads++;
-      return wasmEngine;
-    });
-    const audio = bytes(sine(440, 8000, 0.05));
-    await Promise.all([
-      createFileResampler().resample(audio, 8000, 16000),
-      createStreamResampler().resample(audio, 8000, 16000),
+    const [a, b, c] = await Promise.all([
+      getResamplerEngine(),
+      getResamplerEngine(),
       getResamplerEngine(),
     ]);
+    expect(a).toBe(b);
+    expect(b).toBe(c);
     expect(loads).toEqual(1);
   });
 });
 
 describe("setResamplerEngine", () => {
-  test("file and stream resamplers use the injected engine", async () => {
+  test("soxrResample and SoxrResampleStream use the injected engine", async () => {
     const calls: string[] = [];
     const engine: ResamplerEngine = {
       resample(audio, inRate, outRate, quality) {
@@ -143,11 +146,17 @@ describe("setResamplerEngine", () => {
     expect(await getResamplerEngine()).toBe(engine);
     expect(getLoadedResamplerEngine()).toBe(engine);
 
-    const audio = bytes(new Int16Array([1, 2, 3, 4]));
-    await createFileResampler({ quality: "MQ" }).resample(audio, 8000, 24000);
-    const stream = createStreamResampler({ quality: "LQ" });
-    await stream.resample(audio, 48000, 16000);
-    await stream.flush();
+    const audio = new Int16Array([1, 2, 3, 4]);
+    soxrResample(audio, 8000, 24000, "MQ");
+    const stream = new SoxrResampleStream({
+      inRate: 48000,
+      outRate: 16000,
+      numChannels: 1,
+      quality: "LQ",
+    });
+    stream.resampleChunk(audio);
+    stream.resampleChunk(new Int16Array(0), true);
+    stream.clear();
 
     expect(calls).toEqual([
       "resample 8000->24000 MQ",
@@ -168,41 +177,6 @@ describe("setResamplerEngine", () => {
     setResamplerEngine(null);
     expect(await getResamplerEngine()).not.toBe(fake);
   });
-
-  test("stream clears its history after clearAfterSecs of inactivity", async () => {
-    let clears = 0;
-    setResamplerEngine({
-      resample: (audio) => audio,
-      createStream: () => ({
-        resampleChunk: (c) => c,
-        clear() {
-          clears++;
-        },
-      }),
-    });
-    const audio = bytes(new Int16Array(160));
-    const resampler = createStreamResampler({ clearAfterSecs: 0.05 });
-    await resampler.resample(audio, 16000, 8000);
-    await resampler.resample(audio, 16000, 8000);
-    expect(clears).toEqual(0);
-    await Bun.sleep(80);
-    await resampler.resample(audio, 16000, 8000);
-    expect(clears).toEqual(1);
-
-    const never = createStreamResampler({ clearAfterSecs: null });
-    await never.resample(audio, 16000, 8000);
-    await Bun.sleep(80);
-    await never.resample(audio, 16000, 8000);
-    expect(clears).toEqual(1);
-  });
-
-  test("a stream resampler refuses different rates once started", async () => {
-    const resampler = new SOXRStreamAudioResampler();
-    await resampler.resample(bytes(sine(440, 16000, 0.02)), 16000, 8000);
-    await expect(resampler.resample(bytes(sine(440, 24000, 0.02)), 24000, 8000)).rejects.toThrow(
-      /different sample rates/,
-    );
-  });
 });
 
 describe("fallback", () => {
@@ -213,9 +187,15 @@ describe("fallback", () => {
     const warning = spyOn(logger, "warning").mockImplementation(() => {});
     try {
       const audio = sine(440, 8000, 0.5);
-      const out1 = samples(await createFileResampler().resample(bytes(audio), 8000, 16000));
-      const out2 = samples(await createStreamResampler().resample(bytes(audio), 8000, 48000));
       await getResamplerEngine();
+      const out1 = soxrResample(audio, 8000, 16000, "VHQ");
+      const stream = new SoxrResampleStream({
+        inRate: 8000,
+        outRate: 48000,
+        numChannels: 1,
+        quality: "VHQ",
+      });
+      const out2 = stream.resampleChunk(audio);
 
       expect(warning).toHaveBeenCalledTimes(1);
       expect(String(warning.mock.calls[0]?.[0])).toContain("disallowed by embedder");
@@ -223,6 +203,7 @@ describe("fallback", () => {
       expect(estimateFrequency(out1, 16000)).toBeCloseTo(440, 0);
       expect(out2.length).toBeGreaterThan(0);
       expect(out1).toEqual(createSincResamplerEngine().resample(audio, 8000, 16000, "VHQ"));
+      stream.destroy();
     } finally {
       warning.mockRestore();
     }

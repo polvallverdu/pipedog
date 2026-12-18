@@ -9,20 +9,88 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { KrispVivaSDKManager } from "../src/audio/krisp_instance.ts";
+import * as krispInstance from "../src/audio/krisp_instance.ts";
+import {
+  type KrispAudioSdk,
+  type KrispSdkVersion,
+  KrispVivaSDKManager,
+  setKrispAudioSdk,
+} from "../src/audio/krisp_instance.ts";
+import { SystemClock } from "../src/clocks/system_clock.ts";
 import {
   BotStartedSpeakingFrame,
   BotStoppedSpeakingFrame,
+  type Frame,
   InputAudioRawFrame,
   TranscriptionFrame,
   VADUserStartedSpeakingFrame,
   VADUserStoppedSpeakingFrame,
 } from "../src/frames/frames.ts";
 import {
+  FrameProcessorSetup,
+  type FrameProcessorSetupOptions,
+} from "../src/processors/frame_processor.ts";
+import { BaseUserTurnStartStrategy } from "../src/turns/user_start/index.ts";
+import {
   type KrispIpSession,
   KrispVivaIPUserTurnStartStrategy,
   type KrispVivaIPUserTurnStartStrategyOptions,
 } from "../src/turns/user_start/krisp_viva_ip_user_turn_start_strategy.ts";
+import { ExternalUserTurnStopStrategy } from "../src/turns/user_stop/index.ts";
+import { UserTurnController } from "../src/turns/user_turn_controller.ts";
+import { UserTurnStrategies } from "../src/turns/user_turn_strategies.ts";
+import { type BaseTaskManager, TaskManager } from "../src/utils/asyncio/task_manager.ts";
+
+/**
+ * Build a setup configuration for a processor used outside a pipeline.
+ *
+ * Local port of upstream tests/frame_processor_helpers.py `frame_processor_setup`.
+ */
+function frameProcessorSetup(
+  taskManager: BaseTaskManager | null = null,
+  options: Partial<FrameProcessorSetupOptions> = {},
+): FrameProcessorSetup {
+  return new FrameProcessorSetup({
+    clock: new SystemClock(),
+    pipelineWorker: null,
+    ...options,
+    taskManager: taskManager as BaseTaskManager,
+  });
+}
+
+// Upstream patches `krisp_sdk_ip_accepts_bot_speaking` in the strategy module.
+// ES module bindings cannot be patched, so the port installs a fake SDK whose
+// `getVersion()` the real `krispSdkIpAcceptsBotSpeaking()` consults: 1.14.0
+// accepts the bot-speaking flag, 1.13.3 does not.
+const IP_BOT_SPEAKING_VERSION: KrispSdkVersion = { major: 1, minor: 14, patch: 0 };
+const OLD_IP_VERSION: KrispSdkVersion = { major: 1, minor: 13, patch: 3 };
+const fakeKrispAudio = {
+  SamplingRate: {
+    Sr8000Hz: "Sr8000Hz",
+    Sr16000Hz: "Sr16000Hz",
+    Sr24000Hz: "Sr24000Hz",
+    Sr32000Hz: "Sr32000Hz",
+    Sr44100Hz: "Sr44100Hz",
+    Sr48000Hz: "Sr48000Hz",
+  },
+  FrameDuration: {
+    Fd10ms: "Fd10ms",
+    Fd15ms: "Fd15ms",
+    Fd20ms: "Fd20ms",
+    Fd30ms: "Fd30ms",
+    Fd32ms: "Fd32ms",
+  },
+  LogLevel: { Off: "Off" },
+  getVersion: mock((): KrispSdkVersion => IP_BOT_SPEAKING_VERSION),
+  globalInit: mock((..._args: unknown[]) => {}),
+} satisfies KrispAudioSdk;
+const mockIpAcceptsBotSpeaking = {
+  set returnValue(value: boolean) {
+    fakeKrispAudio.getVersion.mockImplementation(() =>
+      value ? IP_BOT_SPEAKING_VERSION : OLD_IP_VERSION,
+    );
+  },
+};
 
 // Upstream mocks the `krisp_audio` module and patches `krisp_audio.IpFloat.create`
 // to return a mock session. The TS port isolates SDK session creation in
@@ -69,6 +137,9 @@ describe("TestKrispVivaIPUserTurnStartStrategy", () => {
     mockIpSession = { process: mock((_frame: Float32Array, _speechActive: boolean) => 0) };
     mockIpFloat.create.mockReset();
     mockIpFloat.create.mockImplementation((_sampleRate: number) => mockIpSession);
+
+    setKrispAudioSdk(fakeKrispAudio);
+    mockIpAcceptsBotSpeaking.returnValue = true;
 
     mockSdkManager = {
       acquire: spyOn(KrispVivaSDKManager, "acquire").mockImplementation(() => {}),
@@ -120,6 +191,7 @@ describe("TestKrispVivaIPUserTurnStartStrategy", () => {
         fired = true;
       });
 
+      await strategy.processFrame(new BotStartedSpeakingFrame());
       await strategy.processFrame(new VADUserStartedSpeakingFrame());
       await strategy.processFrame(_audioFrame());
 
@@ -141,6 +213,7 @@ describe("TestKrispVivaIPUserTurnStartStrategy", () => {
         fired = true;
       });
 
+      await strategy.processFrame(new BotStartedSpeakingFrame());
       await strategy.processFrame(new VADUserStartedSpeakingFrame());
       await strategy.processFrame(_audioFrame());
 
@@ -155,6 +228,7 @@ describe("TestKrispVivaIPUserTurnStartStrategy", () => {
 
     const strategy = _makeStrategy({ threshold: 0.5 });
     try {
+      await strategy.processFrame(new BotStartedSpeakingFrame());
       await strategy.processFrame(new VADUserStartedSpeakingFrame());
       await strategy.processFrame(_audioFrame());
       mockIpSession.process.mockClear();
@@ -175,11 +249,14 @@ describe("TestKrispVivaIPUserTurnStartStrategy", () => {
 
     const strategy = _makeStrategy({ threshold: 0.5 });
     try {
+      await strategy.processFrame(new BotStartedSpeakingFrame());
       await strategy.processFrame(new VADUserStartedSpeakingFrame());
       await strategy.processFrame(_audioFrame());
       mockIpSession.process.mockClear();
 
       await strategy.processFrame(new BotStoppedSpeakingFrame());
+      // The user turn controller resets the strategy once the turn starts.
+      await strategy.handleUserTurnStarted();
       await strategy.processFrame(_audioFrame());
       // process() is still called (continuous state), but with speech_active=False
       expect(mockIpSession.process).toHaveBeenCalled();
@@ -206,6 +283,245 @@ describe("TestKrispVivaIPUserTurnStartStrategy", () => {
     }
   });
 
+  test("test_bot_speaking_flag_is_forwarded_to_model", async () => {
+    mockIpSession.process = mock(() => 0.1);
+
+    const strategy = _makeStrategy();
+    try {
+      await strategy.processFrame(_audioFrame());
+      expect((mockIpSession.process.mock.lastCall as unknown[])[2]).toBeFalsy();
+
+      await strategy.processFrame(new BotStartedSpeakingFrame());
+      await strategy.processFrame(_audioFrame());
+      expect((mockIpSession.process.mock.lastCall as unknown[])[2]).toBeTruthy();
+
+      await strategy.processFrame(new BotStoppedSpeakingFrame());
+      await strategy.processFrame(_audioFrame());
+      expect((mockIpSession.process.mock.lastCall as unknown[])[2]).toBeFalsy();
+    } finally {
+      await strategy.cleanup();
+    }
+  });
+
+  test("test_vad_start_while_bot_silent_triggers_turn_immediately", async () => {
+    const strategy = _makeStrategy();
+    try {
+      let fired = false;
+
+      strategy.eventHandler("on_user_turn_started", async (_strategy, _params) => {
+        fired = true;
+      });
+
+      await strategy.processFrame(new VADUserStartedSpeakingFrame());
+
+      expect(fired).toBe(true);
+      expect(mockIpSession.process).not.toHaveBeenCalled();
+    } finally {
+      await strategy.cleanup();
+    }
+  });
+
+  test("test_silent_bot_turn_does_not_trigger_twice", async () => {
+    mockIpSession.process = mock(() => 0.99);
+
+    const strategy = _makeStrategy();
+    try {
+      let count = 0;
+
+      strategy.eventHandler("on_user_turn_started", async (_strategy, _params) => {
+        count += 1;
+      });
+
+      await strategy.processFrame(new VADUserStartedSpeakingFrame());
+      await strategy.processFrame(_audioFrame());
+
+      expect(count).toEqual(1);
+    } finally {
+      await strategy.cleanup();
+    }
+  });
+
+  test("test_old_ip_api_calls_process_without_bot_speaking", async () => {
+    mockIpAcceptsBotSpeaking.returnValue = false;
+    mockIpSession.process = mock(() => 0.0);
+
+    const strategy = _makeStrategy();
+    try {
+      await strategy.processFrame(new BotStartedSpeakingFrame());
+      await strategy.processFrame(new VADUserStartedSpeakingFrame());
+      await strategy.processFrame(_audioFrame());
+
+      const args = mockIpSession.process.mock.lastCall as unknown[];
+      expect(args.length).toEqual(2);
+      expect(args[1]).toBeTruthy();
+    } finally {
+      await strategy.cleanup();
+    }
+  });
+
+  test("test_old_ip_api_silent_bot_still_classifies_with_model", async () => {
+    mockIpAcceptsBotSpeaking.returnValue = false;
+    mockIpSession.process = mock(() => 0.1);
+
+    const strategy = _makeStrategy({ threshold: 0.5 });
+    try {
+      let fired = false;
+
+      strategy.eventHandler("on_user_turn_started", async (_strategy, _params) => {
+        fired = true;
+      });
+
+      await strategy.processFrame(new VADUserStartedSpeakingFrame());
+      expect(fired).toBe(false);
+      await strategy.processFrame(_audioFrame());
+      expect(fired).toBe(false);
+
+      mockIpSession.process = mock(() => 0.9);
+      await strategy.processFrame(_audioFrame());
+      expect(fired).toBe(true);
+    } finally {
+      await strategy.cleanup();
+    }
+  });
+
+  test("test_old_ip_api_bot_stop_only_resets", async () => {
+    mockIpAcceptsBotSpeaking.returnValue = false;
+    mockIpSession.process = mock(() => 0.1);
+
+    const strategy = _makeStrategy();
+    try {
+      let fired = false;
+
+      strategy.eventHandler("on_user_turn_started", async (_strategy, _params) => {
+        fired = true;
+      });
+
+      await strategy.processFrame(new VADUserStartedSpeakingFrame());
+      await strategy.processFrame(new BotStoppedSpeakingFrame());
+      expect(fired).toBe(false);
+    } finally {
+      await strategy.cleanup();
+    }
+  });
+
+  test("test_new_ip_api_version_gate", async () => {
+    const cases: Array<[[number, number, number], boolean]> = [
+      [[1, 13, 3], false],
+      [[1, 14, 0], true],
+      [[2, 0, 0], true],
+    ];
+    for (const [version, expected] of cases) {
+      const sdkVersion = { major: version[0], minor: version[1], patch: version[2] };
+      const getVersion = spyOn(fakeKrispAudio, "getVersion").mockImplementation(() => sdkVersion);
+      try {
+        expect(krispInstance.krispSdkIpAcceptsBotSpeaking()).toEqual(expected);
+      } finally {
+        getVersion.mockRestore();
+      }
+    }
+  });
+
+  test("test_bot_stops_while_user_still_speaking_triggers_turn", async () => {
+    mockIpSession.process = mock(() => 0.1);
+
+    const strategy = _makeStrategy();
+    try {
+      let count = 0;
+
+      strategy.eventHandler("on_user_turn_started", async (_strategy, _params) => {
+        count += 1;
+      });
+
+      await strategy.processFrame(new BotStartedSpeakingFrame());
+      await strategy.processFrame(new VADUserStartedSpeakingFrame());
+      await strategy.processFrame(_audioFrame());
+      expect(count).toEqual(0);
+
+      await strategy.processFrame(new BotStoppedSpeakingFrame());
+
+      expect(count).toEqual(1);
+    } finally {
+      await strategy.cleanup();
+    }
+  });
+
+  test("test_bot_stopped_reaches_strategies_after_it", async () => {
+    mockIpSession.process = mock(() => 0.1);
+    const seen: Frame[] = [];
+
+    class RecordingStrategy extends BaseUserTurnStartStrategy {
+      override async processFrame(frame: Frame): Promise<void> {
+        seen.push(frame);
+      }
+    }
+
+    const controller = new UserTurnController({
+      userTurnStrategies: new UserTurnStrategies({
+        start: [_makeStrategy(), new RecordingStrategy()],
+        stop: [new ExternalUserTurnStopStrategy()],
+      }),
+    });
+    await controller.setup(frameProcessorSetup(new TaskManager()));
+    await controller.start();
+    try {
+      let turns = 0;
+
+      controller.eventHandler("on_user_turn_started", async (_controller, _strategy, _params) => {
+        turns += 1;
+      });
+
+      await controller.processFrame(new BotStartedSpeakingFrame());
+      await controller.processFrame(new VADUserStartedSpeakingFrame());
+      await controller.processFrame(_audioFrame());
+      const botStopped = new BotStoppedSpeakingFrame();
+      await controller.processFrame(botStopped);
+
+      expect(turns).toEqual(1);
+      expect(seen).toContain(botStopped);
+    } finally {
+      await controller.cleanup();
+    }
+  });
+
+  test("test_bot_stops_after_interruption_does_not_trigger_twice", async () => {
+    mockIpSession.process = mock(() => 0.9);
+
+    const strategy = _makeStrategy();
+    try {
+      let count = 0;
+
+      strategy.eventHandler("on_user_turn_started", async (_strategy, _params) => {
+        count += 1;
+      });
+
+      await strategy.processFrame(new BotStartedSpeakingFrame());
+      await strategy.processFrame(new VADUserStartedSpeakingFrame());
+      await strategy.processFrame(_audioFrame());
+      await strategy.processFrame(new BotStoppedSpeakingFrame());
+
+      expect(count).toEqual(1);
+    } finally {
+      await strategy.cleanup();
+    }
+  });
+
+  test("test_bot_stops_without_user_speech_does_not_trigger", async () => {
+    const strategy = _makeStrategy();
+    try {
+      let fired = false;
+
+      strategy.eventHandler("on_user_turn_started", async (_strategy, _params) => {
+        fired = true;
+      });
+
+      await strategy.processFrame(new BotStartedSpeakingFrame());
+      await strategy.processFrame(new BotStoppedSpeakingFrame());
+      expect(fired).toBe(false);
+    } finally {
+      await strategy.cleanup();
+    }
+  });
+
   test("test_decision_sticks_no_double_trigger", async () => {
     mockIpSession.process = mock(() => 0.9);
 
@@ -217,6 +533,7 @@ describe("TestKrispVivaIPUserTurnStartStrategy", () => {
         count += 1;
       });
 
+      await strategy.processFrame(new BotStartedSpeakingFrame());
       await strategy.processFrame(new VADUserStartedSpeakingFrame());
       await strategy.processFrame(_audioFrame());
       await strategy.processFrame(_audioFrame());
@@ -231,6 +548,7 @@ describe("TestKrispVivaIPUserTurnStartStrategy", () => {
 
     const strategy = _makeStrategy({ threshold: 0.5 });
     try {
+      await strategy.processFrame(new BotStartedSpeakingFrame());
       await strategy.processFrame(new VADUserStartedSpeakingFrame());
       // Feed a partial frame (smaller than samples_per_frame) so it stays in buffer
       await strategy.processFrame(_audioFrame({ numSamples: 10 }));
@@ -260,6 +578,7 @@ describe("TestKrispVivaIPUserTurnStartStrategy", () => {
 
     const strategy = _makeStrategy({ threshold: 0.5 });
     try {
+      await strategy.processFrame(new BotStartedSpeakingFrame());
       await strategy.processFrame(new VADUserStartedSpeakingFrame());
       await strategy.processFrame(_audioFrame({ numSamples: 10 }));
       expect(internals(strategy)._speechActive).toBe(true);
@@ -363,6 +682,7 @@ describe("TestKrispVivaIPUserTurnStartStrategy", () => {
         fired = true;
       });
 
+      await strategy.processFrame(new BotStartedSpeakingFrame());
       await strategy.processFrame(new VADUserStartedSpeakingFrame());
       await strategy.processFrame(_audioFrame());
 
